@@ -1,7 +1,8 @@
 use super::*;
 use crate::builder::FunctionBuilder;
-use crate::ir::{AsmBlock, AsmOperand, Module};
-use crate::ty::{Signature, Ty};
+use crate::ir::{AsmBlock, AsmOperand, Block, Const, Def, Function, IcmpPred, Inst, InstData, InstKind, MemFlags, Module, Terminator, Value, ValueData};
+use crate::pass::{FunctionPass, ModulePass};
+use crate::ty::{FloatKind, Signature, Ty};
 
 fn const_func() -> Function {
     let sig = Signature::new(vec![], Ty::int(32));

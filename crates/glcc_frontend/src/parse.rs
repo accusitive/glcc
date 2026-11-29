@@ -1499,20 +1499,17 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
     }
-    /// The parameter list of the defined function: the innermost
-    /// prototyped function suffix on the path to the declared name.
-    /// For `(*f(p))(void)` the definition's parameters are `(p)` (the
-    /// outer `(void)` belongs to the pointed-to type), while
-    /// `int (f)(int)` still finds the `(int)`. Old-style
-    /// identifier-lists carry no parameter types, so this is `None`
-    /// for them.
-    fn defined_params(declarator: &Declarator) -> Option<&FunctionDeclarator> {
+    /// The innermost function suffix on the path to the declared name,
+    /// selecting the prototyped (`old_style == false`) or
+    /// identifier-list (`true`) kind. For `(*f(p))(void)` that is
+    /// `(p)`; `int (f)(int)` still finds the `(int)`.
+    fn defined_function_suffix(declarator: &Declarator, old_style: bool) -> Option<&FunctionDeclarator> {
         let mut d = declarator;
         let mut found = None;
         loop {
             for suffix in &d.direct.suffixes {
                 if let DirectSuffix::Function(f) = suffix
-                    && !f.is_old_style {
+                    && f.is_old_style == old_style {
                         found = Some(f);
                     }
             }
@@ -1522,25 +1519,19 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         }
     }
+    /// The parameter list of the defined function: the innermost
+    /// prototyped function suffix on the path to the declared name.
+    /// Old-style identifier-lists carry no parameter types, so this is
+    /// `None` for them.
+    fn defined_params(declarator: &Declarator) -> Option<&FunctionDeclarator> {
+        Self::defined_function_suffix(declarator, false)
+    }
     /// The identifier-list of the defined function: the innermost
     /// old-style suffix on the path to the declared name, mirroring
     /// `defined_params`. After the K&R rewrite runs the suffix becomes
     /// prototyped, so this is `None` for rewritten definitions.
     fn defined_old_style(declarator: &Declarator) -> Option<&FunctionDeclarator> {
-        let mut d = declarator;
-        let mut found = None;
-        loop {
-            for suffix in &d.direct.suffixes {
-                if let DirectSuffix::Function(f) = suffix
-                    && f.is_old_style {
-                        found = Some(f);
-                    }
-            }
-            match &d.direct.base {
-                DirectBase::Paren(inner) => d = inner,
-                _ => return found,
-            }
-        }
+        Self::defined_function_suffix(declarator, true)
     }
     fn defined_old_style_mut(declarator: &mut Declarator) -> Option<&mut FunctionDeclarator> {
         let mut d = declarator;

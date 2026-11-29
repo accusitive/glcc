@@ -272,14 +272,7 @@ impl<'a> Sema<'a> {
         let mut members = Vec::new();
         let mut member_offsets = Vec::new();
         for member in &def.members {
-            // Flexible array members (`T name[]`, no bound) contribute
-            // no size but align like their element (C99 §6.7.2.1p16:
-            // `sizeof` ignores them); bound-less arrays elsewhere in
-            // the list get the same tolerant treatment.
-            let (size, natural) = match &member.ty {
-                Ty::Array { elem, bound, .. } if bound.is_none() => (0, self.type_align(elem, interner)?),
-                _ => (self.type_size(&member.ty, interner)?, self.type_align(&member.ty, interner)?),
-            };
+            let (size, natural) = self.member_extent(member, interner)?;
             let align = Self::member_align(def.packed, def.pack, member, natural);
             match &member.bitfield {
                 None => {
@@ -356,6 +349,18 @@ impl<'a> Sema<'a> {
         })
     }
 
+    /// Byte size and natural alignment of one member. A flexible array
+    /// member (`T name[]`, no bound) contributes no size but still
+    /// aligns like its element (C99 §6.7.2.1p16: `sizeof` ignores it);
+    /// bound-less arrays elsewhere in the list get the same tolerant
+    /// treatment.
+    fn member_extent(&self, member: &Member, interner: &Interner) -> Option<(u64, u64)> {
+        match &member.ty {
+            Ty::Array { elem, bound, .. } if bound.is_none() => Some((0, self.type_align(elem, interner)?)),
+            _ => Some((self.type_size(&member.ty, interner)?, self.type_align(&member.ty, interner)?)),
+        }
+    }
+
     /// Effective alignment of a member: the natural type alignment,
     /// dropped to 1 by `packed` (on the struct or the member), capped
     /// by the `#pragma pack` limit in effect at the definition, then
@@ -382,12 +387,7 @@ impl<'a> Sema<'a> {
         let mut members = Vec::new();
         let mut member_offsets = Vec::new();
         for member in &def.members {
-            // Flexible array members contribute no size here either
-            // (see the struct arm).
-            let (msize, natural) = match &member.ty {
-                Ty::Array { elem, bound, .. } if bound.is_none() => (0, self.type_align(elem, interner)?),
-                _ => (self.type_size(&member.ty, interner)?, self.type_align(&member.ty, interner)?),
-            };
+            let (msize, natural) = self.member_extent(member, interner)?;
             let malign = Self::member_align(def.packed, def.pack, member, natural);
             // Every union member starts at zero, entry or not.
             member_offsets.push(0);

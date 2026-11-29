@@ -226,13 +226,13 @@ fn integer_families(d: &mut Vec<(String, String)>, t: &Target) {
         def(d, &format!("__UINT_LEAST{n}_FMTx__"), &format!("\"{fmt}x\""));
         def(d, &format!("__UINT_LEAST{n}_FMTX__"), &format!("\"{fmt}X\""));
     }
-    let fast: [(u32, &str, &str, &str, &str); 4] = [
-        (8, "signed char", "unsigned char", "", "hh"),
-        (16, if lp64 { "long int" } else { "long long int" }, if lp64 { "long unsigned int" } else { "long long unsigned int" }, l, fmt64),
-        (32, if lp64 { "long int" } else { "long long int" }, if lp64 { "long unsigned int" } else { "long long unsigned int" }, l, fmt64),
-        (64, if lp64 { "long int" } else { "long long int" }, if lp64 { "long unsigned int" } else { "long long unsigned int" }, l, fmt64),
+    let fast: [(u32, &str, &str, &str); 4] = [
+        (8, "signed char", "unsigned char", "hh"),
+        (16, if lp64 { "long int" } else { "long long int" }, if lp64 { "long unsigned int" } else { "long long unsigned int" }, fmt64),
+        (32, if lp64 { "long int" } else { "long long int" }, if lp64 { "long unsigned int" } else { "long long unsigned int" }, fmt64),
+        (64, if lp64 { "long int" } else { "long long int" }, if lp64 { "long unsigned int" } else { "long long unsigned int" }, fmt64),
     ];
-    for (bits, signed_t, unsigned_t, _csuf, fmt) in fast {
+    for (bits, signed_t, unsigned_t, fmt) in fast {
         let n = bits.to_string();
         def(d, &format!("__INT_FAST{n}_TYPE__"), signed_t);
         def(d, &format!("__UINT_FAST{n}_TYPE__"), unsigned_t);

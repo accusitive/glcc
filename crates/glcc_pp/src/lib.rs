@@ -17,8 +17,12 @@
 //!   the preprocessor itself).
 //! - `tree.rs` (`IntoTokenTree`): directive grouping
 //!   and `#if` nesting; malformed groups are `PpError`, never panics.
-//! - `expand.rs` (`Expander`): rescan expansion with
-//!   blue paint, `defined` in conditions, `#if` through glcc consteval.
+//! - `expand/` (`Expander`): rescan expansion with
+//!   blue paint, `defined` in conditions, `#if` through glcc consteval;
+//!   directive execution (`#pragma`, `#line`, `#include`, `#embed`)
+//!   lives in `expand/directives.rs`.
+//! - `classify.rs` / `text.rs`: identifier-name tables and token/string
+//!   rendering helpers shared by expansion and directives.
 //! - `macros.rs` / `substitute.rs`: parameter lists,
 //!   prescan, `#` stringify, `##` paste with re-lex, `__VA_ARGS__`.
 //! - `prepend.rs`: the rescan queue.
@@ -33,12 +37,14 @@
 //! `__has_*` builtins, `__LINE__`/`__FILE__`, and output padding match
 //! `clang -E`; `#if` garbage selects `#else` instead of erroring.
 
+mod classify;
 mod expand;
 mod includes;
 mod macros;
 mod predefine;
 mod prepend;
 mod substitute;
+mod text;
 mod timefmt;
 mod tree;
 
@@ -735,7 +741,6 @@ pub fn preprocess_with_all(source: &str, filename: &str, opts: &PpOptions) -> Re
     }
 
     let main_path = PathBuf::from(filename);
-    let main_dir = main_path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
     let main_display = interner.get_or_intern(filename);
     ctx.deps.push(main_path.clone());
     // `-include` files come first, as if included at line 1. They are

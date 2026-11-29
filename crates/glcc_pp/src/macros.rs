@@ -96,8 +96,6 @@ fn is_ident_text(name: &str) -> bool {
     }
 }
 
-/// Split tokens on top-level commas, tracking `()`/`[]`/`{}` depth.
-/// Strings/chars are atomic tokens, so they never disturb the depth.
 /// Split macro call arguments on top-level commas: only parentheses nest
 /// (clang `ReadMacroCallArgumentList` counts parens alone, so a comma
 /// inside `{}`/`[]` still separates arguments).

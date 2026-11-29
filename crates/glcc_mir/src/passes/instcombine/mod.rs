@@ -17,7 +17,7 @@ use crate::ir::{Block, Const, Def, FcmpPred, Function, IcmpPred, Inst, InstData,
 use crate::pass::FunctionPass;
 use crate::ty::{GepIndex, Ty};
 
-use super::{eval_icmp, mask, wrap};
+use super::{eval_icmp, int_ty_bits, mask, wrap};
 
 mod magic;
 use magic::{narrow_signed_magic, signed_magic, unsigned_magic};
@@ -1568,14 +1568,6 @@ fn is_all_ones(func: &Function, v: Value) -> bool {
 
 fn is_float(func: &Function, v: Value) -> bool {
     matches!(func.values[v].ty, Ty::Float(_))
-}
-
-fn int_ty_bits(ty: &Ty) -> Option<u32> {
-    match ty {
-        Ty::Int { bits } => Some(*bits),
-        Ty::Bool => Some(1),
-        _ => None,
-    }
 }
 
 fn zero_const(ty: &Ty) -> Option<Const> {

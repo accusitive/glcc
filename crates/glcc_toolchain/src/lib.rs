@@ -29,29 +29,37 @@ fn runs(prog: &Path) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[cfg(not(windows))]
+fn find_clang_uncached() -> Option<PathBuf> {
+    runs(Path::new("clang")).then(|| PathBuf::from("clang"))
+}
+
+#[cfg(windows)]
 fn find_clang_uncached() -> Option<PathBuf> {
     if runs(Path::new("clang")) {
         return Some(PathBuf::from("clang"));
     }
-    if cfg!(windows) {
-        for vs in visual_studio_roots() {
-            for suffix in ["VC\\Tools\\Llvm\\x64\\bin\\clang.exe", "VC\\Tools\\Llvm\\bin\\clang.exe"] {
-                let cand = vs.join(suffix);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-        for root in ["ProgramFiles", "ProgramFiles(x86)"] {
-            if let Some(dir) = std::env::var_os(root) {
-                let cand = PathBuf::from(dir).join("LLVM\\bin\\clang.exe");
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
+    let env = Env::current();
+    first_existing(clang_candidates(&visual_studio_roots(&env), &env))
+}
+
+/// Install locations for clang when it is not on `PATH`, in probe order:
+/// Visual Studio's bundled LLVM (the x64 host binary first) in each install
+/// root, then standalone LLVM under each Program Files directory.
+#[cfg(any(windows, test))]
+fn clang_candidates(vs_roots: &[PathBuf], env: &Env) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for vs in vs_roots {
+        for suffix in [r"VC\Tools\Llvm\x64\bin\clang.exe", r"VC\Tools\Llvm\bin\clang.exe"] {
+            out.push(vs.join(suffix));
         }
     }
-    None
+    for root in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(dir) = env.path(root) {
+            out.push(dir.join(r"LLVM\bin\clang.exe"));
+        }
+    }
+    out
 }
 
 /// The MSVC include directories, library directories, and host `bin`
@@ -76,19 +84,28 @@ fn find_msvc_dirs() -> Option<MsvcDirs> {
 
 #[cfg(windows)]
 fn find_msvc_dirs() -> Option<MsvcDirs> {
-    let (vc_tools, sdk) = (find_vc_tools(), find_windows_sdk());
+    let env = Env::current();
+    let vc_tools = find_vc_tools(&env);
+    let sdk = find_windows_sdk(&env);
+    msvc_dirs_from(vc_tools.as_deref(), sdk.as_ref(), std::env::consts::ARCH)
+}
+
+/// Assemble the compiler search order from a discovered MSVC toolchain root
+/// and SDK layout, keeping only directories that exist.
+#[cfg(any(windows, test))]
+fn msvc_dirs_from(vc_tools: Option<&Path>, sdk: Option<&WindowsSdk>, host_arch: &str) -> Option<MsvcDirs> {
     if vc_tools.is_none() && sdk.is_none() {
         return None;
     }
+    let mut bin = None;
     let mut includes = Vec::new();
     let mut libs = Vec::new();
-    let mut bin = None;
-    if let Some(vc) = &vc_tools {
+    if let Some(vc) = vc_tools {
         includes.push(vc.join("include"));
         libs.push(vc.join("lib").join("x64"));
-        bin = host_bin_dir(vc);
+        bin = host_bin_dir(vc, host_arch);
     }
-    if let Some(sdk) = &sdk {
+    if let Some(sdk) = sdk {
         for part in ["ucrt", "shared", "um"] {
             includes.push(sdk.includes.join(part));
         }
@@ -102,24 +119,68 @@ fn find_msvc_dirs() -> Option<MsvcDirs> {
 }
 
 /// `VC\Tools\MSVC\<version>`: `VCToolsInstallDir` when a Developer Command
-/// Prompt set it, else the newest version under the newest Visual Studio
-/// install.
-#[cfg(windows)]
-fn find_vc_tools() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("VCToolsInstallDir") {
-        let dir = PathBuf::from(dir);
+/// Prompt set it, else the newest version found across the Visual Studio
+/// install roots.
+#[cfg(any(windows, test))]
+fn find_vc_tools(env: &Env) -> Option<PathBuf> {
+    if let Some(dir) = env.path("VCToolsInstallDir") {
         if dir.is_dir() {
             return Some(dir);
         }
     }
+    let roots = visual_studio_roots(env).into_iter().map(|vs| vs.join(r"VC\Tools\MSVC"));
+    newest_version_dir(roots, |_| true)
+}
+
+/// The newest Windows 10/11 SDK, or the one `WindowsSdkDir` +
+/// `WindowsSDKVersion` name (Developer Command Prompt).
+#[cfg(any(windows, test))]
+struct WindowsSdk {
+    includes: PathBuf,
+    libs: PathBuf,
+}
+
+#[cfg(any(windows, test))]
+fn find_windows_sdk(env: &Env) -> Option<WindowsSdk> {
+    if let Some(dir) = env.path("WindowsSdkDir") {
+        if let Some(version) = env.get("WindowsSDKVersion") {
+            let version = version.to_string_lossy();
+            let version = version.trim_end_matches('\\');
+            let includes = dir.join("Include").join(version);
+            let libs = dir.join("Lib").join(version);
+            if includes.is_dir() && libs.is_dir() {
+                return Some(WindowsSdk { includes, libs });
+            }
+        }
+    }
+    for root in ["ProgramFiles(x86)", "ProgramFiles"] {
+        let Some(pf) = env.path(root) else {
+            continue;
+        };
+        let root = pf.join(r"Windows Kits\10");
+        let lib_root = root.join("Lib");
+        let include_roots = [root.join("Include")];
+        let Some(includes) = newest_version_dir(include_roots, |path| path.file_name().is_some_and(|name| lib_root.join(name).is_dir())) else {
+            continue;
+        };
+        let libs = lib_root.join(includes.file_name()?);
+        return Some(WindowsSdk { includes, libs });
+    }
+    None
+}
+
+/// The numerically newest version-named subdirectory across `dirs` that
+/// `usable` accepts. Ties keep the first directory seen.
+#[cfg(any(windows, test))]
+fn newest_version_dir(dirs: impl IntoIterator<Item = PathBuf>, usable: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     let mut best: Option<(Vec<u32>, PathBuf)> = None;
-    for vs in visual_studio_roots() {
-        let Ok(entries) = std::fs::read_dir(vs.join("VC\\Tools\\MSVC")) else {
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
             continue;
         };
         for entry in entries.flatten() {
             let path = entry.path();
-            if !path.is_dir() {
+            if !path.is_dir() || !usable(&path) {
                 continue;
             }
             let Some(version) = parse_version(&entry.file_name().to_string_lossy()) else {
@@ -133,79 +194,38 @@ fn find_vc_tools() -> Option<PathBuf> {
     best.map(|(_, path)| path)
 }
 
-/// The newest Windows 10/11 SDK, or the one `WindowsSdkDir` +
-/// `WindowsSDKVersion` name (Developer Command Prompt).
-#[cfg(windows)]
-struct WindowsSdk {
-    includes: PathBuf,
-    libs: PathBuf,
-}
-
-#[cfg(windows)]
-fn find_windows_sdk() -> Option<WindowsSdk> {
-    if let Some(dir) = std::env::var_os("WindowsSdkDir") {
-        let dir = PathBuf::from(dir);
-        if let Some(version) = std::env::var_os("WindowsSDKVersion") {
-            let version = version.to_string_lossy();
-            let version = version.trim_end_matches('\\');
-            let (includes, libs) = (dir.join("Include").join(version), dir.join("Lib").join(version));
-            if includes.is_dir() && libs.is_dir() {
-                return Some(WindowsSdk { includes, libs });
-            }
-        }
-    }
-    for root in ["ProgramFiles(x86)", "ProgramFiles"] {
-        let Some(pf) = std::env::var_os(root) else {
-            continue;
-        };
-        let root = PathBuf::from(pf).join("Windows Kits\\10");
-        let mut best: Option<(Vec<u32>, PathBuf)> = None;
-        let Ok(entries) = std::fs::read_dir(root.join("Include")) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() || !root.join("Lib").join(entry.file_name()).is_dir() {
-                continue;
-            }
-            let Some(version) = parse_version(&entry.file_name().to_string_lossy()) else {
-                continue;
-            };
-            if best.as_ref().is_none_or(|(b, _)| version > *b) {
-                best = Some((version, path));
-            }
-        }
-        if let Some((_, includes)) = best {
-            let libs = root.join("Lib").join(includes.file_name()?);
-            return Some(WindowsSdk { includes, libs });
-        }
-    }
-    None
-}
-
 /// The `bin` directory holding the x64-build host tools for a `VC\Tools\
 /// MSVC\<version>` directory, e.g. `bin\Hostx64\x64` for a 64-bit host.
-#[cfg(windows)]
-fn host_bin_dir(vc: &Path) -> Option<PathBuf> {
-    let host = match std::env::consts::ARCH {
+#[cfg(any(windows, test))]
+fn host_bin_dir(vc: &Path, host_arch: &str) -> Option<PathBuf> {
+    let host = match host_arch {
         "x86" => "Hostx86",
         "aarch64" => "Hostarm64",
         _ => "Hostx64",
     };
-    let cand = vc.join("bin").join(host).join("x64");
-    cand.is_dir().then_some(cand)
+    first_dir([vc.join("bin").join(host).join("x64")])
 }
 
 /// Visual Studio install roots: `vswhere` (any product, any edition),
 /// then the well-known install directories.
-fn visual_studio_roots() -> Vec<PathBuf> {
+#[cfg(any(windows, test))]
+fn visual_studio_roots(env: &Env) -> Vec<PathBuf> {
+    let mut out = vswhere_roots(env);
+    out.extend(vs_install_dirs(env));
+    out
+}
+
+/// Install roots reported by `vswhere`, in Program Files probe order.
+#[cfg(any(windows, test))]
+fn vswhere_roots(env: &Env) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for root in ["ProgramFiles(x86)", "ProgramFiles"] {
-        let Some(pf) = std::env::var_os(root) else {
+        let Some(pf) = env.path(root) else {
             continue;
         };
-        let vswhere = PathBuf::from(&pf).join("Microsoft Visual Studio\\Installer\\vswhere.exe");
-        let Ok(outp) = Command::new(&vswhere).args(["-latest", "-products", "*", "-property", "installationPath"]).output() else {
+        let vswhere = pf.join(r"Microsoft Visual Studio\Installer\vswhere.exe");
+        let args = ["-latest", "-products", "*", "-property", "installationPath"];
+        let Ok(outp) = Command::new(&vswhere).args(args).output() else {
             continue;
         };
         if outp.status.success() {
@@ -215,15 +235,34 @@ fn visual_studio_roots() -> Vec<PathBuf> {
             }
         }
     }
-    if let Some(pf) = std::env::var_os("ProgramFiles") {
-        let pf = PathBuf::from(pf);
-        for year in ["2022", "2019"] {
-            for edition in ["Enterprise", "Professional", "Community", "BuildTools", "Preview"] {
-                out.push(pf.join("Microsoft Visual Studio").join(year).join(edition));
-            }
+    out
+}
+
+/// Well-known Visual Studio install directories under `ProgramFiles`.
+#[cfg(any(windows, test))]
+fn vs_install_dirs(env: &Env) -> Vec<PathBuf> {
+    let Some(pf) = env.path("ProgramFiles") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for year in ["2022", "2019"] {
+        for edition in ["Enterprise", "Professional", "Community", "BuildTools", "Preview"] {
+            out.push(pf.join("Microsoft Visual Studio").join(year).join(edition));
         }
     }
     out
+}
+
+/// First candidate that is an existing file, preserving probe order.
+#[cfg(any(windows, test))]
+fn first_existing(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+/// First candidate that is an existing directory, preserving probe order.
+#[cfg(any(windows, test))]
+fn first_dir(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    candidates.into_iter().find(|path| path.is_dir())
 }
 
 /// Parse a dotted version directory name (`14.34.31933`, `10.0.22621.0`)
@@ -236,6 +275,56 @@ fn parse_version(name: &str) -> Option<Vec<u32>> {
     name.split('.').map(|part| part.parse().ok()).collect()
 }
 
+/// Environment view used by the path builders. Production reads the process
+/// environment on demand (preserving its Windows lookup semantics); tests
+/// inject a map so candidate selection runs without a Windows host.
+#[cfg(any(windows, test))]
+enum Env {
+    #[cfg(windows)]
+    Process,
+    #[cfg(test)]
+    Map(std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>),
+}
+
+#[cfg(any(windows, test))]
+impl Env {
+    #[cfg(windows)]
+    fn current() -> Self {
+        Self::Process
+    }
+
+    fn get(&self, key: &str) -> Option<std::ffi::OsString> {
+        match self {
+            #[cfg(windows)]
+            Self::Process => std::env::var_os(key),
+            #[cfg(test)]
+            Self::Map(vars) => vars.get(std::ffi::OsStr::new(key)).cloned(),
+        }
+    }
+
+    fn path(&self, key: &str) -> Option<PathBuf> {
+        self.get(key).map(PathBuf::from)
+    }
+
+    #[cfg(test)]
+    fn insert(&mut self, key: &str, value: impl Into<std::ffi::OsString>) {
+        match self {
+            #[cfg(windows)]
+            Self::Process => unreachable!("tests inject a map"),
+            #[cfg(test)]
+            Self::Map(vars) => {
+                vars.insert(key.into(), value.into());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for Env {
+    fn default() -> Self {
+        Self::Map(std::collections::BTreeMap::new())
+    }
+}
+
 #[cfg(test)]
 mod tests;
-

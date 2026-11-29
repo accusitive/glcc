@@ -33,7 +33,7 @@ use rustc_apfloat::{
 };
 
 use crate::{
-    check::{CheckedExpr, CheckedExprKind, corresponding_real, int_rank, int_type_size, is_complex, is_signed_int_in},
+    check::{BuiltinClass, CheckedExpr, CheckedExprKind, ScalarKind, builtin_class, corresponding_real, int_rank, int_type_size, is_complex, is_signed_int_in},
     lexer::{CharLiteral, CharPrefix, FloatLiteral, FloatSuffix, IntLiteral, IntSuffix, Interner, StringLiteral, StringPrefix},
     parse::{ArrayBound, BinaryOp, Initializer, Ty, UnaryOp},
     sema::{BindingKind, Sema},
@@ -943,12 +943,12 @@ fn eval_bitcount_call(func: &CheckedExpr, args: &[CheckedExpr], sema: &Sema, int
     let CheckedExprKind::Ident(id) = &func.kind else { return None };
     let binding = sema.decls.get(id.0 as usize)?;
     let name = interner.resolve(binding.name?)?;
-    let builtin = match name {
-        "__builtin_clz" | "__builtin_clzl" | "__builtin_clzll" => BitCount::Clz,
-        "__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll" => BitCount::Ctz,
-        "__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll" => BitCount::Popcount,
-        "__builtin_parity" | "__builtin_parityl" | "__builtin_parityll" => BitCount::Parity,
-        "__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll" => BitCount::Clrsb,
+    let builtin = match builtin_class(name)? {
+        BuiltinClass::Scalar(ScalarKind::Clz) => BitCount::Clz,
+        BuiltinClass::Scalar(ScalarKind::Ctz) => BitCount::Ctz,
+        BuiltinClass::Scalar(ScalarKind::Popcnt) => BitCount::Popcount,
+        BuiltinClass::Scalar(ScalarKind::Parity) => BitCount::Parity,
+        BuiltinClass::Scalar(ScalarKind::Clrsb) => BitCount::Clrsb,
         _ => return None,
     };
     let [arg] = args else { return None };
@@ -1104,7 +1104,7 @@ fn eval_const_in(expr: &CheckedExpr, sema: &Sema, interner: &Interner, addr_cond
                 return None;
             }
             let shift = count.rem_euclid(i128::from(bits)) as u32;
-            let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
+            let mask = low_mask(bits);
             let value = (value as u128) & mask;
             let rotated = if shift == 0 {
                 value
@@ -1122,7 +1122,7 @@ fn eval_const_in(expr: &CheckedExpr, sema: &Sema, interner: &Interner, addr_cond
             let Some(Value::Int(value)) = eval_const(arg, sema, interner) else {
                 return None;
             };
-            let mask = if *bits == 128 { u128::MAX } else { (1u128 << *bits) - 1 };
+            let mask = low_mask(u32::from(*bits));
             let mut value = (value as u128) & mask;
             let mut swapped = 0u128;
             for _ in 0..*bits / 8 {
@@ -1223,13 +1223,18 @@ fn width(ty: &Ty, target: Target) -> Option<u32> {
     }
 }
 
+/// Mask of the low `bits` bits. `bits == 128` covers the whole value
+/// (shifting by 128 would overflow).
+fn low_mask(bits: u32) -> u128 {
+    if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 }
+}
+
 /// The low `width(ty)` bits of `v` as an unsigned pattern.
 fn to_bits(v: i128, ty: &Ty, target: Target) -> Option<u128> {
     // Constant evaluation is i128-limited, so a wider integer wraps at
     // 128 bits rather than failing.
     let bits = width(ty, target)?.min(128);
-    let mask = if bits == 128 { u128::MAX } else { (1u128 << bits) - 1 };
-    Some((v as u128) & mask)
+    Some((v as u128) & low_mask(bits))
 }
 
 /// A bit pattern as the mathematical value of an integer type:
@@ -1237,7 +1242,7 @@ fn to_bits(v: i128, ty: &Ty, target: Target) -> Option<u128> {
 /// follows `char_signed` (see [`char_constant_in`]).
 fn from_bits(bits: u128, ty: &Ty, target: Target) -> Option<i128> {
     let bitlen = width(ty, target)?.min(128);
-    let mask = if bitlen == 128 { u128::MAX } else { (1u128 << bitlen) - 1 };
+    let mask = low_mask(bitlen);
     let bits = bits & mask;
     if *ty == Ty::Bool {
         return Some((bits != 0) as i128);

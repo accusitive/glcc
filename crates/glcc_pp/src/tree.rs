@@ -425,7 +425,7 @@ pub fn parse_control_line(rest: &[Tok], file: &str, line: u64, interner: &Intern
             })
         }
         "line" => Ok(ControlLine::Line(tail.to_vec())),
-        "include" | "include_next" => parse_include(tail, &loc, interner, name == "include_next"),
+        "include" | "include_next" => parse_include(tail, name == "include_next"),
         _ if assembler => Ok(ControlLine::AsmComment { toks: rest.to_vec() }),
         _ => Err(err(format!("{loc}: unknown directive '#{name}'"))),
     }
@@ -499,7 +499,7 @@ fn trim_ws_tokens(toks: &[Tok]) -> Vec<Tok> {
 /// `#include` / `#include_next` over the raw tail: already a header
 /// name in quotes/brackets (used verbatim, never expanded), or an
 /// arbitrary token sequence needing macro expansion first.
-fn parse_include(tail: &[Tok], loc: &str, interner: &Interner, next: bool) -> Result<ControlLine, PpError> {
+fn parse_include(tail: &[Tok], next: bool) -> Result<ControlLine, PpError> {
     // Skip leading whitespace for the form check.
     let mut k = 0;
     while k < tail.len() && is_ws(&tail[k]) {
@@ -514,7 +514,6 @@ fn parse_include(tail: &[Tok], loc: &str, interner: &Interner, next: bool) -> Re
         let header = tail[k..].to_vec();
         return Ok(ControlLine::Include { header, verbatim: true, next });
     }
-    let _ = (interner, loc);
     Ok(ControlLine::Include {
         header: tail.to_vec(),
         verbatim: false,
