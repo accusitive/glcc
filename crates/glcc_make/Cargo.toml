@@ -1,0 +1,19 @@
+[package]
+name = "glcc_make"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "A GNU make-compatible makefile runner for glcc"
+
+# `glccmake` is intentionally dependency-free: it is a stand-alone
+# makefile interpreter, not part of the C compilation pipeline. Keeping
+# it independent means it can be used to build glcc itself and does not
+# pull extra crates into the compiler's dependency graph.
+
+[[bin]]
+name = "glccmake"
+path = "src/main.rs"
+
+[lib]
+name = "glcc_make"
+path = "src/lib.rs"
