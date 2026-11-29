@@ -563,7 +563,7 @@ impl Make {
             .lookup_ref("SHELL")
             .map(|v| v.value.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/sh".to_string());
+            .unwrap_or_else(|| crate::default_shell().to_string());
         let env = self.exported_environment(scope)?;
         // GNU make avoids the shell for simple commands. Besides being
         // faster, that is what lets it report a missing program itself.

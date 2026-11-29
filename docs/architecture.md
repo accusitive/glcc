@@ -1,9 +1,8 @@
 # glcc architecture — start here
 
 glcc is a C compiler written in Rust, with an experimental C++ front end
-(`glcpp`, backed by a vendored EDG) and an experimental ML-family language
-(`fern`) on the same IR. It is not production quality; it is tested heavily
-against external suites instead. This document is the shortest path from
+(`glcpp`, backed by a vendored EDG). It is not production quality; it is
+tested heavily against external suites instead. This document is the shortest path from
 "what is this tree?" to "I know where to change it."
 
 Related reading:
@@ -32,7 +31,7 @@ exception handling, and F80/F128 code.
 ## The pipeline
 
 ```
- source.c / source.cpp / .mir / fern
+ source.c / source.cpp / .mir
         │
         │  C: glcc_pp (native, default) or `clang -E`
         │  C++: EDG cpfe → MIR text (default) or generated C
@@ -53,7 +52,7 @@ exception handling, and F80/F128 code.
         │    ├─ NativeBackend    → glcc_codegen → glasm → ELF
         │    └─ TemplateBackend  → glasm → ELF (x86-64 SysV subset)
         ├─ glcc_prism::emit → PrismIR → .isa / SPIR-V (RSX, Xenos planned)
-        └─ direct consumers: glcc_explorer, fern/fern_exec (JIT)
+        └─ direct consumers: glcc_explorer
         ▼
  driver (src/driver/): object bytes + per-TU assembler text
         │   Win64 .pdata/.xdata, __ptr32 relocations, DWARF
@@ -70,9 +69,9 @@ Notes:
   back to original files.
 - **Parsing and checking are fused.** `Parser` writes entities into `Sema`
   as it parses; there is no separate checked-AST pass between them.
-- **MIR is the language boundary.** C, C++ (via EDG's MIR text), and fern all
-  lower to `glcc_mir::Module`. The driver's pipeline optimizes and verifies
-  the module before any code generator sees it.
+- **MIR is the language boundary.** C and C++ (via EDG's MIR text) lower to
+  `glcc_mir::Module`. The driver's pipeline optimizes and verifies the module
+  before any code generator sees it.
 - **C++ has two paths.** By default EDG's `mir_gen_be` emits MIR text, which
   `glcc_mir::parse_module` consumes; `GLCPP_EDG_BACKEND=cgen` keeps the
   legacy generated-C path for debugging.
@@ -100,8 +99,7 @@ Notes:
 | Consumers | `glcc_prism` | Shader backend: MIR (plus `Sema` for the shader interface) → PrismIR → `.isa` text and SPIR-V today; RSX and Xenos are planned. Never links an executable. |
 | Consumers | `glcc_explorer` | Godbolt-style inspector: source → MIR + assembly, CLI/HTTP/wasm32. Consumes MIR directly. |
 | Consumers | `abi_probe` | ABI conformance prober: compiles cases with glcc, harnesses with the host compiler, runs under qemu-user, diffs output. |
-| Side projects | `fern` | ML-family language with HM inference and type classes; lowers monomorphized code to `glcc_mir`. Proves MIR is language-agnostic. |
-| Side projects | `fernc`, `fern_exec`, `fern_repl` | fern's batch compiler, persistent JIT session, and REPL. The JIT lowers through `glcc_lower_cl` directly. |
+| Consumers | `glcc_make` | GNU make-compatible makefile runner (`glccmake`): parser, expander, implicit-rule resolver, and recipe runner used by the examples and the GNU make compatibility suite. |
 | Support | `glcc_toolchain` | Host tool discovery: clang, MSVC/Windows SDK layout; used by preprocessing and driver build steps. |
 
 ## Three stable interfaces
@@ -146,9 +144,9 @@ object-safe, stateless (`emit(&self)`), and selected by name from a
 `-fbackend=<name>`, checks `supports`, builds `EmitOptions`, and calls
 `emit`. See [docs/backend-guide.md](backend-guide.md) for the full contract.
 
-Not every MIR consumer is a `MirBackend`: `glcc_prism`, `glcc_explorer`, and
-the fern JIT consume MIR directly because they do not produce linkable
-objects. That distinction is intentional.
+Not every MIR consumer is a `MirBackend`: `glcc_prism` and `glcc_explorer`
+consume MIR directly because they do not produce linkable objects. That
+distinction is intentional.
 
 ## Invariants a newcomer must internalize
 

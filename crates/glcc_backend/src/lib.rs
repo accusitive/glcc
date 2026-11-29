@@ -66,9 +66,9 @@
 //!   not implement them must reject such modules (as the native adapter
 //!   does for EH) rather than silently dropping them.
 //!
-//! MIR is language-agnostic: the C, C++, and fern frontends all lower to
-//! it, so a backend must not assume C-specific semantics beyond what the
-//! IR itself states.
+//! MIR is language-agnostic: the C and C++ frontends both lower to it, so a
+//! backend must not assume C-specific semantics beyond what the IR itself
+//! states.
 //!
 //! # Adding a backend
 //!
@@ -99,10 +99,10 @@
 //! # Consumers that are not backends
 //!
 //! Not every MIR consumer produces linkable objects. `glcc_prism` lowers
-//! MIR to shader programs, and the explorer and `fern` JIT pipeline
-//! consume it directly; those are not [`MirBackend`]s and should not be
-//! forced into an object-shaped interface. This crate is specifically
-//! the "MIR → object bytes" contract.
+//! MIR to shader programs, and the explorer consumes it directly; those
+//! are not [`MirBackend`]s and should not be forced into an object-shaped
+//! interface. This crate is specifically the "MIR → object bytes"
+//! contract.
 //!
 //! # Feature flags
 //!

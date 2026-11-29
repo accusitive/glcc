@@ -42,8 +42,13 @@ impl Drop for TempDir {
 }
 
 fn run(dir: &TempDir, args: &[&str]) -> Output {
+    let mut all: Vec<&str> = Vec::new();
+    if cfg!(windows) {
+        all.push("SHELL=sh");
+    }
+    all.extend_from_slice(args);
     Command::new(env!("CARGO_BIN_EXE_glccmake"))
-        .args(args)
+        .args(all)
         .current_dir(dir.path())
         .env_remove("MAKEFLAGS")
         .env_remove("MFLAGS")

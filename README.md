@@ -44,5 +44,3 @@ Licensed under either of the following, at your option:
 
 ### what is fred.txt?
 an agent made it for a completely unknown reason and im not removing it. 
-### what is fern?
-agentslop language used to make sure hte MIR is fairly language agnostic. its designed as a functional language. not used for anything

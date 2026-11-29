@@ -1,8 +1,8 @@
 //! The canonical MIR optimization pipeline.
 //!
-//! Every consumer (the C driver, `fernc`, the explorer, and the runtime)
-//! runs this function instead of assembling its own pass list, so a new
-//! pass or a changed order reaches all of them at once.
+//! Every consumer (the C driver, the explorer, and the runtime) runs this
+//! function instead of assembling its own pass list, so a new pass or a
+//! changed order reaches all of them at once.
 
 use crate::ir::Module;
 use crate::pass::PassManager;

@@ -162,8 +162,8 @@ A module handed to `emit`:
   with an `AsmBlock` payload. File-scope/naked asm is *outside* MIR and
   reaches a backend only through `takes_asm_prefix`/the driver's separate
   asm path;
-- **is language-agnostic**: C, C++, and fern all lower to it. Do not assume
-  C semantics that the IR does not state.
+- **is language-agnostic**: C and C++ all lower to it. Do not assume C
+  semantics that the IR does not state.
 
 A backend must therefore:
 
@@ -345,8 +345,8 @@ information that MIR does not carry.
 
 Do not force this through `MirBackend`: the trait is specifically
 "MIR → object bytes", and its `emit` receives only a `Module` and
-`EmitOptions`. `glcc_explorer` and the fern JIT are in the same category:
-direct MIR consumers that produce something other than linkable objects.
+`EmitOptions`. `glcc_explorer` is in the same category: a direct MIR
+consumer that produces something other than linkable objects.
 
 Use prism as the model when your target is a GPU, an interpreter, a
 bytecode format, or any output that is not a relocatable object.

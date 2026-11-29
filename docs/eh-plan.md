@@ -397,6 +397,6 @@ emitter must produce, minus cleanup pads).
 - If a target ABI ever lacks two payload registers for `SystemV`, the
   fallback is the Cranelift fork the old doc assumed; keep that door noted
   but don't build it ahead of need.
-- Interaction with `fern_exec`/JIT paths: JIT-registered code needs the
-  same FDE registration (`__register_frame`) — flag for the fern targets
-  when EH lands there; out of scope until then.
+- Interaction with JIT paths: JIT-registered code needs the same FDE
+  registration (`__register_frame`); out of scope until a JIT consumer
+  needs exception handling.

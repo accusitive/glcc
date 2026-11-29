@@ -1,8 +1,7 @@
 # AGENTS.md — working conventions & orientation guide for glcc
 
 glcc is a C compiler written in Rust ("George Lewis's C Compiler"), with an
-experimental C++ front end (glcpp, backed by a vendored EDG) and an
-experimental ML-family language (fern) built on the same IR. Targets:
+experimental C++ front end (glcpp, backed by a vendored EDG). Targets:
 x86-64 Linux (SysV), x86-64 Windows (GNU/MinGW + MSVC), aarch64 Linux,
 riscv64 Linux. Backend is a forked Cranelift
 (`accusitive/wasmtime`, branch `inline-asm-prototype`), plus an optional
@@ -21,7 +20,7 @@ tested against external suites instead.
 
 - Run `cargo build` after every edit and run the tests pertinent to the
   change before finishing (the owning package, e.g. `cargo test -p
-  glcc_frontend` or `cargo test -p fern --test lower`). Small steps,
+  glcc_frontend` or `cargo test -p glcc_make`). Small steps,
   always green. (Past mishaps came from batching too many edits between
   compiles.) CI runs the full workspace suite, so there is no need to
   run it locally.
@@ -76,7 +75,6 @@ examples/           runnable demos with Makefiles (NOT cargo tests)
 docs/               design docs (async ABI, EH plan, inline asm, EDG backend, ...)
 rt/                 C runtime source (glccrt.c, glcc_async.c/h, softfloat/)
 include/            glcc-owned std headers (stdarg.h, stddef.h, tgmath.h, ...)
-stdlib/             the FERN standard library (not C!)
 tools/              shell test runners + build scripts (ctestsuite.bash, ...)
 edg/                git submodule: EDG C++ front end (for glcpp)
 nasm/               git submodule: reference source for the glasm tables
@@ -176,8 +174,7 @@ caller out-pointer.
 | `glcc_prism` | Shader backend: consumes optimized MIR (plus `Sema` for the shader interface) and emits PrismIR text and SPIR-V today; RSX and Xenos are planned. Not a `MirBackend` and never linked; selected by `-fprism` + `--emit-*`. |
 | `glcc_explorer` | Godbolt-style inspector: C source → MIR + asm panels. CLI + HTTP server (feature `server`) + wasm32 cdylib (`tools/build-wasm.sh`) running the full pipeline in the browser. |
 | `abi_probe` | ABI conformance prober ("executable specification" of the C ABI): compiles cases with glcc, harnesses with cc/zig, runs under qemu-user, diffs stdout. `cargo run -p abi_probe`. |
-| `fern` | An ML-family language (HM inference + type classes, monomorphizing lowering to glcc_mir). Shows MIR is language-agnostic. |
-| `fernc` / `fern_exec` / `fern_repl` | fern's batch compiler / persistent JIT session / REPL. |
+| `glcc_make` | GNU make-compatible makefile runner (`glccmake`), used to drive the repo and its examples without GNU make. Tested against GNU make's external suite via `tools/gnumake-tests.bash`. |
 
 Dependency flow:
 
@@ -186,11 +183,9 @@ glcc_toolchain ─► glcc_pp ─► glcc_frontend ─► glcc_lower_mir ─► 
                                                                    │
                  ┌─────────────────────────────────────────────────┤
                  ▼                                                 ▼
-         glcc_backend::Registry                       glcc_prism, glcc_explorer,
-         ├─ CraneliftBackend ─► glcc_lower_cl ─► glcc_dwarf   fern/fern_exec
+         glcc_backend::Registry                       glcc_prism, glcc_explorer
+         ├─ CraneliftBackend ─► glcc_lower_cl ─► glcc_dwarf
          └─ NativeBackend ─► glcc_codegen ─► glasm
-                 ▲
-        fern (frontend) ─► glcc_mir (same pipeline as C)
 ```
 
 ### 2.4 Key types & invariants to internalize
@@ -216,7 +211,7 @@ glcc_toolchain ─► glcc_pp ─► glcc_frontend ─► glcc_lower_mir ─► 
   (`crates/glcc_backend/src/lib.rs`). Implementations are stateless
   `Send + Sync` values registered in a `Registry`; the driver resolves
   `-fbackend=<name>` without matching on an enum. MIR consumers that do not
-  produce linkable objects (`glcc_prism`, `glcc_explorer`, the fern JIT)
+  produce linkable objects (`glcc_prism`, `glcc_explorer`)
   bypass this trait deliberately. New backends: `docs/backend-guide.md`.
 - **Floats**: F32/F64 everywhere; `long double` is F80 on x86-64, F128 on
   aarch64/riscv64. The Cranelift backend carries F80/F128 as Clif `F128`

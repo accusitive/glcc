@@ -1,3 +1,0 @@
-import math
-
-fn answer() : -> Int = math.double(20) + math.size(math.tree())

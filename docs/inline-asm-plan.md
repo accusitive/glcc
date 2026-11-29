@@ -65,8 +65,8 @@ Driver:
   `968`, `obj.finish().emit()` `969`.
 - Callers `1455`, `1613`; `-c` temp-object handling `1773`;
   `assemble_cmd` (`cc -c`) `994`; `link_command` `1137`; `emit_output` `1164`.
-- Only the driver calls `lower_translation_unit`/`lower_module` (checked);
-  changing their signatures cannot break `fern`/`fernc`.
+- Only the driver calls `lower_translation_unit`/`lower_module` (checked),
+  so their signatures are internal to the compiler pipeline.
 
 Tests:
 - Frontend tests inspect `parser.sema.bodies[&fid]` after
@@ -198,8 +198,8 @@ must stay 220/220.
    the per-TU `.s` text. Collect `sema.toplevel_asm` + text returned by
    `lower_cl`. Change `lower_module` to a collecting variant
    (`lower_module_collecting(&mir, &mut obj, target, &mut String)`) and keep
-   `lower_module` delegating with a throwaway buffer (fern/fernc call neither,
-   but this keeps the API stable).
+   `lower_module` delegating with a throwaway buffer, which keeps the API
+   stable for existing callers.
 3. **Driver**: when the text is non-empty, write `<stem>-asm.s` in the scratch
    dir, assemble with `assemble_cmd`-style `cc -c` (`994`), and
    - link flow: pass the extra object to `link_command` (`1137`);
@@ -377,9 +377,9 @@ and placement silently used the type's alignment, so static page
 tables, DMA buffers and secondary stacks came out misaligned.
 
 Known gap: the same attribute on a *local* is still ignored (locals
-are 16-byte aligned at best — `stack_slot`'s fixed exponent). Fixing
-it means an alignment field on `InstKind::Alloca`, which the `fern`
-frontend's lowering constructs; deferred rather than break it.
+are 16-byte aligned at best — `stack_slot`'s fixed exponent). Fixing it
+means an alignment field on `InstKind::Alloca`; deferred rather than
+change the IR for this one case.
 
 ### `section` attributes (data objects and naked functions)
 

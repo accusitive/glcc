@@ -174,7 +174,7 @@ With types in place, the SSE1/SSE2 intrinsics xmmintrin/emmintrin
   `passes/slp` and `passes/loopvec` assumptions (e.g. is_mir_scalar
   checks) is warranted where frontend vectors could appear in their
   input.
-- `fern`/`glcc_cxx` should be untouched; CI runs the full workspace.
+- `glcc_cxx` should be untouched; CI runs the full workspace.
 
 ## Suggested commit sequence
 

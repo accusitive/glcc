@@ -709,7 +709,7 @@ impl<'a> Builder<'a> {
             .lookup("SHELL", scope)
             .map(|v| v.value)
             .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "/bin/sh".to_string());
+            .unwrap_or_else(|| crate::default_shell().to_string());
         let shell = if shell.contains('$') { self.make.expand(&shell, scope)? } else { shell };
         let shellflags = self
             .make

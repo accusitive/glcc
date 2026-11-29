@@ -18,8 +18,7 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # The C compiler: everything outside the fern family. Green here means
-  # glcc passes; fern breakage shows up only in the `fern` job below.
+  # The C compiler, its supporting crates, and the in-tree make runner.
   glcc:
     name: glcc (${{ matrix.name }})
     strategy:
@@ -49,10 +48,32 @@ jobs:
           # PRs restore but never write: keep the 10 GB repo cache budget
           # for master runs.
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
-      # The `glcc` binary itself is built by this command, so fernc-style
-      # driver tests inside the workspace find it next to the test binaries.
+      # glccmake's recipe tests use `sh`; Git Bash supplies it on Windows.
+      - name: Add Git Bash (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "$env:ProgramFiles\Git\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      # The `glcc` binary itself is built by this command, so driver tests
+      # inside the workspace find it next to the test binaries.
       - name: Build and test
-        run: cargo test --workspace --exclude fern --exclude fernc --exclude fern_exec --exclude fern_repl --locked --features glcc/cranelift
+        run: cargo test --workspace --locked --features glcc/cranelift
+      # Exercise the in-tree GNU make-compatible runner against a real
+      # example Makefile.
+      - name: glccmake example build
+        if: matrix.name == 'linux-x86_64'
+        run: |
+          cargo build -p glcc_make --locked
+          ./target/debug/glccmake -C examples/hello all
+          ./examples/hello/build/hello
+          ./target/debug/glccmake -C examples/hello clean
+      - name: glccmake example parse (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cargo build -p glcc_make --locked
+          & "$env:GITHUB_WORKSPACE\target\debug\glccmake.exe" -C examples\hello -n all
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # Compile and run a C program through the driver, end to end.
       # build.rs staged glccrt.o and cc is present on the Linux runners.
       - name: C driver smoke test
@@ -77,87 +98,6 @@ jobs:
         run: ./tools/ctestsuite.bash --targets=x86_64 --no-build --allow=00204
         env:
           CFLAGS_EXTRA: -fbackend=native
-      # Windows link+run smoke: enable once proven green. It exercises
-      # link.exe + the CRT end to end, which no test in the suite does.
-      # - name: C driver smoke test
-      #   if: runner.os == 'Windows'
-      #   run: |
-      #     Set-Content $env:RUNNER_TEMP\smoke.c "#include <stdio.h>`nint main(void) { puts(`"smoke-ok`"); return 0; }"
-      #     cargo run -q --locked -- $env:RUNNER_TEMP\smoke.c -o $env:RUNNER_TEMP\smoke.exe
-      #     & $env:RUNNER_TEMP\smoke.exe; if ($LASTEXITCODE -ne 0) { exit 1 }
-
-  # The ML frontend and its crates. fernc's aarch64 path is unproven, so no
-  # aarch64 runner here. fern's JIT tests never ran in CI before this split
-  # (they were excluded on Linux and compiled out on Windows); this job runs
-  # them for the first time on Linux.
-  fern:
-    name: fern (${{ matrix.name }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: linux-x86_64, os: ubuntu-24.04, timeout: 20 }
-          - { name: windows-x86_64, os: windows-2025, timeout: 20 }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.timeout }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Set up MSVC (link.exe/lib.exe on PATH, LIB set)
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: fern-${{ matrix.name }}
-          # PRs restore but never write: keep the 10 GB repo cache budget
-          # for master runs.
-          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
-      # fernc's link tests invoke glcc, which is a separate binary in the
-      # workspace and therefore is not built by `cargo test -p fernc`.
-      - name: Build glcc and fernc
-        run: cargo build -p glcc -p fernc --locked --features glcc/cranelift
-      # build.rs stages glccrt-win64.lib by invoking the glcc binary, which
-      # does not exist yet during the first build of a fresh checkout.
-      # Touching the runtime source re-runs build.rs now that glcc.exe does.
-      - name: Stage glccrt (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          (Get-Item rt/glccrt.c).LastWriteTime = Get-Date
-          cargo build -p glcc --locked --features cranelift
-      - name: Build and test
-        if: runner.os != 'Windows'
-        run: cargo test -p fern -p fernc -p fern_exec -p fern_repl --locked
-      - name: Build and test (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          # Append Git Bash after MSVC: `usr/bin/link.exe` is coreutils and
-          # would otherwise shadow MSVC's linker during the tests.
-          $env:PATH = "$env:PATH;C:\Program Files\Git\usr\bin;C:\Program Files\Git\bin"
-          cargo test -p fern -p fernc -p fern_exec -p fern_repl --locked
-      # tools/fernmake/build.ps1 builds fernmake with fernc + glcc from the
-      # debug tree (built above) and runs the demo; the loop then drives the
-      # PowerShell makefiles in the examples. This is the end-to-end path
-      # Windows users take through the examples.
-      - name: Build and run fern examples (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          Push-Location tools/fernmake
-          .\build.ps1 run
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Pop-Location
-          foreach ($dir in @("brainfuck", "modules", "showcase")) {
-            Push-Location "examples/fern/$dir"
-            & "$env:GITHUB_WORKSPACE\tools\fernmake\build\fernmake.exe" Makefile.win
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & "$env:GITHUB_WORKSPACE\tools\fernmake\build\fernmake.exe" Makefile.win run
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Pop-Location
-          }
       # Windows link+run smoke: enable once proven green. It exercises
       # link.exe + the CRT end to end, which no test in the suite does.
       # - name: C driver smoke test
