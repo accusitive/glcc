@@ -57,15 +57,20 @@ function Import-MsvcEnvironment {
 # The harness compile line carries SQLite's own -D/-I set. Reusing it
 # keeps the glcc build in step with the pinned source instead of copying
 # a flag list that upstream can change.
-function Get-GlccFlags {
+function Get-TestfixtureLine {
   param([string]$Log)
 
   $line = Get-Content $Log | Where-Object { $_ -match 'sqlite3\.c' -and $_ -match '(^|\s)cl(\.exe)? ' } |
     Select-Object -First 1
   if (-not $line) { throw "could not find the testfixture compile line in $Log" }
+  return $line.Trim()
+}
+
+function Get-GlccFlags {
+  param([string]$Log)
 
   $flags = New-Object System.Collections.Generic.List[string]
-  foreach ($token in ($line.Trim() -split '\s+')) {
+  foreach ($token in ((Get-TestfixtureLine -Log $Log) -split '\s+')) {
     if ($token -like '-DSQLITE_PRIVATE=*') { $flags.Add("-DSQLITE_PRIVATE="); continue }
     if ($token -like '-D*' -or $token -like '-I*' -or $token -match '^-O[0-9sgz]?$') {
       $flags.Add($token)
@@ -74,6 +79,32 @@ function Get-GlccFlags {
     # or a source file; glcc does not understand those.
   }
   return $flags.ToArray()
+}
+
+function Get-TestfixtureBuild {
+  param([string]$Log)
+
+  $tokens = @((Get-TestfixtureLine -Log $Log) -split '\s+')
+  $linkAt = [Array]::IndexOf($tokens, '/link')
+  if ($linkAt -lt 2) { throw "could not find /link in the testfixture compile line" }
+
+  # Skip the leading `cl` executable token; the caller invokes cl.exe.
+  $pre = @($tokens[1..($linkAt - 1)])
+  $sources = @($pre | Where-Object { $_ -match '\.(c|cc|cpp)$' })
+  if ($sources.Count -eq 0) { throw "the testfixture compile line has no sources" }
+
+  $compileFlags = @($pre | Where-Object {
+    $_ -notmatch '\.(c|cc|cpp)$' -and $_ -notmatch '^-Fe' -and $_ -notmatch '^-Fo'
+  } | ForEach-Object {
+    if ($_ -like '-DSQLITE_PRIVATE=*') { '-DSQLITE_PRIVATE=' } else { $_ }
+  })
+
+  $linkArgs = @($tokens[$linkAt..($tokens.Count - 1)])
+  return [pscustomobject]@{
+    Sources       = $sources
+    CompileFlags  = $compileFlags
+    LinkArgs      = $linkArgs
+  }
 }
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -156,23 +187,52 @@ try {
   Invoke-Checked { nmake -nologo -f Makefile.msc sqlite3.c } "generating sqlite3.c"
 
   # A dry run of the harness build prints the cl invocation (sources and
-  # flags) without compiling anything.
+  # flags) without compiling anything. USE_SEH=0 makes the Makefile pass
+  # -DSQLITE_OMIT_SEH=1 to every translation unit, so the MSVC-compiled
+  # test harness and the glcc-compiled sqlite3.c agree on struct layouts.
   $dryRun = Join-Path $work "testfixture-cl.txt"
-  Invoke-Checked { nmake -nologo -n -f Makefile.msc testfixture.exe *> $dryRun } "collecting compile flags"
+  Invoke-Checked { nmake -nologo -n -f Makefile.msc testfixture.exe USE_SEH=0 *> $dryRun } "collecting compile flags"
   $flags = Get-GlccFlags -Log $dryRun
+  $build = Get-TestfixtureBuild -Log $dryRun
 
-  # `__try`/`__except` is not implemented yet.
-  $flags += "-DSQLITE_OMIT_SEH"
   Write-Host "Compiling sqlite3.c with $glcc"
   $sw = [Diagnostics.Stopwatch]::StartNew()
   Invoke-Checked { & $glcc @flags sqlite3.c -c -o sqlite3-glcc.obj } "compiling sqlite3.c with glcc"
   Write-Host ("glcc compiled sqlite3.c in {0:n0}s" -f $sw.Elapsed.TotalSeconds)
 
-  Remove-Item testfixture.exe -ErrorAction SilentlyContinue
-  Write-Host "Building and linking testfixture against the glcc object"
+  # Compile the harness one source at a time instead of letting one cl
+  # invocation compile the whole test corpus in a single process. This
+  # keeps memory bounded on hosted runners and gives a useful diagnostic
+  # if one test source fails.
   Invoke-Checked {
-    nmake -nologo -f Makefile.msc testfixture.exe SQLITE3C=sqlite3-glcc.obj TLIBS=user32.lib
-  } "building testfixture"
+    nmake -nologo -f Makefile.msc sqlite3res.lo USE_SEH=0
+  } "building testfixture resources"
+
+  $compileFlags = @($build.CompileFlags)
+  $objects = New-Object System.Collections.Generic.List[string]
+  $seen = @{}
+  foreach ($source in $build.Sources) {
+    $base = [IO.Path]::GetFileNameWithoutExtension($source)
+    if ($base -eq "sqlite3") { continue }
+    $object = "$base.obj"
+    if ($seen.ContainsKey($object)) { throw "duplicate object name $object for $source" }
+    $seen[$object] = $true
+    Write-Host "  cl $source"
+    Invoke-Checked {
+      & cl.exe -nologo @compileFlags "/Fo$object" /c $source
+    } "compiling $source"
+    $objects.Add($object)
+  }
+  if (-not (Test-Path sqlite3-glcc.obj)) { throw "glcc did not produce sqlite3-glcc.obj" }
+  $objects.Add("sqlite3-glcc.obj")
+
+  Remove-Item testfixture.exe -ErrorAction SilentlyContinue
+  Write-Host "Linking testfixture against the glcc object"
+  $linkArgs = @($build.LinkArgs | Select-Object -Skip 1)
+  $objectArgs = @($objects)
+  Invoke-Checked {
+    & link.exe @objectArgs /OUT:testfixture.exe @linkArgs
+  } "linking testfixture"
 
   Remove-Item -Recurse -Force testdir -ErrorAction SilentlyContinue
   $log = Join-Path $work "veryquick.log"

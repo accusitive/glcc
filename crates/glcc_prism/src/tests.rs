@@ -375,7 +375,11 @@ fn goldens() {
         if std::env::var_os("GLCC_PRISM_UPDATE_GOLDENS").is_some() {
             std::fs::write(&golden, &text).expect("write golden");
         }
-        let expected = std::fs::read_to_string(&golden).expect("golden file");
+        // Git may check the committed golden out with CRLF on Windows;
+        // compare the logical text, not the checkout's line endings.
+        let expected = std::fs::read_to_string(&golden)
+            .expect("golden file")
+            .replace("\r\n", "\n");
         assert_eq!(text, expected, "golden drift for {name}");
     }
 }
