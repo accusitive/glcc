@@ -381,7 +381,7 @@ impl FnBuilder<'_> {
                         (true, Some(join)) => self.func.blocks[join].params.iter().map(|p| self.push_reg(self.reg_ty(*p))).collect(),
                         _ => Vec::new(),
                     };
-                    let chain = self.switch_chain(&scrutinee, &cases, default, env, &arm_stops, join, &join_regs)?;
+                    let chain = self.switch_chain(&scrutinee, &cases, default, env, &arm_stops, join, &join_regs, false)?;
                     body.stmts.extend(chain.body.stmts);
                     if !join_is_new {
                         merge_exits(&mut exits, chain.exits);
@@ -439,6 +439,7 @@ impl FnBuilder<'_> {
         arm_stops: &HashMap<Block, StopKind>,
         join: Option<Block>,
         join_regs: &[VReg],
+        nested: bool,
     ) -> Result<ChainOut, String> {
         let Some(((value, target), rest)) = cases.split_first() else {
             let mut own_stops = arm_stops.clone();
@@ -457,7 +458,7 @@ impl FnBuilder<'_> {
         let mut own_stops = arm_stops.clone();
         own_stops.remove(target);
         let then_walk = self.walk(*target, &[], env, &own_stops)?;
-        let mut chain = self.switch_chain(scrutinee, rest, default, env, arm_stops, join, join_regs)?;
+        let mut chain = self.switch_chain(scrutinee, rest, default, env, arm_stops, join, &[], true)?;
         let mut then_exits = then_walk.exits;
         let pred = self.push_reg(RegTy::Pred);
         let mut body = Body::new();
@@ -472,12 +473,30 @@ impl FnBuilder<'_> {
             let then_entry = then_exits.remove(&join).ok_or("prism: switch case does not reach the switch join")?;
             let then_entry = single_entry(then_entry)?;
             let else_entry = chain.join_entry.clone().ok_or("prism: switch chain lost its join entry")?;
-            if join_regs.len() != then_entry.len() || join_regs.len() != else_entry.len() {
+            if then_entry.len() != else_entry.len() {
                 return Err("prism: switch join arity mismatch".to_string());
             }
-            for (index, reg) in join_regs.iter().enumerate() {
+            // The outermost `if` defines the canonical join registers the
+            // surrounding MIR expects; each nested level needs its own
+            // fresh phis (reusing the outer ones defines them twice).
+            let level_regs: Vec<VReg> = if nested {
+                then_entry
+                    .iter()
+                    .map(|value| {
+                        let ty = self.program.reg_ty(*value);
+                        self.push_reg(ty)
+                    })
+                    .collect()
+            } else {
+                if join_regs.len() != then_entry.len() {
+                    return Err("prism: switch join arity mismatch".to_string());
+                }
+                join_regs.to_vec()
+            };
+            for (index, reg) in level_regs.iter().enumerate() {
                 results.push((*reg, then_entry[index], else_entry[index]));
             }
+            chain.join_entry = Some(level_regs.into_iter().collect());
         }
         body.stmts.push(Stmt::If { pred, then: then_walk.body, els: chain.body, results });
         merge_exits(&mut chain.exits, then_exits);

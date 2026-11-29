@@ -24,8 +24,8 @@
 //! MIR module is prepared ([`prep`]: inline everything, promote all
 //! locals to SSA); the structurizer and op lowering build PrismIR
 //! ([`build`]); the program is checked ([`validate`]); the selected
-//! target renders it. Phase C ships the ISA text target; SPIR-V, RSX,
-//! and Xenos follow.
+//! target renders it. The ISA text target is [`isa`] and the binary
+//! Vulkan target is [`spirv`]; RSX and Xenos follow.
 
 
 #[cfg(test)]
@@ -36,6 +36,7 @@ pub mod interface;
 pub mod ir;
 pub mod isa;
 pub mod prep;
+pub mod spirv;
 pub mod validate;
 
 use glcc_frontend::lexer::Interner;
@@ -73,26 +74,33 @@ impl ShaderTarget {
 /// time this runs.
 pub fn emit(module: &glcc_mir::Module, sema: &Sema, interner: &Interner, target: ShaderTarget) -> Result<Vec<u8>, String> {
     match target {
-        ShaderTarget::Isa => {
-            let interface = interface::build(sema, interner)?;
-            let prepared = prep::prepare(module)?;
-            let func = prepared
-                .funcs
-                .iter()
-                .find(|f| f.name == interface.entry)
-                .ok_or_else(|| format!("prism: entry point '{}' has no definition", interface.entry))?;
-            let program = build::build(&interface, &prepared, func)?;
-            let text = isa::print(&program);
-            if let Err(errors) = validate::validate(&program) {
-                if std::env::var_os("GLCC_PRISM_DEBUG").is_some() {
-                    eprintln!("{text}");
-                }
-                return Err(errors);
-            }
-            Ok(text.into_bytes())
-        }
-        ShaderTarget::Spirv => Err("SPIR-V emission is not implemented yet".into()),
-        ShaderTarget::Rsx => Err("RSX emission is not implemented yet".into()),
-        ShaderTarget::Xenos => Err("Xenos emission is not implemented yet".into()),
+        ShaderTarget::Rsx => return Err("RSX emission is not implemented yet".into()),
+        ShaderTarget::Xenos => return Err("Xenos emission is not implemented yet".into()),
+        ShaderTarget::Isa | ShaderTarget::Spirv => {}
     }
+    let program = build_program(module, sema, interner)?;
+    if let Err(errors) = validate::validate(&program) {
+        if std::env::var_os("GLCC_PRISM_DEBUG").is_some() {
+            eprintln!("{}", isa::print(&program));
+        }
+        return Err(errors);
+    }
+    match target {
+        ShaderTarget::Isa => Ok(isa::print(&program).into_bytes()),
+        ShaderTarget::Spirv => spirv::emit(&program),
+        ShaderTarget::Rsx | ShaderTarget::Xenos => unreachable!("handled above"),
+    }
+}
+
+/// The shared front half of every target: interface → prepared MIR →
+/// PrismIR.
+fn build_program(module: &glcc_mir::Module, sema: &Sema, interner: &Interner) -> Result<ir::Program, String> {
+    let interface = interface::build(sema, interner)?;
+    let prepared = prep::prepare(module)?;
+    let func = prepared
+        .funcs
+        .iter()
+        .find(|f| f.name == interface.entry)
+        .ok_or_else(|| format!("prism: entry point '{}' has no definition", interface.entry))?;
+    build::build(&interface, &prepared, func)
 }

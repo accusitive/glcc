@@ -1,9 +1,10 @@
 # prism-plan.md — glcc_prism: a C-subset shader language on glcc
 
-Status: **Phases A–C complete and green** (whole-workspace `cargo test` passes:
-65 test binaries, 0 failures). This file is the working plan for the remaining
-phases (D–H) and a precise record of what is already in the tree, so work can
-continue without re-deriving decisions.
+Status: **Phases A–C and E complete and green** (`cargo test -p glcc_prism`
+passes, including SPIR-V modules accepted by `spirv-val`; the examples build
+ISA and SPIR-V). This file is the working plan for the remaining phases (D,
+F–H) and a precise record of what is already in the tree, so work can continue
+without re-deriving decisions.
 
 Related docs: `AGENTS.md` (repo conventions — read first), `docs/prism.md` (to be
 written in Phase H), `include/prism.h` (the user surface).
@@ -240,7 +241,9 @@ Implementation decisions (deltas from the sketches above, all tested):
   subsumes the pdom cases. Loops whose exit is shared with an enclosing
   join contribute their exit regs as the arm's fall-through value.
   `switch` lowers to a setp/if chain (fallthrough and grouped cases
-  rejected with clear errors for now). Loops still holding allocas
+  rejected with clear errors for now); each nested chain level gets its
+  own join phis — sharing the outer level's registers defined them
+  twice, which Phase E's switch case caught and fixed. Loops still holding allocas
   (a `do{}while` at function entry, where Mem2Reg refuses phis) are
   fixed by prep's entry shim below.
 - **PVal shapes**: MIR values map to V / Src (inputs, uniform leaves,
@@ -381,7 +384,7 @@ nested).
   updated.
 - SPIR-V/Xenos/RSX all render the scheduled order.
 
-## 5. Phase E — SPIR-V backend
+## 5. Phase E — SPIR-V backend — COMPLETE
 
 `spirv.rs`: hand-rolled binary writer (word stream, ID allocator, type/const
 cache) — no external deps, mirroring how glcc_dwarf hand-rolls DWARF.
@@ -392,12 +395,61 @@ cache) — no external deps, mirroring how glcc_dwarf hand-rolls DWARF.
   std140 from interface.rs); samplers → `OpTypeSampledImage` + bindings.
 - PrismIR regions → `OpSelectionMerge`/`OpLoopMerge`/`OpBranch*`; ops map 1:1
   (`Shuffle` → `OpVectorShuffle`, `Tex` → `OpImageSampleImplicitLod` (fragment)
-  / `OpImageSampleExplicitLod` Lod=0 (vertex), `Min`/`Max` → `OpFMin`/`OpFMax`,
-  mad → OpFMul+OpFAdd or fused if you add Fma; helpers → `OpFunctionCall`).
+  / `OpImageSampleExplicitLod` Lod=0 (vertex), `Min`/`Max` → GLSL.std.450
+  `FMin`/`SMin`/`FMax`/`SMax`, mad → OpFMul+OpFAdd; helpers were inlined in
+  Phase C, so no `OpFunctionCall` is emitted).
 - vec2/vec3 map natively (the reason PrismIR is width-typed).
 - Validation: internal structural self-check (word counts, ID bounds,
   type/const consistency) + optional `spirv-val` differential test with the
   have-tool skip pattern (`crates/glasm/tests/common/mod.rs`).
+
+Implementation decisions (all `spirv-val`-clean):
+
+- **Flat UBOs.** Each uniform object is one `Block` struct whose members are
+  the interface's flattened leaves in order, each decorated with the std140
+  offset `interface.rs` already computed. This needs no `Ty` in
+  `UniformVar`, so an ISA-parsed `Program` is still a valid
+  SPIR-V input, and `(object, c-register)` resolves to a member index directly.
+  Dynamic array indexing (currently unreachable from C: the profile rejects
+  array subscripting as pointer addressing) lowers to an `OpSelect` chain over
+  the per-element members.
+- **Semantics.** Vertex inputs are `Location` = declaration order (the host's
+  vertex layout is order-based, like HLSL). Vertex outputs and fragment inputs
+  share one fixed table so independently compiled stages link: `TEXCOORDn` →
+  n (0..7), `COLORn` → 8+n, `NORMAL`/`TANGENT`/`BINORMAL`/`BLENDWEIGHT`/
+  `BLENDINDICES`/`PSIZE`/`FOG`/`DEPTH` → 16..23. `POSITION` is `Position` on a
+  vertex output and `FragCoord` on a fragment input; fragment outputs are
+  `COLORn` → `Location n`, `DEPTH` → `FragDepth` (+ `DepthReplacing`).
+- **Min/max/abs/sqrt/floor/ceil/fract/rsq** are GLSL.std.450 `OpExtInst`s
+  (core SPIR-V has no such opcodes); `rcp` is `OpFDiv 1,x`, `dp3`/`dp4` are
+  core `OpDot` after narrowing to the dot width, `mad` is mul+add.
+- **Carried registers after a loop.** The region model lets a loop's carried
+  register remain live after the loop (its break-edge value is the header phi).
+  SPIR-V materializes one merge-block `OpPhi` per carried register in addition
+  to the explicit `results`, so post-loop uses see the value from the break.
+- **Value comparisons** yield `0/1` scalars and `-1/0` vector masks (the MIR
+  convention) via `OpSelect` over the core comparison's bool result. Integer
+  comparisons are signed: PrismIR does not retain comparison signedness (noted
+  in `compare_opcode`).
+- **Signless integers.** PrismIR integers carry no signedness, but SPIR-V
+  demands it for `OpConvertFToU`/`UToF`, `OpUDiv`/`UMod`, `OpUConvert` and
+  their signed twins. Registers canonicalize to signed types; unsigned
+  operations bitcast at their boundary and bitcast the result back. Constants
+  wider than 32 bits emit a second (sign-extended) word: unoptimized MIR can
+  still contain the i64 magic-multiply that unsigned division lowering
+  introduces, even though the source profile has no 64-bit integers.
+- **Tests**: header/stage/opcode pins, the mvp std140 layout, unsupported
+  semantics rejected, and a 13-shader differential suite (loops with
+  break/continue, do-while, early return, signed/unsigned integer
+  conversions, min/max, fragment depth, nested loops, a `switch`, vertex
+  texture fetch, uniform swizzle) run through `spirv-val --target-env
+  vulkan1.0` when it is on `PATH`.
+- **Switch chain fix.** The differential work exposed a Phase C structurizer
+  bug: every nested `if` of a `switch` chain used the same join registers, so
+  a switch whose cases all reach one join defined `%N` twice. `switch_chain`
+  now allocates fresh join phis per nested level (the outermost level still
+  defines the canonical join registers), and each level passes its own phis up
+  as the next level's else value.
 
 ## 6. Phase F — RSX (PS3) backend
 
