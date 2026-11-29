@@ -179,6 +179,10 @@ pub trait TargetIsa: Sync {
     /// lets targets pick a narrower form when possible.
     fn const_move_op(&self, value: i64) -> OpId;
 
+    /// Opcode that stores a register into memory. The framework uses it
+    /// to initialize the frame slot behind an aggregate constant.
+    fn store_op(&self) -> OpId;
+
     /// Move a GPR's low bits into a vector register (x86-64 `movq`):
     /// float constants materialize their bit pattern in a GPR first,
     /// since SSE has no immediate form.

@@ -81,6 +81,10 @@ impl TargetIsa for X64 {
         }
     }
 
+    fn store_op(&self) -> OpId {
+        op_id(Op::Store)
+    }
+
     fn gpr_to_vec_op(&self) -> OpId {
         op_id(Op::MovqG2X)
     }
@@ -701,6 +705,16 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::Sext(_) => {
             let dst = result_vreg(sel, mir, inst);
             let src = single_operand(sel, mir, inst);
+            let src_ty = &mir.values[single_value(mir, inst)].ty;
+            // A Bool is one bit: sign-extending true means all ones,
+            // not `movsx` of the 0/1 byte.
+            if *src_ty == glcc_mir::Ty::Bool {
+                // Canonicalize the 0/1 byte first: `setcc` leaves the
+                // upper bits alone and `neg` reads the result width.
+                sel.emit(MInst::new(op_id(Op::Movzx8), result_width(sel, mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+                sel.emit(MInst::new(op_id(Op::Neg), result_width(sel, mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(dst))]));
+                return true;
+            }
             let src_bits = scalar_bits_of(mir, single_value(mir, inst));
             let op = match src_bits {
                 b if b <= 8 => Op::Movsx8,
@@ -986,15 +1000,11 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::ExtractValue { agg, index } => {
             let res = mir.insts[inst].result.expect("extractvalue has a result");
             let agg_ty = mir.values[*agg].ty.clone();
-            let Ty::Struct { fields, offsets, .. } = &agg_ty else {
-                panic!("glcc native backend: extractvalue through {:?}", agg_ty);
-            };
-            let off = *offsets.get(*index as usize).expect("extractvalue index in range");
-            let field_ty = fields[*index as usize].clone();
+            let (off, field_ty) = crate::sel::aggregate_field(&agg_ty, *index);
             if field_ty.is_aggregate() {
                 let slot = sel.slot(field_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&field_ty).max(1) as u32);
                 sel.set_slot(res, slot);
-                let src = sel.mem_of(mir, *agg);
+                let src = crate::machine::MemOperand { disp: off as i64, ..sel.mem_of(mir, *agg) };
                 let dstm = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
                 copy_bytes(sel, &dstm, &src, field_ty.size_bytes(), glcc_mir::ty::ty_align(&field_ty).max(1) as u64);
             } else {
@@ -1017,11 +1027,7 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::InsertValue { agg, elem, index } => {
             let res = mir.insts[inst].result.expect("insertvalue has a result");
             let agg_ty = mir.values[*agg].ty.clone();
-            let Ty::Struct { fields, offsets, .. } = &agg_ty else {
-                panic!("glcc native backend: insertvalue through {:?}", agg_ty);
-            };
-            let off = *offsets.get(*index as usize).expect("insertvalue index in range");
-            let field_ty = fields[*index as usize].clone();
+            let (off, field_ty) = crate::sel::aggregate_field(&agg_ty, *index);
             let slot = sel.slot(agg_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&agg_ty).max(1) as u32);
             sel.set_slot(res, slot);
             let src = sel.mem_of(mir, *agg);
@@ -1783,6 +1789,9 @@ fn mulh(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let a_vr = divide_operand(sel, mir, ops[0], signed);
     let b_vr = divide_operand(sel, mir, ops[1], signed);
     let result = sel.value_vreg(mir, mir.insts[inst].result.expect("mulh has a result"));
+    // The mul also writes the low half to RAX. Its slot carries a
+    // throwaway vreg so the allocator treats RAX as clobbered.
+    let clobber = sel.alloc_vreg();
     let op = if signed { Op::MulQS } else { Op::MulQU };
     sel.emit(MInst::new(
         op_id(op),
@@ -1791,6 +1800,7 @@ fn mulh(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             Operand::Reg(Reg::V(result)),
             Operand::Reg(Reg::V(a_vr)),
             Operand::Reg(Reg::V(b_vr)),
+            Operand::Reg(Reg::V(clobber)),
         ],
     ));
 }

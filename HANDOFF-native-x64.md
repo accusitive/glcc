@@ -1,5 +1,42 @@
 # Handoff: native x86-64 backend — WIP state (2026-11-09)
 
+## 2026-11-29 update
+
+SQLite still builds and now reaches real SQL under qemu on an aarch64
+host (`GLCC_CC=x86_64-linux-gnu-gcc`, `GLCC_RT=<cross glccrt.o>`).
+c-testsuite x86-64 native is 219/220 (only the F128 `00204` gap).
+
+Fixed on this branch (shared with the aarch64 work unless noted):
+
+- Aggregate-typed constants get a frame slot; `insertvalue`/
+  `extractvalue` now handle arrays and wide-int limbs; the nested
+  aggregate `extractvalue` arm adds the field displacement (both
+  backends). Details in `HANDOFF-native-aarch64.md`.
+- `sext` of `Bool` is now `movzx` + `neg` on x64 (x86 `setcc` leaves the
+  upper bits dirty); aarch64 uses `uxtb` + `neg`.
+- `mulh` now declares its implicit RAX clobber as a fixed def. Without
+  it, a live dividend kept in RAX was destroyed by the multiply; this
+  crashed `keywordCode` (the signed-division-by-127 magic sequence).
+- Indirect callee moves ride the argument-move pass (aarch64-specific).
+
+**Remaining x64 bug:** integer aggregates lose their value. Example:
+
+```sql
+create table t(x); insert into t values(1),(2),(3),(4);
+select count(*),sum(x),total(x),avg(x) from t;  -- x64 O1: 4|0|10.0|2.5
+```
+
+`sumStep` accumulates correctly (at `sumFinalize` entry the accumulator
+is `{cnt=4, iSum=10, approx=0}`) and `sumFinalize` plus the *inlined*
+`sqlite3VdbeMemFinalize` memcpy leave `pMem` as `{u=10, flags=MEM_Int}`.
+The value is lost after that, in the final accumulator→result-register
+move (`OP_AggFinal`/`sqlite3VdbeMemMove` path): the result register ends
+up integer 0. `count(*)`, `min`, `max`, `total` and `avg` are fine, but
+the same loss shows up as `count(*)=0` after a recursive CTE. The next
+step is to break on the result register after `OP_AggFinal` and watch
+the `MemMove` copy; the accumulator itself is known good.
+
+
 Working from an **aarch64 host**: everything x86_64 runs cross via
 qemu. The established loop (also see `tools/ctestsuite.bash`, which
 does this automatically):

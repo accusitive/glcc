@@ -1,3 +1,37 @@
+# Handoff: native aarch64 backend — state (2026-11-29)
+
+### 2026-11-29 update: SQLite veryquick is green at `-O2`
+
+`tests/sqlite/download-sqlite.sh` with
+`CFLAGS_EXTRA="-fbackend=native -O2"` now reports
+**0 errors out of 332,820 tests** (plus "no leaks"). c-testsuite stays
+219/220 on both aarch64 and x86-64 (only the F128 `00204` gap). This
+took five backend fixes, all committed in `crates/glcc_codegen`:
+
+1. **Aggregate constants** (`sel/mod.rs`): a struct/array/wide-int
+   `Const` has no register form. `prepare_aggregate_constants` gives it
+   a frame slot initialized in the entry block *after* the ABI entry
+   hook (before the hook the allocator can use x0/x1 as scratch and
+   clobber incoming arguments).
+2. **Array/wide-int `insertvalue`/`extractvalue`** (`aggregate_field`):
+   both backends previously only accepted `Ty::Struct`.
+3. **Nested aggregate `extractvalue` offset** (aarch64 + x64): the
+   aggregate arm copied from the base of the enclosing value, ignoring
+   the field displacement. This corrupted nested structs such as SQLite's
+   `Mode.spec` and made `.dump` crash in `modeFree`.
+4. **Indirect call target ordering** (aarch64): the callee was moved to
+   IP0 at selection time; later argument setup uses IP0 as the encoder's
+   scratch for deep spill displacements and clobbered it. The callee is
+   now an ordinary call operand whose final move to IP0 rides the
+   allocator's argument-move pass (`ra.rs` rewrites call operands to the
+   ABI registers once the moves are emitted).
+5. **`sext` of `Bool`**: a Bool is one bit, so sign-extension of true is
+   all ones, not `sxtb`/`movsx` of the 0/1 byte. Both backends zero-extend
+   the byte and negate. Without this, `select max(a,b,...)` behaved like
+   `min` (SQLite's `minmaxFunc` computes `mask = user_data==0 ? 0 : -1`).
+
+The old notes below are otherwise still accurate.
+
 # Handoff: native aarch64 backend — state (2026-11-12)
 
 The native backend (`crates/glcc_codegen`, `-fbackend=native`) now has

@@ -212,17 +212,22 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     if std::env::var_os("GLCC_NO_ARGMOVES").is_none() {
     for plan in &mut plans {
         let mut out: Vec<MInst> = Vec::with_capacity(plan.len() + 8);
-        for inst in plan.drain(..) {
+        for mut inst in plan.drain(..) {
             if let Some(pregs) = &inst.call_args {
-                let regs: Vec<Reg> = inst
+                let positions: Vec<usize> = inst
                     .ops
                     .iter()
-                    .filter_map(|o| match o {
-                        Operand::Reg(r @ Reg::P(_)) => Some(*r),
-                        _ => None,
+                    .enumerate()
+                    .filter_map(|(i, o)| matches!(o, Operand::Reg(Reg::P(_))).then_some(i))
+                    .collect();
+                let arg_positions = &positions[positions.len() - pregs.len()..];
+                let args: Vec<Reg> = arg_positions
+                    .iter()
+                    .map(|&i| match inst.ops[i] {
+                        Operand::Reg(r) => r,
+                        _ => unreachable!(),
                     })
                     .collect();
-                let args = &regs[regs.len() - pregs.len()..];
                 let mut pending: Vec<(Reg, Reg)> = Vec::new();
                 for (arg, preg) in args.iter().zip(pregs.iter()) {
                     if *arg != Reg::P(*preg) {
@@ -243,6 +248,13 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                             smallvec::smallvec![Operand::Reg(dst), Operand::Reg(src)],
                         ));
                     }
+                }
+                // The moves above leave each argument in its ABI
+                // register; record that on the call itself. This matters
+                // for the indirect callee, whose encoding uses this
+                // operand as the branch target.
+                for (&pos, preg) in arg_positions.iter().zip(pregs.iter()) {
+                    inst.ops[pos] = Operand::Reg(Reg::P(*preg));
                 }
             }
             out.push(inst);

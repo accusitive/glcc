@@ -11,7 +11,7 @@ use glcc_mir::{Const, Def, Function, Inst, InstKind, Value};
 use smallvec::{SmallVec, smallvec};
 
 use crate::isa::TargetIsa;
-use crate::machine::{BlockId, MBlock, MFunction, MInst, OpId, Operand, PReg, Reg, RegClass, VReg};
+use crate::machine::{BlockId, MBlock, MFunction, MInst, OpId, Operand, PReg, Reg, RegClass, VReg, Width};
 
 /// One selection pattern: match a MIR instruction of `kind` whose
 /// result type and operand shapes satisfy the predicates, then emit the
@@ -72,6 +72,22 @@ pub enum SlotSel {
 
 pub struct PatternTable {
     pub patterns: &'static [Pattern],
+}
+
+/// Byte offset and type of element `index` of an aggregate that
+/// `ExtractValue`/`InsertValue` can address. Wide integers expose their
+/// 64-bit limbs.
+pub fn aggregate_field(ty: &glcc_mir::Ty, index: u32) -> (u64, glcc_mir::Ty) {
+    match ty {
+        glcc_mir::Ty::Struct { fields, offsets, .. } => {
+            (*offsets.get(index as usize).expect("aggregate index in range"), fields[index as usize].clone())
+        }
+        glcc_mir::Ty::Array { elem, .. } => (elem.size_bytes() * index as u64, (**elem).clone()),
+        glcc_mir::Ty::WideInt { .. } => {
+            (index as u64 * (glcc_mir::ty::LIMB_BITS / 8) as u64, ty.limb_ty(index))
+        }
+        other => panic!("glcc native backend: aggregate element through {other:?}"),
+    }
 }
 
 /// Where a MIR value lives during selection: a virtual register, or a
@@ -274,7 +290,7 @@ impl<'a> FuncSel<'a> {
         let bits = match ty {
             glcc_mir::Ty::Int { bits } | glcc_mir::Ty::Ptr { bits, .. } => *bits,
             glcc_mir::Ty::Bool => 8,
-            t => panic!("glcc native backend: unsupported constant type {t:?}"),
+            t => panic!("glcc native backend: unsupported constant type {t:?} in {}", mir.name),
         };
         let width = match bits {
             b if b <= 8 => crate::machine::Width::W8,
@@ -347,6 +363,79 @@ impl<'a> FuncSel<'a> {
         self.locs.insert(v, ValLoc::Reg(vr));
     }
 
+    /// Aggregates have no register form, so an aggregate-typed constant
+    /// gets a frame slot holding its image, filled once in the entry
+    /// block. `mem_of` then resolves it exactly like an alloca, and
+    /// `value_vreg` materializes the slot's address on demand.
+    pub fn prepare_aggregate_constants(&mut self, mir: &Function) {
+        let saved = self.cur;
+        self.cur = mir.entry.index() as BlockId;
+        for (v, data) in mir.values.iter_enumerated() {
+            if !data.ty.is_aggregate() {
+                continue;
+            }
+            let Def::Const(c) = &data.def else { continue };
+            let size = data.ty.size_bytes().max(1) as usize;
+            let align = glcc_mir::ty::ty_align(&data.ty).max(1);
+            let slot = self.slot(size as u32, align as u32);
+
+            let mut image = vec![0u8; size];
+            match c {
+                Const::Bytes(bytes) => {
+                    let n = bytes.len().min(size);
+                    image[..n].copy_from_slice(&bytes[..n]);
+                }
+                // A wide integer constant is a sign-extended scalar
+                // pattern in a byte image at the type's own width.
+                Const::Int { value, .. } => {
+                    let raw = value.to_le_bytes();
+                    let n = raw.len().min(size);
+                    image[..n].copy_from_slice(&raw[..n]);
+                    if *value < 0 {
+                        image[n..].fill(0xff);
+                    }
+                }
+                Const::Zero | Const::Null | Const::Undef => {}
+                Const::Float { .. } => {
+                    panic!("glcc native backend: float aggregate constant in {}", mir.name)
+                }
+            }
+
+            let base = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+            let unit = align.min(8) as usize;
+            let mut off = 0usize;
+            while off < size {
+                let mut span = unit.min(size - off);
+                while !span.is_power_of_two() {
+                    span -= 1;
+                }
+                let mut chunk = [0u8; 8];
+                chunk[..span].copy_from_slice(&image[off..off + span]);
+                let value = i64::from_le_bytes(chunk);
+                let width = match span {
+                    8 => Width::W64,
+                    4 => Width::W32,
+                    2 => Width::W16,
+                    _ => Width::W8,
+                };
+                let vr = self.alloc_vreg();
+                self.emit(MInst::new(
+                    self.isa.const_move_op(value),
+                    width,
+                    smallvec![Operand::Reg(Reg::V(vr)), Operand::Imm(value)],
+                ));
+                self.emit(MInst::new(
+                    self.isa.store_op(),
+                    width,
+                    smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(crate::machine::MemOperand { disp: off as i64, ..base.clone() })],
+                ));
+                off += span;
+            }
+            self.locs.insert(v, ValLoc::Slot(slot));
+        }
+        self.cur = saved;
+    }
+
     /// MIR instructions already lowered by fusion (their result is
     /// consumed by the fusing instruction, so the pattern table must
     /// skip them).
@@ -394,6 +483,10 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     }
 
     isa.select_custom(&mut sel, mir, crate::isa::SelItem::Entry);
+    // Only after the entry hook has moved the ABI arguments out of
+    // their incoming registers: the slot initialization below is
+    // ordinary code and may be allocated to any of them.
+    sel.prepare_aggregate_constants(mir);
 
     for (b, data) in mir.blocks.iter_enumerated() {
         sel.cur = b.index() as BlockId;

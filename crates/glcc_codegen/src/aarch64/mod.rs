@@ -174,6 +174,10 @@ impl TargetIsa for A64 {
         op_id(Op::Const64)
     }
 
+    fn store_op(&self) -> OpId {
+        op_id(Op::Store)
+    }
+
     fn gpr_to_vec_op(&self) -> OpId {
         op_id(Op::GprToVec)
     }
@@ -563,6 +567,16 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::Sext(_) => {
             let dst = result_vreg(sel, mir, inst);
             let src = single_operand(sel, mir, inst);
+            let src_ty = &mir.values[single_value(mir, inst)].ty;
+            // A Bool is one bit: sign-extending true means all ones,
+            // not `sxtb` of the 0/1 byte.
+            if *src_ty == Ty::Bool {
+                // Canonicalize the 0/1 byte first: `neg` reads the full
+                // result width, and a bool's upper bits may be garbage.
+                sel.emit(MInst::new(op_id(Op::Uxtb), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+                sel.emit(MInst::new(op_id(Op::Neg), result_width(sel, mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(dst))]));
+                return true;
+            }
             let src_bits = scalar_bits_of(mir, single_value(mir, inst));
             let (op, width) = match src_bits {
                 b if b <= 8 => (Op::Sxtb, Width::W64),
@@ -795,16 +809,12 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::ExtractValue { agg, index } => {
             let res = mir.insts[inst].result.expect("extractvalue has a result");
             let agg_ty = mir.values[*agg].ty.clone();
-            let Ty::Struct { fields, offsets, .. } = &agg_ty else {
-                panic!("glcc native backend: extractvalue through {:?}", agg_ty);
-            };
-            let off = *offsets.get(*index as usize).expect("extractvalue index in range");
-            let field_ty = fields[*index as usize].clone();
+            let (off, field_ty) = crate::sel::aggregate_field(&agg_ty, *index);
             check_no_quad(&field_ty);
             if field_ty.is_aggregate() {
                 let slot = sel.slot(field_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&field_ty).max(1) as u32);
                 sel.set_slot(res, slot);
-                let src = sel.mem_of(mir, *agg);
+                let src = crate::machine::MemOperand { disp: off as i64, ..sel.mem_of(mir, *agg) };
                 let dstm = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
                 copy_bytes(sel, &dstm, &src, field_ty.size_bytes(), glcc_mir::ty::ty_align(&field_ty).max(1) as u64);
             } else {
@@ -833,11 +843,7 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::InsertValue { agg, elem, index } => {
             let res = mir.insts[inst].result.expect("insertvalue has a result");
             let agg_ty = mir.values[*agg].ty.clone();
-            let Ty::Struct { fields, offsets, .. } = &agg_ty else {
-                panic!("glcc native backend: insertvalue through {:?}", agg_ty);
-            };
-            let off = *offsets.get(*index as usize).expect("insertvalue index in range");
-            let field_ty = fields[*index as usize].clone();
+            let (off, field_ty) = crate::sel::aggregate_field(&agg_ty, *index);
             check_no_quad(&field_ty);
             let slot = sel.slot(agg_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&agg_ty).max(1) as u32);
             sel.set_slot(res, slot);
@@ -1272,28 +1278,27 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             RetLoc::Memory => {}
         }
     }
+    let mut target_preg = None;
     match target {
         CallTarget::Direct(sym) => {
             ops.push(Operand::Sym(SymOperand { target: sym, reloc: crate::machine::RelocKind::Plt32, addend: 0 }));
         }
         CallTarget::Indirect(v) => {
-            // The callee pointer moves through the dedicated pin
-            // register (non-allocatable): an ordinary call operand
-            // would let the allocator place it in an argument register,
-            // which this call's own argument moves clobber.
-            let vr = sel.value_vreg(mir, v);
-            sel.emit(MInst::new(
-                OpId::MOVE,
-                Width::W64,
-                smallvec::smallvec![Operand::Reg(Reg::P(PReg::gpr(regs::IP0))), Operand::Reg(Reg::V(vr))],
-            ));
-            ops.push(Operand::Reg(Reg::P(PReg::gpr(regs::IP0))));
+            // The callee stays an ordinary call operand; the allocator
+            // moves it into the dedicated non-allocatable pin register
+            // along with the argument moves, after any reloads and
+            // address setup. (A separate MOVE emitted here could be
+            // clobbered by the encoder's x16 scratch for a deep spill
+            // displacement in the argument setup.)
+            ops.push(Operand::Reg(Reg::V(sel.value_vreg(mir, v))));
+            target_preg = Some(PReg::gpr(regs::IP0));
         }
     }
     let mut gp = 0usize;
     let mut fp = 0usize;
     let mut idx = 0usize;
     let mut reg_args: smallvec::SmallVec<[PReg; 8]> = smallvec::SmallVec::new();
+    reg_args.extend(target_preg);
     let mut stack: Vec<(Value, i64, glcc_mir::Ty)> = Vec::new();
     let mut stack_off = 0i64;
     let mut sret_slot: Option<u32> = None;

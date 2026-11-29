@@ -270,8 +270,10 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         // Widening multiply high half: RDX:RAX = RAX * rm. The result
         // is the implicit RDX definition; RAX and the rm operand are
         // ordinary uses (printed only through the rm slot).
-        spec("mulh.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg)], OpFlags::default()), // MulQU
-        spec("mulh.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg)], OpFlags::default()), // MulQS
+        // The low half in RAX is dead, but declaring it as a def keeps
+        // a live dividend from being allocated there across the mul.
+        spec("mulh.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()), // MulQU
+        spec("mulh.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()), // MulQS
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
