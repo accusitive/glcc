@@ -189,7 +189,6 @@ fn build_lsda(sites: &[(u32, u32)], type_table: &[String], cleanup: bool) -> (Ve
     // against preemptible libstdc++ symbols fail PIE links.
     b.push(0x9b); // DW_EH_PE_indirect | DW_EH_PE_pcrel | DW_EH_PE_sdata4
     let ttype_off_pos = b.len();
-    b.push(0); // uleb128 TType offset, patched below
     b.push(0x01); // call-site encoding: DW_EH_PE_uleb128 (plain offsets)
 
     let (actions, action) = build_action_table(type_table.len(), cleanup);
@@ -212,21 +211,32 @@ fn build_lsda(sites: &[(u32, u32)], type_table: &[String], cleanup: bool) -> (Ve
         write_uleb(&mut cs, 0);
         write_uleb(&mut cs, 0);
     }
-    write_uleb(&mut b, cs.len() as u64);
-    b.extend_from_slice(&cs);
-    b.extend_from_slice(&actions);
-
+    // Everything after the TType-offset field: call-site table, action
+    // table, then the type table.
+    let mut tail = Vec::new();
+    write_uleb(&mut tail, cs.len() as u64);
+    tail.extend_from_slice(&cs);
+    tail.extend_from_slice(&actions);
     // Type table, written backwards: the personality reads entry N
     // (clause N-1, filter N) at (base - N*4), so the slots go in reverse
-    // clause order, ending at the TType base, and the uleb points just
-    // past the last slot.
-    let mut slot_offsets = vec![0usize; type_table.len()];
+    // clause order, ending at the TType base. The base is the byte just
+    // past the last slot, so the offset field holds the tail's length
+    // (measured from the byte after the field).
+    let mut tail_slots = vec![0usize; type_table.len()];
     for clause in (0..type_table.len()).rev() {
-        slot_offsets[clause] = b.len();
-        b.extend_from_slice(&[0; 4]);
+        tail_slots[clause] = tail.len();
+        tail.extend_from_slice(&[0; 4]);
     }
-    let ttype_off = b.len() - (ttype_off_pos + 1);
-    b[ttype_off_pos] = u8::try_from(ttype_off).expect("TType offset must fit one uleb byte");
+    let mut ttype_offset = Vec::new();
+    // The call-site encoding byte follows the field, so it counts too.
+    write_uleb(&mut ttype_offset, (tail.len() + 1) as u64);
+    b.truncate(ttype_off_pos);
+    b.extend_from_slice(&ttype_offset);
+    b.push(0x01);
+    // Slots are addressed from the LSDA start, past the header.
+    let header_len = b.len();
+    b.extend_from_slice(&tail);
+    let slot_offsets = tail_slots.iter().map(|off| header_len + off).collect();
     (b, slot_offsets)
 }
 

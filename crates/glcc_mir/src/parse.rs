@@ -745,7 +745,7 @@ fn parse_global_init(c: &mut Cursor, ty: &Ty, names: &Names, relocs: &mut Vec<(u
             return Err(c.err("aggregate initializer exceeds 4 GiB"));
         }
         let mut image = vec![0u8; size as usize];
-        parse_aggregate_init(c, ty, &mut image, names, relocs)?;
+        parse_aggregate_init(c, ty, &mut image, 0, names, relocs)?;
         return Ok(Some(Const::Bytes(image)));
     }
     Ok(Some(parse_scalar_init(c, ty, names, relocs, 0)?))
@@ -832,18 +832,20 @@ fn parse_scalar_init(c: &mut Cursor, ty: &Ty, names: &Names, relocs: &mut Vec<(u
 
 /// Fill a dense aggregate image from a `[c0, c1, ...]` list; elements
 /// land at the type's own offsets (struct) or strides (array), C's
-/// remainder rule covers omitted elements with zero bytes.
-fn parse_aggregate_init(c: &mut Cursor, ty: &Ty, image: &mut [u8], names: &Names, relocs: &mut Vec<(u64, DataReloc)>) -> Result<(), MirParseError> {
+/// remainder rule covers omitted elements with zero bytes. `base` is
+/// where this aggregate starts in the enclosing image, so a nested `[`
+/// initializer writes at its own element offset rather than at 0.
+fn parse_aggregate_init(c: &mut Cursor, ty: &Ty, image: &mut [u8], base: u64, names: &Names, relocs: &mut Vec<(u64, DataReloc)>) -> Result<(), MirParseError> {
     c.depth += 1;
     if c.depth > 100 {
         return Err(c.err("initializer nesting too deep"));
     }
-    let result = parse_aggregate_init_inner(c, ty, image, names, relocs);
+    let result = parse_aggregate_init_inner(c, ty, image, base, names, relocs);
     c.depth -= 1;
     result
 }
 
-fn parse_aggregate_init_inner(c: &mut Cursor, ty: &Ty, image: &mut [u8], names: &Names, relocs: &mut Vec<(u64, DataReloc)>) -> Result<(), MirParseError> {
+fn parse_aggregate_init_inner(c: &mut Cursor, ty: &Ty, image: &mut [u8], base: u64, names: &Names, relocs: &mut Vec<(u64, DataReloc)>) -> Result<(), MirParseError> {
     let mut index = 0u64;
     loop {
         if c.eat_punct(']') {
@@ -864,7 +866,7 @@ fn parse_aggregate_init_inner(c: &mut Cursor, ty: &Ty, image: &mut [u8], names: 
             }
             _ => return Err(c.err("aggregate initializer for a non-aggregate type")),
         };
-        write_init_element(c, &elem, image, off, names, relocs)?;
+        write_init_element(c, &elem, image, base + off, names, relocs)?;
         index += 1;
         if !c.eat_punct(',') {
             c.expect_punct(']')?;
@@ -875,7 +877,7 @@ fn parse_aggregate_init_inner(c: &mut Cursor, ty: &Ty, image: &mut [u8], names: 
 
 fn write_init_element(c: &mut Cursor, ty: &Ty, image: &mut [u8], off: u64, names: &Names, relocs: &mut Vec<(u64, DataReloc)>) -> Result<(), MirParseError> {
     if c.eat_punct('[') {
-        return parse_aggregate_init(c, ty, image, names, relocs);
+        return parse_aggregate_init(c, ty, image, off, names, relocs);
     }
     if c.eat_word("zeroinit") || c.eat_word("undef") || c.eat_word("null") {
         return Ok(());
@@ -1866,6 +1868,27 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
             let word = c.word()?;
             let len = parse_u64_lit(&word).ok_or_else(|| c.err(format!("bad memset length `{word}`")))?;
             push_inst(module, ctx, cur, InstKind::Memset { dst, byte: byte as u8, len }, None);
+        }
+        "vastart" => {
+            no_result(&result, &op, line)?;
+            let ap = need_val_operand(module, ctx, c, "va_start list")?;
+            push_inst(module, ctx, cur, InstKind::VaStart { ap }, None);
+        }
+        "vaarg" => {
+            let (n, ty) = need_result(result, &op, line)?;
+            let ap = need_val_operand(module, ctx, c, "va_arg list")?;
+            emit_value(module, ctx, cur, InstKind::VaArg { ap }, n, ty, line)?;
+        }
+        "vaend" => {
+            no_result(&result, &op, line)?;
+            let ap = need_val_operand(module, ctx, c, "va_end list")?;
+            push_inst(module, ctx, cur, InstKind::VaEnd { ap }, None);
+        }
+        "vacopy" => {
+            no_result(&result, &op, line)?;
+            let dst = need_val_operand(module, ctx, c, "va_copy destination")?;
+            let src = need_val_operand(module, ctx, c, "va_copy source")?;
+            push_inst(module, ctx, cur, InstKind::VaCopy { dst, src }, None);
         }
         "globaladdr" => {
             let (n, ty) = need_result(result, &op, line)?;

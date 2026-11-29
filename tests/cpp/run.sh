@@ -15,6 +15,9 @@ cd "$(dirname "$0")"
 
 GLCPP="${1:-../../target/debug/glcpp}"
 GXX="$(command -v g++ || true)"
+# Extra glcpp flags (word-split), e.g. GLCPP_TEST_FLAGS=-O2 to exercise
+# the optimized pipeline over the whole corpus.
+TEST_FLAGS="${GLCPP_TEST_FLAGS:-}"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
@@ -41,15 +44,22 @@ limit() {
 fails=0
 for src in *.cpp; do
   name="${src%.cpp}"
+  # Helper translation units (<name>_part*.cpp) are linked into their
+  # test program instead of being compiled as tests of their own.
+  case "$name" in *_part) continue;; esac
+  parts=""
+  for part in "${name}"_part*.cpp; do
+    [ -f "$part" ] && parts="$parts $part"
+  done
   printf '%-12s' "$name"
 
   passed=no
   reason=""
-  if limit "$GLCPP" "$src" -o "$tmp/$name" 2>"$tmp/$name.err"; then
+  if limit "$GLCPP" $TEST_FLAGS "$src" $parts -o "$tmp/$name" 2>"$tmp/$name.err"; then
     glcpp_rc=0
     glcpp_out=$(limit "$tmp/$name" 2>&1) || glcpp_rc=$?
     if [ -n "$GXX" ]; then
-      if limit "$GXX" -std=c++17 "$src" -o "$tmp/$name.gxx" 2>"$tmp/$name.gxx.err"; then
+      if limit "$GXX" -std=c++17 "$src" $parts -o "$tmp/$name.gxx" 2>"$tmp/$name.gxx.err"; then
         gxx_rc=0
         gxx_out=$(limit "$tmp/$name.gxx" 2>&1) || gxx_rc=$?
         if [ "$glcpp_out" = "$gxx_out" ] && [ "$glcpp_rc" = "$gxx_rc" ]; then

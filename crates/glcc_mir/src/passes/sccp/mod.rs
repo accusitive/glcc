@@ -20,7 +20,7 @@
 //!   `Unreachable` terminators ([`SimplifyCfg`](super::SimplifyCfg)
 //!   deletes them and their instructions).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::ir::{Block, Const, Def, FcmpPred, Function, Inst, InstKind, Terminator, Value, ValueData, ValueOrigin};
 use crate::pass::FunctionPass;
@@ -65,6 +65,9 @@ struct State {
     /// Blocks with at least one proven-executable incoming edge.
     executable: Vec<bool>,
     edge_todo: VecDeque<(Block, Block)>,
+    /// Edges SCCP has proven takeable (they only accumulate: conditions
+    /// widen `Unknown -> Const -> Over`, never back).
+    proven_edges: HashSet<(Block, Block)>,
     bb_todo: VecDeque<Block>,
     /// Blocks already in `bb_todo`, so a hot param is not enqueued once
     /// per use.
@@ -112,6 +115,7 @@ impl State {
             lattice,
             executable: vec![false; func.blocks.len()],
             edge_todo: VecDeque::new(),
+            proven_edges: HashSet::new(),
             bb_todo: VecDeque::new(),
             queued_bbs: vec![false; func.blocks.len()],
             users,
@@ -142,11 +146,12 @@ impl State {
     }
 
     fn mark_edge(&mut self, from: Block, to: Block) {
-        // No dedup: an edge must re-join its arguments into the target's
-        // params every time the source is re-visited, because an
+        // No queue dedup: an edge must re-join its arguments into the
+        // target's params every time the source is re-visited, because an
         // argument that widened after the first join would otherwise be
         // stuck at its stale lattice. `join_param` only propagates real
         // changes, so repeated joins still reach a fixpoint.
+        self.proven_edges.insert((from, to));
         self.edge_todo.push_back((from, to));
     }
 
@@ -165,11 +170,12 @@ impl State {
             self.executable[to.index()] = true;
             self.enqueue_bb(to);
         }
-        for (i, param) in func.blocks[to].params.iter().enumerate() {
-            let Some(arg) = edge_arg(func, from, to, i) else {
-                continue;
-            };
-            self.join_param(func, *param, arg);
+        for (i, param) in func.blocks[to].params.clone().iter().enumerate() {
+            match edge_arg(func, from, to, i) {
+                Some(EdgeArg::Value(arg)) => self.join_param(func, *param, arg),
+                Some(EdgeArg::Opaque) => self.assign(func, *param, Lat::Over),
+                None => {}
+            }
         }
     }
 
@@ -187,20 +193,36 @@ impl State {
                 continue;
             }
             for (i, param) in func.blocks[block].params.clone().iter().enumerate() {
+                // Only proven edges contribute: a constant condition
+                // leaves its untaken arm in the CFG but dead to SCCP, and
+                // its arguments must not widen the join.
                 let mut expected = Lat::Unknown;
+                let mut edges = Vec::new();
                 for from_idx in 0..func.blocks.len() {
                     let from = Block::from_usize(from_idx);
-                    if !self.executable[from_idx] {
+                    if !self.executable[from_idx] || !self.proven_edges.contains(&(from, block)) {
                         continue;
                     }
-                    let Some(arg) = edge_arg(func, from, block, i) else {
-                        continue;
-                    };
-                    expected = lub(&expected, &self.lattice[arg.index()]);
+                    match edge_arg(func, from, block, i) {
+                        Some(EdgeArg::Value(arg)) => {
+                            edges.push(format!("b{from_idx}->%{}={:?}", arg.index(), self.lattice[arg.index()]));
+                            expected = lub(&expected, &self.lattice[arg.index()])
+                        }
+                        Some(EdgeArg::Opaque) => {
+                            edges.push(format!("b{from_idx}->opaque"));
+                            expected = lub(&expected, &Lat::Over)
+                        }
+                        None => {}
+                    }
                 }
                 let stored = &self.lattice[param.index()];
                 if stored != &expected {
-                    errors.push(format!("{}: b{block_idx} param %{} is {stored:?}, expected {expected:?}", func.name, param.index()));
+                    errors.push(format!(
+                        "{}: b{block_idx} param %{} is {stored:?}, expected {expected:?} [{}]",
+                        func.name,
+                        param.index(),
+                        edges.join(", ")
+                    ));
                 } else if matches!(stored, Lat::Unknown) {
                     errors.push(format!("{}: b{block_idx} param %{} never joined (stayed Unknown)", func.name, param.index()));
                 }
@@ -300,10 +322,18 @@ impl State {
     }
 }
 
+/// What an edge delivers to its target's `i`th param.
+enum EdgeArg {
+    Value(Value),
+    /// A runtime value SCCP cannot name: an `invoke`'s result (the normal
+    /// edge's first param) or the exception payload on its unwind edge.
+    Opaque,
+}
+
 /// The edge's `i`th argument, or `None` for edges without a branch arm
 /// there (a `Switch` target, whose arms carry no arguments) and for
 /// argument lists shorter than the params.
-fn edge_arg(func: &Function, from: Block, to: Block, i: usize) -> Option<Value> {
+fn edge_arg(func: &Function, from: Block, to: Block, i: usize) -> Option<EdgeArg> {
     let term = func.blocks[from].term.as_ref()?;
     let args = match term {
         Terminator::Br { dest, args } if *dest == to => args,
@@ -322,9 +352,24 @@ fn edge_arg(func: &Function, from: Block, to: Block, i: usize) -> Option<Value> 
                 return None;
             }
         }
+        // The normal edge carries the call's result first, then
+        // `normal_args`; the unwind edge carries only the payload.
+        Terminator::Invoke { sig, normal, normal_args, unwind, .. } => {
+            if *unwind == to {
+                return Some(EdgeArg::Opaque);
+            }
+            if *normal != to {
+                return None;
+            }
+            let results = usize::from(!sig.ret.is_void());
+            if i < results {
+                return Some(EdgeArg::Opaque);
+            }
+            return normal_args.get(i - results).copied().map(EdgeArg::Value);
+        }
         _ => return None,
     };
-    args.get(i).copied()
+    args.get(i).copied().map(EdgeArg::Value)
 }
 
 /// Least upper bound of two lattice values: any `Unknown` yields the

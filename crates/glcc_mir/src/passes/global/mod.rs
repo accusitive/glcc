@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use index_vec::IndexVec;
 
 use crate::debug::{FunctionDebug, ScopeDebug, VarHome};
-use crate::ir::{Block, Const, DataReloc, Def, Func, Function, Global, GlobalData, Inst, InstData, InstKind, MemFlags, Module, Value, ValueData};
+use crate::ir::{Block, Const, DataReloc, Def, Func, Function, Global, GlobalData, Inst, InstData, InstKind, InvokeCallee, LpadClause, MemFlags, Module, Terminator, Value, ValueData};
 use crate::pass::ModulePass;
 use crate::ty::{GepIndex, Ty};
 
@@ -219,7 +219,11 @@ fn rebuild_const_aggregate(func: &mut Function, block: Block, load: Inst, leaves
         });
         chain = Some(insert_const_leaf(func, block, &mut emitted, chain, value, path, &root_ty));
     }
-    let end = chain.expect("aggregate folds into at least one leaf");
+    let Some(end) = chain else {
+        // A zero-sized aggregate (empty class, zero-length array) has no
+        // leaves to reassemble; any value of the type serves.
+        return push_undef(func, &root_ty);
+    };
     let mut kept = func.blocks[block].insts.clone();
     kept.splice(pos..pos, emitted);
     func.blocks[block].insts = kept;
@@ -559,7 +563,18 @@ impl ModulePass for DeadModuleItems {
                     InstKind::Call { callee, .. } => func_calls[id].push(*callee),
                     InstKind::FuncAddr { func } => func_calls[id].push(*func),
                     InstKind::GlobalAddr { global } => func_globals[id].push(*global),
+                    InstKind::EhTypeId { typeinfo } => func_globals[id].push(*typeinfo),
                     _ => {}
+                }
+            }
+            for block in &func.blocks {
+                if let Some(Terminator::Invoke { callee: InvokeCallee::Func(target), .. }) = &block.term {
+                    func_calls[id].push(*target);
+                }
+                for clause in block.lpad.iter().flatten() {
+                    if let LpadClause::Catch(global) = clause {
+                        func_globals[id].push(*global);
+                    }
                 }
             }
             if let Some(debug) = &func.debug {
@@ -797,7 +812,22 @@ fn remap_function(func: &mut Function, funcs: &[Option<Func>], globals: &[Option
             InstKind::GlobalAddr { global } => {
                 *global = globals[global.index()].expect("live function addresses a live object");
             }
+            InstKind::EhTypeId { typeinfo } => {
+                *typeinfo = globals[typeinfo.index()].expect("live function names a live typeinfo");
+            }
             _ => {}
+        }
+    }
+    for block in func.blocks.iter_mut() {
+        if let Some(Terminator::Invoke { callee: InvokeCallee::Func(target), .. }) = &mut block.term {
+            *target = funcs[target.index()].expect("live caller invokes a live function");
+        }
+        if let Some(clauses) = &mut block.lpad {
+            for clause in clauses.iter_mut() {
+                if let LpadClause::Catch(global) = clause {
+                    *global = globals[global.index()].expect("live landing pad catches a live typeinfo");
+                }
+            }
         }
     }
     if let Some(debug) = &mut func.debug {

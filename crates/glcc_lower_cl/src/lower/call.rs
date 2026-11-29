@@ -19,7 +19,7 @@ use super::*;
 
 /// Which function a call targets: a known module function, a foreign
 /// import, or a runtime code address for an indirect call.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub(crate) enum CallTarget {
     Internal(mir::Func),
     External(mir::Extern),
@@ -120,6 +120,14 @@ pub(crate) fn emit_call<M: Module>(
                 sig_tys.push((slot.ty, slot.purpose));
             }
             abi::SlotKind::Value { owner, offset } => {
+                assert!(
+                    owner < args.len(),
+                    "call in {} has {} args but the callee layout ({} params) owns slot {owner} ({:?})",
+                    body.func.name,
+                    args.len(),
+                    callee_layout.params.len(),
+                    target
+                );
                 let arg = args[owner];
                 let arg_ty = body.func.values[arg].ty.clone();
                 let multi = !arg_ty.is_aggregate()

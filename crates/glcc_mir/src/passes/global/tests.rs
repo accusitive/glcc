@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::{Block, Terminator};
+use crate::ir::{Block, LpadClause, Terminator};
 use crate::ty::Signature;
 use crate::verify::verify_module;
 
@@ -513,4 +513,49 @@ fn init_functions_are_roots_and_get_remapped() {
     assert!(!DeadModuleItems.run(&mut module), "second run is a no-op");
     let _ = keep;
     let _ = dead;
+}
+
+#[test]
+fn keeps_invoke_targets_and_remaps_them() {
+    let mut module = Module::new();
+    let personality = module.push_extern("__gxx_personality_v0", Signature::new(vec![], Ty::int(32)));
+    let dead = void_function(&mut module, "dead_fn", true, 0);
+    let invoked = void_function(&mut module, "invoked", true, 1);
+
+    let sig = Signature::new(vec![], Ty::int(32));
+    let (mut keep, entry) = Function::new("keep", sig.clone());
+    keep.personality = Some(personality);
+    let normal = keep.push_block(vec![Ty::int(32)]);
+    let unwind = keep.push_block(vec![Ty::ptr(Ty::Void), Ty::int(64)]);
+    keep.blocks[unwind].lpad = Some(smallvec::smallvec![LpadClause::Cleanup]);
+    keep.blocks[unwind].term = Some(Terminator::Unreachable);
+    let result = keep.blocks[normal].params[0];
+    keep.blocks[normal].term = Some(Terminator::Return { val: Some(result) });
+    keep.blocks[entry].term = Some(Terminator::Invoke {
+        callee: InvokeCallee::Func(invoked),
+        args: Default::default(),
+        sig,
+        normal,
+        normal_args: Default::default(),
+        unwind,
+    });
+    let keep = module.push_func(keep);
+
+    assert!(DeadModuleItems.run(&mut module));
+    assert_eq!(module.funcs.len(), 2);
+    assert_eq!(module.funcs[Func::from_usize(0)].name, "invoked");
+    assert_eq!(module.funcs[Func::from_usize(1)].name, "keep");
+
+    // `dead_fn` (index 0) is gone, so both survivors shift down one.
+    let keep = Func::from_usize(1);
+    let entry = module.funcs[keep].entry;
+    let Terminator::Invoke { callee: InvokeCallee::Func(target), .. } =
+        module.funcs[keep].blocks[entry].term.clone().unwrap()
+    else {
+        panic!("the invoke was not remapped");
+    };
+    assert_eq!(target, Func::from_usize(0));
+    assert_eq!(dead, Func::from_usize(0));
+    let errors = verify_module(&module);
+    assert!(errors.is_empty(), "{errors:?}");
 }

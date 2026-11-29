@@ -55,6 +55,9 @@ namespace {
   std::exit(3);
 }
 
+// Entity being emitted, for diagnostics that lack a source position.
+std::string current_entity;
+
 bool type_is_aggregate(a_type_ptr type) {
   a_type_kind kind = type->kind;
   return kind == (a_type_kind)tk_struct || kind == (a_type_kind)tk_class ||
@@ -342,7 +345,9 @@ std::string ty_name(a_type_ptr type) {
       // addresses (signatures travel on call.ind and the callee).
       return "ptr(void)";
     default:
-      unsupported_f("type kind %d", (int)type->kind);
+      unsupported_f("type kind %d size=%llu incomplete=%d (while emitting %s)",
+                    (int)type->kind, (unsigned long long)type->size,
+                    (int)type->incomplete, current_entity.c_str());
   }
 }
 
@@ -582,6 +587,7 @@ namespace {
 
 FILE *f_out = NULL;
 int anon_counter = 0;
+// Entity being emitted, for diagnostics that lack a source position.
 // String literal constants referenced from function bodies, mapped to
 // synthesized global names. Collected in a pre-pass so the `.global`
 // lines precede the bodies that reference them.
@@ -633,6 +639,9 @@ std::string var_data_attrs(a_variable_ptr var, const std::string &name) {
       name == "__dso_handle") {
     attrs += " local";
   }
+  // Vague-linkage entities (vtables, typeinfo, inline static data) are
+  // emitted in every TU that needs them and must be link-once.
+  if (var->comdat_group != NULL) attrs += " weak";
   if (var->alignment > 1) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), " align=%llu",
@@ -658,6 +667,11 @@ bool builtin_intercepted(const std::string &name) {
 // The external symbol for a routine: known __builtin_X libc wrappers
 // map to X itself (the compiler does not provide definitions).
 std::string routine_symbol_name(a_routine_ptr rout) {
+  // An asm label overrides the language linkage name (`strchr` overloads
+  // in glibc's string.h are declared __asm("strchr") under extern "C++").
+  if (has_gnu_routine_supp(rout) && gnu_routine_supp(rout)->asm_name != NULL) {
+    return std::string(gnu_routine_supp(rout)->asm_name);
+  }
   std::string name = entity_name(&rout->source_corresp, "routine");
   static const char *const libc_builtins[] = {
       "strlen", "memcpy", "memmove", "memset", "memcmp", "memchr",
@@ -687,27 +701,40 @@ std::string routine_symbol_name(a_routine_ptr rout) {
   return name;
 }
 
-// Synthesized IL type for a string-literal constant: `char [len]`.
+// Synthesized IL type for a string-literal constant:
+// `<char kind> [len]` (char, char8_t, char16_t, wchar_t, char32_t).
 // The constant's own type entry may not survive the IL round trip
-// (only "needed" types are written), but length and character kind
-// do. The returned pointer is stable for the process lifetime.
+// (only "needed" types are written), but the byte length and character
+// kind do. The returned pointer is stable for the process lifetime.
 a_type_ptr string_array_il_type(a_constant_ptr con) {
-  if (con->character_kind != (a_character_kind)chk_char) {
-    unsupported("non-char string literal");
+  an_integer_kind elem_kind;
+  unsigned elem_bytes;
+  switch (con->character_kind) {
+    case chk_char:
+    case chk_char8_t: elem_kind = ik_char; elem_bytes = 1; break;
+    case chk_char16_t: elem_kind = ik_unsigned_short; elem_bytes = 2; break;
+    // wchar_t is signed int on the Linux targets, char32_t is uint32_t;
+    // both occupy four bytes and no target distinguishes them in layout.
+    case chk_wchar_t: elem_kind = ik_int; elem_bytes = 4; break;
+    case chk_char32_t: elem_kind = ik_unsigned_int; elem_bytes = 4; break;
+    default: unsupported("string literal character kind");
   }
-  static std::map<unsigned long long, a_type *> cache;
+  static std::map<std::pair<unsigned, unsigned long long>, a_type *> cache;
   unsigned long long len = (unsigned long long)con->variant.string.length;
-  auto it = cache.find(len);
+  if (len % elem_bytes != 0) unsupported("mis-sized string literal");
+  unsigned long long count = len / elem_bytes;
+  auto key = std::make_pair(elem_bytes, count);
+  auto it = cache.find(key);
   if (it != cache.end()) return it->second;
   a_type *pair = (a_type *)std::malloc(sizeof(a_type) * 2);
   std::memset(pair, 0, sizeof(a_type) * 2);
   pair[0].kind = (a_type_kind)tk_integer;
-  pair[0].variant.integer.int_kind = ik_char;
+  pair[0].variant.integer.int_kind = elem_kind;
   pair[1].kind = (a_type_kind)tk_array;
   pair[1].variant.array.element_type = &pair[0];
   pair[1].variant.array.variant.number_of_elements =
-      (a_targ_size_t)len;
-  cache.emplace(len, &pair[1]);
+      (a_targ_size_t)count;
+  cache.emplace(key, &pair[1]);
   return &pair[1];
 }
 
@@ -719,7 +746,9 @@ std::string string_global_name(a_constant_ptr con) {
   if (it != string_globals.end()) return it->second;
   std::string name = next_anon_name(".str.");
   string_globals.emplace(con, name);
-  pending_string_lines.push_back(".global @" + name + " const ty=" +
+  // Literal pools are per-TU (every TU carries its own), like GCC's
+  // .rodata objects: without `local` two TUs collide at link time.
+  pending_string_lines.push_back(".global @" + name + " local const ty=" +
                                  ty_name(string_array_il_type(con)) +
                                  " init=" + string_const_text(con));
   return name;
@@ -1448,6 +1477,12 @@ struct FuncEmitter {
 
   // Address of the storage backing an lvalue expression.
   Val place(an_expr_node_ptr expr);
+
+  // A va_list operand: an lvalue whose place is the list object, or an
+  // rvalue already holding its address (array-typed va_list, SysV).
+  Val va_list_place(an_expr_node_ptr expr) {
+    return expr->is_lvalue || expr->is_xvalue ? place(expr) : eval(expr);
+  }
 
   // GNU statement expression ({...}): emits the enclosed block inline
   // and captures the value (or address, for want_place) written by its
@@ -2271,12 +2306,23 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       Val dst = bitfield ? bf.unit : place(op1);
       Val old = bitfield ? bitfield_load(bf, op1->type) : load(dst, op1->type);
       Val rhs = eval(op2);
-      static const an_expr_operator_kind plain[] = {
-          eok_add,    eok_subtract, eok_multiply, eok_divide,
-          eok_remainder, eok_and,     eok_or,       eok_xor,
-          eok_shiftl, eok_shiftr};
-      int idx = (int)op - (int)eok_add_assign;
-      Val newv = binop(plain[idx], old, rhs, op1->type, op1->type);
+      // The IL enum orders shiftl/shiftr between remainder and and/or/xor
+      // (`>>=` must not become `|=`); spell the mapping out instead of
+      // indexing by the enum offset.
+      an_expr_operator_kind plain;
+      switch (op) {
+        case eok_add_assign: plain = eok_add; break;
+        case eok_subtract_assign: plain = eok_subtract; break;
+        case eok_multiply_assign: plain = eok_multiply; break;
+        case eok_divide_assign: plain = eok_divide; break;
+        case eok_remainder_assign: plain = eok_remainder; break;
+        case eok_shiftl_assign: plain = eok_shiftl; break;
+        case eok_shiftr_assign: plain = eok_shiftr; break;
+        case eok_and_assign: plain = eok_and; break;
+        case eok_or_assign: plain = eok_or; break;
+        default: plain = eok_xor; break;
+      }
+      Val newv = binop(plain, old, rhs, op1->type, op1->type);
       if (bitfield) {
         bitfield_store(bf, newv, op1->type);
       } else {
@@ -2439,10 +2485,38 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
     case eok_comma:
       eval(op1);
       return eval(op2);
+    case eok_va_start:
+    case eok_va_start_single_operand: {
+      Val ap = va_list_place(op1);
+      ensure_open();
+      emit("vastart %%%d", ap.n);
+      return val(-1, result_ty);
+    }
+    case eok_va_arg: {
+      Val ap = va_list_place(op1);
+      ensure_open();
+      int n = new_value();
+      emit("%%%d:%s = vaarg %%%d", n, ty_name(result_ty).c_str(), ap.n);
+      return val(n, result_ty);
+    }
+    case eok_va_end: {
+      Val ap = va_list_place(op1);
+      ensure_open();
+      emit("vaend %%%d", ap.n);
+      return val(-1, result_ty);
+    }
+    case eok_va_copy: {
+      Val dst = va_list_place(op1);
+      Val src = va_list_place(op2);
+      ensure_open();
+      emit("vacopy %%%d %%%d", dst.n, src.n);
+      return val(-1, result_ty);
+    }
     case eok_call:
       return call_emit(op1, op1->next, result_ty);
     default:
-      unsupported_f("expression operation %d", (int)op);
+      unsupported_f("expression operation %d (%s)", (int)op,
+                    (int)op <= (int)eok_last ? db_operator_names[(int)op] : "?");
   }
 }
 
@@ -2518,8 +2592,10 @@ Val FuncEmitter::pointer_arith(an_expr_operator_kind op, Val base, Val idx,
     if (base_ty->kind == (a_type_kind)tk_pointer &&
         pointee_index_step_illegal(elem)) {
       // Struct/array/void pointees: gep index steps cannot express the
-      // stride; scale bytes explicitly.
-      return scaled_byte_addr(base, idx, (unsigned long long)elem->size,
+      // stride; scale bytes explicitly. A typedef pointee (std::string)
+      // is a typeref whose own size is 0 by definition.
+      a_type_ptr elem_ty = skip_typerefs(elem);
+      return scaled_byte_addr(base, idx, (unsigned long long)elem_ty->size,
                               result_ty);
     }
     bool is_const;
@@ -4101,6 +4177,7 @@ void emit_eh_runtime_externs() {
 }
 
 void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
+  current_entity = "function " + std::string(entity_name(&rout->source_corresp, "routine"));
   // Special member functions (sfk_constructor/destructor/...) are
   // ordinary routines after lowering: their bodies contain the full
   // D0/D1/D2, C1/C2 and copy/move lowering, so nothing is filtered
@@ -4130,11 +4207,19 @@ void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
   std::string attrs;
   if (rout->storage_class == (a_storage_class)sc_static) attrs += " local";
   if (rout->is_inline) attrs += " inline";
-  // Inline function definitions are weak (ODR, like g++), so several
-  // TUs (or the C++ runtime archive) can carry the same body.
-  if (rout->is_inline && rout->storage_class != (a_storage_class)sc_static) {
-    attrs += " weak";
+  // Inline definitions and vague-linkage entities (template and
+  // implicit special-member instantiations) are weak, like g++, so
+  // several TUs can carry the same body.
+  bool weak = rout->is_inline && rout->storage_class != (a_storage_class)sc_static;
+  if (rout->use_comdat) weak = true;
+  // The COMDAT flag does not survive the IL round trip for every
+  // instantiation; EDG's own rule is the same: a defined, non-static,
+  // non-specialized template function is vague linkage.
+  if (rout->is_template_function && !rout->is_specialized &&
+      rout->storage_class == (a_storage_class)sc_unspecified) {
+    weak = true;
   }
+  if (weak) attrs += " weak";
   std::string sig;
   emit_routine_sig(rout, &sig);
   std::fprintf(f_out, ".func @%s%s %s%s\n",
@@ -4219,6 +4304,18 @@ bool var_is_emitted_data(a_variable_ptr var) {
 }
 
 void mir_gen_be() {
+  // EDG runs one process over several translation units, so every
+  // per-TU table must start empty: its pointers name the previous TU's
+  // freed IL, and stale symbol sets would suppress declarations the
+  // new output file needs.
+  anon_counter = 0;
+  string_globals.clear();
+  pending_string_lines.clear();
+  pending_module_lines.clear();
+  declared_globals.clear();
+  emitted_extern_syms.clear();
+  var_global_names.clear();
+
   // With IL_SHOULD_BE_WRITTEN_TO_FILE (this configuration), fe_wrapup
   // wrote the IL out and freed it; read it back exactly like
   // c_gen_be's back_end does. skip_il_read means it never left memory.
