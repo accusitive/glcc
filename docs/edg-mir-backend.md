@@ -19,9 +19,12 @@ foo.cpp ──EDG cpfe (DO_IL_LOWERING=1)──> lowered C-like IL
 | MIR text parser | `crates/glcc_mir/src/parse.rs` |
 | Driver splice | `src/driver.rs` `compile_edg_input` / `compile_source` |
 
-Build: `cargo build -p glcc_cxx --features cxx`. Run:
-`GLCPP_EDG_BACKEND=cgen glcpp ...` selects the legacy generated-C path for
-A/B debugging; default is the MIR path.
+Build: `cargo build -p glcc_cxx --features cxx`. The default (and
+tested) path is MIR. The legacy `GLCPP_EDG_BACKEND=cgen` selector still
+builds, but the shared EDG front end is now compiled in zero-cost EH mode
+(`DO_FULL_PORTABLE_EH_LOWERING=FALSE`), which the generated-C back end
+does not accept; treat that path as unavailable until a second,
+portable-mode front end build exists.
 
 ## Why the IL is C-like
 
@@ -53,10 +56,14 @@ definitions) and dispatch statements/expressions with `switch` on
 in a function-scope region may only be referenced from that region —
 emit everything eagerly, do not retain IL pointers across functions.
 
-`-fno-exceptions` only: the front end is built `-fno-exceptions`; any IL
-construct requiring EH (throw/try, landing pads) is not expected. If one
-appears, `mir_gen_be` must fail with a clear diagnostic, never emit
-wrong code.
+Exception handling uses EDG's zero-cost IL: the front end is built
+`-fno-exceptions` (host C++) but with `DO_FULL_PORTABLE_EH_LOWERING=FALSE`,
+so try/throw/catch stay structured and object-lifetime information is
+preserved. `mir_gen_be` emits per-invoke landing pads, `__cxa_*` calls,
+and cleanup-state-driven destructor chains; see `eh-plan.md` P3. A
+construct the emitter cannot model still fails with a clear diagnostic,
+never with wrong code. The legacy `c_gen_be` path keeps the portable
+setjmp lowering.
 
 ## MIR text format (v1)
 
@@ -438,7 +445,10 @@ anything; conformance lives in the emitter.
    verification against g++ symbols, `-g` debug info, inline asm.
 3. EH: `docs/eh-plan.md` — LLVM-shaped `invoke`/landing-pad model in MIR,
    lowered through Cranelift's `try_call` (no fork needed; the unwinder
-   metadata is ours). Until it lands, EH constructs must diagnose.
+   metadata is ours). Landed end to end, including EDG's zero-cost IL
+   (see the P3 status in `eh-plan.md`): source try/catch/rethrow, class
+   exception objects, cleanup destructors across frames, and the
+   internal `new`-failure try that libstdc++ templates generate.
 
 ## Host/arch support audit (2026-11-02)
 

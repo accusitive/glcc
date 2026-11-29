@@ -888,6 +888,27 @@ fn prism_shufflevector_lane_bounds_rejected() {
 }
 
 #[test]
+fn invoke_zero_args_and_shared_landing_pad() {
+    let module = ok(
+        ".extern @__gxx_personality_v0 sig=() -> i32\n\
+         .extern @thrower sig=() -> void\n\
+         .dataextern @_ZTIi ty=ptr(void)\n\
+         .func @f sig=() -> void personality=@__gxx_personality_v0\n\
+         b0:\n\
+         \x20 invoke.ext @thrower sig=() -> void to b1 unwind b2\n\
+         b1:\n\
+         \x20 invoke.ext @thrower sig=() -> void to b3 unwind b2\n\
+         b3:\n\
+         \x20 ret\n\
+         b2(%0:ptr(void), %1:i64) .lpad [cleanup]:\n\
+         \x20 resume %0, %1\n",
+    );
+    let func = &module.funcs[Func::from_usize(0)];
+    assert_eq!(func.personality.is_some(), true);
+    assert!(matches!(&func.blocks[Block::from_usize(2)].term, Some(Terminator::Resume { .. })));
+}
+
+#[test]
 fn prism_shufflevector_scalar_rhs_verify() {
     // A scalar rhs acts as a one-lane vector (swizzle stores).
     ok(

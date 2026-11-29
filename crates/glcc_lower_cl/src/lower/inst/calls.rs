@@ -48,6 +48,7 @@ impl<'m> Body<'m> {
             result_ty,
             result,
             None,
+            None,
         )
     }
 
@@ -83,6 +84,7 @@ impl<'m> Body<'m> {
             args,
             result_ty,
             result,
+            None,
             None,
         )
     }
@@ -121,6 +123,7 @@ impl<'m> Body<'m> {
             args,
             result_ty,
             result,
+            None,
             None,
         )
     }
