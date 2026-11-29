@@ -1226,6 +1226,7 @@ pub(crate) fn emit_inst<M: Module>(
                 &result_ty,
                 data.result,
                 None,
+                None,
             )
         }
         mir::InstKind::CallExtern { target, args } => {
@@ -1245,6 +1246,7 @@ pub(crate) fn emit_inst<M: Module>(
                 &args,
                 &result_ty,
                 data.result,
+                None,
                 None,
             )
         }
@@ -1274,6 +1276,7 @@ pub(crate) fn emit_inst<M: Module>(
                 &args,
                 &result_ty,
                 data.result,
+                None,
                 None,
             )
         }
@@ -1596,24 +1599,6 @@ pub(crate) fn emit_term<M: Module>(
         mir::Terminator::Invoke { callee, args, sig, normal, normal_args, unwind } => {
             let normal_target = self.blocks[&normal];
             let unwind_target = self.blocks[&unwind];
-            // The normal edge passes the call's results first, then the
-            // extra branch arguments.
-            let returns = usize::from(!sig.ret.is_void());
-            assert_eq!(
-                self.func.blocks[normal].params.len(),
-                returns + normal_args.len(),
-                "invoke normal edge arity mismatch"
-            );
-            let mut edge_args: Vec<BlockArg> = (0..returns as u32).map(|i| BlockArg::TryCallRet(i)).collect();
-            edge_args.extend(normal_args.iter().map(|a| BlockArg::Value(self.operand(builder, *a))));
-            let payload = self
-                .target
-                .call_conv()
-                .exception_payload_types(types::I64)
-                .len();
-            let exn_args: Vec<BlockArg> = (0..payload as u32).map(|i| BlockArg::TryCallExn(i)).collect();
-            let normal_call = BlockCall::new(normal_target, edge_args, &mut builder.func.dfg.value_lists);
-            let unwind_call = BlockCall::new(unwind_target, exn_args, &mut builder.func.dfg.value_lists);
             let (target, callee_layout) = match callee {
                 mir::InvokeCallee::Func(f) => (CallTarget::Internal(f), layouts[&f].clone()),
                 mir::InvokeCallee::Extern(e) => (CallTarget::External(e), extern_layouts[&e].clone()),
@@ -1623,6 +1608,91 @@ pub(crate) fn emit_term<M: Module>(
                     (CallTarget::Indirect { addr, variadic: sig.variadic }, layout)
                 }
             };
+            // The normal edge passes the call's results first, then the
+            // extra branch arguments.
+            let mir_ret = if sig.ret.is_void() { None } else { Some(sig.ret.clone()) };
+            let returns = usize::from(mir_ret.is_some());
+            assert_eq!(
+                self.func.blocks[normal].params.len(),
+                returns + normal_args.len(),
+                "invoke normal edge arity mismatch"
+            );
+            let extra_args: Vec<ClifValue> =
+                normal_args.iter().map(|a| self.operand(builder, *a)).collect();
+            let result_val = mir_ret.as_ref().map(|_| self.func.blocks[normal].params[0]);
+            // try_call's normal edge carries the raw ABI return pieces.
+            // The MIR destination wants either a scalar of the declared
+            // width (`bool` returns in the platform's 32-bit slot on
+            // aarch64) or an *address* for an aggregate. Direct edges are
+            // used only when the raw piece already is the wanted value;
+            // everything else goes through a small trampoline that maps
+            // the pieces exactly like an ordinary call result.
+            let mut sret_override: Option<ClifValue> = None;
+            let mut trampoline: Option<(ClifBlock, Vec<ClifValue>, Option<mir::Value>, Vec<ClifValue>)> = None;
+            let (normal_call_target, edge_args) = match &callee_layout.ret {
+                abi::RetLoc::Sret => {
+                    let size = sig.ret.size_bytes();
+                    let slot = stack_slot(
+                        builder,
+                        &mir::Ty::Array {
+                            elem: Box::new(mir::Ty::int(8)),
+                            len: size,
+                        },
+                    );
+                    let addr = builder.ins().stack_addr(types::I64, slot, 0);
+                    sret_override = Some(addr);
+                    let mut args = Vec::new();
+                    if mir_ret.is_some() {
+                        args.push(BlockArg::Value(addr));
+                    }
+                    args.extend(extra_args.iter().map(|v| BlockArg::Value(*v)));
+                    (normal_target, args)
+                }
+                abi::RetLoc::Void => {
+                    if mir_ret.is_some() {
+                        let raw_block = builder.create_block();
+                        trampoline = Some((raw_block, Vec::new(), result_val, extra_args));
+                        (raw_block, Vec::new())
+                    } else {
+                        let args = extra_args.iter().map(|v| BlockArg::Value(*v)).collect();
+                        (normal_target, args)
+                    }
+                }
+                abi::RetLoc::Regs(pieces) => {
+                    let direct = match &mir_ret {
+                        Some(ty) => {
+                            !ty.is_aggregate()
+                                && pieces.len() == 1
+                                && clif_ty(ty) == Some(pieces[0].1)
+                        }
+                        None => false,
+                    };
+                    if direct {
+                        let mut args = vec![BlockArg::TryCallRet(0)];
+                        args.extend(extra_args.iter().map(|v| BlockArg::Value(*v)));
+                        (normal_target, args)
+                    } else {
+                        let raw_block = builder.create_block();
+                        let mut raw_params = Vec::with_capacity(pieces.len());
+                        for (_, ty) in pieces {
+                            raw_params.push(builder.append_block_param(raw_block, *ty));
+                        }
+                        let edge = (0..raw_params.len() as u32)
+                            .map(BlockArg::TryCallRet)
+                            .collect();
+                        trampoline = Some((raw_block, raw_params, result_val, extra_args));
+                        (raw_block, edge)
+                    }
+                }
+            };
+            let payload = self
+                .target
+                .call_conv()
+                .exception_payload_types(types::I64)
+                .len();
+            let exn_args: Vec<BlockArg> = (0..payload as u32).map(|i| BlockArg::TryCallExn(i)).collect();
+            let normal_call = BlockCall::new(normal_call_target, edge_args, &mut builder.func.dfg.value_lists);
+            let unwind_call = BlockCall::new(unwind_target, exn_args, &mut builder.func.dfg.value_lists);
             let try_targets = Some(super::call::TryTargets { normal: normal_call, unwind: unwind_call });
             let ret_ty = sig.ret.clone();
             emit_call(
@@ -1641,7 +1711,26 @@ pub(crate) fn emit_term<M: Module>(
                 &Some(ret_ty),
                 None,
                 try_targets,
+                sret_override,
             );
+            if let Some((raw_block, raw_params, result_val, extra)) = trampoline {
+                builder.switch_to_block(raw_block);
+                let mapped = self.map_call_results_values(
+                    builder,
+                    raw_params,
+                    &callee_layout.ret,
+                    None,
+                    result_val,
+                );
+                let mut jump_args = Vec::with_capacity(1 + extra.len());
+                if result_val.is_some()
+                    && let Some(v) = mapped
+                {
+                    jump_args.push(BlockArg::Value(v));
+                }
+                jump_args.extend(extra.into_iter().map(BlockArg::Value));
+                builder.ins().jump(normal_target, &jump_args);
+            }
             // try_call is a terminator: the next source block must force
             // a block switch.
             self.current = None;

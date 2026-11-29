@@ -46,8 +46,12 @@ pub struct FuncEh {
     /// `(return-address offset, landing-pad offset)` per invoke call
     /// site, ascending. Empty for non-EH functions.
     pub sites: Vec<(u32, u32)>,
-    /// Type table in clause order: typeinfo global names.
+    /// Type table in clause order: typeinfo global names; an empty
+    /// entry is a catch-all slot (a null type_info pointer).
     pub type_table: Vec<String>,
+    /// Some landing pad in the function has a cleanup clause: the LSDA
+    /// action chain ends in a filter-0 cleanup action.
+    pub cleanup: bool,
 }
 
 /// Collect one function's EH metadata right after it compiled. Cheap for
@@ -63,7 +67,14 @@ pub(crate) fn collect_func_eh(
     // Recording/mock modules never compile; they never emit unwind
     // metadata either, so skip collection there.
     let Some(code) = ctx.compiled_code() else {
-        return FuncEh { func: clif_id, eh: false, sysv: None, sites: Vec::new(), type_table: Vec::new() };
+        return FuncEh {
+            func: clif_id,
+            eh: false,
+            sysv: None,
+            sites: Vec::new(),
+            type_table: Vec::new(),
+            cleanup: false,
+        };
     };
     let sysv = match code.create_unwind_info(isa).expect("unwind info") {
         Some(UnwindInfo::SystemV(info)) => Some(info),
@@ -91,13 +102,21 @@ pub(crate) fn collect_func_eh(
             .flat_map(|b| b.lpad.iter().flatten())
             .filter_map(|clause| match clause {
                 mir::LpadClause::Catch(global) => Some(globals[*global].name.clone()),
-                _ => None,
+                // A catch-all is a null type-table entry; the personality
+                // then matches it against any exception.
+                mir::LpadClause::CatchAll => Some(String::new()),
+                mir::LpadClause::Cleanup => None,
             })
             .collect()
     } else {
         Vec::new()
     };
-    FuncEh { func: clif_id, eh, sysv, sites, type_table }
+    let cleanup = eh
+        && mir_func
+            .blocks
+            .iter()
+            .any(|b| b.lpad.iter().flatten().any(|c| matches!(c, mir::LpadClause::Cleanup)));
+    FuncEh { func: clif_id, eh, sysv, sites, type_table, cleanup }
 }
 
 fn write_uleb(b: &mut Vec<u8>, mut v: u64) {
@@ -125,42 +144,84 @@ fn write_sleb(b: &mut Vec<u8>, mut v: i64) {
     }
 }
 
-/// `.gcc_except_table` LSDA: one catch clause set, call-site ranges from
-/// the compiled `ret_addr`s (the conservative `[prev, this)` encoding; the
-/// personality looks up `ret_addr - 1`), landing pad from the compiled
-/// handler record, type table in clause order. Returns the bytes and the
-/// offset of the TType slot region start... plus, per entry, the offset of
-/// each 4-byte slot (for the `_ZTI*` relocations).
-fn build_lsda(sites: &[(u32, u32)], entries: usize) -> (Vec<u8>, Vec<usize>) {
+/// LSDA action table: a chain `filter 1 -> filter 2 -> ... -> cleanup 0`.
+/// Records are emitted last-to-first because each record's next-action
+/// field is a signed offset to the next record, measured from the
+/// position of the field itself. Returns the bytes and the 1-based
+/// call-site action value (0 when there is nothing to match).
+fn build_action_table(type_count: usize, cleanup: bool) -> (Vec<u8>, u64) {
+    let mut filters: Vec<i64> = (1..=type_count as i64).collect();
+    if cleanup {
+        filters.push(0);
+    }
+    if filters.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut b = Vec::new();
+    let mut positions = vec![0usize; filters.len()];
+    let mut next_pos: Option<usize> = None;
+    for index in (0..filters.len()).rev() {
+        let pos = b.len();
+        positions[index] = pos;
+        write_sleb(&mut b, filters[index]);
+        let next_field_pos = b.len() as i64;
+        match next_pos {
+            Some(next) => write_sleb(&mut b, next as i64 - next_field_pos),
+            None => write_sleb(&mut b, 0),
+        }
+        next_pos = Some(pos);
+    }
+    (b, positions[0] as u64 + 1)
+}
+
+/// `.gcc_except_table` LSDA: call-site ranges from the compiled
+/// `ret_addr`s (the conservative `[prev, this)` encoding; the personality
+/// looks up `ret_addr - 1`), landing pads from the compiled handler
+/// records, and a function-wide type table in clause order. A `None`
+/// type-table entry is a catch-all slot (a null pointer). Returns the
+/// bytes and, per type-table entry, the offset of its 4-byte slot (used
+/// by the caller for the `DW.ref` relocations).
+fn build_lsda(sites: &[(u32, u32)], type_table: &[String], cleanup: bool) -> (Vec<u8>, Vec<usize>) {
     let mut b = Vec::new();
     b.push(0xff); // LPStart encoding: DW_EH_PE_omit (LPStart = function start)
-    b.push(0x1b); // TType encoding: DW_EH_PE_pcrel|sdata4
+    // TType entries are indirect: a pcrel sdata4 pointer to a DW.ref slot
+    // holding the absolute type_info address. Direct pcrel relocations
+    // against preemptible libstdc++ symbols fail PIE links.
+    b.push(0x9b); // DW_EH_PE_indirect | DW_EH_PE_pcrel | DW_EH_PE_sdata4
     let ttype_off_pos = b.len();
     b.push(0); // uleb128 TType offset, patched below
     b.push(0x01); // call-site encoding: DW_EH_PE_uleb128 (plain offsets)
 
+    let (actions, action) = build_action_table(type_table.len(), cleanup);
     let mut cs = Vec::new();
     let mut prev = 0;
     for &(ret, lpad) in sites {
         write_uleb(&mut cs, prev as u64);
         write_uleb(&mut cs, (ret - prev) as u64);
         write_uleb(&mut cs, lpad as u64);
-        write_uleb(&mut cs, 1); // action: filter 1
+        write_uleb(&mut cs, action);
         prev = ret;
+    }
+    if !sites.is_empty() {
+        // Everything after the last call site (cleanup code and the
+        // `_Unwind_Resume` call) has no landing pad. An explicit zero
+        // entry keeps the personality from treating an IP past the last
+        // range as a fatal error while resuming.
+        write_uleb(&mut cs, prev as u64);
+        write_uleb(&mut cs, 0x7fff_ffffu64);
+        write_uleb(&mut cs, 0);
+        write_uleb(&mut cs, 0);
     }
     write_uleb(&mut b, cs.len() as u64);
     b.extend_from_slice(&cs);
-
-    // Action table: filter 1 (type table slot 1), no next action.
-    write_sleb(&mut b, 1);
-    write_sleb(&mut b, 0);
+    b.extend_from_slice(&actions);
 
     // Type table, written backwards: the personality reads entry N
     // (clause N-1, filter N) at (base - N*4), so the slots go in reverse
     // clause order, ending at the TType base, and the uleb points just
     // past the last slot.
-    let mut slot_offsets = vec![0usize; entries];
-    for clause in (0..entries).rev() {
+    let mut slot_offsets = vec![0usize; type_table.len()];
+    for clause in (0..type_table.len()).rev() {
         slot_offsets[clause] = b.len();
         b.extend_from_slice(&[0; 4]);
     }
@@ -180,6 +241,42 @@ fn undefined_symbol(obj: &mut Object<'static>, name: &str) -> object::write::Sym
         section: SymbolSection::Undefined,
         flags: SymbolFlags::None,
     })
+}
+
+/// An absolute-pointer slot (`DW.ref.<name>`) for an indirect
+/// pcrel-sdata4 reference. PIE links cannot carry direct PC-relative
+/// relocations against preemptible symbols, so `eh_frame`/LSDA readers
+/// dereference one of these instead (the same trick GCC uses).
+fn dwref_slot(obj: &mut Object<'static>, section: object::write::SectionId, name: &str) -> object::write::SymbolId {
+    let target = obj
+        .symbol_id(name.as_bytes())
+        .unwrap_or_else(|| undefined_symbol(obj, name));
+    let off = obj.append_section_data(section, &[0u8; 8], 8);
+    let sym = obj.add_symbol(ObjSymbol {
+        name: format!("DW.ref.{name}").into_bytes(),
+        value: off,
+        size: 8,
+        kind: SymbolKind::Data,
+        scope: SymbolScope::Compilation,
+        weak: false,
+        section: SymbolSection::Section(section),
+        flags: SymbolFlags::None,
+    });
+    obj.add_relocation(
+        section,
+        ObjRelocation {
+            offset: off,
+            symbol: target,
+            addend: 0,
+            flags: RelocationFlags::Generic {
+                kind: RelocationKind::Absolute,
+                encoding: RelocationEncoding::Generic,
+                size: 64,
+            },
+        },
+    )
+    .expect("DW.ref relocation");
+    sym
 }
 
 /// (code alignment, DWARF return-address register, DWARF stack-pointer
@@ -260,24 +357,24 @@ pub fn emit_unwind(
     if obj.format() != object::BinaryFormat::Elf {
         return Err(format!("no .eh_frame emission for {:?} objects", obj.format()));
     }
-    if funcs.iter().any(|f| f.eh && f.sites.is_empty()) {
-        return Err("EH function without invoke call sites".to_string());
-    }
     let endian = match isa.triple().endianness().unwrap() {
         target_lexicon::Endianness::Little => RunTimeEndian::Little,
         target_lexicon::Endianness::Big => RunTimeEndian::Big,
     };
 
-    // .gcc_except_table: one LSDA per EH function.
+    // .gcc_except_table: one LSDA per EH function with call sites. A
+    // function with a personality but no invokes (all EH code dead) has
+    // nothing to describe and gets a plain FDE.
     let lsda_id = obj.add_section(Vec::new(), b".gcc_except_table".to_vec(), SectionKind::ReadOnlyData);
     struct Lsda {
         sym: object::write::SymbolId,
-        /// (slot offset, typeinfo name) per type table entry.
+        /// (slot offset, typeinfo name) per type table entry; the name
+        /// is empty for a catch-all slot (left as a null pointer).
         slots: Vec<(u64, String)>,
     }
     let mut lsdas: Vec<Lsda> = Vec::new();
-    for f in funcs.iter().filter(|f| f.eh) {
-        let (bytes, slot_offsets) = build_lsda(&f.sites, f.type_table.len());
+    for f in funcs.iter().filter(|f| f.eh && !f.sites.is_empty()) {
+        let (bytes, slot_offsets) = build_lsda(&f.sites, &f.type_table, f.cleanup);
         let off = obj.append_section_data(lsda_id, &bytes, 4);
         let sym = obj.add_symbol(ObjSymbol {
             name: format!("_GCC_except_table{}", lsdas.len()).into_bytes(),
@@ -297,6 +394,20 @@ pub fn emit_unwind(
         lsdas.push(Lsda { sym, slots });
     }
 
+    // Indirect pointer slots for the personality and every type_info.
+    let dwref_id = obj.add_section(Vec::new(), b".data.rel.local".to_vec(), SectionKind::Data);
+    let mut dwref_syms: std::collections::HashMap<String, object::write::SymbolId> =
+        std::collections::HashMap::new();
+    let personality_ref = dwref_slot(obj, dwref_id, "__gxx_personality_v0");
+    for lsda in &lsdas {
+        for (_, name) in &lsda.slots {
+            if name.is_empty() || dwref_syms.contains_key(name) {
+                continue;
+            }
+            dwref_syms.insert(name.clone(), dwref_slot(obj, dwref_id, name));
+        }
+    }
+
     // .eh_frame: plain CIE for non-EH functions, personality CIE for EH ones.
     let eh_frame_id = obj.section_id(StandardSection::EhFrame);
     let mut frame_table = FrameTable::default();
@@ -305,7 +416,7 @@ pub fn emit_unwind(
     let mut symbols: Vec<object::write::SymbolId> = Vec::new();
 
     let personality_idx = symbols.len();
-    symbols.push(undefined_symbol(obj, "__gxx_personality_v0"));
+    symbols.push(personality_ref);
 
     let (code_align, ra_reg, sp_reg, cfa_sp_off, ra_offset) = cie_params(isa);
     let encoding = Encoding { address_size: 8, format: Format::Dwarf32, version: 1 };
@@ -325,7 +436,7 @@ pub fn emit_unwind(
             cie.add_instruction(CallFrameInstruction::Offset(ra_reg, offset));
         }
         cie.personality = Some((
-            constants::DW_EH_PE_absptr,
+            constants::DW_EH_PE_indirect | constants::DW_EH_PE_pcrel | constants::DW_EH_PE_sdata4,
             Address::Symbol { symbol: personality_idx, addend: 0 },
         ));
         cie.lsda_encoding = Some(constants::DW_EH_PE_pcrel | constants::DW_EH_PE_sdata4);
@@ -344,13 +455,15 @@ pub fn emit_unwind(
         symbols.push(func_symbols[&f.func]);
         let mut fde: FrameDescriptionEntry =
             sysv.to_fde(Address::Symbol { symbol: func_idx, addend: 0 });
-        if f.eh {
+        if f.eh && !f.sites.is_empty() {
             let lsda = lsda_iter.next().ok_or("ran out of LSDAs")?;
             let lsda_idx = symbols.len();
             symbols.push(lsda.sym);
             fde.lsda = Some(Address::Symbol { symbol: lsda_idx, addend: 0 });
             frame_table.add_fde(eh_cie_id, fde);
         } else {
+            // A personality with no call sites (all EH code dead) needs
+            // neither an LSDA nor the personality CIE.
             frame_table.add_fde(plain_cie_id, fde);
         }
     }
@@ -384,14 +497,12 @@ pub fn emit_unwind(
         .map_err(|e| format!(".eh_frame relocation: {e}"))?;
     }
 
-    // LSDA type-table slots: pcrel sdata4 against each typeinfo symbol.
-    // Declared typeinfos resolve to their object symbols; anything else
-    // stays undefined for the linker (libstdc++).
     for lsda in &lsdas {
         for (offset, name) in &lsda.slots {
-            let symbol = obj
-                .symbol_id(name.as_bytes())
-                .unwrap_or_else(|| undefined_symbol(obj, name));
+            if name.is_empty() {
+                continue; // catch-all slot: leave the null pointer
+            }
+            let symbol = dwref_syms[name];
             obj.add_relocation(
                 lsda_id,
                 ObjRelocation {

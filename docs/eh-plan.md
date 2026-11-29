@@ -8,12 +8,26 @@ Cranelift 0.136 turns out to cover the hard part (see "Verified Cranelift
 capabilities").
 
 **Status:** S0, P0, P1, P2 done (2026-11-03, aarch64 host); P3 (EDG
-zero-cost mode) is next. See "S0 outcome" below. P0/P1/P2 landed as:
-MIR `Terminator::Invoke`/`Resume`/`EhTypeId`/`personality`/`.lpad`
-(glcc_mir, with parse/display/verify), `try_call` lowering
+zero-cost mode) done (2026-11-29). See "S0 outcome" below. P0/P1/P2
+landed as: MIR `Terminator::Invoke`/`Resume`/`EhTypeId`/`personality`/
+`.lpad` (glcc_mir, with parse/display/verify), `try_call` lowering
 (glcc_lower_cl), and `.eh_frame`+LSDA emission (`glcc_lower_cl::ehframe`,
 wired into the driver and the `eh_e2e` integration test, which unwinds a
 libstdc++-thrown exception into a Cranelift landing pad end to end).
+
+P3 landed in the EDG emitter (`crates/edg-sys/bridge/mir_gen_be.cpp`):
+the front end runs with `DO_FULL_PORTABLE_EH_LOWERING=FALSE` (and
+`GENERATE_EH_TABLES=FALSE`), try/throw survive as structured IL, and the
+emitter produces per-invoke landing pads with function-wide catch type
+tables, `__cxa_*` calls, cleanup-state-driven destructor chains (including
+across nested frames), internal-try `new` cleanup, and rethrow via
+`__cxa_rethrow`. `tests/cpp/exceptions.cpp`, `exceptions_cleanup.cpp`,
+`exceptions_class.cpp`, and `std_vector.cpp` pass; the LSDA now emits
+proper action chains, catch-all null type slots, and GCC-style `DW.ref`
+indirection so PIE links work. `tests/cpp/xfail.txt` has no EH entries.
+Known remaining P4 work: `noexcept` → terminate, function-try-blocks,
+uncaught-exception teardown details, and aarch64-specific cleanup-shaped
+code once the native backend handles avoid-Cranelift cases.
 
 ## How to resume
 
@@ -305,10 +319,15 @@ Provided by libstdc++/libgcc_s, nothing to write: `__cxa_throw`,
 `libC.a` keeps `operator new`/arrays/RTTI helpers; its setjmp EH machinery
 (`throw.o` etc.) simply stops being referenced.
 
-## How to resume P3 (exact state, 2026-11-03)
+## P3 outcome (2026-11-29)
 
-Nothing on the EDG side has changed yet; P0-P2 are landed and green. P3
-starts with three moves in `crates/edg-sys/build.rs`:
+P3 is landed. The notes below are kept as the design record; the actual
+implementation also needed `MINIMAL_INLINING=0` for the EDG front end
+(its inliner requires portable EH lowering), per-invoke landing pads,
+function-wide canonical catch type tables with catch-all last, and
+GCC-style `DW.ref` indirect personality/typeinfo slots for PIE.
+
+The three build-mode moves were in `crates/edg-sys/build.rs`:
 
 1. Insert `defs.insert("DO_FULL_PORTABLE_EH_LOWERING", Some("FALSE"))`
    right before the *frontend* `cc::Build` consumes `defs` (so

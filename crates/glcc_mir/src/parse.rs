@@ -1554,10 +1554,16 @@ fn parse_term(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
                 _ => InvokeCallee::Indirect(need_val_operand(module, ctx, c, "invoke.ind callee")?),
             };
             let sig = parse_sig(c)?;
-            if !c.done() {
-                c.expect_punct(',')?;
-            }
-            let args = parse_call_args(module, ctx, c)?;
+            // The `to` keyword follows the argument list directly when
+            // the call takes no arguments; a comma only introduces args.
+            let args = if c.peek_word() == Some("to") {
+                Default::default()
+            } else {
+                if !c.done() {
+                    c.expect_punct(',')?;
+                }
+                parse_call_args(module, ctx, c)?
+            };
             c.expect_word("to")?;
             let (normal, _normal_args) = parse_branch_target(module, ctx, c)?;
             // The normal edge carries the call's results as the first
@@ -1568,10 +1574,19 @@ fn parse_term(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
             c.expect_word("unwind")?;
             let word = c.word()?;
             let label = parse_label(&word).ok_or_else(|| c.err(format!("expected a block label after unwind, found `{word}`")))?;
-            let unwind = block_ref(module, ctx, label, &[], c.line)?;
-            // Landing-pad payload params are declared on the label line
-            // (their types are target-dependent); reserve two pending
-            // slots (`Ty::Void` is the established placeholder).
+            // Landing pads are shared by several invokes; their payload
+            // params are declared on the label line (types are
+            // target-dependent), so this edge neither supplies nor
+            // re-checks arguments.
+            let unwind = match ctx.blocks.get(&label) {
+                Some(&b) => b,
+                None => {
+                    let b = module.funcs[ctx.func].push_block(vec![Ty::Void, Ty::Void]);
+                    ctx.blocks.insert(label, b);
+                    ctx.block_line.insert(b, c.line);
+                    b
+                }
+            };
             reserve_edge_params(module, ctx, unwind, &[Ty::Void, Ty::Void], c.line)?;
             expect_done(c)?;
             Ok(Terminator::Invoke { callee, args, sig, normal, normal_args: Default::default(), unwind })

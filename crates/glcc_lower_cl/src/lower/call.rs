@@ -46,6 +46,10 @@ pub(crate) fn emit_call<M: Module>(
     result_ty: &Option<mir::Ty>,
     result_val: Option<mir::Value>,
     try_targets: Option<TryTargets>,
+    // An already-allocated hidden out-pointer for an `invoke`'s
+    // aggregate return. The `try_call` normal edge has to carry its
+    // address, so the caller must allocate it before the call.
+    sret_override: Option<ClifValue>,
 ) -> Option<ClifValue> {
     let (variadic, foreign) = match target {
         CallTarget::Internal(f) => (layouts[&f].variadic, false),
@@ -77,15 +81,20 @@ pub(crate) fn emit_call<M: Module>(
     let mut sig_tys: Vec<(Type, ArgumentPurpose)> = Vec::new();
     let sret_temp = match &callee_layout.ret {
         abi::RetLoc::Sret => {
-            let size = result_ty.as_ref().map(|t| t.size_bytes()).expect("sret needs a result type");
-            let slot = stack_slot(
-                builder,
-                &mir::Ty::Array {
-                    elem: Box::new(mir::Ty::int(8)),
-                    len: size,
-                },
-            );
-            let addr = builder.ins().stack_addr(types::I64, slot, 0);
+            let addr = match sret_override {
+                Some(addr) => addr,
+                None => {
+                    let size = result_ty.as_ref().map(|t| t.size_bytes()).expect("sret needs a result type");
+                    let slot = stack_slot(
+                        builder,
+                        &mir::Ty::Array {
+                            elem: Box::new(mir::Ty::int(8)),
+                            len: size,
+                        },
+                    );
+                    builder.ins().stack_addr(types::I64, slot, 0)
+                }
+            };
             clif_args.push(addr);
             sig_tys.push((types::I64, ArgumentPurpose::StructReturn));
             Some(addr)
@@ -601,6 +610,20 @@ pub(crate) fn map_call_results(
     result_val: Option<mir::Value>,
 ) -> Option<ClifValue> {
     let results = builder.inst_results(inst).to_vec();
+    self.map_call_results_values(builder, results, ret, sret_temp, result_val)
+}
+
+/// The value-mapping core of [`map_call_results`], also used by
+/// `invoke` trampolines: a `try_call`'s normal edge delivers the raw
+/// ABI return pieces as block parameters, not as instruction results.
+pub(crate) fn map_call_results_values(
+    &mut self,
+    builder: &mut FunctionBuilder,
+    results: Vec<ClifValue>,
+    ret: &abi::RetLoc,
+    sret_temp: Option<ClifValue>,
+    result_val: Option<mir::Value>,
+) -> Option<ClifValue> {
     match ret {
         abi::RetLoc::Void => {
             // A zero-sized aggregate result still exists as a MIR value

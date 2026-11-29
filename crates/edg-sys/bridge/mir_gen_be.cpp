@@ -34,6 +34,7 @@
 #include "il_file.h"
 #include "il_read.h"
 #include "il_write.h"
+#include "lower_il.h" // an_init_pos_descr / a_destructible_entity_descr
 
 extern "C++" void c_gen_be_back_end(void);
 
@@ -764,6 +765,13 @@ a_type_ptr synth_ptr_il_type(a_type_ptr pointee) {
   return t;
 }
 
+a_type_ptr static_void_type();
+void emit_routine_sig(a_routine_ptr rout, std::string *out);
+
+static a_type_ptr void_ptr_il_type() {
+  return synth_ptr_il_type(static_void_type());
+}
+
 struct Val {
   int n = -1; // %n; unused when is_const.
   a_type_ptr ty = NULL;
@@ -804,6 +812,75 @@ struct FuncEmitter {
     bool want_place;
   };
   std::vector<StmtExprCtx> stmt_expr_ctx;
+
+  // ---- exception handling ------------------------------------------------
+
+  // One catch clause of a try block, resolved to its landing-pad block
+  // and the function-wide type-table selector.
+  struct CatchClause {
+    a_handler_ptr handler = NULL;
+    std::string typeinfo; // empty for catch(...)
+    int selector = 0;     // 1-based type-table index; 0 for catchall
+    int block = -1;
+    // Handler blocks take the exception pair as params so a nested
+    // landing pad can hand its own payload to an enclosing handler.
+    int exn_param = -1;
+    int sel_param = -1;
+  };
+  // A try statement currently being emitted. The landing pad dispatches
+  // catches of this scope first, then those of enclosing scopes, so a
+  // throw in a nested try can still reach an outer handler in the same
+  // function.
+  struct EhScope {
+    a_try_supplement_ptr trysup = NULL;
+    int lpad = -1;
+    int end = -1;
+    int exn = -1;
+    int sel = -1;
+    std::vector<CatchClause> catches;
+    int catchall_block = -1;
+    // Active lifetime-scope depth when the guarded statement started:
+    // unwinding to a handler in this try destroys everything above it.
+    size_t lifetime_base = 0;
+    // For `leck_internal_try`: the expression to run on the unwind path
+    // (freeing `new` storage, etc.) before resuming.
+    an_expr_node_ptr cleanup_expr = NULL;
+  };
+  std::vector<EhScope *> eh_scopes; // innermost last
+  // Object-lifetime scopes of the blocks currently being emitted,
+  // outermost first. Destruction lists are per lifetime and ordered
+  // last-created-first.
+  struct LifetimeScope {
+    an_object_lifetime_ptr lifetime = NULL;
+  };
+  std::vector<LifetimeScope *> lifetime_scopes;
+  // Dynamic-initialization entries whose construction has been emitted
+  // at this point in the walk; only those may be destroyed on unwind.
+  std::map<a_dynamic_init_ptr, bool> constructed;
+  // The front end's cleanup-state chain at the current point, in
+  // destruction order (most recently constructed first).
+  std::vector<a_dynamic_init_ptr> active_destructions;
+  // Function-wide catch type table: typeinfo symbol spelling per
+  // selector (empty entry = catch-all slot). The first landing pad of a
+  // function spells the full list; later pads use `.lpad [cleanup]` so
+  // the LSDA/type table sees each catch once. Dispatch code still only
+  // routes to handlers active at the invoking site.
+  std::vector<std::string> eh_type_order;
+  std::map<std::string, int> eh_type_selector;
+  int eh_catchall_selector = 0;
+  int canonical_lpad = -1;
+  bool saw_try = false;
+  // Values for leck_caught_object_address / leck_thrown_object_address.
+  Val caught_object;
+  bool in_catch = false;
+  Val thrown_object;
+  bool in_throw = false;
+  // Calls emitted by the EH runtime itself (__cxa_throw, begin/end
+  // catch) must not turn into invokes.
+  int invoke_suppress = 0;
+  // `.lpad [...]` suffix per block label.
+  std::map<int, std::string> block_lpad_suffix;
+
   a_scope_ptr func_scope = NULL;
   a_routine_ptr func_rout = NULL;
 
@@ -843,10 +920,15 @@ struct FuncEmitter {
         std::fprintf(f_out, "%%%d:%s", entry.second.first,
                      entry.second.second.c_str());
       }
-      std::fprintf(f_out, "):\n");
+      std::fprintf(f_out, ")");
     } else {
-      std::fprintf(f_out, "b%d:\n", block);
+      std::fprintf(f_out, "b%d", block);
     }
+    auto suffix = block_lpad_suffix.find(block);
+    if (suffix != block_lpad_suffix.end()) {
+      std::fprintf(f_out, " %s", suffix->second.c_str());
+    }
+    std::fprintf(f_out, ":\n");
     cur_block = block;
     terminated = false;
   }
@@ -875,6 +957,12 @@ struct FuncEmitter {
     ensure_open();
     emit("br b%d(%%%d)", target, value);
     (void)pos;
+    terminated = true;
+  }
+
+  void emit_br2(int target, int a, int b) {
+    ensure_open();
+    emit("br b%d(%%%d, %%%d)", target, a, b);
     terminated = true;
   }
 
@@ -1391,6 +1479,26 @@ struct FuncEmitter {
   void walk_statements(a_statement_ptr stmt);
   void declare_block_locals(a_statement_ptr block);
   void do_dynamic_init(a_dynamic_init_ptr dip);
+
+  // ---- exception handling ------------------------------------------------
+  void scan_eh_statement(a_statement_ptr stmt);
+  void scan_eh_expr(an_expr_node_ptr expr);
+  void scan_eh_dynamic_init(a_dynamic_init_ptr dip);
+  void note_eh_typeinfo(const std::string &name);
+  void finalize_eh_types();
+  std::string canonical_lpad_clauses();
+  void emit_try_block(a_statement_ptr stmt);
+  void emit_eh_dispatch(EhScope *scope);
+  void emit_throw(an_expr_node_ptr expr);
+  std::string typeinfo_symbol(a_variable_ptr typeinfo_var);
+  void ensure_typeinfo_decl(a_variable_ptr typeinfo_var);
+  bool has_pending_cleanup();
+  void set_cleanup_state(a_dynamic_init_ptr ptr);
+  void emit_cleanup_to(size_t base);
+  Val destruction_address(a_dynamic_init_ptr dip);
+  bool eh_invoke_active();
+  int new_invoke_lpad(int *exn, int *sel);
+  void emit_pad_dispatch(int lpad, int exn, int sel);
   void store_const_into(Val addr, a_constant_ptr con, a_type_ptr type);
   // Value of an address constant (relocation) as an expression
   // operand: the address of the referenced entity plus the constant's
@@ -1978,10 +2086,65 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
     case enk_routine:
       return call_addr(expr->variant.routine.ptr);
     case enk_object_lifetime:
-      // A temporary lifetime bound around a subexpression; with
-      // exceptions disabled the lifetimes carry no cleanup code, so
-      // just evaluate the wrapped expression.
+      // A temporary lifetime bound around a subexpression. The wrapped
+      // expression carries the code; destructor cleanups on unwind are
+      // emitted from the enclosing scope's lifetime information.
       return eval(expr->variant.object_lifetime.expr);
+    case enk_throw:
+      emit_throw(expr);
+      return val(-1, expr->type);
+    case enk_lowered_eh_construct: {
+      auto &le = expr->variant.lowered_eh;
+      switch (le.kind) {
+        case leck_caught_object_address:
+          if (!in_catch) {
+            unsupported("caught-object address outside a catch clause");
+          }
+          return caught_object;
+        case leck_thrown_object_address:
+          if (!in_throw) {
+            unsupported("thrown-object address outside a throw");
+          }
+          return thrown_object;
+        case leck_catch_epilogue:
+          ensure_open();
+          ++invoke_suppress;
+          emit("call.ext @__cxa_end_catch");
+          --invoke_suppress;
+          return val(-1, expr->type);
+        case leck_internal_try: {
+          an_expr_node_ptr try_expr = le.variant.try_and_catch_expr;
+          an_expr_node_ptr catch_expr =
+              try_expr != NULL ? try_expr->next : NULL;
+          ensure_open();
+          EhScope *scope = new EhScope();
+          scope->cleanup_expr = catch_expr;
+          scope->lifetime_base = lifetime_scopes.size();
+          eh_scopes.push_back(scope);
+          if (try_expr != NULL) eval(try_expr);
+          eh_scopes.pop_back();
+          return val(-1, expr->type);
+        }
+        case leck_initialization_completed:
+          // A constructor-call initialization is complete only now; the
+          // matching destruction may run if a later call unwinds.
+          constructed.emplace(le.variant.dynamic_init, true);
+          return val(-1, expr->type);
+        case leck_cleanup_state:
+        case leck_unreachable_cleanup_state:
+          set_cleanup_state(le.variant.cleanup_ptr);
+          return val(-1, expr->type);
+        case leck_function_prologue:
+        case leck_function_epilogue:
+        case leck_try_epilogue:
+        case leck_exception_caught:
+        case leck_exception_started:
+          // No runtime state in this scheme: cleanups are emitted as
+          // explicit unwind paths from each invoke.
+          return val(-1, expr->type);
+      }
+      unsupported_f("lowered EH construct kind %d", (int)le.kind);
+    }
     case enk_operation:
       break; // handled below
     case enk_statement:
@@ -2460,6 +2623,34 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
     if (i > 0) args_text += ", ";
     args_text += ty_name(arg_node->type) + " " + opnd(argv[i]);
   }
+  // A call that can unwind needs a landing pad specific to this call:
+  // the set of live destructible objects and cleanup expressions differs
+  // from one call site to the next.
+  bool eh_active =
+      invoke_suppress == 0 && (!eh_scopes.empty() || has_pending_cleanup());
+  int lpad = -1, lpad_exn = -1, lpad_sel = -1;
+  auto make_lpad = [&]() {
+    if (lpad >= 0) return;
+    lpad = new_block();
+    lpad_exn = block_param(lpad, 0, void_ptr_il_type());
+    a_type sel_ty = synth_int_type(64, TRUE);
+    lpad_sel = block_param(lpad, 1, &sel_ty);
+    bool canonical = canonical_lpad < 0;
+    if (canonical) canonical_lpad = lpad;
+    block_lpad_suffix[lpad] =
+        canonical ? canonical_lpad_clauses() : ".lpad [cleanup]";
+  };
+  auto finish_invoke = [&]() {
+    if (!eh_active) return;
+    make_lpad();
+    terminated = true;
+    EhScope pad;
+    pad.lpad = lpad;
+    pad.exn = lpad_exn;
+    pad.sel = lpad_sel;
+    start_block(lpad);
+    emit_eh_dispatch(&pad);
+  };
   ensure_open();
   if (selector->kind == (an_expr_node_kind)enk_routine) {
     a_routine_ptr rout = selector->variant.routine.ptr;
@@ -2491,7 +2682,37 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
     }
     bool defined = rout->function_def_number != NULL_function_def_number;
     const char *kw = defined ? "call" : "call.ext";
-    if (skip_typerefs(result_ty)->kind == (a_type_kind)tk_void) {
+    bool is_void = skip_typerefs(result_ty)->kind == (a_type_kind)tk_void;
+    if (eh_active) {
+      std::string call_sig;
+      emit_routine_sig(rout, &call_sig);
+      a_type_ptr callee_ret =
+          skip_typerefs(rout->type)->variant.routine.return_type;
+      bool callee_void =
+          skip_typerefs(callee_ret)->kind == (a_type_kind)tk_void;
+      make_lpad();
+      int normal = new_block();
+      int result = -1;
+      if (!callee_void) result = block_param(normal, 0, callee_ret);
+      ensure_open();
+      std::string head = std::string(defined ? "invoke" : "invoke.ext") +
+                         " @" + name + " " + call_sig;
+      if (!args_text.empty()) head += ", " + args_text;
+      head += " to b" + std::to_string(normal) + " unwind b" +
+              std::to_string(lpad);
+      // The call's result is the normal edge's first block parameter (the
+      // parser rejects a result annotation on invoke).
+      emit("%s", head.c_str());
+      finish_invoke();
+      start_block(normal);
+      if (callee_void || is_void) return val(-1, result_ty);
+      if (type_is_aggregate(skip_typerefs(callee_ret)) ||
+          type_is_aggregate(skip_typerefs(result_ty))) {
+        return val(result, result_ty);
+      }
+      return convert(val(result, callee_ret), callee_ret, result_ty);
+    }
+    if (is_void) {
       emit("%s @%s %s", kw, name.c_str(), args_text.c_str());
       return val(-1, result_ty);
     }
@@ -2522,7 +2743,31 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
     sig += ty_name(param->type);
   }
   sig += ") -> " + ty_name(pty->variant.routine.return_type);
-  if (skip_typerefs(result_ty)->kind == (a_type_kind)tk_void) {
+  bool is_void = skip_typerefs(result_ty)->kind == (a_type_kind)tk_void;
+  if (eh_active) {
+    a_type_ptr callee_ret = pty->variant.routine.return_type;
+    bool callee_void =
+        skip_typerefs(callee_ret)->kind == (a_type_kind)tk_void;
+    make_lpad();
+    int normal = new_block();
+    int result = -1;
+    if (!callee_void) result = block_param(normal, 0, callee_ret);
+    ensure_open();
+    std::string head = "invoke.ind %" + std::to_string(fp.n) + " " + sig;
+    if (!args_text.empty()) head += ", " + args_text;
+    head += " to b" + std::to_string(normal) + " unwind b" +
+            std::to_string(lpad);
+    emit("%s", head.c_str());
+    finish_invoke();
+    start_block(normal);
+    if (callee_void || is_void) return val(-1, result_ty);
+    if (type_is_aggregate(skip_typerefs(callee_ret)) ||
+        type_is_aggregate(skip_typerefs(result_ty))) {
+      return val(result, result_ty);
+    }
+    return convert(val(result, callee_ret), callee_ret, result_ty);
+  }
+  if (is_void) {
     emit("call.ind %s %%%d, %s", sig.c_str(), fp.n, args_text.c_str());
     return val(-1, result_ty);
   }
@@ -2678,7 +2923,11 @@ Val FuncEmitter::address_const_value(a_constant_ptr con) {
 }
 
 void FuncEmitter::do_dynamic_init(a_dynamic_init_ptr dip) {
-  if (dip == NULL || inits_done_at_decl.count(dip)) return;
+  if (dip == NULL) return;
+  if (inits_done_at_decl.count(dip)) {
+    constructed.emplace(dip, true);
+    return;
+  }
   a_variable_ptr var = dip->variable;
   switch (dip->kind) {
     case dik_none:
@@ -2701,6 +2950,7 @@ void FuncEmitter::do_dynamic_init(a_dynamic_init_ptr dip) {
     default:
       unsupported_f("dynamic init kind %d", (int)dip->kind);
   }
+  if (dip->destructor != NULL) constructed.emplace(dip, true);
 }
 
 // Allocas (and constant initializers) for a block's automatic locals.
@@ -2747,6 +2997,7 @@ void FuncEmitter::declare_block_locals(a_statement_ptr block) {
           !dip->follows_an_exec_statement) {
         store_const_into(slot, dip->variant.constant.ptr, var->type);
         inits_done_at_decl.emplace(dip, true);
+        if (dip->destructor != NULL) constructed.emplace(dip, true);
       }
     }
   }
@@ -2760,6 +3011,604 @@ int FuncEmitter::label_block(a_label_ptr label) {
   return b;
 }
 
+// ---- exception handling --------------------------------------------------
+
+std::string FuncEmitter::typeinfo_symbol(a_variable_ptr typeinfo_var) {
+  if (typeinfo_var == NULL) unsupported("exception type without a typeinfo");
+  return global_name_for_variable(typeinfo_var);
+}
+
+static bool variable_is_defined_here(a_variable_ptr var) {
+  if (var == NULL || var->storage_class == (a_storage_class)sc_extern) {
+    return false;
+  }
+  switch (var->init_kind) {
+    case initk_static:
+    case initk_zero:
+    case initk_dynamic:
+    case initk_function_local:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// A type_info defined by libstdc++ (or merely declared by a header) has
+// no definition in this module: declare it as a data extern so the MIR
+// parser can resolve `catch @_ZTI...` and `globaladdr` uses. Typeinfos
+// defined in this module are left to the data walk (which emits `.global`).
+void FuncEmitter::ensure_typeinfo_decl(a_variable_ptr typeinfo_var) {
+  std::string name = typeinfo_symbol(typeinfo_var);
+  if (declared_globals.count(name)) return;
+  if (variable_is_defined_here(typeinfo_var)) return;
+  declared_globals.emplace(name, true);
+  pending_module_lines.push_back(".dataextern @" + name + " ty=ptr(void)");
+}
+
+// Register a catch type in the function-wide table. The table order is
+// the clause order the canonical landing pad spells; the `.lpad` clause
+// list of every other landing pad is `[cleanup]`, so the parser/ehframe
+// see each catch type exactly once.
+void FuncEmitter::note_eh_typeinfo(const std::string &name) {
+  if (name.empty()) {
+    if (eh_catchall_selector == 0) {
+      eh_type_order.push_back("");
+      eh_catchall_selector = (int)eh_type_order.size();
+    }
+    return;
+  }
+  if (eh_type_selector.count(name)) return;
+  eh_type_order.push_back(name);
+  eh_type_selector.emplace(name, (int)eh_type_order.size());
+}
+
+// The catch-all slot must be the last action filter: a null type-table
+// entry matches every exception, so putting it before a typed catch
+// would shadow that catch's handler (and every enclosing one).
+void FuncEmitter::finalize_eh_types() {
+  bool catchall = false;
+  std::vector<std::string> typed;
+  typed.reserve(eh_type_order.size());
+  for (const std::string &name : eh_type_order) {
+    if (name.empty()) {
+      catchall = true;
+    } else {
+      typed.push_back(name);
+    }
+  }
+  if (catchall) typed.push_back("");
+  eh_type_order = std::move(typed);
+  eh_type_selector.clear();
+  for (size_t i = 0; i < eh_type_order.size(); i++) {
+    if (!eh_type_order[i].empty()) {
+      eh_type_selector.emplace(eh_type_order[i], (int)i + 1);
+    }
+  }
+  eh_catchall_selector = catchall ? (int)eh_type_order.size() : 0;
+}
+
+static bool handler_is_catchall(a_handler_ptr handler) {
+  return handler->parameter == NULL;
+}
+
+static a_variable_ptr handler_typeinfo_var(a_handler_ptr handler) {
+  if (handler->typeinfo_var != NULL) return handler->typeinfo_var;
+  if (handler->parameter != NULL) {
+    return skip_typerefs(handler->parameter->type)->typeinfo_var;
+  }
+  return NULL;
+}
+
+void FuncEmitter::scan_eh_dynamic_init(a_dynamic_init_ptr dip) {
+  if (dip == NULL) return;
+  if (dip->kind == (a_dynamic_init_kind)dik_expression) {
+    scan_eh_expr(dip->variant.expression);
+  }
+}
+
+void FuncEmitter::scan_eh_expr(an_expr_node_ptr expr) {
+  for (; expr != NULL; expr = expr->next) {
+    switch (expr->kind) {
+      case enk_operation:
+        scan_eh_expr(expr->variant.operation.operands);
+        break;
+      case enk_throw:
+        if (expr->variant.throw_info != NULL) {
+          scan_eh_expr(expr->variant.throw_info->expr);
+        }
+        break;
+      case enk_object_lifetime:
+        scan_eh_expr(expr->variant.object_lifetime.expr);
+        break;
+      case enk_statement:
+        scan_eh_statement(expr->variant.statement);
+        break;
+      case enk_temp_init:
+      case enk_lambda:
+        scan_eh_dynamic_init(expr->variant.init.dynamic_init);
+        break;
+      case enk_new_delete: {
+        a_new_delete_supplement_ptr nd = expr->variant.new_delete;
+        if (nd != NULL) {
+          scan_eh_expr(nd->arg);
+          scan_eh_expr(nd->number_of_elements);
+          scan_eh_dynamic_init(nd->dynamic_init);
+          scan_eh_dynamic_init(nd->freeing_of_storage_on_exception);
+        }
+        break;
+      }
+      case enk_lowered_eh_construct: {
+        auto &le = expr->variant.lowered_eh;
+        if (le.kind == leck_internal_try) {
+          // An internal try needs a landing pad (and thus a
+          // personality) just like a source-level try.
+          saw_try = true;
+          scan_eh_expr(le.variant.try_and_catch_expr);
+        } else if (le.kind == leck_cleanup_state ||
+                   le.kind == leck_unreachable_cleanup_state) {
+          // A live cleanup state can turn a later call into an invoke.
+          saw_try = true;
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
+void FuncEmitter::scan_eh_statement(a_statement_ptr stmt) {
+  for (; stmt != NULL; stmt = stmt->next) {
+    switch (stmt->kind) {
+      case stmk_try_block: {
+        saw_try = true;
+        a_try_supplement_ptr tsp = stmt->variant.try_block;
+        scan_eh_statement(tsp->statement);
+        for (a_handler_ptr h = tsp->handlers; h != NULL; h = h->next) {
+          if (handler_is_catchall(h)) {
+            note_eh_typeinfo("");
+          } else {
+            a_variable_ptr ti = handler_typeinfo_var(h);
+            ensure_typeinfo_decl(ti);
+            note_eh_typeinfo(typeinfo_symbol(ti));
+          }
+          scan_eh_statement(h->statement);
+        }
+        break;
+      }
+      case stmk_block: {
+        // A block whose lifetime owns destructible objects may need a
+        // landing pad on unwind even without a source-level try.
+        a_scope_ptr block_scope = NULL;
+        if (func_scope != NULL && func_scope->assoc_block == stmt) {
+          block_scope = func_scope;
+        } else if (stmt->variant.block.extra_info != NULL) {
+          block_scope = stmt->variant.block.extra_info->assoc_scope;
+        }
+        if (block_scope != NULL && block_scope->lifetime != NULL &&
+            block_scope->lifetime->destructions != NULL) {
+          saw_try = true;
+        }
+        scan_eh_statement(stmt->variant.block.statements);
+        break;
+      }
+      case stmk_expr:
+      case stmk_stmt_expr_result:
+      case stmk_return:
+        scan_eh_expr(stmt->expr);
+        break;
+      case stmk_init:
+        scan_eh_dynamic_init(stmt->variant.dynamic_init);
+        break;
+      case stmk_if:
+        scan_eh_expr(stmt->expr);
+        scan_eh_statement(stmt->variant.if_stmt.then_statement);
+        scan_eh_statement(stmt->variant.if_stmt.else_statement);
+        break;
+      case stmk_while:
+      case stmk_end_test_while:
+        scan_eh_expr(stmt->expr);
+        scan_eh_statement(stmt->variant.loop_statement);
+        break;
+      case stmk_for:
+        scan_eh_statement(stmt->variant.for_loop.extra_info->initialization);
+        scan_eh_expr(stmt->expr);
+        scan_eh_statement(stmt->variant.for_loop.statement);
+        break;
+      case stmk_switch:
+        scan_eh_expr(stmt->expr);
+        scan_eh_statement(stmt->variant.switch_stmt.body_statement);
+        break;
+      default:
+        break;
+    }
+  }
+}
+
+// Clause list of the canonical landing pad: every catch type in the
+// function, then catch-all (if any), then a cleanup action. The
+// personality enters that pad for any exception that reaches a call
+// site; per-site dispatch below decides whether a handler is actually
+// active at that invoke.
+std::string FuncEmitter::canonical_lpad_clauses() {
+  std::string out = ".lpad [";
+  bool first = true;
+  for (const std::string &name : eh_type_order) {
+    if (!first) out += ", ";
+    first = false;
+    if (name.empty()) {
+      out += "catchall";
+    } else {
+      out += "catch @" + name;
+    }
+  }
+  if (!first) out += ", ";
+  out += "cleanup]";
+  return out;
+}
+
+void FuncEmitter::emit_try_block(a_statement_ptr stmt) {
+  a_try_supplement_ptr tsp = stmt->variant.try_block;
+  ensure_open();
+  EhScope *scope = new EhScope();
+  scope->trysup = tsp;
+  scope->end = new_block();
+
+  for (a_handler_ptr h = tsp->handlers; h != NULL; h = h->next) {
+    CatchClause clause;
+    clause.handler = h;
+    clause.block = new_block();
+    clause.exn_param = block_param(clause.block, 0, void_ptr_il_type());
+    a_type sel_param_ty = synth_int_type(64, TRUE);
+    clause.sel_param = block_param(clause.block, 1, &sel_param_ty);
+    if (handler_is_catchall(h)) {
+      clause.selector = 0;
+      if (scope->catchall_block < 0) scope->catchall_block = clause.block;
+    } else {
+      a_variable_ptr ti = handler_typeinfo_var(h);
+      ensure_typeinfo_decl(ti);
+      clause.typeinfo = typeinfo_symbol(ti);
+      auto it = eh_type_selector.find(clause.typeinfo);
+      if (it == eh_type_selector.end()) {
+        unsupported_f("catch type %s missing from the function type table",
+                      clause.typeinfo.c_str());
+      }
+      clause.selector = it->second;
+    }
+    scope->catches.push_back(clause);
+  }
+
+  scope->lifetime_base = lifetime_scopes.size();
+  eh_scopes.push_back(scope);
+  walk_statement(tsp->statement);
+  eh_scopes.pop_back();
+  emit_br(scope->end);
+
+  // Handler bodies run with this try popped: an exception thrown in a
+  // handler belongs to the enclosing try, not this one.
+  for (const CatchClause &clause : scope->catches) {
+    start_block(clause.block);
+    ensure_open();
+    ++invoke_suppress;
+    int obj = new_value();
+    emit("%%%d:ptr(void) = call.ext @__cxa_begin_catch ptr(void) %%%d",
+         obj, clause.exn_param);
+    --invoke_suppress;
+    Val saved_object = caught_object;
+    bool saved_in_catch = in_catch;
+    caught_object = val(obj, void_ptr_il_type());
+    in_catch = true;
+    if (clause.handler->dynamic_init != NULL) {
+      do_dynamic_init(clause.handler->dynamic_init);
+    }
+    walk_statement(clause.handler->statement);
+    caught_object = saved_object;
+    in_catch = saved_in_catch;
+    emit_br(scope->end);
+  }
+  start_block(scope->end);
+}
+
+// Byte offset described by an initializer-position modifier list.
+static a_targ_size_t eh_offset_for_modifiers(an_init_pos_modifier_ptr m) {
+  if (m == NULL) return 0;
+  a_targ_size_t offset = eh_offset_for_modifiers(m->next);
+  if (m->curr_field != NULL) {
+    offset += m->curr_field->offset;
+  } else if (m->curr_base != NULL) {
+    offset += m->curr_base->offset;
+  } else {
+    a_type_ptr ty = skip_typerefs(m->type);
+    offset += ty->size * m->curr_elem;
+  }
+  return offset;
+}
+
+static an_init_pos_descr *destruction_position(a_dynamic_init_ptr dip) {
+  if (dip->destructible_entity_descr != NULL) {
+    return &dip->destructible_entity_descr->init_pos_descr;
+  }
+  return dip->init_destination;
+}
+
+// True when the entry names a runtime object location we can address.
+static bool has_destruction_location(a_dynamic_init_ptr dip) {
+  if (dip->variable != NULL) return true;
+  an_init_pos_descr *ipd = destruction_position(dip);
+  return ipd != NULL && (ipd->thrown_object_address || ipd->variable != NULL);
+}
+
+// Address of the object whose destruction entry is `dip`.
+Val FuncEmitter::destruction_address(a_dynamic_init_ptr dip) {
+  if (dip->variable != NULL) return var_storage(dip->variable);
+  an_init_pos_descr *ipd = destruction_position(dip);
+  if (ipd == NULL) unsupported("destruction entry without a location");
+  if (ipd->thrown_object_address) return thrown_object;
+  if (ipd->variable == NULL) {
+    unsupported("destruction location without a base variable");
+  }
+  Val base = var_storage(ipd->variable);
+  if (ipd->indirect_through_variable) {
+    base = load(base, ipd->variable->type);
+  }
+  a_targ_size_t off = eh_offset_for_modifiers(ipd->modifiers);
+  if (off != 0) base = byte_offset_addr(base, off, ipd->base_type);
+  return base;
+}
+
+// The next destruction to run after `d` in the front end's state chain.
+static a_dynamic_init_ptr next_cleanup_entry(a_dynamic_init_ptr d) {
+  if (d->destructible_entity_descr != NULL) {
+    a_dynamic_init_ptr next =
+        d->destructible_entity_descr
+            ->cleanup_state_to_set_when_starting_destruction;
+    if (next != NULL) return next;
+  }
+  return d->next_in_destruction_list;
+}
+
+void FuncEmitter::set_cleanup_state(a_dynamic_init_ptr ptr) {
+  active_destructions.clear();
+  for (a_dynamic_init_ptr d = ptr; d != NULL; d = next_cleanup_entry(d)) {
+    for (a_dynamic_init_ptr seen : active_destructions) {
+      if (seen == d) return; // malformed/cyclic chain
+    }
+    active_destructions.push_back(d);
+  }
+}
+
+bool FuncEmitter::has_pending_cleanup() {
+  for (a_dynamic_init_ptr d : active_destructions) {
+    if (d->destructor != NULL && has_destruction_location(d)) return true;
+  }
+  return false;
+}
+
+void FuncEmitter::emit_cleanup_to(size_t base) {
+  if (base > lifetime_scopes.size()) base = lifetime_scopes.size();
+  std::map<an_object_lifetime_ptr, bool> allowed;
+  for (size_t i = base; i < lifetime_scopes.size(); i++) {
+    if (lifetime_scopes[i]->lifetime != NULL) {
+      allowed.emplace(lifetime_scopes[i]->lifetime, true);
+    }
+  }
+  for (a_dynamic_init_ptr d : active_destructions) {
+    if (d->lifetime != NULL && !allowed.count(d->lifetime)) {
+      // The state chain runs innermost-first; everything past the
+      // handler boundary belongs to an enclosing scope.
+      break;
+    }
+    if (d->destructor == NULL || !has_destruction_location(d)) continue;
+    Val addr = destruction_address(d);
+    bool defined =
+        d->destructor->function_def_number != NULL_function_def_number;
+    std::string name = routine_symbol_name(d->destructor);
+    ensure_open();
+    ++invoke_suppress;
+    int result = new_value();
+    emit("%%%d:ptr(void) = %s @%s ptr(void) %%%d", result,
+         defined ? "call" : "call.ext", name.c_str(), addr.n);
+    --invoke_suppress;
+  }
+}
+
+bool FuncEmitter::eh_invoke_active() {
+  return invoke_suppress == 0 &&
+         (!eh_scopes.empty() || has_pending_cleanup());
+}
+
+int FuncEmitter::new_invoke_lpad(int *exn, int *sel) {
+  int lpad = new_block();
+  *exn = block_param(lpad, 0, void_ptr_il_type());
+  a_type sel_ty = synth_int_type(64, TRUE);
+  *sel = block_param(lpad, 1, &sel_ty);
+  bool canonical = canonical_lpad < 0;
+  if (canonical) canonical_lpad = lpad;
+  block_lpad_suffix[lpad] =
+      canonical ? canonical_lpad_clauses() : ".lpad [cleanup]";
+  return lpad;
+}
+
+void FuncEmitter::emit_pad_dispatch(int lpad, int exn, int sel) {
+  EhScope pad;
+  pad.lpad = lpad;
+  pad.exn = exn;
+  pad.sel = sel;
+  start_block(lpad);
+  emit_eh_dispatch(&pad);
+}
+
+void FuncEmitter::emit_eh_dispatch(EhScope *pad) {
+  struct Target {
+    int block = -1;
+    EhScope *scope = NULL;
+  };
+  // Selector -> handler body, innermost handler first.
+  std::map<int, Target> cases;
+  Target default_target;
+  for (auto it = eh_scopes.rbegin(); it != eh_scopes.rend(); ++it) {
+    EhScope *s = *it;
+    for (const CatchClause &clause : s->catches) {
+      if (clause.selector != 0 && !cases.count(clause.selector)) {
+        cases.emplace(clause.selector, Target{clause.block, s});
+      }
+    }
+    if (s->catchall_block >= 0) {
+      // An inner catch(...) wins over every enclosing handler, so stop
+      // here: outer typed catches must not become switch cases.
+      default_target = Target{s->catchall_block, s};
+      break;
+    }
+  }
+
+  // Handler blocks take the exception pair (so several landing pads can
+  // share one outer handler); the dispatch targets trampolines that run
+  // the in-between cleanups and forward this pad's payload.
+  std::map<int, int> tramp_for_target;
+  std::map<int, Target> target_info;
+  auto trampoline = [&](Target target) {
+    auto it = tramp_for_target.find(target.block);
+    if (it != tramp_for_target.end()) return it->second;
+    int block = new_block();
+    tramp_for_target.emplace(target.block, block);
+    target_info.emplace(block, target);
+    return block;
+  };
+  std::map<int, int> case_tramps;
+  for (auto &entry : cases) {
+    case_tramps.emplace(entry.first, trampoline(entry.second));
+  }
+  bool have_default = default_target.block >= 0;
+  int default_block = have_default ? trampoline(default_target) : new_block();
+
+  if (case_tramps.empty()) {
+    emit_br(default_block);
+  } else {
+    ensure_open();
+    std::string text = "  switch %" + std::to_string(pad->sel) + " [";
+    bool first = true;
+    for (auto &entry : case_tramps) {
+      if (!first) text += ", ";
+      first = false;
+      text += std::to_string(entry.first) + ": b" +
+              std::to_string(entry.second);
+    }
+    text += "] default b" + std::to_string(default_block);
+    std::fputs(text.c_str(), f_out);
+    std::fputc('\n', f_out);
+    terminated = true;
+  }
+
+  auto cleanup_before = [&](EhScope *target) {
+    int target_index = -1;
+    if (target != NULL) {
+      for (size_t i = 0; i < eh_scopes.size(); i++) {
+        if (eh_scopes[i] == target) {
+          target_index = (int)i;
+          break;
+        }
+      }
+      if (target_index < 0) target_index = (int)eh_scopes.size();
+    }
+    emit_cleanup_to(target != NULL ? target->lifetime_base : 0);
+    for (int i = (int)eh_scopes.size() - 1; i > target_index; --i) {
+      EhScope *inner = eh_scopes[i];
+      if (inner->cleanup_expr == NULL) continue;
+      ++invoke_suppress;
+      eval(inner->cleanup_expr);
+      --invoke_suppress;
+    }
+  };
+
+  for (auto &entry : tramp_for_target) {
+    start_block(entry.second);
+    Target target = target_info[entry.second];
+    cleanup_before(target.scope);
+    emit_br2(target.block, pad->exn, pad->sel);
+  }
+  if (!have_default) {
+    start_block(default_block);
+    cleanup_before(NULL);
+    ensure_open();
+    emit("resume %%%d, %%%d", pad->exn, pad->sel);
+    terminated = true;
+  }
+}
+
+void FuncEmitter::emit_throw(an_expr_node_ptr expr) {
+  a_throw_supplement_ptr tsp = expr->variant.throw_info;
+  ensure_open();
+  bool eh = eh_invoke_active();
+  if (tsp == NULL) {
+    // `throw;`: end the active catch transaction and resume unwinding.
+    // The call itself is an unwind point: enclosing cleanups/handlers in
+    // this same function must see it.
+    if (eh) {
+      int exn = -1, sel = -1;
+      int lpad = new_invoke_lpad(&exn, &sel);
+      int normal = new_block();
+      emit("invoke.ext @__cxa_rethrow sig=() -> void to b%d unwind b%d",
+           normal, lpad);
+      terminated = true;
+      emit_pad_dispatch(lpad, exn, sel);
+      start_block(normal);
+    } else {
+      ++invoke_suppress;
+      emit("call.ext @__cxa_rethrow");
+      --invoke_suppress;
+    }
+    emit("unreachable");
+    terminated = true;
+    return;
+  }
+  a_type_ptr ty = skip_typerefs(tsp->type);
+  a_variable_ptr ti = ty->typeinfo_var;
+  if (ti == NULL) {
+    unsupported_f("throw type %s has no typeinfo", ty_name(tsp->type).c_str());
+  }
+  ensure_typeinfo_decl(ti);
+  ensure_open();
+  int obj = new_value();
+  emit("%%%d:ptr(void) = call.ext @__cxa_allocate_exception i64 %llu", obj,
+       (unsigned long long)ty->size);
+  Val saved_thrown = thrown_object;
+  bool saved_in_throw = in_throw;
+  thrown_object = val(obj, void_ptr_il_type());
+  in_throw = true;
+  if (tsp->expr != NULL) eval(tsp->expr);
+  thrown_object = saved_thrown;
+  in_throw = saved_in_throw;
+
+  ensure_open();
+  int tinfo = new_value();
+  emit("%%%d:ptr(void) = globaladdr @%s", tinfo,
+       typeinfo_symbol(ti).c_str());
+  std::string dtor = "null";
+  if (tsp->destructor != NULL) {
+    ensure_open();
+    dtor = opnd(call_addr(tsp->destructor));
+  }
+  if (eh) {
+    int exn = -1, sel = -1;
+    int lpad = new_invoke_lpad(&exn, &sel);
+    int normal = new_block();
+    emit("invoke.ext @__cxa_throw sig=(ptr(void), ptr(void), ptr(void)) -> "
+         "void, ptr(void) %%%d, ptr(void) %%%d, ptr(void) %s to b%d unwind "
+         "b%d",
+         obj, tinfo, dtor.c_str(), normal, lpad);
+    terminated = true;
+    emit_pad_dispatch(lpad, exn, sel);
+    start_block(normal);
+  } else {
+    ++invoke_suppress;
+    emit("call.ext @__cxa_throw ptr(void) %%%d, ptr(void) %%%d, ptr(void) %s",
+         obj, tinfo, dtor.c_str());
+    --invoke_suppress;
+  }
+  emit("unreachable");
+  terminated = true;
+}
+
 void FuncEmitter::walk_statements(a_statement_ptr stmt) {
   for (; stmt != NULL; stmt = stmt->next) {
     walk_statement(stmt);
@@ -2768,10 +3617,24 @@ void FuncEmitter::walk_statements(a_statement_ptr stmt) {
 
 void FuncEmitter::walk_statement(a_statement_ptr stmt) {
   switch (stmt->kind) {
-    case stmk_block:
+    case stmk_block: {
       declare_block_locals(stmt);
+      a_scope_ptr block_scope = NULL;
+      if (func_scope != NULL && func_scope->assoc_block == stmt) {
+        block_scope = func_scope;
+      } else if (stmt->variant.block.extra_info != NULL) {
+        block_scope = stmt->variant.block.extra_info->assoc_scope;
+      }
+      LifetimeScope lifetime;
+      bool pushed = block_scope != NULL && block_scope->lifetime != NULL;
+      if (pushed) {
+        lifetime.lifetime = block_scope->lifetime;
+        lifetime_scopes.push_back(&lifetime);
+      }
       walk_statements(stmt->variant.block.statements);
+      if (pushed) lifetime_scopes.pop_back();
       break;
+    }
     case stmk_expr:
       eval(stmt->expr);
       break;
@@ -3013,7 +3876,7 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
       // declare_block_locals); the statement itself carries nothing.
       break;
     case stmk_try_block:
-      unsupported("try block (exception handling)");
+      emit_try_block(stmt);
       break;
     case stmk_asm:
       unsupported("inline asm statement");
@@ -3215,6 +4078,28 @@ void emit_extern_routine(a_routine_ptr rout) {
   std::fprintf(f_out, ".extern @%s %s\n", sym.c_str(), sig.c_str());
 }
 
+// Itanium C++ EH entry points provided by libstdc++/libgcc. Declared
+// unconditionally: the declarations are cheap and a body may need any
+// of them once the front end keeps try/throw structured.
+void emit_eh_runtime_externs() {
+  static const struct {
+    const char *name;
+    const char *sig;
+  } entries[] = {
+      {"__cxa_allocate_exception", "sig=(i64) -> ptr(void)"},
+      {"__cxa_throw", "sig=(ptr(void), ptr(void), ptr(void)) -> void"},
+      {"__cxa_begin_catch", "sig=(ptr(void)) -> ptr(void)"},
+      {"__cxa_end_catch", "sig=() -> void"},
+      {"__cxa_rethrow", "sig=() -> void"},
+      {"__gxx_personality_v0", "sig=() -> i32"},
+  };
+  for (const auto &entry : entries) {
+    if (emitted_extern_syms.count(entry.name)) continue;
+    emitted_extern_syms.emplace(entry.name, true);
+    std::fprintf(f_out, ".extern @%s %s\n", entry.name, entry.sig);
+  }
+}
+
 void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
   // Special member functions (sfk_constructor/destructor/...) are
   // ordinary routines after lowering: their bodies contain the full
@@ -3225,6 +4110,11 @@ void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
   FuncEmitter em;
   em.func_scope = scope;
   em.func_rout = rout;
+  // Collect the function-wide exception type table and whether a
+  // landing pad/personality are needed before printing the `.func`
+  // line (the personality is a declaration attribute).
+  em.scan_eh_statement(scope->assoc_block);
+  em.finalize_eh_types();
   // The function scope's local static variable init entries: their
   // constants are in this function's memory region and must be
   // consumed while it is resident.
@@ -3247,9 +4137,10 @@ void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
   }
   std::string sig;
   emit_routine_sig(rout, &sig);
-  std::fprintf(f_out, ".func @%s%s %s\n",
+  std::fprintf(f_out, ".func @%s%s %s%s\n",
                entity_name(&rout->source_corresp, "routine").c_str(),
-               attrs.c_str(), sig.c_str());
+               attrs.c_str(), sig.c_str(),
+               em.saw_try ? " personality=@__gxx_personality_v0" : "");
   if (!em.params.empty()) {
     std::fprintf(f_out, ".params ");
     for (size_t i = 0; i < em.params.size(); i++) {
@@ -3362,6 +4253,7 @@ void mir_gen_be() {
       emit_extern_routine(rout);
     }
   }
+  emit_eh_runtime_externs();
   // String literals referenced from function bodies, hoisted ahead of
   // the bodies so names resolve in one pass.
   for (a_routine_ptr rout = scope->routines; rout != NULL; rout = rout->next) {
