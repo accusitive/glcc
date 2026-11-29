@@ -21,11 +21,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         if !matches!(binding.kind, fe::sema::BindingKind::Func) {
             return None;
         }
-        match binding.name.and_then(|n| self.interner.resolve(n)) {
-            Some("__builtin_va_start" | "__builtin_c23_va_start") => Some(VaBuiltin::Start),
-            Some("__builtin_va_end") => Some(VaBuiltin::End),
-            Some("__builtin_va_copy") => Some(VaBuiltin::Copy),
-            Some("__va_start") => Some(VaBuiltin::MsvcStart),
+        let name = binding.name.and_then(|n| self.interner.resolve(n))?;
+        match fe::check::builtin_class(name)? {
+            fe::check::BuiltinClass::Va(kind) => Some(match kind {
+                fe::check::VaKind::Start => VaBuiltin::Start,
+                fe::check::VaKind::End => VaBuiltin::End,
+                fe::check::VaKind::Copy => VaBuiltin::Copy,
+                fe::check::VaKind::MsvcStart => VaBuiltin::MsvcStart,
+            }),
             _ => None,
         }
     }
@@ -40,45 +43,38 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         if !matches!(binding.kind, fe::sema::BindingKind::Func) {
             return None;
         }
-        match binding.name.and_then(|n| self.interner.resolve(n)) {
-            Some("__builtin_clz" | "__builtin_clzl" | "__builtin_clzll") => Some(ScalarBuiltin::Clz),
-            Some("__builtin_ctz" | "__builtin_ctzl" | "__builtin_ctzll") => Some(ScalarBuiltin::Ctz),
-            Some("__builtin_clrsb" | "__builtin_clrsbl" | "__builtin_clrsbll") => Some(ScalarBuiltin::Clrsb),
-            Some("__builtin_parity" | "__builtin_parityl" | "__builtin_parityll") => Some(ScalarBuiltin::Parity),
-            Some("copysign" | "copysignf" | "copysignl" | "__builtin_copysign" | "__builtin_copysignf" | "__builtin_copysignl") => match binding.ty.unqualified() {
-                fe::parse::Ty::Func { params, .. } if params.len() == 2 => Some(ScalarBuiltin::Copysign),
-                _ => None,
-            },
-            Some("__builtin_popcount" | "__builtin_popcountl" | "__builtin_popcountll") => Some(ScalarBuiltin::Popcnt),
-            Some("__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64") => Some(ScalarBuiltin::Bswap),
-            // MSVC's `<intrin.h>` spellings of the same byte swaps.
-            Some("_byteswap_ushort" | "_byteswap_ulong" | "_byteswap_uint64") => Some(ScalarBuiltin::Bswap),
-            Some("__builtin_ceil" | "__builtin_ceill") => Some(ScalarBuiltin::Ceil),
-            Some("__builtin_floor" | "__builtin_floorl") => Some(ScalarBuiltin::Floor),
-            Some("__builtin_trap") => Some(ScalarBuiltin::Trap),
-            Some("_ReadWriteBarrier") => Some(ScalarBuiltin::Sync),
-            // The `abs` family and the libm rounding builtins expand
-            // inline, like GCC: a program may still define the names,
-            // but direct calls use the builtin. A declaration with a
-            // different shape disables the expansion.
-            Some("abs" | "__builtin_abs") => unary_builtin(binding, ScalarBuiltin::Abs),
-            Some("labs" | "__builtin_labs") => unary_builtin(binding, ScalarBuiltin::Abs),
-            Some("llabs" | "__builtin_llabs") => unary_builtin(binding, ScalarBuiltin::Abs),
-            Some("fabs" | "fabsf" | "fabsl" | "__builtin_fabs" | "__builtin_fabsf" | "__builtin_fabsl") => unary_builtin(binding, ScalarBuiltin::Abs),
-            Some("floor" | "floorf" | "floorl" | "__builtin_floorf") => unary_builtin(binding, ScalarBuiltin::Floor),
-            Some("ceil" | "ceilf" | "ceill" | "__builtin_ceilf") => unary_builtin(binding, ScalarBuiltin::Ceil),
-            // prism (`-fprism`) shader builtins, declared by prism.h:
-            // expanded to shader operations, never calls. A user
-            // definition of the name keeps it a normal call.
-            Some(n @ ("min" | "max")) if self.sema.lang.prism => match binding.ty.unqualified() {
-                fe::parse::Ty::Func { params, .. } if params.len() == 2 => {
-                    Some(if n == "min" { ScalarBuiltin::Min } else { ScalarBuiltin::Max })
-                }
-                _ => None,
-            },
-            Some("sqrt" | "sqrtf" | "__builtin_sqrtf") if self.sema.lang.prism => unary_builtin(binding, ScalarBuiltin::Sqrt),
+        let name = binding.name.and_then(|n| self.interner.resolve(n))?;
+        let spec = fe::check::builtin_spec(name)?;
+        let arity = match binding.ty.unqualified() {
+            fe::parse::Ty::Func { params, .. } => Some(params.len()),
             _ => None,
+        };
+        if !spec.guard.allows(self.sema.lang.prism, arity) {
+            return None;
         }
+        Some(match spec.class {
+            fe::check::BuiltinClass::Scalar(kind) => match kind {
+                fe::check::ScalarKind::Abs => ScalarBuiltin::Abs,
+                fe::check::ScalarKind::Clz => ScalarBuiltin::Clz,
+                fe::check::ScalarKind::Ctz => ScalarBuiltin::Ctz,
+                fe::check::ScalarKind::Clrsb => ScalarBuiltin::Clrsb,
+                fe::check::ScalarKind::Parity => ScalarBuiltin::Parity,
+                fe::check::ScalarKind::Popcnt => ScalarBuiltin::Popcnt,
+                fe::check::ScalarKind::Copysign => ScalarBuiltin::Copysign,
+                fe::check::ScalarKind::Bswap => ScalarBuiltin::Bswap,
+                fe::check::ScalarKind::Ceil => ScalarBuiltin::Ceil,
+                fe::check::ScalarKind::Floor => ScalarBuiltin::Floor,
+                fe::check::ScalarKind::Trap => ScalarBuiltin::Trap,
+                fe::check::ScalarKind::Sync => ScalarBuiltin::Sync,
+                fe::check::ScalarKind::Min => ScalarBuiltin::Min,
+                fe::check::ScalarKind::Max => ScalarBuiltin::Max,
+                fe::check::ScalarKind::Sqrt => ScalarBuiltin::Sqrt,
+            },
+            // The checker turns a direct bswap call into its own node;
+            // the spelling is still a scalar byte swap here.
+            fe::check::BuiltinClass::Bswap { .. } => ScalarBuiltin::Bswap,
+            _ => return None,
+        })
     }
 
     /// prism (`-fprism`) vector builtins declared by `prism.h`:
@@ -105,20 +101,27 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             return None;
         }
         let name = binding.name.and_then(|n| self.interner.resolve(n))?;
-        match name {
-            "splat2" | "splat3" | "splat4" => {
+        let fe::check::BuiltinClass::Prism(kind) = fe::check::builtin_spec(name)?.class else {
+            return None;
+        };
+        match kind {
+            fe::check::PrismKind::Splat => {
                 let [arg] = args else { return None };
                 let scalar = self.expr_value(module, func, frame, funcs, externs, globals, arg);
                 Some(self.emit(func, frame, mir::InstKind::Splat(scalar), mir_ty.clone()))
             }
-            "min2" | "min3" | "min4" | "max2" | "max3" | "max4" => {
+            fe::check::PrismKind::Min | fe::check::PrismKind::Max => {
                 let [a, b] = args else { return None };
                 let a = self.expr_value(module, func, frame, funcs, externs, globals, a);
                 let b = self.expr_value(module, func, frame, funcs, externs, globals, b);
-                let kind = if name.starts_with("min") { mir::InstKind::Min { a, b } } else { mir::InstKind::Max { a, b } };
+                let kind = if matches!(kind, fe::check::PrismKind::Min) {
+                    mir::InstKind::Min { a, b }
+                } else {
+                    mir::InstKind::Max { a, b }
+                };
                 Some(self.emit(func, frame, kind, mir_ty.clone()))
             }
-            "abs2" | "abs3" | "abs4" => {
+            fe::check::PrismKind::Abs => {
                 // `max(v, -v)` clears the sign per lane (a select would
                 // keep `-0.0`, like the scalar `fabs` expansion).
                 let [arg] = args else { return None };
@@ -126,7 +129,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let neg = self.emit(func, frame, mir::InstKind::FNeg(v), mir_ty.clone());
                 Some(self.emit(func, frame, mir::InstKind::Max { a: v, b: neg }, mir_ty.clone()))
             }
-            "mul4x4" => {
+            fe::check::PrismKind::Mul4x4 => {
                 let [m, v] = args else { return None };
                 let m_val = self.expr_value(module, func, frame, funcs, externs, globals, m);
                 let v_val = self.expr_value(module, func, frame, funcs, externs, globals, v);
@@ -157,7 +160,6 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let xyz = self.emit(func, frame, mir::InstKind::ShuffleVector { lhs: xy, rhs: splats[2], lanes: SmallVec::from_slice(&[0, 1, 4]) }, mir::Ty::vector_shape(f32_ty.clone(), 3));
                 Some(self.emit(func, frame, mir::InstKind::ShuffleVector { lhs: xyz, rhs: splats[3], lanes: SmallVec::from_slice(&[0, 1, 2, 4]) }, mir_ty.clone()))
             }
-            _ => None,
         }
     }
 
@@ -171,14 +173,10 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             return None;
         }
         let name = binding.name.and_then(|n| self.interner.resolve(n))?;
-        let nan = matches!(name, "__builtin_nanf" | "__builtin_nan" | "__builtin_nanl");
-        let inf = matches!(
-            name,
-            "__builtin_inff" | "__builtin_inf" | "__builtin_infl" | "__builtin_huge_valf" | "__builtin_huge_val" | "__builtin_huge_vall"
-        );
-        if !nan && !inf {
+        let fe::check::BuiltinClass::FpConst(kind) = fe::check::builtin_spec(name)?.class else {
             return None;
-        }
+        };
+        let nan = matches!(kind, fe::check::FpConstKind::Nan);
         let mir::Ty::Float(kind) = mir_ty else {
             return None;
         };
@@ -372,12 +370,15 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         if !matches!(binding.kind, fe::sema::BindingKind::Func) {
             return None;
         }
-        Some(match binding.name.and_then(|n| self.interner.resolve(n))? {
-            "creal" | "crealf" | "creall" | "__builtin_creal" | "__builtin_crealf" | "__builtin_creall" => ComplexBuiltin::Real,
-            "cimag" | "cimagf" | "cimagl" | "__builtin_cimag" | "__builtin_cimagf" | "__builtin_cimagl" => ComplexBuiltin::Imag,
-            "conj" | "conjf" | "conjl" | "__builtin_conj" | "__builtin_conjf" | "__builtin_conjl" => ComplexBuiltin::Conj,
-            "cabs" | "cabsf" | "cabsl" | "__builtin_cabs" | "__builtin_cabsf" | "__builtin_cabsl" => ComplexBuiltin::Abs,
-            _ => return None,
+        let name = binding.name.and_then(|n| self.interner.resolve(n))?;
+        let fe::check::BuiltinClass::Complex(kind) = fe::check::builtin_spec(name)?.class else {
+            return None;
+        };
+        Some(match kind {
+            fe::check::ComplexKind::Real => ComplexBuiltin::Real,
+            fe::check::ComplexKind::Imag => ComplexBuiltin::Imag,
+            fe::check::ComplexKind::Conj => ComplexBuiltin::Conj,
+            fe::check::ComplexKind::Abs => ComplexBuiltin::Abs,
         })
     }
 

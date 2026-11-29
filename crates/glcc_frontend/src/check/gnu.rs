@@ -8,65 +8,6 @@
 
 use super::*;
 
-/// Which floating-point classification a `FpClass` node computes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FpPredicate {
-    IsNan,
-    /// `__builtin_isinf`: `1` for either infinity, like the `isinf`
-    /// macro.
-    IsInf,
-    /// `__builtin_isinf_sign`: `1` for `+inf`, `-1` for `-inf`, `0`
-    /// otherwise (what `<math.h>`'s `isinf` macro expands to).
-    IsInfSign,
-    /// `__builtin_isfinite`: `1` for anything but NaN and infinities.
-    IsFinite,
-    /// `__builtin_isnormal`: `1` for finite nonzero values that are not
-    /// subnormal.
-    IsNormal,
-    /// `__builtin_signbit`: the sign bit, so `-0.0` counts.
-    SignBit,
-}
-
-/// Which GCC overflow builtin an `Overflow` node computes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OverflowOp {
-    Add,
-    Sub,
-    Mul,
-}
-
-/// The GCC typed overflow builtins (`__builtin_sadd_overflow`,
-/// `__builtin_umulll_overflow`, ...): `[su](add|sub|mul)(l|ll)?`
-/// between `__builtin_` and `_overflow`. Each is the generic builtin
-/// with its operand type pinned (`s`/`u` and the width suffix).
-pub(super) fn typed_overflow_builtin(name: &str) -> Option<(OverflowOp, Ty)> {
-    let rest = name.strip_prefix("__builtin_")?;
-    let (signed, rest) = match rest.as_bytes().first()? {
-        b's' => (true, &rest[1..]),
-        b'u' => (false, &rest[1..]),
-        _ => return None,
-    };
-    let (op, rest) = if let Some(rest) = rest.strip_prefix("add") {
-        (OverflowOp::Add, rest)
-    } else if let Some(rest) = rest.strip_prefix("sub") {
-        (OverflowOp::Sub, rest)
-    } else {
-        let rest = rest.strip_prefix("mul")?;
-        (OverflowOp::Mul, rest)
-    };
-    let width = rest.strip_suffix("_overflow")?;
-    let ty = match (signed, width) {
-        (true, "") => Ty::Int,
-        (true, "l") => Ty::Long,
-        (true, "ll") => Ty::LongLong,
-        (false, "") => Ty::UnsignedInt,
-        (false, "l") => Ty::UnsignedLong,
-        (false, "ll") => Ty::UnsignedLongLong,
-        _ => return None,
-    };
-    Some((op, ty))
-}
-
 impl<'a> Sema<'a> {
     /// `__builtin_bswap16/32/64(x)`: byte-order reversal at the
     /// prototype's fixed width. The operand converts to the parameter
@@ -74,11 +15,11 @@ impl<'a> Sema<'a> {
     /// i.e. `0x0008`, regardless of the source literal's width — and
     /// constant operands fold in `eval_const` (the kernel's ethertype
     /// `case` labels are `bswap` of literals).
-    pub(super) fn check_bswap(&self, name: &str, args: &[Expr<'a>], interner: &Interner, span: Span) -> Result<CheckedExpr<'a>, CompileError> {
-        let (bits, param) = match name {
-            "__builtin_bswap16" => (16, Ty::UnsignedShort),
-            "__builtin_bswap32" => (32, Ty::UnsignedInt),
-            _ => (64, Ty::UnsignedLongLong),
+    pub(super) fn check_bswap(&self, name: &str, bits: u32, args: &[Expr<'a>], interner: &Interner, span: Span) -> Result<CheckedExpr<'a>, CompileError> {
+        let param = match bits {
+            16 => Ty::UnsignedShort,
+            32 => Ty::UnsignedInt,
+            _ => Ty::UnsignedLongLong,
         };
         let [arg] = args else {
             return Err(CompileError::new(format!("`{name}` takes exactly one argument"), span));
@@ -512,15 +453,21 @@ impl<'a> Sema<'a> {
     /// Clang `__builtin_elementwise_*`: the lane-wise operation over
     /// any GNU vector shape, its signedness taken from the element
     /// type (`sqrt` also takes a scalar).
-    pub(super) fn check_elementwise(&self, name: &str, args: &[Expr<'a>], interner: &Interner, span: Span) -> Result<CheckedExpr<'a>, CompileError> {
-        let suffix = name.strip_prefix("__builtin_elementwise_").unwrap_or("");
+    pub(super) fn check_elementwise(
+        &self,
+        name: &str,
+        kind: ElementwiseKind,
+        args: &[Expr<'a>],
+        interner: &Interner,
+        span: Span,
+    ) -> Result<CheckedExpr<'a>, CompileError> {
         let checked = args.iter().map(|a| self.check_expr(a, interner)).collect::<Result<Vec<_>, _>>()?;
         let vector_elem = |c: &CheckedExpr<'a>| match c.ty.unqualified() {
             Ty::Vector { elem, .. } => Some((**elem).clone()),
             _ => None,
         };
-        let (op, ret) = match (suffix, checked.len()) {
-            ("sqrt", 1) => (Ia32Op::Vec128Sqrt, checked[0].ty.clone()),
+        let (op, ret) = match (kind, checked.len()) {
+            (ElementwiseKind::Sqrt, 1) => (Ia32Op::Vec128Sqrt, checked[0].ty.clone()),
             (_, 2) => {
                 let (Some(e0), Some(e1)) = (vector_elem(&checked[0]), vector_elem(&checked[1])) else {
                     return Err(CompileError::new(format!("`{name}` needs vector operands"), span));
@@ -529,12 +476,12 @@ impl<'a> Sema<'a> {
                     return Err(CompileError::new(format!("`{name}` operands must have the same element type"), span));
                 }
                 let unsigned = !is_signed_int_in(&e0, self.target.char_signed).unwrap_or(true);
-                let op = match suffix {
-                    "add_sat" => Ia32Op::Vec128Sat { add: true, unsigned },
-                    "sub_sat" => Ia32Op::Vec128Sat { add: false, unsigned },
-                    "min" => Ia32Op::Vec128MinMax { min: true, signed: !unsigned },
-                    "max" => Ia32Op::Vec128MinMax { min: false, signed: !unsigned },
-                    _ => unreachable!("dispatch selected a two-argument elementwise builtin"),
+                let op = match kind {
+                    ElementwiseKind::AddSat => Ia32Op::Vec128Sat { add: true, unsigned },
+                    ElementwiseKind::SubSat => Ia32Op::Vec128Sat { add: false, unsigned },
+                    ElementwiseKind::Min => Ia32Op::Vec128MinMax { min: true, signed: !unsigned },
+                    ElementwiseKind::Max => Ia32Op::Vec128MinMax { min: false, signed: !unsigned },
+                    ElementwiseKind::Sqrt => unreachable!("dispatch selected a two-argument elementwise builtin"),
                 };
                 (op, checked[0].ty.clone())
             }
@@ -580,7 +527,7 @@ impl<'a> Sema<'a> {
 
     /// GCC's overflow builtins: the generic `__builtin_add_overflow`
     /// and friends plus the typed spellings (`__builtin_sadd_overflow`
-    /// family, recognized by `typed_overflow_builtin`). Two integer
+    /// family, recognized by the catalog's typed-overflow parser). Two integer
     /// operands and a pointer receiving the wrapped result. The
     /// pointed-to type fixes the width and signedness the result
     /// converts to; the operation itself is exact, and the builtin

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/glcc_frontend", "crates/glcc_cxx", "crates/edg-sys", "crates/glcc_mir", "crates/glcc_dwarf", "crates/glcc_lower_cl", "crates/glcc_lower_mir", "crates/glcc_codegen", "crates/glcc_prism", "crates/abi_probe", "crates/glcc_explorer", "crates/glcc_pp", "crates/glcc_toolchain", "crates/glasm", "crates/glasm_data", "crates/fern", "crates/fernc", "crates/fern_exec", "crates/fern_repl"]
+members = ["crates/glcc_frontend", "crates/glcc_cxx", "crates/edg-sys", "crates/glcc_mir", "crates/glcc_dwarf", "crates/glcc_lower_cl", "crates/glcc_lower_mir", "crates/glcc_codegen", "crates/glcc_backend", "crates/glcc_prism", "crates/abi_probe", "crates/glcc_explorer", "crates/glcc_pp", "crates/glcc_toolchain", "crates/glasm", "crates/glasm_data", "crates/fern", "crates/fernc", "crates/fern_exec", "crates/fern_repl"]
 
 [package]
 name = "glcc"
@@ -13,34 +13,25 @@ license = "MIT OR Apache-2.0"
 # Cranelift backend is the production one (`--features cranelift`).
 # At least one must be enabled.
 default = ["native"]
-cranelift = [
-    "dep:glcc_lower_cl",
-    "dep:glcc_dwarf",
-    "dep:cranelift-codegen",
-    "dep:cranelift-module",
-    "dep:cranelift-native",
-    "dep:cranelift-object",
-    "dep:object",
-]
-native = ["dep:glcc_codegen"]
+# Each feature enables the matching adapter in `glcc_backend`; the
+# driver itself is backend-agnostic.
+cranelift = ["glcc_backend/cranelift"]
+# The integer-only reference backend (`-fbackend=template`); additive and
+# off by default. See `crates/glcc_backend/src/template.rs`.
+template = ["glcc_backend/template"]
+# `glcc_backend` owns backend selection; `glcc_codegen` is only linked
+# for the native backend test that inspects its printer listing.
+native = ["glcc_backend/native", "dep:glcc_codegen"]
 
 [dependencies]
 glasm = { path = "crates/glasm" }
+glcc_backend = { path = "crates/glcc_backend", default-features = false }
 glcc_frontend = { path = "crates/glcc_frontend" }
 glcc_pp = { path = "crates/glcc_pp" }
 glcc_mir = { path = "crates/glcc_mir" }
 glcc_lower_mir = { path = "crates/glcc_lower_mir" }
 glcc_prism = { path = "crates/glcc_prism" }
-glcc_lower_cl = { path = "crates/glcc_lower_cl", optional = true }
 glcc_codegen = { path = "crates/glcc_codegen", optional = true }
-glcc_dwarf = { path = "crates/glcc_dwarf", optional = true }
-cranelift-codegen = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", default-features = false, features = ["x86", "arm64", "riscv64"], optional = true }
-cranelift-module = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", optional = true }
-cranelift-native = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", optional = true }
-cranelift-object = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", optional = true }
-# Object read/write for patching 32-bit (`__ptr32`) data relocations the
-# Cranelift data machinery cannot express (and the tests' object reading).
-object = { version = "0.40.0", default-features = false, features = ["write", "std"], optional = true }
 
 [build-dependencies]
 # clang / `lib.exe` discovery for the Win64 runtime staging in build.rs.

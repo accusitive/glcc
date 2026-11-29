@@ -67,7 +67,9 @@ tested against external suites instead.
 ```
 Cargo.toml          workspace root; package `glcc` is the driver binary
 build.rs            stages runtime (glccrt) + headers into ~/.local/lib/glcc
-src/                the glcc driver (src/driver.rs is the heart, ~4.3k lines)
+src/                the glcc driver: `src/driver.rs` is a thin facade
+                    re-exporting `src/driver/` (args, job, env, preprocess,
+                    compile, backend, asm, link, edg, process, run, tests)
 crates/             all pipeline crates (see 2.3)
 tests/              external suite runners (c-testsuite, C++/EDG, sqlite, torture)
 examples/           runnable demos with Makefiles (NOT cargo tests)
@@ -128,10 +130,13 @@ glcc_lower_mir: CheckedExpr/Sema → glcc_mir (SSA IR with aggregate types)
        template rendered post-RA and assembled by glasm; see
        docs/inline-asm.md).
   ▼
-driver (src/driver.rs): object bytes + per-TU asm text (file-scope/naked
+driver (src/driver/): object bytes + per-TU asm text (file-scope/naked
   asm, assembled in-process by glasm with -fintegrated-as) + Win64
-  .pdata/.xdata (src/winunwind.rs) + __ptr32 narrow reloc patching
+  .pdata/.xdata (glcc_backend::winunwind) + __ptr32 narrow reloc patching
   → link via host cc / mingw gcc / MSVC link.exe, appending glccrt.
+  `src/driver/backend.rs` resolves -fbackend=<name> through
+  `glcc_backend::Registry`; the compilation pipeline itself is
+  backend-agnostic.
 ```
 
 Key IR convention: in MIR, aggregates are first-class (`Ty::Struct` with
@@ -145,7 +150,7 @@ caller out-pointer.
 
 | Crate | What it is |
 |---|---|
-| `glcc_frontend` | The core: lexer, parser, sema, const eval, layout, `Target`, `LangOpts`, diagnostics. `no_std`-capable. Modules: `lexer.rs`, `span.rs`, `parse.rs` (~9.4k lines), `sema.rs`, `check/` (mod, atomic, sync, gnu, ia32, msvc, prototypes), `eval.rs`, `layout.rs`, `lang/`, `target/`, `ext/`, `diag/`, `dump.rs`. |
+| `glcc_frontend` | The core: lexer, parser, sema, const eval, layout, `Target`, `LangOpts`, diagnostics. `no_std`-capable. Modules: `lexer.rs`, `span.rs`, `parse.rs` (~9.4k lines), `sema.rs`, `check/` (mod, atomic, sync, gnu, ia32, msvc, prototypes, plus the declarative `builtins/` catalog), `eval.rs`, `layout.rs`, `lang/`, `target/`, `ext/`, `diag/`, `dump.rs`. |
 | `glcc_pp` | Native C preprocessor. `preprocess(source, filename, opts)`; expansion in `expand.rs` (blue paint rescan), `substitute.rs`, `tree.rs`; clang-matching predefines (`predefine.rs`) and include paths computed per-target. Corpus-tested against `clang -E`. |
 | `glcc_cxx` | The `glcpp` binary (C++ flavor). Tiny main.rs; with `--features cxx` it installs `EdgOps` (FFI into EDG) into the root driver and runs `driver::run(args, Flavor::Cpp)`. |
 | `edg-sys` | Raw FFI (`glcpp_edg_frontend*`) + build.rs that compiles the EDG front end into a static lib and stages its C++ runtime (`libC.a`). Only active under the `cxx` feature. `bridge/mir_gen_be.cpp` walks EDG IL and emits MIR text directly. |
@@ -159,6 +164,7 @@ caller out-pointer.
 | `glcc_lower_cl` | MIR → Cranelift (production backend). `lower_module*` entry points; `abi/mod.rs` is the target/ABI brain (Arch/Os/Env, SysV vs WindowsFastcall, eightbyte classification, per-target va_list); `quad/` F128/F80 support; `asm/` + `asm_native.rs` inline asm; `ehframe.rs`; `initarray.rs`. Targets: x86-64 Linux/Win, aarch64, riscv64. |
 | `glcc_codegen` | The native backend (Cranelift-free): MIR → machine IR → sel → regalloc2 → frame → encode → ELF. Targets: x86-64 SysV and aarch64 Linux (AAPCS64; integer + F32/F64, `src/aarch64/`). Adding an x86-64 instruction = three table rows in `x64/tables.rs` (`Op`, `OPCODES`/`ENCODINGS`, `PATTERNS`); aarch64 is hook-driven (`aarch64/mod.rs`) with the opcode/slot table in `aarch64/tables.rs`. `-g` emits DWARF (`debug.rs`, shared `glcc_dwarf` writer) with frame-pointer-based variable homes. |
 | `glcc_dwarf` | Backend-neutral DWARF emission from `LoweredDebug` records via gimli: `build_sections` returns section bytes plus by-name relocations; `emit_with_debug` appends them to an `object` product (Cranelift), while the native backend feeds them to glasm. |
+| `glcc_backend` | The backend interface: object-safe `MirBackend`, `EmitOptions`, `Emitted`, and `Registry`; adapters for Cranelift (`cranelift.rs`) and the native backend (`native.rs`), Win64 unwind emission (`winunwind.rs`), and the feature-gated `template` reference backend (`template.rs`, integer-only x86-64 SysV). The driver selects by name, so `-fbackend=<name>` is open to any registered backend; see `docs/backend-guide.md`. |
 | `glasm` + `glasm_data` | Native assembler ported from nasm (x86-64 full; hand-written RV32/64 and AArch64 core-integer encoders), GAS/AT&T frontend (`gas.rs`), ELF output via the `object` crate. `glasm_data` holds the generated ~26k-line instruction table (committed) so it recompiles rarely. The RISC-V and AArch64 backends are differential-tested against GNU as (`tests/riscv_diff.rs`, `tests/aarch64_diff.rs`); the aarch64 backend drives `-fintegrated-as` on native aarch64 builds. |
 | `glcc_toolchain` | Host tool discovery: `find_clang()`, MSVC/Windows SDK layout (cfg(windows) gated). |
 
@@ -166,7 +172,8 @@ caller out-pointer.
 
 | Crate | What it is |
 |---|---|
-| `glcc` (root) | Driver binary. Hand-rolled argv classifier (NOT clap — link order matters), actions: link/-c/-E/-M/-fsyntax-only/--emit-mir. Flags: `--target=`, `-std=`, `-O`, `-g`, `-fbackend=cranelift|native`, `-fintegrated-as`, `-fglcc-async`, `--pp=`, `--error-format=json`, `-###`. Code generators are cargo features: `native` (default) and `cranelift` (production, off by default); `-fbackend=` rejects a backend that is not compiled in. C++ path via `EdgOps` (enables `cranelift`). Links via host cc/mingw/MSVC + glccrt. 55 unit tests at bottom of driver.rs. |
+| `glcc` (root) | Driver binary. Hand-rolled argv classifier (NOT clap — link order matters), actions: link/-c/-E/-M/-fsyntax-only/--emit-mir/--emit-full-mir plus prism's `--emit-isa`/`--emit-spirv`/`--emit-rsx`/`--emit-xenos`. Flags: `--target=`, `-std=`, `-O`, `-g`, `-fbackend=<name>`, `-fintegrated-as`, `-fglcc-async`, `-fprism`, `--pp=`, `--error-format=json`, `-###`. Code generators are cargo features: `native` (default) and `cranelift` (production, off by default); `-fbackend=<name>` resolves through `glcc_backend::Registry` and rejects a name this build does not contain. C++ path via `EdgOps` (enables `cranelift`). Links via host cc/mingw/MSVC + glccrt. 62 unit tests in `src/driver/tests.rs`. |
+| `glcc_prism` | Shader backend: consumes optimized MIR (plus `Sema` for the shader interface) and emits PrismIR text and SPIR-V today; RSX and Xenos are planned. Not a `MirBackend` and never linked; selected by `-fprism` + `--emit-*`. |
 | `glcc_explorer` | Godbolt-style inspector: C source → MIR + asm panels. CLI + HTTP server (feature `server`) + wasm32 cdylib (`tools/build-wasm.sh`) running the full pipeline in the browser. |
 | `abi_probe` | ABI conformance prober ("executable specification" of the C ABI): compiles cases with glcc, harnesses with cc/zig, runs under qemu-user, diffs stdout. `cargo run -p abi_probe`. |
 | `fern` | An ML-family language (HM inference + type classes, monomorphizing lowering to glcc_mir). Shows MIR is language-agnostic. |
@@ -176,12 +183,14 @@ Dependency flow:
 
 ```
 glcc_toolchain ─► glcc_pp ─► glcc_frontend ─► glcc_lower_mir ─► glcc_mir
-                                                    │             │
-                        ┌───────────────────────────┴─────────────┤
-                        ▼                                         ▼
-                 glcc_lower_cl ──► Cranelift ──► glcc_dwarf   glcc_codegen ──► glasm
-                        │
-              fern (frontend) ─► glcc_mir (same pipeline as C)
+                                                                   │
+                 ┌─────────────────────────────────────────────────┤
+                 ▼                                                 ▼
+         glcc_backend::Registry                       glcc_prism, glcc_explorer,
+         ├─ CraneliftBackend ─► glcc_lower_cl ─► glcc_dwarf   fern/fern_exec
+         └─ NativeBackend ─► glcc_codegen ─► glasm
+                 ▲
+        fern (frontend) ─► glcc_mir (same pipeline as C)
 ```
 
 ### 2.4 Key types & invariants to internalize
@@ -203,6 +212,12 @@ glcc_toolchain ─► glcc_pp ─► glcc_frontend ─► glcc_lower_mir ─► 
   has its own `Target {Arch, Os, Env}` in `glcc_lower_cl/src/abi/mod.rs`
   and the native backend has `glcc_codegen`'s `Arch` — keep these in sync
   when adding a target.
+- **`MirBackend`**: the "MIR → object" boundary
+  (`crates/glcc_backend/src/lib.rs`). Implementations are stateless
+  `Send + Sync` values registered in a `Registry`; the driver resolves
+  `-fbackend=<name>` without matching on an enum. MIR consumers that do not
+  produce linkable objects (`glcc_prism`, `glcc_explorer`, the fern JIT)
+  bypass this trait deliberately. New backends: `docs/backend-guide.md`.
 - **Floats**: F32/F64 everywhere; `long double` is F80 on x86-64, F128 on
   aarch64/riscv64. The Cranelift backend carries F80/F128 as Clif `F128`
   with software support (`glcc_lower_cl/src/quad/` + `rt/softfloat/` +
@@ -227,7 +242,7 @@ cargo build                          # everything except EDG/C++; native backend
 cargo build --features cranelift     # + the production Cranelift backend
 cargo build --workspace --features cxx   # + glcpp/EDG (needs edg/ submodule)
 cargo test -p glcc_frontend          # per-crate tests live INSIDE each crate
-cargo test --workspace
+cargo test --workspace --features glcc/cranelift   # includes Cranelift-backed tests
 cargo run -p abi_probe               # ABI conformance matrix (needs zig, qemu-*)
 ./install.sh                         # stage runtime + headers (+ EDG libC.a)
 ```
@@ -248,7 +263,8 @@ Testing conventions:
 
 - Frontend/backend unit tests are `#[cfg(test)]` modules inside crate
   sources (e.g. `glcc_frontend/src/tests/mod.rs` is ~11k lines);
-  `tests/backend_entry.rs` pins the backend-facing API.
+  `crates/glcc_backend/src/tests.rs` pins the backend interface (registry,
+  options, and adapter smoke tests).
 - `#[should_panic]` matches on message substrings — keep prefixes stable.
 - Failing-but-should-pass tests are welcome (encode desired behavior).
 
@@ -256,14 +272,24 @@ Testing conventions:
 
 - **New C feature in the frontend**: usually touches
   `glcc_frontend/src/parse.rs` (AST + declaration parsing),
-  `check/mod.rs` (or one of its family submodules for builtins),
-  `eval.rs` (const folding), then `glcc_lower_mir` (lowering) and
+  `check/mod.rs` (or one of its family submodules), `eval.rs` (const
+  folding), then `glcc_lower_mir` (lowering) and
   `glcc_lower_cl`/`glcc_codegen` if it needs codegen support. Update
   `docs/c-standard-audit.md` if it changes conformance.
-- **New builtin**: add to the right `check/` family submodule
-  (`gnu.rs`, `ia32.rs`, `msvc.rs`, `atomic.rs`), declare a prototype in
-  `check/prototypes.rs`, lower in `glcc_lower_mir` (see `builtin.rs`,
-  `fp.rs`, `ia32.rs`).
+- **New builtin**: add one row to the `BUILTINS` catalog
+  (`glcc_frontend/src/check/builtins/mod.rs`); x86
+  `__builtin_ia32_*` spellings go in `builtins/ia32.rs`. Reuse an existing
+  `BuiltinClass` where possible. Implicit prototypes are served by
+  `check/prototypes.rs`; new checking goes in `check_catalog_builtin`
+  (`builtins/mod.rs`) or `check/gnu.rs`; lowering goes in
+  `glcc_lower_mir/src/lower/builtin.rs` (see also `fp.rs`, `ia32.rs`).
+- **New backend**: start from `crates/glcc_backend/src/template.rs` (the
+  feature-gated `TemplateBackend` worked example), implement
+  `glcc_backend::MirBackend` in an adapter module, add a
+  feature/dependency in `crates/glcc_backend/Cargo.toml`, and register the
+  value in `Registry::with_builtins`. A backend in a separate crate
+  registers in `src/driver/backend.rs`'s `registry()`. Follow
+  `docs/backend-guide.md`; the pipeline needs no changes.
 - **New aarch64 feature in the native backend**: `crates/glcc_codegen/src/aarch64/` — opcode/slot rows in `tables.rs`, encoding in `enc.rs` (fixed 32-bit words; golden tests pin them to GNU as output), AAPCS64 in `abi.rs`, selection in `mod.rs`. Narrow (sub-32-bit) values keep garbage upper halves; signed uses canonicalize with sxtb/uxtb at the use site.
 - **New x86-64 instruction in the native backend**: three table rows in
   `crates/glcc_codegen/src/x64/tables.rs` (`Op` enum + `OPCODES`/slots +
@@ -273,15 +299,22 @@ Testing conventions:
   `glcc_mir/src/optimize/mod.rs`'s `optimize()` pipeline; implement
   `FunctionPass`/`ModulePass`.
 - **New target**: frontend `Target` constant (`glcc_frontend/src/target/`),
-  `glcc_lower_cl::abi` (`Arch`/`Os`/`Env`, call conv, va_list),
-  glasm backend if the integrated assembler should work, runtime support
-  in `rt/glccrt.c`, driver link logic in `src/driver.rs`.
+  `glcc_lower_cl::abi` (`Arch`/`Os`/`Env`, call conv, va_list), the
+  `glcc_codegen` `Arch` for the native backend, glasm backend if the
+  integrated assembler should work, runtime support in `rt/glccrt.c`, and
+  driver link logic in `src/driver/{env,link}.rs`. Register the target's
+  backend support through `MirBackend::supports`.
 - **Wasm**: only `glcc_explorer` builds for wasm32 (`tools/build-wasm.sh`);
   the driver has no wasm codegen target. `[profile.wasm]` in the root
   Cargo.toml (panic=abort, small binary).
 
 ### 2.7 Design docs worth reading before related work
 
+- `docs/architecture.md` — start here: pipeline, crate map, stable
+  interfaces, invariants, and the "where do I change X?" cookbook.
+- `docs/backend-guide.md` — the `MirBackend` contract, registry/`-fbackend=`
+  resolution, MIR guarantees, text output via glasm, and a skeleton backend.
+- `docs/README.md` — the full documentation index and reading order.
 - `docs/async-abi.md` — the `-fglcc-async` stackless coroutine ABI
   (`__attribute__((async))`, `_Future(T)`, `__builtin_await`; lowering in
   `glcc_mir/src/coroutine/`, runtime in `rt/glcc_async.c`).
@@ -292,6 +325,12 @@ Testing conventions:
 - `docs/inline-asm*.md` — inline asm design, implementation plan, and a
   catalogue of what the gcc-c-torture asm tests need.
 - `docs/c-standard-audit.md` — ISO C conformance status (C99–C2y).
+- `docs/ci-plan.md` — what CI runs (Linux x86-64/AArch64, Windows) and why.
+- `docs/kernel-bringup.md`, `docs/kernel-blockers.md` — state of the native
+  backend against a real Linux kernel build.
+- `prism-plan.md` — the prism shader language/backend design (PrismIR,
+  SPIR-V/RSX/Xenos) and remaining phases; `glcc_prism` is the model for a
+  non-object MIR consumer.
 - `vector-size-plan.md`, `xmm-native-asm-plan.md` (repo root) — current
   work plans (GNU vector extensions; xmm constraints in native inline asm).
 - `examples/README.md` — the demo Makefile conventions.

@@ -402,21 +402,33 @@ version = "0.1.0"
 name = "glcc"
 version = "0.1.0"
 dependencies = [
- "cranelift-codegen",
- "cranelift-module",
- "cranelift-native",
- "cranelift-object",
  "gimli",
  "glasm",
+ "glcc_backend",
  "glcc_codegen",
- "glcc_dwarf",
  "glcc_frontend",
- "glcc_lower_cl",
  "glcc_lower_mir",
  "glcc_mir",
  "glcc_pp",
  "glcc_prism",
  "glcc_toolchain",
+ "object",
+]
+
+[[package]]
+name = "glcc_backend"
+version = "0.1.0"
+dependencies = [
+ "cranelift-codegen",
+ "cranelift-module",
+ "cranelift-native",
+ "cranelift-object",
+ "glasm",
+ "glcc_codegen",
+ "glcc_dwarf",
+ "glcc_frontend",
+ "glcc_lower_cl",
+ "glcc_mir",
  "object",
 ]
 

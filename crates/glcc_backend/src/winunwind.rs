@@ -2,14 +2,11 @@
 //!
 //! Cranelift computes a `UNWIND_INFO` record for every function on
 //! Windows, but `cranelift-object` has no COFF unwind path (its
-//! `unwind.rs` silently drops Windows infos), so the driver appends
+//! `unwind.rs` silently drops Windows infos), so the backend appends
 //! the two sections itself: `.pdata` holds one 12-byte
 //! `RUNTIME_FUNCTION` per function (begin/end/unwind RVAs, all
 //! `IMAGE_REL_AMD64_ADDR32NB`), `.xdata` the serialized records.
-//! Windows runtime unwinding (`RtlVirtualUnwind`, SEH dispatch, C++
-//! exceptions, debuggers, `CaptureStackBackTrace`, crash reporting)
-//! walks the table; without it stack walking stops at the first glcc
-//! frame.
+//! Without it, stack walking breaks at the first glcc frame.
 
 use cranelift_object::ObjectProduct;
 use cranelift_object::object::write::{Object, Relocation, SectionId, SectionKind, Symbol, SymbolFlags, SymbolId, SymbolKind, SymbolScope, SymbolSection};
@@ -27,7 +24,7 @@ pub fn emit(product: &mut ObjectProduct, entries: &[WinUnwindEntry]) -> Result<(
     if entries.is_empty() {
         return Ok(());
     }
-    let func_syms: Vec<SymbolId> = entries.iter().map(|e| product.function_symbol(e.func)).collect();
+    let func_syms: Vec<SymbolId> = entries.iter().map(|entry| product.function_symbol(entry.func)).collect();
     let object = &mut product.object;
     let xdata = object.add_section(Vec::new(), b".xdata".to_vec(), SECTION_KIND);
     let pdata = object.add_section(Vec::new(), b".pdata".to_vec(), SECTION_KIND);
@@ -61,9 +58,9 @@ pub fn emit(product: &mut ObjectProduct, entries: &[WinUnwindEntry]) -> Result<(
     Ok(())
 }
 
-/// Relocate one 32-bit field against a symbol's image-relative
-/// address (`IMAGE_REL_AMD64_ADDR32NB`). The COFF writer stores the
-/// implicit addend in the field itself.
+/// Relocate one 32-bit field against a symbol's image-relative address
+/// (`IMAGE_REL_AMD64_ADDR32NB`). The COFF writer stores the implicit
+/// addend in the field itself.
 fn add_rva(object: &mut Object, section: SectionId, offset: u64, symbol: SymbolId, addend: i64) -> Result<(), String> {
     object
         .add_relocation(
@@ -79,5 +76,6 @@ fn add_rva(object: &mut Object, section: SectionId, offset: u64, symbol: SymbolI
                 },
             },
         )
-        .map_err(|e| format!("cannot add .pdata relocation: {e}"))
+        .map(|_| ())
+        .map_err(|error| format!("cannot add .pdata relocation: {error}"))
 }

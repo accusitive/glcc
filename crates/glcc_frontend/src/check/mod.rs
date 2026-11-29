@@ -32,6 +32,7 @@ use crate::{
 };
 
 mod atomic;
+mod builtins;
 mod gnu;
 mod ia32;
 mod msvc;
@@ -40,10 +41,12 @@ mod prototypes;
 mod sync;
 
 pub use atomic::{AtomicOp, RmwOp};
-pub use gnu::{FpPredicate, OverflowOp};
-pub use ia32::{ComiPred, CmpPred, CvtfTy, Ia32Op, PsBitOp, SsOp, Vec128BinOp, Vec128PackKind, Vec128ShufMode, Vec128ShiftDir};
+pub use builtins::{
+    BuiltinClass, BuiltinSpec, CheckedKind, ComplexKind, ElementwiseKind, FpConstKind, FpPredicate, Guard, OverflowOp, PrismKind, Proto, ScalarKind,
+    TySpec, VaKind, builtin_class, builtin_spec,
+};
 pub(crate) use prototypes::builtin_prototype;
-use gnu::typed_overflow_builtin;
+pub use ia32::{ComiPred, CmpPred, CvtfTy, Ia32Op, PsBitOp, SsOp, Vec128BinOp, Vec128PackKind, Vec128ShufMode, Vec128ShiftDir};
 
 /// An expression annotated with its type. Conversion nodes make implicit
 /// conversions explicit so later phases never re-derive them.
@@ -3270,15 +3273,6 @@ impl<'a> Sema<'a> {
                 if text.starts_with("__c11_atomic_") {
                     return self.check_c11_atomic(text, args, interner, span);
                 }
-                // GCC's x86 `__builtin_ia32_*` builtins.
-                if text.starts_with("__builtin_ia32_") {
-                    return match self.check_ia32(text, args, interner, span) {
-                        Some(result) => result,
-                        None => {
-                            Err(CompileError::new(format!("unsupported builtin `{text}`"), span).with_code(DiagCode::UnsupportedAtomicBuiltin))
-                        }
-                    };
-                }
                 // The legacy `__sync` atomics (GCC §7.9.2), which the
                 // docs define in terms of the `__atomic` builtins.
                 if text.starts_with("__sync_") {
@@ -3289,82 +3283,16 @@ impl<'a> Sema<'a> {
                         }
                     };
                 }
-                // MSVC atomics from `<intrin.h>` (the `8`/`16`/`64`/
-                // `Pointer` widths share the one shape).
-                if text.starts_with("_InterlockedCompareExchange") {
-                    return self.check_interlocked_cmpxchg(args, interner, span, text);
+                // Everything the builtin catalog knows: the compiler
+                // builtins it checks inline, the x86 intrinsic table,
+                // and the generated overflow/elementwise/interlocked
+                // families. Classes lowered later fall through to the
+                // ordinary call path below.
+                if let Some(class) = builtin_class(text)
+                    && let Some(result) = self.check_catalog_builtin(class, text, args, interner, span)
+                {
+                    return result;
                 }
-            }
-            match interner.resolve(*name) {
-                // Type-generic bit counts (`__builtin_clzg`,
-                // `__builtin_ctzg`) likewise check inline: the first
-                // argument keeps its own width (no promotion), with an
-                // optional `int` zero-fallback second argument.
-                Some("__builtin_clzg") => return self.check_clzg(args, interner, span, false),
-                Some("__builtin_ctzg") => return self.check_clzg(args, interner, span, true),
-                Some(n @ ("__builtin_bswap16" | "__builtin_bswap32" | "__builtin_bswap64")) => {
-                    return self.check_bswap(n, args, interner, span);
-                }
-                Some("__builtin_stdc_rotate_left") => return self.check_rotate(args, interner, span, true),
-                Some("__builtin_stdc_rotate_right") => return self.check_rotate(args, interner, span, false),
-                Some("__builtin_constant_p") => return self.check_constant_p(args, interner, span),
-                Some("__builtin_object_size" | "__builtin_dynamic_object_size") => {
-                    return self.check_object_size(args, interner, span)
-                }
-                Some("__builtin_isnan" | "__builtin_isnanf" | "__builtin_isnanl") => {
-                    return self.check_fp_class(args, interner, span, FpPredicate::IsNan, "__builtin_isnan");
-                }
-                Some("__builtin_isinf" | "__builtin_isinff" | "__builtin_isinfl") => {
-                    return self.check_fp_class(args, interner, span, FpPredicate::IsInf, "__builtin_isinf");
-                }
-                Some("__builtin_isinf_sign") => {
-                    return self.check_fp_class(args, interner, span, FpPredicate::IsInfSign, "__builtin_isinf_sign");
-                }
-                Some("__builtin_isfinite") => {
-                    return self.check_fp_class(args, interner, span, FpPredicate::IsFinite, "__builtin_isfinite");
-                }
-                Some("__builtin_isnormal") => {
-                    return self.check_fp_class(args, interner, span, FpPredicate::IsNormal, "__builtin_isnormal");
-                }
-                Some("__builtin_signbit" | "__builtin_signbitf" | "__builtin_signbitl") => {
-                    return self.check_fp_class(args, interner, span, FpPredicate::SignBit, "__builtin_signbit");
-                }
-                Some("__builtin_fpclassify") => return self.check_fpclassify(args, interner, span),
-                Some("__builtin_classify_type") => return self.check_classify_type(args, interner, span),
-                Some("__builtin_choose_expr") => return self.check_choose_expr(args, interner, span),
-                Some("__builtin_shuffle") => return self.check_shuffle(args, interner, span),
-                Some("__builtin_shufflevector") => return self.check_shufflevector(args, interner, span),
-                Some("__builtin_convertvector") => return self.check_convertvector(args, interner, span),
-                Some("__builtin_nontemporal_store") => return self.check_nontemporal_store(args, interner, span),
-                Some(n @ ("__builtin_elementwise_add_sat" | "__builtin_elementwise_sub_sat" | "__builtin_elementwise_min" | "__builtin_elementwise_max" | "__builtin_elementwise_sqrt")) => {
-                    return self.check_elementwise(n, args, interner, span);
-                }
-                Some("__builtin_prefetch") => return self.check_prefetch(args, interner, span),
-                Some("alloca" | "__builtin_alloca") => {
-                    return self.check_alloca(args, interner, span);
-                }
-                Some("__builtin_await") => return self.check_await(args, interner, span),
-                Some("__builtin_frame_address") => {
-                    return self.check_frame_address(args, interner, span, false);
-                }
-                Some("__builtin_return_address") => {
-                    return self.check_frame_address(args, interner, span, true);
-                }
-                Some("__builtin_add_overflow") => {
-                    return self.check_overflow(OverflowOp::Add, args, interner, span, None);
-                }
-                Some("__builtin_sub_overflow") => {
-                    return self.check_overflow(OverflowOp::Sub, args, interner, span, None);
-                }
-                Some("__builtin_mul_overflow") => {
-                    return self.check_overflow(OverflowOp::Mul, args, interner, span, None);
-                }
-                Some(name) => {
-                    if let Some((op, operand_ty)) = typed_overflow_builtin(name) {
-                        return self.check_overflow(op, args, interner, span, Some(operand_ty));
-                    }
-                }
-                _ => {}
             }
         }
         let callee = self.decay_checked(self.check_expr(func, interner)?);

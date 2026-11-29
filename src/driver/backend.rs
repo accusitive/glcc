@@ -1,0 +1,142 @@
+//! Backend selection and object emission.
+//!
+//! The actual "MIR → object" work lives behind
+//! [`glcc_backend::MirBackend`]. This module only keeps the process-wide
+//! [`Registry`], resolves `-fbackend=` names against it, and turns a
+//! backend error into the driver's diagnostic style. Adding a code
+//! generator therefore means implementing the trait and registering the
+//! value in [`registry`] — no changes to the compilation pipeline.
+
+use std::sync::OnceLock;
+
+use glcc_backend::{EmitOptions, Emitted, Registry};
+use glcc_frontend::target::{Os, Target};
+use glcc_mir::OptLevel;
+
+/// Which code generator lowers MIR to machine code.
+///
+/// This is a name, not an enum: any backend in the [`Registry`] can be
+/// selected with `-fbackend=<name>`. The two in-tree names are available
+/// as constants so code and tests can compare without parsing strings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backend(&'static str);
+
+#[allow(non_upper_case_globals)] // `Backend::Cranelift`/`Native` are the public spelling
+impl Backend {
+    /// The Cranelift backend (production; needs the `cranelift` feature).
+    pub const Cranelift: Backend = Backend("cranelift");
+    /// The in-repo native machine-code backend (default in this build).
+    pub const Native: Backend = Backend("native");
+
+    /// The backend's `-fbackend=` name.
+    pub const fn name(self) -> &'static str {
+        self.0
+    }
+
+    /// A named backend that is compiled into this build, if any.
+    pub fn from_name(name: &str) -> Option<Self> {
+        registry().find(name).map(Self::from_dyn)
+    }
+
+    fn from_dyn(backend: &'static dyn glcc_backend::MirBackend) -> Self {
+        Backend(backend.name())
+    }
+
+    /// Whether this build compiled in the backend.
+    pub fn is_enabled(self) -> bool {
+        registry().find(self.name()).is_some()
+    }
+
+    /// Comma-separated list of compiled-in backends, for diagnostics.
+    pub fn enabled_names() -> String {
+        let names: Vec<&str> = registry().iter().map(|backend| backend.name()).collect();
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    }
+
+}
+
+/// The backends this driver offers.
+///
+/// Registration order is preference order: [`Registry::default_for`]
+/// picks the first backend that supports the target. A niche backend
+/// registers here (one line) after being added as a dependency; the
+/// rest of the driver never needs to know its name.
+pub(crate) fn registry() -> &'static Registry {
+    static REGISTRY: OnceLock<Registry> = OnceLock::new();
+    REGISTRY.get_or_init(|| {
+        let mut registry = Registry::with_builtins();
+        // Register optional / third-party backends here:
+        // registry.register(&my_backend::MyBackend);
+        let _ = &mut registry;
+        registry
+    })
+}
+
+/// Default code generator for `target`: the first registered backend
+/// that supports it (Cranelift when this build has it), else native so
+/// the user gets a useful target-gap diagnostic instead of a silent
+/// fallback.
+pub(crate) fn default_backend(target: &Target) -> Backend {
+    registry().default_for(target).map(Backend::from_dyn).unwrap_or(Backend::Native)
+}
+
+/// Remedy for native-backend target gaps, depending on what this build has.
+fn cranelift_hint() -> &'static str {
+    if Backend::Cranelift.is_enabled() {
+        "; try -fbackend=cranelift for this target"
+    } else {
+        "; rebuild with --features cranelift for this target"
+    }
+}
+
+/// Lower a finished MIR module to object bytes through the selected
+/// backend. `asm_text` is the translation unit's file-scope assembly;
+/// backends that consume it (Cranelift) return it prefixed to
+/// [`Emitted::asm`], which the caller assembles separately.
+///
+/// Shared by the C path (frontend-lowered MIR) and the EDG C++ path (MIR
+/// parsed from cpfe's emitter output).
+pub(crate) fn emit_object(
+    mir_module: glcc_mir::Module,
+    asm_text: String,
+    target: Target,
+    debug: bool,
+    pic: bool,
+    opt_level: OptLevel,
+    backend: Backend,
+) -> std::result::Result<(Vec<u8>, String), ()> {
+    let Some(mir_backend) = registry().find(backend.name()) else {
+        eprintln!("glcc: error: the '{}' backend is not enabled in this build", backend.name());
+        return Err(());
+    };
+    if !mir_backend.supports(&target) {
+        eprintln!("glcc: error: the {} backend does not yet support this target{}", backend.name(), cranelift_hint());
+        return Err(());
+    }
+    if backend == Backend::Native {
+        if target.os != Os::Linux {
+            eprintln!("glcc: error: the native backend only emits ELF{}", cranelift_hint());
+            return Err(());
+        }
+        if mir_module.funcs.iter().any(|func| func.personality.is_some()) {
+            eprintln!("glcc: error: the native backend does not yet support exception handling{}", cranelift_hint());
+            return Err(());
+        }
+    }
+    let options = EmitOptions { target, debug, pic, opt_level };
+    let mut asm = if mir_backend.takes_asm_prefix() { asm_text } else { String::new() };
+    match mir_backend.emit(&mir_module, &options) {
+        Ok(Emitted { object, asm: generated }) => {
+            asm.push_str(&generated);
+            Ok((object, asm))
+        }
+        Err(error) => {
+            eprintln!("glcc: error: {} backend: {error}", backend.name());
+            Err(())
+        }
+    }
+}

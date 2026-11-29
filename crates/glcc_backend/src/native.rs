@@ -1,0 +1,65 @@
+//! Adapter for the in-repo machine-code backend (`glcc_codegen`).
+
+use glcc_frontend::target::{Arch, Os};
+use glcc_mir::Module;
+
+use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target};
+
+/// MIR → machine IR → regalloc2 → encoded ELF, without Cranelift.
+///
+/// x86-64 and AArch64 Linux only, integer and F32/F64 code; it has no
+/// Windows, RISC-V, exception-handling, or PIC mode yet. `pic` and
+/// `opt_level` are accepted but have no effect: register allocation and
+/// encoding are already position-independent where they can be, and MIR
+/// optimization happens before the backend runs.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NativeBackend;
+
+impl NativeBackend {
+    /// The adapter value. Backends are stateless, so any number can be
+    /// created or shared.
+    pub const fn new() -> Self {
+        NativeBackend
+    }
+}
+
+impl MirBackend for NativeBackend {
+    fn name(&self) -> &'static str {
+        "native"
+    }
+
+    fn supports(&self, target: &Target) -> bool {
+        target.os == Os::Linux && matches!(target.arch, Arch::X86_64 | Arch::Aarch64)
+    }
+
+    fn emit(&self, module: &Module, options: &EmitOptions) -> Result<Emitted, BackendError> {
+        if let Some(path) = std::env::var_os("GLCC_NATIVE_MIR_DUMP") {
+            let text = glcc_mir::display::dump_module(module);
+            if let Err(error) = std::fs::write(&path, text) {
+                eprintln!(
+                    "glcc: warning: cannot write MIR dump '{}': {error}",
+                    std::path::Path::new(&path).display()
+                );
+            }
+        }
+        let arch = match options.target.arch {
+            Arch::X86_64 => glcc_codegen::Arch::X86_64,
+            Arch::Aarch64 => glcc_codegen::Arch::Aarch64,
+            Arch::Riscv64 => return Err("does not support this target yet".into()),
+        };
+        if options.target.os != Os::Linux {
+            return Err("only emits ELF objects (the target OS is not Linux)".into());
+        }
+        if module.funcs.iter().any(|func| func.personality.is_some()) {
+            return Err("does not support exception handling yet".into());
+        }
+        let output = glcc_codegen::emit_module_with_debug(module, arch, options.debug).map_err(|error| format!("code generation failed: {error}"))?;
+        // `CodegenOutput::asm` is the printer's disassembly listing for
+        // humans, not GAS text: it is not assembled or appended to the
+        // translation unit. `GLCC_NATIVE_DUMP` asks to see it on stderr.
+        if !output.asm.is_empty() && std::env::var_os("GLCC_NATIVE_DUMP").is_some() {
+            eprintln!("{}", output.asm);
+        }
+        Ok(Emitted::new(output.object, String::new()))
+    }
+}

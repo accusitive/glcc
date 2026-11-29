@@ -1,0 +1,195 @@
+//! Adapter for the production Cranelift backend (`glcc_lower_cl`).
+//!
+//! This reproduces the driver's Cranelift object pipeline exactly:
+//! Clif lowering (optionally collecting DWARF records), then the
+//! finished-object patchups — `.init_array`, Win64 `.pdata`/`.xdata`,
+//! our own Itanium `.eh_frame`/`.gcc_except_table`, and `__ptr32`
+//! 32-bit relocations — and finally the `.debug_*` sections. Patchup
+//! failures degrade to a warning on stderr, as they always have.
+
+use cranelift_codegen::settings::{self, Configurable};
+use cranelift_module::default_libcall_names;
+use cranelift_object::{ObjectBuilder, ObjectModule, ObjectProduct};
+use glcc_frontend::target::{Arch, Env, Os};
+use glcc_mir::Module;
+use object::write::{Relocation, SymbolId, SymbolSection};
+use object::{RelocationEncoding, RelocationFlags, RelocationKind};
+
+use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target};
+
+use super::winunwind;
+
+/// MIR → Cranelift CLIF → object, with our own EH/unwind/DWARF
+/// emission on top.
+///
+/// Supports every frontend target (x86-64 Linux and Windows, AArch64,
+/// RISC-V 64). This is the only backend that emits exception-handling
+/// modules.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CraneliftBackend;
+
+impl CraneliftBackend {
+    /// The adapter value. Backends are stateless, so any number can be
+    /// created or shared.
+    pub const fn new() -> Self {
+        CraneliftBackend
+    }
+}
+
+impl MirBackend for CraneliftBackend {
+    fn name(&self) -> &'static str {
+        "cranelift"
+    }
+
+    fn supports(&self, _target: &Target) -> bool {
+        true
+    }
+
+    fn takes_asm_prefix(&self) -> bool {
+        true
+    }
+
+    fn emit(&self, module: &Module, options: &EmitOptions) -> Result<Emitted, BackendError> {
+        let target = options.target;
+        let cl_target = glcc_lower_cl::Target {
+            arch: match target.arch {
+                Arch::X86_64 => glcc_lower_cl::Arch::X86_64,
+                Arch::Aarch64 => glcc_lower_cl::Arch::Aarch64,
+                Arch::Riscv64 => glcc_lower_cl::Arch::Riscv64,
+            },
+            os: match target.os {
+                Os::Linux => glcc_lower_cl::Os::Linux,
+                Os::Windows => glcc_lower_cl::Os::Windows,
+            },
+            env: match target.env {
+                Env::Msvc => glcc_lower_cl::Env::Msvc,
+                Env::Gnu => glcc_lower_cl::Env::Gnu,
+            },
+        };
+
+        let mut flag_builder = settings::builder();
+        flag_builder.set("opt_level", options.opt_level.flag()).expect("known opt level");
+        flag_builder.set("is_pic", if options.pic { "true" } else { "false" }).expect("pic");
+        // Cranelift's MachInst verifier is a dev-time safety net; our own
+        // MIR verifier still runs in every build.
+        flag_builder
+            .set("enable_verifier", if cfg!(debug_assertions) { "true" } else { "false" })
+            .expect("verifier");
+        // TLS access (`tls_value` for the x86-64 foreign-variadic
+        // trampoline) has no lowering unless a model is selected;
+        // `elf_gd` lowers on all supported ISAs.
+        flag_builder.set("tls_model", "elf_gd").expect("tls model");
+        // MSVC has no 128-bit float and no i128: Win64 passes `F128`
+        // (indirectly) and splits `I128` the way LLVM does. Our own
+        // runtime is compiled with the same setting, so internal
+        // `__glcc_*` calls agree by construction.
+        if target.os == Os::Windows {
+            flag_builder.set("enable_llvm_abi_extensions", "true").expect("llvm abi extensions");
+        }
+        let flags = settings::Flags::new(flag_builder);
+
+        let isa: cranelift_codegen::isa::OwnedTargetIsa = if target.is_native() {
+            cranelift_native::builder().expect("native isa").finish(flags).expect("isa flags")
+        } else {
+            cranelift_codegen::isa::lookup(target.isa_triple().parse().expect("known target triple"))
+                .expect("known isa")
+                .finish(flags)
+                .expect("isa flags")
+        };
+        let mut builder = ObjectBuilder::new(isa.clone(), "glcc", default_libcall_names()).expect("object builder");
+        // EH modules take over `.eh_frame` entirely (personality CIE +
+        // LSDAs; see glcc_lower_cl::ehframe), so cranelift's own emission
+        // must stay off there. Otherwise always emit `.eh_frame` so
+        // backtraces work with or without `-g`: the DWARF variable
+        // locations are CFA-relative, so gdb needs the CFI to resolve
+        // them too.
+        let has_eh = module.funcs.iter().any(|func| func.personality.is_some());
+        builder.unwind_info(!has_eh);
+
+        let mut obj = ObjectModule::new(builder);
+        let mut asm = String::new();
+        let mut unwind = Vec::new();
+        let mut eh = Vec::new();
+        let bytes = if options.debug {
+            let (ids, lowered, narrow) = glcc_lower_cl::lower_module_with_debug(module, &mut obj, cl_target, &mut asm, &mut unwind, &mut eh);
+            let mut product = obj.finish();
+            emit_init_array(&mut product, module, &ids);
+            if let Err(error) = winunwind::emit(&mut product, &unwind) {
+                eprintln!("glcc: warning: {error}");
+            }
+            emit_eh_frame(&mut product, &eh, isa.clone());
+            apply_narrow_relocs(&mut product, &narrow);
+            let ObjectProduct { mut object, .. } = product;
+            glcc_dwarf::emit_with_debug(&mut object, &lowered, module);
+            object.write().expect("object write")
+        } else {
+            let (ids, narrow) = glcc_lower_cl::lower_module_collecting_with_ids(module, &mut obj, cl_target, &mut asm, &mut unwind, &mut eh);
+            let mut product = obj.finish();
+            emit_init_array(&mut product, module, &ids);
+            if let Err(error) = winunwind::emit(&mut product, &unwind) {
+                eprintln!("glcc: warning: {error}");
+            }
+            emit_eh_frame(&mut product, &eh, isa.clone());
+            apply_narrow_relocs(&mut product, &narrow);
+            product.emit().expect("object emit")
+        };
+        Ok(Emitted::new(bytes, asm))
+    }
+}
+
+/// Append our own `.eh_frame` + `.gcc_except_table` for EH modules (the
+/// plain-CFI case keeps cranelift's section).
+fn emit_eh_frame(product: &mut ObjectProduct, eh: &[glcc_lower_cl::FuncEh], isa: cranelift_codegen::isa::OwnedTargetIsa) {
+    if !eh.iter().any(|func| func.eh) {
+        return;
+    }
+    if let Err(error) = glcc_lower_cl::emit_unwind(product, eh, &[], &*isa) {
+        eprintln!("glcc: warning: cannot emit EH unwind metadata: {error}");
+    }
+}
+
+/// Append `.init_array` entries for the module's declared constructors.
+/// The lowerings hand back the MIR Func → Cranelift FuncId map; a
+/// non-ELF target degrades to a warning, like winunwind.
+fn emit_init_array(product: &mut ObjectProduct, module: &Module, ids: &std::collections::HashMap<glcc_mir::Func, cranelift_module::FuncId>) {
+    if module.init_funcs.is_empty() {
+        return;
+    }
+    let mapped: Vec<cranelift_module::FuncId> = module.init_funcs.iter().map(|func| ids[func]).collect();
+    if let Err(error) = glcc_lower_cl::emit_init_array(product, &mapped) {
+        eprintln!("glcc: warning: cannot emit .init_array: {error}");
+    }
+}
+
+/// Patch a `__ptr32` object's 32-bit address relocations into the
+/// emitted object. Cranelift's data descriptor only offers pointer-width
+/// relocations, so `define_global` leaves these fields zeroed and hands
+/// them here; the object writer turns each into a format-appropriate
+/// 4-byte absolute reloc (`R_X86_64_32`, `IMAGE_REL_AMD64_ADDR32`) over
+/// the zeroed image.
+fn apply_narrow_relocs(product: &mut ObjectProduct, narrow: &[glcc_lower_cl::NarrowReloc]) {
+    use glcc_lower_cl::NarrowTarget;
+
+    for reloc in narrow {
+        let container = product.data_symbol(reloc.container);
+        let SymbolSection::Section(section) = product.object.symbol(container).section else {
+            panic!("__ptr32 reloc container has no section");
+        };
+        let place = product.object.symbol(container).value + reloc.offset;
+        let symbol: SymbolId = match reloc.target {
+            NarrowTarget::Data(id) => product.data_symbol(id),
+            NarrowTarget::Func(id) => product.function_symbol(id),
+        };
+        let relocation = Relocation {
+            offset: place,
+            symbol,
+            addend: reloc.addend,
+            flags: RelocationFlags::Generic {
+                kind: RelocationKind::Absolute,
+                encoding: RelocationEncoding::Generic,
+                size: 32,
+            },
+        };
+        product.object.add_relocation(section, relocation).expect("__ptr32 relocation");
+    }
+}

@@ -1,0 +1,47 @@
+[package]
+name = "glcc_backend"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+# The backend interface: MIR in, object bytes (plus optional textual
+# assembly) out. Adapters wrap the in-tree code generators behind one
+# object-safe trait so the driver selects a backend from a registry
+# instead of matching on an enum. Both adapters are optional and
+# independent: a build can carry native only, Cranelift only, or both.
+
+[features]
+default = ["native"]
+native = ["dep:glcc_codegen"]
+# The deliberately small reference backend in `src/template.rs`. Off by
+# default; `-fbackend=template` becomes available when enabled.
+template = ["dep:glasm"]
+cranelift = [
+    "dep:glcc_lower_cl",
+    "dep:glcc_dwarf",
+    "dep:cranelift-codegen",
+    "dep:cranelift-module",
+    "dep:cranelift-native",
+    "dep:cranelift-object",
+    "dep:object",
+]
+
+[dependencies]
+glcc_frontend = { path = "../glcc_frontend" }
+glcc_mir = { path = "../glcc_mir" }
+glcc_codegen = { path = "../glcc_codegen", optional = true }
+glcc_lower_cl = { path = "../glcc_lower_cl", optional = true }
+glcc_dwarf = { path = "../glcc_dwarf", optional = true }
+# The reference backend writes x86-64 text and assembles it in-process.
+glasm = { path = "../glasm", optional = true }
+cranelift-codegen = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", default-features = false, features = ["x86", "arm64", "riscv64"], optional = true }
+cranelift-module = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", optional = true }
+cranelift-native = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", optional = true }
+cranelift-object = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", optional = true }
+# The `__ptr32` patchup writes 4-byte relocations into the finished
+# object (the same writer glcc_lower_cl and glasm use).
+object = { version = "0.40.0", default-features = false, features = ["write", "std"], optional = true }
+
+[dev-dependencies]
+# Read-back of emitted objects in the reference-backend tests.
+object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }

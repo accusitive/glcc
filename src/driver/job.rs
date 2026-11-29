@@ -1,0 +1,319 @@
+//! The parsed option model: `Job`, its option enums, the frontend
+//! dialect options derived from them, and link-line queries.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use glcc_frontend::lang::{LangOpts, Std};
+use glcc_frontend::target::Target;
+use glcc_mir::OptLevel;
+
+use super::backend::Backend;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    /// Compile and link (default).
+    Link,
+    /// `-c`: objects only.
+    Compile,
+    /// `-E`: preprocessed source to stdout (or `-o`).
+    Preprocess,
+    /// `-M`/`-MM`: dependency rules.
+    Deps,
+    /// `-fsyntax-only`: check only.
+    SyntaxOnly,
+    /// `--emit-mir`: print MIR to stdout (or `-o`).
+    EmitMir,
+    /// `--emit-full-mir`: like `EmitMir`, with the source location of
+    /// every located instruction annotated.
+    EmitFullMir,
+    /// `--emit-isa`: prism IR text (the shader IR's canonical form).
+    EmitIsa,
+    /// `--emit-spirv`: SPIR-V binary.
+    EmitSpirv,
+    /// `--emit-rsx`: RSX (PS3) program text.
+    EmitRsx,
+    /// `--emit-xenos`: Xenos (Xbox 360) microcode text.
+    EmitXenos,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    /// `glcc`: C sources, no C++ support.
+    C,
+    /// `glcpp`: C++ sources via EDG's front end (like g++, `.c` also
+    /// compiles as C++).
+    Cpp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    C,
+    Preprocessed,
+    Assembler,
+    /// C++ source translated to C by EDG before glcc's C compilation.
+    Cpp,
+    /// C source translated to C by EDG's C frontend (`--edg-c`).
+    EdgC,
+}
+
+/// A compilable input: `.c`/`.i`/`.s`/`.S`, or anything under `-x`.
+#[derive(Debug, Clone)]
+pub struct Input {
+    pub path: OsString,
+    pub lang: Lang,
+}
+
+/// One link-line entry, in original argv order: objects substitute
+/// for their source positions, flags forward where they stood.
+#[derive(Debug, Clone)]
+pub enum OrderItem {
+    Input(usize),
+    LinkArg(OsString),
+}
+
+#[derive(Debug)]
+pub struct Job {
+    pub action: Action,
+    /// which front end this invocation targets
+    pub flavor: Flavor,
+    /// EDG checkout root (the submodule dir); `Cpp` needs this.
+    pub edg_root: Option<PathBuf>,
+    pub deps_sys_excluded: bool,
+    /// `-MD` (Some(false)) / `-MMD` (Some(true)); orthogonal to action.
+    pub depgen: Option<bool>,
+    pub dep_file: Option<OsString>,   // `-MF`
+    pub dep_target: Option<OsString>, // `-MT`
+    pub dep_phony: bool,              // `-MP`
+    pub dep_extra: Vec<OsString>,     // `-MQ t`, `-MG`, forwarded
+    pub inputs: Vec<Input>,
+    pub order: Vec<OrderItem>,
+    pub output: Option<OsString>,
+    /// Flags forwarded to `clang -E` (and `cc -c` for `.S`), in order.
+    pub cpp: Vec<OsString>,
+    /// Raw front-end arguments (includes, defines, sysroot) for cpfe.
+    pub fe_args: Vec<OsString>,
+    /// Libraries always appended to the final link line.
+    pub link_libs: Vec<OsString>,
+    /// `-Wa,` pieces, reassembled for assembler invocations.
+    pub as_args: Vec<OsString>,
+    pub verbose: bool,
+    pub dry_run: bool, // `-###`
+    pub shared: bool,
+    /// `--edg-c`: route C inputs through EDG's C frontend (glcpp only).
+    pub force_edg_c: bool,
+    pub use_ld: Option<OsString>, // `-fuse-ld=X`
+    pub relocatable: bool,        // `-r`
+    /// DWARF emission, on by default like `gcc -g` workflows expect:
+    /// `-g0` disables, any other `-g*` (re)enables.
+    pub debug: bool,
+    /// Optimization level, default `-O0` (Cranelift `none`): any `-O*`
+    /// selects codegen, last wins like gcc.
+    pub opt_level: OptLevel,
+    /// Cranelift `is_pic`: on by default so objects can go into the
+    /// PIE/shared links the system driver produces. `-fno-pic` and
+    /// `-fno-pie` select direct addressing; the PIC/PIE spelling
+    /// variants share one switch, last wins.
+    pub pic: bool,
+    /// `-fintegrated-as` / `-integrated-as`: assemble raw `.s` inputs and
+    /// generated asm text with the built-in glasm assembler instead of
+    /// spawning `as` (x86-64 ELF targets only). Default off like gcc.
+    pub integrated_as: bool,
+    /// Code generator: `-fbackend=cranelift|native`; the build's default
+    /// is Cranelift when the `cranelift` feature is compiled in, else the
+    /// native machine-code backend (x86-64/aarch64 Linux ELF only).
+    pub backend: Backend,
+    /// Whether `backend` came from `-fbackend=` rather than the build's
+    /// default, which is chosen after the target is known.
+    pub backend_explicit: bool,
+    /// Keep intermediate files (`-save-temps[=cwd|=obj]`): `<stem>.i`
+    /// preprocessed C for every C input, plus `<stem>.int.c` raw
+    /// EDG-lowered C for C++ inputs.
+    pub save_temps: SaveTemps,
+    /// Compilation target (`--target=`; native by default): selects the
+    /// preprocessor triple, the frontend's sizes, and the backend's ISA.
+    pub target: Target,
+    /// `--pp=native` (Some(true)) / `--pp=clang` (Some(false)); None
+    /// prefers `glcc_pp` (see `use_native_pp`).
+    pub pp_native: Option<bool>,
+    /// `-std=`/`-ansi`: the language level the frontend parses (and
+    /// the preprocessor sees, via the unchanged forwarding). `None`
+    /// keeps the permissive default level.
+    pub lang_std: Option<Std>,
+    /// `-f[no-]gnu-extensions`: GNU-family spellings. `None` keeps the
+    /// fully-permissive default (`true`).
+    pub ext_gnu: Option<bool>,
+    /// `-f[no-]ms-extensions`: MSVC-family spellings (`__declspec`,
+    /// calling conventions, `__intN`).
+    pub ext_ms: Option<bool>,
+    /// `-f[no-]clang-extensions`: clang-family spellings
+    /// (`_Float32`/`_Float64`).
+    pub ext_clang: Option<bool>,
+    /// `-pedantic-errors`: standard constraint violations are fatal.
+    pub pedantic_errors: bool,
+    /// `-fglcc-async`: enables the async extension (`__attribute__((async))`,
+    /// `_Future(T)`, `__builtin_await`). Off by default so no existing
+    /// code can accidentally compile as coroutines.
+    pub async_enabled: bool,
+    /// `-fprism`: compile as the prism shader dialect (see
+    /// `crates/glcc_prism` and `docs/prism.md`). Output goes through
+    /// the `--emit-*` shader actions, not the object/link pipeline.
+    pub prism: bool,
+    /// `--error-format=json|human`: how frontend diagnostics are
+    /// reported. `human` (the default) renders them through codespan to
+    /// stderr; `json` prints the machine-readable form for editors.
+    pub error_format: ErrorFormat,
+    pub warnings: Vec<String>,
+}
+
+/// Diagnostic rendering selected by `--error-format`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ErrorFormat {
+    /// codespan-rendered diagnostics on stderr (the default).
+    #[default]
+    Human,
+    /// One JSON object with a `diagnostics` array, for editor integration.
+    Json,
+}
+
+impl ErrorFormat {
+    pub(crate) fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "human" => Ok(ErrorFormat::Human),
+            "json" => Ok(ErrorFormat::Json),
+            _ => Err("invalid argument to '--error-format' (expected 'human' or 'json')".to_string()),
+        }
+    }
+}
+
+/// Where `-save-temps` files go: `Off` discards them (the default),
+/// `Cwd` writes them to the working directory (plain `-save-temps`
+/// and `-save-temps=cwd`), `Obj` beside each `-c` object output
+/// (`-save-temps=obj`; without persistent objects, e.g. link flow,
+/// this falls back to the working directory).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SaveTemps {
+    #[default]
+    Off,
+    Cwd,
+    Obj,
+}
+
+/// The frontend's dialect options for one job: `-std=`/`-ansi` and the
+/// `-f[no-]{gnu,ms,clang}-extensions` toggles on top of the permissive
+/// default. (The glcc async extension is gated separately by
+/// `Job::async_enabled` / `-fglcc-async`.)
+pub fn language(job: &Job) -> LangOpts {
+    let mut lang = LangOpts::default();
+    if let Some(std) = job.lang_std {
+        lang.std = std;
+    }
+    if let Some(gnu) = job.ext_gnu {
+        lang.gnu = gnu;
+    }
+    if let Some(ms) = job.ext_ms {
+        lang.ms = ms;
+    }
+    if let Some(clang) = job.ext_clang {
+        lang.clang = clang;
+    }
+    lang.strict = job.pedantic_errors;
+    lang.prism = job.prism;
+    lang
+}
+
+impl Default for Job {
+    fn default() -> Self {
+        Job {
+            action: Action::Link,
+            flavor: Flavor::C,
+            edg_root: None,
+            deps_sys_excluded: false,
+            depgen: None,
+            dep_file: None,
+            dep_target: None,
+            dep_phony: false,
+            dep_extra: Vec::new(),
+            inputs: Vec::new(),
+            order: Vec::new(),
+            output: None,
+            cpp: Vec::new(),
+            fe_args: Vec::new(),
+            link_libs: Vec::new(),
+            as_args: Vec::new(),
+            verbose: false,
+            dry_run: false,
+            shared: false,
+            force_edg_c: false,
+            use_ld: None,
+            relocatable: false,
+            debug: true,
+            opt_level: OptLevel::None,
+            pic: true,
+            integrated_as: false,
+            backend: Backend::Native,
+            backend_explicit: false,
+            save_temps: SaveTemps::Off,
+            target: Target::native(),
+            lang_std: None,
+            ext_gnu: None,
+            ext_ms: None,
+            ext_clang: None,
+            pedantic_errors: false,
+            pp_native: None,
+            async_enabled: false,
+            prism: false,
+            error_format: ErrorFormat::Human,
+            warnings: Vec::new(),
+        }
+    }
+}
+
+/// The extra runtime libraries a flavor always links when producing
+/// executables (on top of the user's `-l` list and system defaults).
+/// `Cpp` mirrors g++/clang++, which append `-lstdc++ -lm`.
+pub(crate) fn default_link_libs(flavor: Flavor) -> Vec<OsString> {
+    match flavor {
+        Flavor::C => Vec::new(),
+        Flavor::Cpp => vec![OsString::from("-lstdc++"), OsString::from("-lm"), OsString::from("-lgcc_s"), OsString::from("-lpthread")],
+    }
+}
+
+impl Job {
+    pub(crate) fn warn(&mut self, msg: impl Into<String>) {
+        self.warnings.push(msg.into());
+    }
+
+    /// `--target=<triple>` forwarding for clang/cc invocations: empty
+    /// when building native, so native command lines are byte-identical
+    /// to before. Cross linking additionally needs a matching
+    /// `GLCC_CC` (a native `cc` cannot link foreign objects).
+    pub(crate) fn target_args(&self) -> Vec<OsString> {
+        if self.target.is_native() {
+            Vec::new()
+        } else {
+            vec![OsString::from(format!("--target={}", self.target.triple()))]
+        }
+    }
+
+    /// Record a compilable input, tracking its link-line position.
+    pub(crate) fn push_compilable(&mut self, path: OsString, lang: Lang) {
+        let idx = self.inputs.len();
+        self.inputs.push(Input { path, lang });
+        self.order.push(OrderItem::Input(idx));
+    }
+}
+
+/// Warn about linker inputs under an action that never links.
+pub(crate) fn warn_unused_link_inputs(job: &Job, action: &str) {
+    for item in &job.order {
+        if let OrderItem::LinkArg(a) = item {
+            eprintln!("glcc: warning: '{}': linker input file unused because {} not done", Path::new(a).display(), action);
+        }
+    }
+}
+
+pub(crate) fn has_compilable(job: &Job) -> bool {
+    job.order.iter().any(|item| matches!(item, OrderItem::Input(_)))
+}
+

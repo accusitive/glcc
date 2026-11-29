@@ -724,16 +724,6 @@ pub(crate) fn pointee_volatile(ty: &fe::parse::Ty) -> bool {
     }
 }
 
-/// A scalar builtin whose calls take exactly one argument: a
-/// declaration with any other shape names a user function, not the
-/// builtin (GCC disables the builtin the same way).
-pub(crate) fn unary_builtin(binding: &fe::sema::Binding, builtin: ScalarBuiltin) -> Option<ScalarBuiltin> {
-    match binding.ty.unqualified() {
-        fe::parse::Ty::Func { params, .. } if params.len() == 1 => Some(builtin),
-        _ => None,
-    }
-}
-
 /// The binary operation a compound assignment performs.
 pub(crate) fn compound_bin_op(op: &fe::parse::AssignOp) -> fe::parse::BinaryOp {
     use fe::parse::AssignOp;
