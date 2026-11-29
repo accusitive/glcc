@@ -953,7 +953,7 @@ pub fn assemble_x86_64(text: &str) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<F
             glasm::insn::SectionFlags::Text => (false, true, false),
             glasm::insn::SectionFlags::Data => (true, false, false),
             glasm::insn::SectionFlags::Bss => (true, false, true),
-            glasm::insn::SectionFlags::Rodata => (false, false, false),
+            glasm::insn::SectionFlags::Rodata | glasm::insn::SectionFlags::Debug => (false, false, false),
             glasm::insn::SectionFlags::Custom { write, exec, nobits, .. } => (write, exec, nobits),
         };
         match sides.iter_mut().find(|s| s.name == section.name) {

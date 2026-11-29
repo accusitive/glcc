@@ -11,7 +11,7 @@ use std::collections::{HashMap, HashSet};
 
 use cranelift_codegen::ir::{SourceLoc, StackSlot};
 use cranelift_codegen::{CompiledCode, MachBufferFrameLayout};
-use cranelift_module::{DataId, FuncId};
+use cranelift_module::DataId;
 use glcc_dwarf::{FuncDebug, LoweredDebug, SrcLocRow, VarLoc};
 use glcc_mir as mir;
 
@@ -23,7 +23,6 @@ const CFA_BIAS: i64 = 16;
 /// Snapshot one just-defined function into `debug`.
 pub(crate) fn collect_function_debug(
     debug: &mut LoweredDebug,
-    func_id: FuncId,
     func: &mir::Function,
     slots: &HashMap<mir::Value, StackSlot>,
     code: &CompiledCode,
@@ -47,7 +46,6 @@ pub(crate) fn collect_function_debug(
         None => (Vec::new(), Vec::new(), Vec::new()),
     };
     debug.funcs.push(FuncDebug {
-        func_id,
         name: func.name.clone(),
         decl: func.debug.as_ref().and_then(|d| d.decl),
         size: code.code_buffer().len() as u32,
@@ -74,7 +72,7 @@ pub(crate) fn collect_function_debug(
 /// `DW_OP_addr` would be wrong for them. `extern` declarations have no
 /// storage here, so they become location-less declaration DIEs — and
 /// an undeclared-unused import (`None`) still yields that DIE.
-pub(crate) fn collect_global_debug(debug: &mut LoweredDebug, global: &mir::GlobalData, data: Option<DataId>) {
+pub(crate) fn collect_global_debug(debug: &mut LoweredDebug, id: mir::Global, global: &mir::GlobalData, declared: bool) {
     let Some(record) = &global.debug else { return };
     if global.tls {
         return;
@@ -83,7 +81,7 @@ pub(crate) fn collect_global_debug(debug: &mut LoweredDebug, global: &mir::Globa
         name: record.name.clone(),
         decl: record.decl,
         debug_ty: record.debug_ty,
-        data: if global.external { None } else { data },
+        data: (!global.external && declared).then_some(id),
         external: !global.local,
     });
 }
@@ -112,10 +110,13 @@ fn lower_var(var: &mir::VarDebug, ctx: &HomeCtx<'_>) -> glcc_dwarf::VarDebug {
             .and_then(|slot| ctx.fb_base.map(|base| i64::from(slot.offset) - base))
             .map(VarLoc::Fbreg)
             .unwrap_or(VarLoc::OptimizedOut),
-        mir::VarHome::Global(global) => match ctx.data_ids.get(&global) {
-            Some(data) if !ctx.tls_data.contains(&global) => VarLoc::Static(*data),
-            _ => VarLoc::OptimizedOut,
-        },
+        mir::VarHome::Global(global) => {
+            if ctx.data_ids.contains_key(&global) && !ctx.tls_data.contains(&global) {
+                VarLoc::Static(global)
+            } else {
+                VarLoc::OptimizedOut
+            }
+        }
     };
     glcc_dwarf::VarDebug {
         name: var.name.clone(),

@@ -10,7 +10,7 @@
 //! still use `VReg`s as local slots and skip the RA pass; nothing in the
 //! pipeline below selection assumes physical registers exist.
 
-use glcc_mir::{Extern, Func, Global};
+use glcc_mir::{Extern, Func, Global, Location};
 use smallvec::SmallVec;
 
 /// Identifies a machine instruction within a target's opcode table. The
@@ -248,6 +248,10 @@ pub struct MInst {
     /// For [`OpId::ASM`]: the template and its operand protocol.
     pub asm: Option<Box<AsmBlob>>,
     pub branch: Option<BranchInfo>,
+    /// Source position of the MIR instruction this came from. Clone and
+    /// ordinary register moves carry it along; prologue/epilogue and
+    /// allocator-inserted moves leave it empty.
+    pub loc: Option<Location>,
 }
 
 /// One inline-asm operand slot, in GCC numbering order (`%0`, `%1`, ...).
@@ -384,7 +388,7 @@ impl AsmBlob {
 
 impl MInst {
     pub fn new(op: OpId, width: Width, ops: impl Into<SmallVec<[Operand; 4]>>) -> Self {
-        MInst { op, width, ops: ops.into(), branch: None, call_args: None, asm: None }
+        MInst { op, width, ops: ops.into(), branch: None, call_args: None, asm: None, loc: None }
     }
 }
 
@@ -435,4 +439,8 @@ pub struct MFunction {
     pub num_vregs: u32,
     /// Register class of each vreg (parallel to the vreg numbering).
     pub vreg_class: Vec<RegClass>,
+    /// MIR values homed in frame slots (allocas and spilled params),
+    /// with the frame index selection assigned. Used to resolve debug
+    /// variable locations after frame layout.
+    pub value_slots: Vec<(glcc_mir::Value, u32)>,
 }

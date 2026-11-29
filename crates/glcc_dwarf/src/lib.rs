@@ -1,9 +1,15 @@
 //! DWARF emission for the MIR compilation pipeline.
 //!
-//! `glcc_lower_cl` collects [`LoweredDebug`] while it defines every
-//! Clif function and data object; [`emit_with_debug`] appends the
-//! `.debug_*` sections to the finished `cranelift-object` product.
+//! Backends collect [`LoweredDebug`] while they define every function
+//! and data object. [`build_sections`] turns those records into
+//! `.debug_*` section bytes plus relocations, with symbol references
+//! resolved by name. [`emit_with_debug`] is a convenience wrapper for
+//! `object`-crate products (the Cranelift backend); the native backend
+//! feeds the same sections to glasm.
 
 mod debug;
 
-pub use debug::{FuncDebug, GlobalDebug, LoweredDebug, ScopeDebug, SrcLocRow, VarDebug, VarLoc, emit_with_debug};
+pub use debug::{
+    DebugOutputSection, DebugReloc, DebugRelocTarget, DwarfSections, FrameBase, FuncDebug, GlobalDebug, LoweredDebug, ScopeDebug, SrcLocRow, VarDebug, VarLoc, build_sections,
+    emit_with_debug,
+};

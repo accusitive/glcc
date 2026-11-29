@@ -173,6 +173,9 @@ pub enum SectionFlags {
     Data,
     Bss,
     Rodata,
+    /// Non-allocated metadata such as `.debug_info` (ELF `SHT_PROGBITS`
+    /// with no `SHF_ALLOC`).
+    Debug,
     Custom { write: bool, exec: bool, nobits: bool, align: Option<u64> },
 }
 

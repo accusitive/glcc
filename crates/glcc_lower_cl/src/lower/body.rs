@@ -161,7 +161,7 @@ pub(crate) fn lower_function<M: Module>(
     }
     if let Some(debug) = body.debug.take()
         && let Some(code) = ctx.compiled_code() {
-            crate::debug::collect_function_debug(debug, clif_id, mir_func, &body.slots, code, data_ids, tls_data);
+            crate::debug::collect_function_debug(debug, mir_func, &body.slots, code, data_ids, tls_data);
         }
     if let Some(unwind) = unwind
         && let Some(code) = ctx.compiled_code() {

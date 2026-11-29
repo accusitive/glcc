@@ -255,7 +255,7 @@ pub(crate) fn lower_module_impl<M: Module>(
     }
     if let Some(debug) = debug.as_deref_mut() {
         for (id, global) in mir_module.globals.iter_enumerated() {
-            crate::debug::collect_global_debug(debug, global, data_ids.get(&id).copied());
+            crate::debug::collect_global_debug(debug, id, global, data_ids.contains_key(&id));
         }
     }
     // x86-64 foreign variadic calls route through the runtime

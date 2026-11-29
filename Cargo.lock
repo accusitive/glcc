@@ -425,6 +425,7 @@ name = "glcc_codegen"
 version = "0.1.0"
 dependencies = [
  "glasm",
+ "glcc_dwarf",
  "glcc_mir",
  "index_vec",
  "log",
@@ -445,8 +446,6 @@ dependencies = [
 name = "glcc_dwarf"
 version = "0.1.0"
 dependencies = [
- "cranelift-module",
- "cranelift-object",
  "gimli",
  "glcc_mir",
  "object",

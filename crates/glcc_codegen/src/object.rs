@@ -37,21 +37,37 @@ struct TextBuilder {
     out_relocs: Vec<Reloc>,
     /// Inline-asm side sections (fragment-relative reloc offsets).
     sides: Vec<crate::machine::AsmSideSection>,
+    /// (start, end, location) for each encoded instruction that came
+    /// from source, function-relative.
+    srclocs: Vec<(u32, u32, glcc_mir::Location)>,
 }
 
 impl TextBuilder {
     fn new() -> Self {
-        TextBuilder { text: Vec::new(), block_offsets: Vec::new(), block_refs: Vec::new(), relocs: Vec::new(), out_relocs: Vec::new(), sides: Vec::new() }
+        TextBuilder {
+            text: Vec::new(),
+            block_offsets: Vec::new(),
+            block_refs: Vec::new(),
+            relocs: Vec::new(),
+            out_relocs: Vec::new(),
+            sides: Vec::new(),
+            srclocs: Vec::new(),
+        }
     }
 }
 
-pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa) -> Result<Emitted, String> {
+pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool) -> Result<Emitted, String> {
     let mut asm = AsmModule {
         sections: vec![Section { name: ".text".into(), flags: SectionFlags::Text, align: 16, data: Vec::new() }],
         symbols: Vec::new(),
         relocs: Vec::new(),
     };
     let mut printer = crate::printer::Printer::new();
+    let mut debug_info = debug.then(|| {
+        let mut lowered = glcc_dwarf::LoweredDebug::new();
+        lowered.frame_base = glcc_dwarf::FrameBase::Register { register: crate::debug::frame_base_register(isa), offset: 0 };
+        lowered
+    });
 
     // Symbol indices, created lazily as targets appear.
     let mut func_syms: Vec<Option<usize>> = vec![None; mir.funcs.len()];
@@ -138,6 +154,9 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa) -> Result<Emitt
         asm.symbols[sym].defined = true;
         asm.symbols[sym].sect = Some(0);
         asm.symbols[sym].value = start as i64;
+        if let Some(debug) = &mut debug_info {
+            crate::debug::collect_function(debug, f, &mf, mir, tb.text.len() as u32, &tb.srclocs);
+        }
     }
 
     let (data_reloc64, data_reloc32) = isa.elf_data_relocs();
@@ -158,6 +177,13 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa) -> Result<Emitt
         for (msg, n) in &census_tally {
             eprintln!("  [{n:5}x] {msg}");
         }
+    }
+
+    if let Some(debug) = &mut debug_info {
+        for (gi, g) in mir.globals.iter_enumerated() {
+            crate::debug::collect_global(debug, gi, g);
+        }
+        crate::debug::attach(&mut asm, debug, mir, isa)?;
     }
 
     let object = write_module_elf(&asm, isa.asm_arch())?;
@@ -222,6 +248,12 @@ fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuil
             let mut out = EncOut::new();
             isa.encode_inst(f, inst, &mut out);
             tb.text.extend_from_slice(&out.bytes);
+            if let Some(loc) = inst.loc {
+                let inst_end = tb.text.len() as u32;
+                if inst_end > inst_start {
+                    tb.srclocs.push((inst_start, inst_end, loc));
+                }
+            }
             for (at, target) in out.block_refs {
                 tb.block_refs.push((inst_start + at as u32, target));
             }
