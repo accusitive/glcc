@@ -48,6 +48,9 @@ pub enum Op {
     /// `sdiv/udiv dst, a, b`.
     SdivRR,
     UdivRR,
+    /// High 64 bits of a 64x64 product: `umulh/smulh dst, a, b`.
+    UmulhRR,
+    SmulhRR,
     /// Remainder: `sdiv x16, a, b; msub dst, x16, b, a`.
     Srem,
     Urem,
@@ -222,6 +225,8 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("mul.i", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), imm(Constraint::Any)]), // MulI
         plain("sdiv", alu3_g()),                                                     // SdivRR
         plain("udiv", alu3_g()),                                                     // UdivRR
+        plain("umulh", alu3_g()),                                                    // UmulhRR
+        plain("smulh", alu3_g()),                                                    // SmulhRR
         plain("srem", alu3_g()),                                                     // Srem
         plain("urem", alu3_g()),                                                     // Urem
         plain("neg", un_g()),                                                        // Neg

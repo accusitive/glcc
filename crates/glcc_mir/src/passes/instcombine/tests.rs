@@ -1645,6 +1645,11 @@ fn evaluate(func: &Function, value: Value, input: u128) -> u128 {
                         & mask(bits)
                 }
                 InstKind::Mul(a, b) => operand(*a).wrapping_mul(operand(*b)) & mask(bits),
+                InstKind::Umulh(a, b) => ((operand(*a) as u64 as u128 * operand(*b) as u64 as u128) >> 64) & mask(bits),
+                InstKind::Smulh(a, b) => {
+                    let (x, y) = (operand(*a) as u64 as i64 as i128, operand(*b) as u64 as i64 as i128);
+                    ((x * y) >> 64) as u128 & mask(bits)
+                }
                 InstKind::Add(a, b) => operand(*a).wrapping_add(operand(*b)) & mask(bits),
                 InstKind::Sub(a, b) => operand(*a).wrapping_sub(operand(*b)) & mask(bits),
                 InstKind::Shl(a, b) => operand(*a).wrapping_shl(operand(*b) as u32) & mask(bits),
@@ -1710,7 +1715,19 @@ fn magic_division_sequences_compute_exactly() {
 
 #[test]
 fn magic_division_covers_the_wider_widths_at_the_boundaries() {
-    for (bits, signed, divisor) in [(32u32, false, 10i128), (32, true, 7), (32, false, -1), (64, false, -1), (64, true, 3), (64, true, 1 << 40)] {
+    let cases = [
+        (32u32, false, 10i128),
+        (32, true, 7),
+        (32, false, -1),
+        (64, false, -1),
+        (64, false, 1000),
+        (64, true, 3),
+        (64, true, 1000),
+        (64, true, 1 << 40),
+        (64, true, (1i128 << 62) + 1),
+        (64, true, (1i128 << 63) - 1),
+    ];
+    for (bits, signed, divisor) in cases {
         let (mut func, _, _, out) = division_func(bits, signed, divisor, false);
         assert!(run(&mut func), "{bits}-bit division by {divisor} should rewrite");
         let out = returned(&func);
@@ -1722,6 +1739,7 @@ fn magic_division_covers_the_wider_widths_at_the_boundaries() {
         let mut inputs = unsigned_edges.to_vec();
         inputs.extend(signed_edges.iter().map(|v| (*v as i128) as u128 & (span - 1)));
         for raw in inputs {
+            let raw = raw & (span - 1);
             let got = evaluate(&func, out, raw);
             let expected = if signed {
                 let sign_extend = |pattern: u128| -> i128 {

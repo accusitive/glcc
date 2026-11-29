@@ -605,8 +605,10 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             // The address materializes here, at the alloca: the
             // frontend places allocas in the entry block, so the
             // definition dominates every use. (Lazy materialization at
-            // first use would not, in general.)
-            let addr = sel.alloc_vreg();
+            // first use would not, in general.) Reuse the value's
+            // preassigned vreg: a use in a lower-index block may
+            // already have been selected against it.
+            let addr = sel.value_vreg(mir, res);
             sel.emit(MInst::new(
                 sel.isa.lea_op(),
                 Width::W64,
@@ -615,7 +617,6 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                     Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None })
                 ],
             ));
-            sel.set_reg(res, addr);
             true
         }
         InstKind::GetElementPtr { .. } => {
@@ -662,6 +663,10 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Udiv(..) | InstKind::Sdiv(..) | InstKind::Urem(..) | InstKind::Srem(..) => {
             divide(sel, mir, inst);
+            true
+        }
+        InstKind::Umulh(..) | InstKind::Smulh(..) => {
+            mulh(sel, mir, inst);
             true
         }
         InstKind::Trunc(_) => {
@@ -1701,6 +1706,28 @@ fn divide(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         smallvec::smallvec![
             Operand::Reg(Reg::V(result)),
             Operand::Reg(Reg::V(scratch)),
+            Operand::Reg(Reg::V(a_vr)),
+            Operand::Reg(Reg::V(b_vr)),
+        ],
+    ));
+}
+
+/// Widening multiply high half. `mul`/`imul` read RAX implicitly and
+/// write RDX:RAX; the op's slots pin those so the allocator moves the
+/// dividend in and the high half out.
+fn mulh(sel: &mut FuncSel, mir: &Function, inst: Inst) {
+    let signed = matches!(mir.insts[inst].kind, InstKind::Smulh(..));
+    let mut ops: Vec<Value> = Vec::new();
+    mir.insts[inst].kind.for_each_operand(&mut |v| ops.push(v));
+    let a_vr = divide_operand(sel, mir, ops[0], signed);
+    let b_vr = divide_operand(sel, mir, ops[1], signed);
+    let result = sel.value_vreg(mir, mir.insts[inst].result.expect("mulh has a result"));
+    let op = if signed { Op::MulQS } else { Op::MulQU };
+    sel.emit(MInst::new(
+        op_id(op),
+        Width::W64,
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(result)),
             Operand::Reg(Reg::V(a_vr)),
             Operand::Reg(Reg::V(b_vr)),
         ],

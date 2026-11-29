@@ -56,6 +56,38 @@ pub(super) fn signed_magic(d: i128, n: u32) -> Option<(i128, u32)> {
     None
 }
 
+/// Narrow signed magic: a multiplier and shift that fit the division's
+/// own width, so the sequence is one `mulhs` plus a shift and the sign
+/// correction instead of double-width arithmetic. This is the form
+/// compilers use for 64-bit division, where a doubled width would need
+/// 128-bit multiply support the native backend does not have.
+///
+/// The multiplier is unsigned `m < 2^n`; callers treat it as a signed
+/// `n`-bit constant, adding the dividend back when its top bit is set.
+/// `(mulhs(x, m) >> shift) - (x >> (n-1))` is the truncated quotient
+/// when `m*d - 2^(n+shift) < 2^(shift+1)`.
+pub(super) fn narrow_signed_magic(d: i128, n: u32) -> Option<(u128, u32)> {
+    if d < 2 || n == 0 || n > 64 || d >= 1i128 << (n - 1) || d.count_ones() == 1 {
+        return None;
+    }
+    let d = d as u128;
+    for shift in 1..=bit_length(d) + 1 {
+        let p = n + shift;
+        if p >= 128 {
+            continue;
+        }
+        let m = ceil_pow2_over(p, d);
+        if m >= 1u128 << n {
+            continue;
+        }
+        let error = m * d - (1u128 << p);
+        if error < 1u128 << (shift + 1) {
+            return Some((m, shift));
+        }
+    }
+    None
+}
+
 fn bit_length(d: u128) -> u32 {
     128 - (d - 1).leading_zeros()
 }
@@ -95,6 +127,51 @@ mod tests {
         let sum = wrap(xw.wrapping_add(ashr(product, n)));
         let biased = ashr(sum, shift);
         wrap(biased.wrapping_sub(ashr(xw, wide - 1)))
+    }
+
+    /// Emulate the narrow signed sequence: `mulhs` with the n-bit
+    /// pattern of `m`, the add-back for a negative pattern, shift, and
+    /// the sign correction, all truncated to n bits.
+    fn run_narrow_signed(x: i128, m: u128, shift: u32, n: u32) -> i128 {
+        let span = 1i128 << n;
+        let wrap = |v: i128| -> i128 {
+            let t = (v as u128) & (span as u128 - 1);
+            if n > 0 && t >> (n - 1) & 1 == 1 { (t | !(span as u128 - 1)) as i128 } else { t as i128 }
+        };
+        let x = wrap(x);
+        let signed_m = if m >= 1u128 << (n - 1) { m as i128 - span } else { m as i128 };
+        let mut high = (x * signed_m) >> n;
+        if m >= 1u128 << (n - 1) {
+            high = wrap(high + x);
+        }
+        wrap((high >> shift) - (x >> (n - 1)))
+    }
+
+    #[test]
+    fn narrow_signed_magic_covers_every_eight_bit_division() {
+        for d in 2i128..1 << 7 {
+            if d.count_ones() == 1 {
+                continue;
+            }
+            let Some((m, shift)) = narrow_signed_magic(d, 8) else { panic!("no narrow magic for {d}") };
+            for x in -(1i128 << 7)..(1i128 << 7) {
+                assert_eq!(run_narrow_signed(x, m, shift, 8), x.wrapping_div(d), "{x} / {d}");
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_signed_magic_covers_sixty_four_bits_at_the_edges() {
+        let divisors = [3i128, 7, 10, 1000, (1i128 << 62) - 1, (1i128 << 62) + 1, (1i128 << 63) - 1];
+        let half = i128::from(i64::MIN);
+        for d in divisors {
+            let Some((m, shift)) = narrow_signed_magic(d, 64) else { panic!("no narrow magic for {d}") };
+            let edges = [0, 1, -1, d - 1, d, d + 1, half, half + 1, i128::from(i64::MAX), -d, -d - 1];
+            for x in edges {
+                let x = x as i64 as i128;
+                assert_eq!(run_narrow_signed(x, m, shift, 64), x.wrapping_div(d), "{x} / {d}");
+            }
+        }
     }
 
     #[test]

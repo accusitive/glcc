@@ -91,9 +91,11 @@ pub enum Op {
     CvtSD2ss,
     MovqG2X,
     MovqX2G,
+    MulQU,
+    MulQS,
 }
 
-pub const OP_COUNT: u32 = Op::MovqX2G as u32 + 1;
+pub const OP_COUNT: u32 = Op::MulQS as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -265,6 +267,11 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("cvt.sd2ss", vec![vreg(true, Constraint::Reg), vslot()]), // CvtSD2ss
         plain("movq.g2x", vec![vreg(true, Constraint::Reg), reg(false, Constraint::Reg)]),  // MovqG2X
         plain("movq.x2g", vec![reg(true, Constraint::Reg), vslot()]),   // MovqX2G
+        // Widening multiply high half: RDX:RAX = RAX * rm. The result
+        // is the implicit RDX definition; RAX and the rm operand are
+        // ordinary uses (printed only through the rm slot).
+        spec("mulh.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg)], OpFlags::default()), // MulQU
+        spec("mulh.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg)], OpFlags::default()), // MulQS
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -478,5 +485,7 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
         // 66 0F 7E /r: REG field is the XMM source, RM the GPR
         // destination — the reverse of the 0x6E form above.
         Enc::Sse { prefix: 0x66, opc: 0x7E, dir: Dir::ToRm, reg_slot: 1, rm_slot: 0 },       // MovqX2G
+        Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 4, rm_slot: 2 },                           // MulQU
+        Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 5, rm_slot: 2 },                           // MulQS
     ]
 });

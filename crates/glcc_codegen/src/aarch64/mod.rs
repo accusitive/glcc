@@ -387,8 +387,10 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let slot = sel.slot(size, align);
             // The address materializes at the alloca (the frontend
             // places them in the entry block, so the definition
-            // dominates every use).
-            let addr = sel.alloc_vreg();
+            // dominates every use). Reuse the value's preassigned
+            // vreg: a use in a lower-index block may already have been
+            // selected against it.
+            let addr = sel.value_vreg(mir, res);
             sel.emit(MInst::new(
                 sel.isa.lea_op(),
                 Width::W64,
@@ -397,7 +399,6 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                     Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None })
                 ],
             ));
-            sel.set_reg(res, addr);
             true
         }
         InstKind::GetElementPtr { .. } => {
@@ -443,6 +444,14 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Udiv(..) | InstKind::Sdiv(..) | InstKind::Urem(..) | InstKind::Srem(..) => {
             divide(sel, mir, inst);
+            true
+        }
+        InstKind::Umulh(..) | InstKind::Smulh(..) => {
+            let dst = result_vreg(sel, mir, inst);
+            let mut ops: Vec<Value> = Vec::new();
+            mir.insts[inst].kind.for_each_operand(&mut |v| ops.push(v));
+            let op = if matches!(mir.insts[inst].kind, InstKind::Umulh(..)) { Op::UmulhRR } else { Op::SmulhRR };
+            rr(sel, mir, op_id(op), Width::W64, dst, ops[0], ops[1]);
             true
         }
         InstKind::Trunc(_) => {

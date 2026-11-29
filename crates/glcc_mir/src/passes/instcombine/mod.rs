@@ -20,7 +20,7 @@ use crate::ty::{GepIndex, Ty};
 use super::{eval_icmp, mask, wrap};
 
 mod magic;
-use magic::{signed_magic, unsigned_magic};
+use magic::{narrow_signed_magic, signed_magic, unsigned_magic};
 
 /// Algebraic simplification of pure instructions.
 #[derive(Default)]
@@ -665,17 +665,32 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
             let ty = func.values[result].ty.clone();
             let n = int_ty_bits(&ty).expect("magic division has an integer width");
             let loc = func.insts[inst].loc;
-            let wide = Ty::int(2 * n);
-            let magic_v = push_int_const(func, &wide, magic as i128);
-            let width_v = push_int_const(func, &wide, i128::from(n));
-            let shift_v = push_int_const(func, &wide, i128::from(shift));
             let divisor_v = push_int_const(func, &ty, divisor as i128);
-            let wide_value = push_temp(func, block, InstKind::Zext(value), wide.clone(), loc, out);
-            let product = push_temp(func, block, InstKind::Mul(wide_value, magic_v), wide.clone(), loc, out);
-            let high = push_temp(func, block, InstKind::LShr(product, width_v), wide.clone(), loc, out);
-            let sum = push_temp(func, block, InstKind::Add(wide_value, high), wide.clone(), loc, out);
-            let shifted = push_temp(func, block, InstKind::LShr(sum, shift_v), wide.clone(), loc, out);
-            let quotient = push_temp(func, block, InstKind::Trunc(shifted), ty.clone(), loc, out);
+            // At 64 bits the doubled width is i128, which the native
+            // backend cannot lower. The high half of `x*e` fits a
+            // single umulh; the 65-bit sum is rebuilt from the
+            // subtract form, `((x - h) >> 1) + h`, which stays in range.
+            let quotient = if n == 64 {
+                let magic_v = push_int_const(func, &ty, magic as u64 as i64 as i128);
+                let one = push_int_const(func, &ty, 1);
+                let shift_v = push_int_const(func, &ty, i128::from(shift - 1));
+                let high = push_temp(func, block, InstKind::Umulh(value, magic_v), ty.clone(), loc, out);
+                let diff = push_temp(func, block, InstKind::Sub(value, high), ty.clone(), loc, out);
+                let half = push_temp(func, block, InstKind::LShr(diff, one), ty.clone(), loc, out);
+                let sum = push_temp(func, block, InstKind::Add(half, high), ty.clone(), loc, out);
+                push_temp(func, block, InstKind::LShr(sum, shift_v), ty.clone(), loc, out)
+            } else {
+                let wide = Ty::int(2 * n);
+                let magic_v = push_int_const(func, &wide, magic as i128);
+                let width_v = push_int_const(func, &wide, i128::from(n));
+                let shift_v = push_int_const(func, &wide, i128::from(shift));
+                let wide_value = push_temp(func, block, InstKind::Zext(value), wide.clone(), loc, out);
+                let product = push_temp(func, block, InstKind::Mul(wide_value, magic_v), wide.clone(), loc, out);
+                let high = push_temp(func, block, InstKind::LShr(product, width_v), wide.clone(), loc, out);
+                let sum = push_temp(func, block, InstKind::Add(wide_value, high), wide.clone(), loc, out);
+                let shifted = push_temp(func, block, InstKind::LShr(sum, shift_v), wide.clone(), loc, out);
+                push_temp(func, block, InstKind::Trunc(shifted), ty.clone(), loc, out)
+            };
             if remainder {
                 let scaled = push_temp(func, block, InstKind::Mul(quotient, divisor_v), ty.clone(), loc, out);
                 push_temp(func, block, InstKind::Sub(value, scaled), ty, loc, out)
@@ -693,20 +708,41 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
             let ty = func.values[result].ty.clone();
             let n = int_ty_bits(&ty).expect("magic division has an integer width");
             let loc = func.insts[inst].loc;
-            let wide = Ty::int(2 * n);
-            let magic_v = push_int_const(func, &wide, magic);
-            let width_v = push_int_const(func, &wide, i128::from(n));
-            let shift_v = push_int_const(func, &wide, i128::from(shift));
-            let sign_v = push_int_const(func, &wide, i128::from(2 * n - 1));
             let divisor_v = push_int_const(func, &ty, divisor);
-            let wide_value = push_temp(func, block, InstKind::Sext(value), wide.clone(), loc, out);
-            let product = push_temp(func, block, InstKind::Mul(wide_value, magic_v), wide.clone(), loc, out);
-            let high = push_temp(func, block, InstKind::AShr(product, width_v), wide.clone(), loc, out);
-            let sum = push_temp(func, block, InstKind::Add(wide_value, high), wide.clone(), loc, out);
-            let biased = push_temp(func, block, InstKind::AShr(sum, shift_v), wide.clone(), loc, out);
-            let sign = push_temp(func, block, InstKind::AShr(wide_value, sign_v), wide.clone(), loc, out);
-            let adjusted = push_temp(func, block, InstKind::Sub(biased, sign), wide.clone(), loc, out);
-            let quotient = push_temp(func, block, InstKind::Trunc(adjusted), ty.clone(), loc, out);
+            let narrow = if n == 64 { narrow_signed_magic(divisor, n) } else { None };
+            let quotient = match narrow {
+                // A multiplier that fits the division's own width: one
+                // smulh, and `+x` when the signed pattern is negative
+                // (the product's high half then lost the `x * 2^n`).
+                Some((m, shift)) => {
+                    let signed_m = m as i64 as i128;
+                    let magic_v = push_int_const(func, &ty, signed_m);
+                    let shift_v = push_int_const(func, &ty, i128::from(shift));
+                    let sign_v = push_int_const(func, &ty, i128::from(n - 1));
+                    let mut high = push_temp(func, block, InstKind::Smulh(value, magic_v), ty.clone(), loc, out);
+                    if m >= 1u128 << (n - 1) {
+                        high = push_temp(func, block, InstKind::Add(high, value), ty.clone(), loc, out);
+                    }
+                    let shifted = push_temp(func, block, InstKind::AShr(high, shift_v), ty.clone(), loc, out);
+                    let sign = push_temp(func, block, InstKind::AShr(value, sign_v), ty.clone(), loc, out);
+                    push_temp(func, block, InstKind::Sub(shifted, sign), ty.clone(), loc, out)
+                }
+                None => {
+                    let wide = Ty::int(2 * n);
+                    let magic_v = push_int_const(func, &wide, magic);
+                    let width_v = push_int_const(func, &wide, i128::from(n));
+                    let shift_v = push_int_const(func, &wide, i128::from(shift));
+                    let sign_v = push_int_const(func, &wide, i128::from(2 * n - 1));
+                    let wide_value = push_temp(func, block, InstKind::Sext(value), wide.clone(), loc, out);
+                    let product = push_temp(func, block, InstKind::Mul(wide_value, magic_v), wide.clone(), loc, out);
+                    let high = push_temp(func, block, InstKind::AShr(product, width_v), wide.clone(), loc, out);
+                    let sum = push_temp(func, block, InstKind::Add(wide_value, high), wide.clone(), loc, out);
+                    let biased = push_temp(func, block, InstKind::AShr(sum, shift_v), wide.clone(), loc, out);
+                    let sign = push_temp(func, block, InstKind::AShr(wide_value, sign_v), wide.clone(), loc, out);
+                    let adjusted = push_temp(func, block, InstKind::Sub(biased, sign), wide.clone(), loc, out);
+                    push_temp(func, block, InstKind::Trunc(adjusted), ty.clone(), loc, out)
+                }
+            };
             if remainder {
                 let scaled = push_temp(func, block, InstKind::Mul(quotient, divisor_v), ty.clone(), loc, out);
                 push_temp(func, block, InstKind::Sub(value, scaled), ty, loc, out)

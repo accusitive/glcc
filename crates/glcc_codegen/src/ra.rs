@@ -88,7 +88,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
             }
         }
     }
-    let plans: Vec<Vec<MInst>> = {
+    let mut plans: Vec<Vec<MInst>> = {
         let ra = Adapter::new(f, isa);
         f.blocks
             .iter()
@@ -185,46 +185,27 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
             })
             .collect()
     };
+    // The entry block's leading MOVEs are the ABI parameter pins. They
+    // are one parallel move set and must be resolved before the call
+    // argument moves (also plain MOVEs) are inserted, or a call that is
+    // the entry block's first instruction would merge both sets.
+    if let Some(first) = plans.get_mut(0) {
+        resolve_entry_pins(first, isa);
+    }
     // Insert call-argument moves: each call's register arguments go
     // into their ABI registers immediately before the call, as one
     // parallel-move set (a pin's destination may be another pin's
     // source). The moves' sources and targets are physical post-RA.
     let reginfo = isa.reginfo();
     let resolve_run = |pending: &mut Vec<(Reg, Reg)>| -> Vec<(Reg, Reg)> {
-        let mut moves: Vec<(Reg, Reg)> = Vec::with_capacity(pending.len());
-        while let Some(i) = (0..pending.len()).find(|&i| {
-            let (dst, _) = pending[i];
-            !pending.iter().enumerate().any(|(j, (_, src))| j != i && *src == dst)
-        }) {
-            moves.push(pending.remove(i));
-        }
-        let mut guard = 0usize;
-        while !pending.is_empty() {
-            guard += 1;
-            if guard > 100 {
-                eprintln!("ARGMOVE HANG: pending={:?} moves={:?}", pending, moves);
-                panic!("resolve_run spin");
-            }
-            let (dst, src) = pending[0];
-            let scratch = match reginfo.scratch[match src {
-                Reg::P(p) => p.class as usize,
-                _ => RegClass::Gpr as usize,
-            }] {
-                Some(p) => p,
-                None => panic!("glcc native backend: no scratch register for call-arg move cycle"),
-            };
-            moves.push((Reg::P(scratch), src));
-            pending[0] = (dst, Reg::P(scratch));
-            while let Some(i) = (0..pending.len()).find(|&i| {
-                let (dst, _) = pending[i];
-                !pending.iter().enumerate().any(|(j, (_, src))| j != i && *src == dst)
-            }) {
-                moves.push(pending.remove(i));
-            }
-        }
-        moves
+        resolve_parallel(pending, |src| match reginfo.scratch[match src {
+            Reg::P(p) => p.class as usize,
+            _ => RegClass::Gpr as usize,
+        }] {
+            Some(p) => p,
+            None => panic!("glcc native backend: no scratch register for call-arg move cycle"),
+        })
     };
-    let mut plans = plans;
     if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
         eprintln!("TRACE: inserting argmoves {}", f.name);
     }
@@ -301,7 +282,47 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
         eprintln!("TRACE: writeback done {}", f.name);
     }
-    resolve_entry_pins(f, isa);
+}
+
+/// Resolve a parallel move set into an ordered list. A move whose
+/// destination no other pending move reads can run immediately; what
+/// remains is one or more cycles, broken by parking the source of a
+/// move that participates in a cycle in the class's scratch register.
+/// The scratch register is never a destination, so each move is broken
+/// at most once and the loop terminates.
+fn resolve_parallel(pending: &mut Vec<(Reg, Reg)>, scratch_of: impl Fn(Reg) -> crate::machine::PReg) -> Vec<(Reg, Reg)> {
+    let mut moves: Vec<(Reg, Reg)> = Vec::with_capacity(pending.len());
+    // The scratch register currently holding a saved source, if any.
+    // It must not be overwritten until the move that consumes it has
+    // been emitted; the cycle it broke always unwinds first, so no
+    // second save can be needed in between.
+    let mut parked: Option<Reg> = None;
+    loop {
+        if let Some(i) = (0..pending.len()).find(|&i| {
+            let (dst, _) = pending[i];
+            matches!(dst, Reg::Spill(_)) || !pending.iter().enumerate().any(|(j, (_, src))| j != i && *src == dst)
+        }) {
+            let (dst, src) = pending.remove(i);
+            if parked == Some(src) {
+                parked = None;
+            }
+            moves.push((dst, src));
+            continue;
+        }
+        if pending.is_empty() {
+            break;
+        }
+        debug_assert!(parked.is_none(), "parallel move set needs a second scratch register");
+        let i = (0..pending.len())
+            .find(|&i| pending.iter().enumerate().any(|(j, (dst, _))| j != i && *dst == pending[i].1))
+            .unwrap_or(0);
+        let (dst, src) = pending[i];
+        let scratch = Reg::P(scratch_of(src));
+        moves.push((scratch, src));
+        pending[i] = (dst, scratch);
+        parked = Some(scratch);
+    }
+    moves
 }
 
 /// The entry block's leading register-to-register MOVEs are the ABI
@@ -309,55 +330,23 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
 /// so they must execute as the parallel move they semantically are.
 /// (Call-argument moves are inserted separately, one resolved set per
 /// call.)
-fn resolve_entry_pins(f: &mut MFunction, isa: &'static dyn TargetIsa) {
-    if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
-        eprintln!("TRACE: entry pins {}", f.name);
-    }
+fn resolve_entry_pins(plan: &mut Vec<MInst>, isa: &'static dyn TargetIsa) {
     let reginfo = isa.reginfo();
     let resolve_run = |pending: &mut Vec<(Reg, Reg)>| -> Vec<(Reg, Reg)> {
-        let mut moves: Vec<(Reg, Reg)> = Vec::with_capacity(pending.len());
-        let mut guard0 = 0usize;
-        while let Some(i) = (0..pending.len()).find(|&i| {
-            let (dst, _) = pending[i];
-            matches!(dst, Reg::Spill(_)) || !pending.iter().enumerate().any(|(j, (_, src))| j != i && *src == dst)
-        }) {
-            guard0 += 1;
-            if guard0 > 1000 {
-                panic!("first find spin: {:?}", pending);
-            }
-            moves.push(pending.remove(i));
-        }
-        while !pending.is_empty() {
-            // Cycle: stash one source in the scratch register of its
-            // class and continue with the copy retargeted at it.
-            let (dst, src) = pending[0];
-            let scratch = match reginfo.scratch[match src {
-                Reg::P(p) => p.class as usize,
-                _ => RegClass::Gpr as usize,
-            }] {
-                Some(p) => p,
-                None => panic!("glcc native backend: no scratch register for move cycle"),
-            };
-            moves.push((Reg::P(scratch), src));
-            pending[0] = (dst, Reg::P(scratch));
-            while let Some(i) = (0..pending.len()).find(|&i| {
-                let (dst, _) = pending[i];
-                matches!(dst, Reg::Spill(_)) || !pending.iter().enumerate().any(|(j, (_, src))| j != i && *src == dst)
-            }) {
-                moves.push(pending.remove(i));
-            }
-        }
-        moves
+        resolve_parallel(pending, |src| match reginfo.scratch[match src {
+            Reg::P(p) => p.class as usize,
+            _ => RegClass::Gpr as usize,
+        }] {
+            Some(p) => p,
+            None => panic!("glcc native backend: no scratch register for move cycle"),
+        })
     };
 
-    let block = &mut f.blocks[0];
-    // The pins are the entry block's LEADING run of reg-to-reg MOVEs;
-    // later MOVEs (call-argument moves) belong to other parallel sets
-    // and must not be merged into this one.
+    // The pins are the leading run of reg-to-reg MOVEs.
     let mut pending: Vec<(Reg, Reg)> = Vec::new();
     let mut run_end = 0usize;
-    while run_end < block.insts.len() && block.insts[run_end].op == OpId::MOVE {
-        match (&block.insts[run_end].ops[0], &block.insts[run_end].ops[1]) {
+    while run_end < plan.len() && plan[run_end].op == OpId::MOVE {
+        match (&plan[run_end].ops[0], &plan[run_end].ops[1]) {
             (Operand::Reg(dst), Operand::Reg(Reg::P(src))) => {
                 if *dst != Reg::P(*src) {
                     pending.push((*dst, Reg::P(*src)));
@@ -379,10 +368,10 @@ fn resolve_entry_pins(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                 )
             })
             .collect();
-        let tail = block.insts.split_off(run_end);
-        block.insts.truncate(0);
-        block.insts.extend(encoded);
-        block.insts.extend(tail);
+        let tail = plan.split_off(run_end);
+        plan.clear();
+        plan.extend(encoded);
+        plan.extend(tail);
     }
 }
 
@@ -943,4 +932,88 @@ impl log::Log for VerboseLogger {
         eprintln!("RA: {}", record.args());
     }
     fn flush(&self) {}
+}
+
+#[cfg(test)]
+mod parallel_move_tests {
+    use super::*;
+    use crate::machine::{PReg, Reg, RegClass};
+
+    fn preg(hw: u8) -> Reg {
+        Reg::P(PReg { hw, class: RegClass::Gpr })
+    }
+
+    /// Apply the emitted moves in order to a register file and check
+    /// that every destination ends up with its original source value.
+    fn check(pending: &[(Reg, Reg)], scratch_hw: u8) {
+        let mut emitted = pending.to_vec();
+        let moves = resolve_parallel(&mut emitted, |_| PReg { hw: scratch_hw, class: RegClass::Gpr });
+        let mut state: Vec<Option<u8>> = vec![None; 16];
+        for (i, slot) in state.iter_mut().enumerate() {
+            *slot = Some(i as u8);
+        }
+        let value = |state: &Vec<Option<u8>>, r: Reg| match r {
+            Reg::P(p) => state[p.hw as usize],
+            _ => None,
+        };
+        // Snapshot the sources before any move executes.
+        let expected: Vec<(u8, Option<u8>)> =
+            pending.iter().filter_map(|(d, s)| match d { Reg::P(p) => Some((p.hw, value(&state, *s))), _ => None }).collect();
+        for (d, s) in &moves {
+            let Reg::P(dp) = *d else { continue };
+            let v = value(&state, *s);
+            state[dp.hw as usize] = v;
+        }
+        for (dst, want) in expected {
+            assert_eq!(state[dst as usize], want, "move set {pending:?} emitted {moves:?}");
+        }
+    }
+
+    #[test]
+    fn resolves_permutations_and_cycles() {
+        // Every permutation of 4 destinations with a few duplicated
+        // sources, plus cycles, over a scratch-free register pool.
+        let regs = [0u8, 1, 2, 3, 4, 5];
+        fn permute(pending: &mut Vec<(Reg, Reg)>, dsts: &[u8], srcs: &[u8], k: usize) {
+            if k == dsts.len() {
+                if !pending.is_empty() {
+                    check(pending, 6);
+                }
+                return;
+            }
+            for &s in srcs {
+                if s == dsts[k] {
+                    continue;
+                }
+                pending.push((preg(dsts[k]), preg(s)));
+                permute(pending, dsts, srcs, k + 1);
+                pending.pop();
+            }
+        }
+        permute(&mut Vec::new(), &[0, 1, 2], &regs, 0);
+        permute(&mut Vec::new(), &[0, 1, 2, 3], &[0, 1, 2, 3], 0);
+    }
+
+    #[test]
+    fn resolves_random_duplicate_source_sets() {
+        let mut seed = 0x1234_5678u32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for _ in 0..5000 {
+            let n = 1 + (next() % 5) as usize;
+            let mut dsts: Vec<u8> = Vec::new();
+            while dsts.len() < n {
+                let d = (next() % 6) as u8;
+                if !dsts.contains(&d) {
+                    dsts.push(d);
+                }
+            }
+            let pending: Vec<(Reg, Reg)> = dsts.iter().map(|&d| (preg(d), preg((next() % 6) as u8))).collect();
+            check(&pending, 6);
+        }
+    }
 }

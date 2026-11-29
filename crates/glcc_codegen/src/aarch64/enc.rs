@@ -151,6 +151,8 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         Op::SdivRR => alu3(inst, out, 0x1AC00C00),
         Op::UdivRR => alu3(inst, out, 0x1AC00800),
+        Op::UmulhRR => alu3(inst, out, 0x9BC07C00),
+        Op::SmulhRR => alu3(inst, out, 0x9B407C00),
         Op::Srem | Op::Urem => {
             // sdiv x16, a, b; msub dst, x16, b, a (dst = a - q*b, with
             // a in the Ra field).
@@ -684,6 +686,8 @@ mod tests {
         expect(&enc1(m(Op::MulRR, Width::W32, vec![g(0), g(1), g(2)])), &[0x1B02_7C20]);
         expect(&enc1(m(Op::SdivRR, Width::W64, vec![g(0), g(1), g(2)])), &[0x9AC2_0C20]);
         expect(&enc1(m(Op::UdivRR, Width::W64, vec![g(0), g(1), g(2)])), &[0x9AC2_0820]);
+        expect(&enc1(m(Op::UmulhRR, Width::W64, vec![g(0), g(1), g(2)])), &[0x9BC2_7C20]);
+        expect(&enc1(m(Op::SmulhRR, Width::W64, vec![g(0), g(1), g(2)])), &[0x9B42_7C20]);
         expect(&enc1(m(Op::Neg, Width::W64, vec![g(0), g(1)])), &[0xCB01_03E0]);
         expect(&enc1(m(Op::Not, Width::W64, vec![g(0), g(1)])), &[0xAA21_03E0]);
     }

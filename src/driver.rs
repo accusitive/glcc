@@ -1634,6 +1634,12 @@ fn cranelift_hint() -> &'static str {
 /// encoded ELF, without cranelift. Unsupported targets error cleanly.
 #[cfg(feature = "native")]
 fn emit_object_native(mir_module: &glcc_mir::Module, target: Target) -> std::result::Result<(Vec<u8>, String), ()> {
+    if let Some(path) = std::env::var_os("GLCC_NATIVE_MIR_DUMP") {
+        let text = glcc_mir::display::dump_module(mir_module);
+        if let Err(e) = std::fs::write(&path, text) {
+            eprintln!("glcc: warning: cannot write MIR dump '{}': {e}", std::path::Path::new(&path).display());
+        }
+    }
     let arch = match target.arch {
         glcc_frontend::target::Arch::X86_64 => glcc_codegen::Arch::X86_64,
         glcc_frontend::target::Arch::Aarch64 => glcc_codegen::Arch::Aarch64,
@@ -1732,6 +1738,7 @@ fn apply_narrow_relocs(product: &mut cranelift_object::ObjectProduct, narrow: &[
 /// MIR text for `--emit-mir`/`--emit-full-mir`, sharing
 /// `compile_source`'s panic handling: the frontend speaks for itself,
 /// so a caught panic becomes `Quiet` instead of double-reporting.
+#[allow(clippy::too_many_arguments)]
 fn dump_mir_source(
     src: &str,
     flavor: Flavor,
@@ -1740,10 +1747,11 @@ fn dump_mir_source(
     async_enabled: bool,
     lang: LangOpts,
     error_format: ErrorFormat,
+    backend: Backend,
     full: bool,
 ) -> std::result::Result<String, ()> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (module, _) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, default_backend(&target))?;
+        let (module, _) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend)?;
         Ok::<String, ()>(if full {
             glcc_mir::display::dump_module_full(&module)
         } else {
@@ -2841,7 +2849,7 @@ fn do_emit_mir(ctx: &Ctx, job: &Job, full: bool) -> Outcome<()> {
                 if ctx.dry_run {
                     continue;
                 }
-                dump_mir_source(&text, job.flavor, job.target, job.opt_level, job.async_enabled, language(job), job.error_format, full).map_err(|()| {
+                dump_mir_source(&text, job.flavor, job.target, job.opt_level, job.async_enabled, language(job), job.error_format, job.backend, full).map_err(|()| {
                     take_diagnostic_emitted();
                     Fail::Quiet
                 })?
@@ -3569,8 +3577,8 @@ mod tests {
     #[test]
     fn full_mir_annotates_instructions_with_source_locations() {
         let src = "# 1 \"t.c\"\nint add(int a, int b) { return a + b; }\nint main() { return add(2, 3); }\n";
-        let plain = dump_mir_source(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, false).expect("plain dump");
-        let full = dump_mir_source(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, true).expect("full dump");
+        let plain = dump_mir_source(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native, false).expect("plain dump");
+        let full = dump_mir_source(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native, true).expect("full dump");
         assert!(!plain.contains("t.c:"), "{plain}");
         assert!(full.contains("; t.c:"), "{full}");
         // The full dump is the compact text plus location suffixes:
