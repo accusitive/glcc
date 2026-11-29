@@ -1130,34 +1130,11 @@ fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool {
             true
         }
         Terminator::Switch { scrutinee, cases, default } => {
-            // Comparison chain; a later milestone adds jump tables. The
-            // default target is every chain step's fallthrough, so no
-            // explicit jump into it is emitted.
-            if cases.is_empty() {
-                sel.emit_branch(MInst::new(OpId::JMP, Width::W64, smallvec::smallvec![]), &[default.index() as BlockId], &[&[]]);
-                return true;
-            }
             let scrut = sel.value_vreg(mir, scrutinee);
-            let scrut_width = value_width(&mir.values[scrutinee].ty);
-            let mut next = sel.cur_block();
-            for (i, &(value, target)) in cases.iter().enumerate() {
-                sel.set_cur(next);
-                sel.emit(MInst::new(
-                    op_id(Op::CmpI),
-                    scrut_width,
-                    smallvec::smallvec![Operand::Reg(Reg::V(scrut)), Operand::Imm(value as i64)],
-                ));
-                let last = i + 1 == cases.len();
-                let fallthrough = if last { default.index() as BlockId } else { sel.new_block() };
-                sel.emit_branch(
-                    MInst::new(op_id(Op::Jcc), Width::W64, smallvec::smallvec![Operand::Imm(icc(glcc_mir::IcmpPred::Eq) as i64)]),
-                    &[target.index() as BlockId, fallthrough],
-                    &[&[], &[]],
-                );
-                if !last {
-                    next = fallthrough;
-                }
-            }
+            let width = value_width(&mir.values[scrutinee].ty);
+            let mut sorted: Vec<(u64, Block)> = cases.iter().map(|&(v, b)| (case_bits(v, width), b)).collect();
+            sorted.sort_by_key(|&(bits, _)| bits);
+            switch_tree(sel, scrut, width, &sorted, default.index() as BlockId);
             true
         }
         Terminator::Unreachable => {
@@ -1171,6 +1148,84 @@ fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool {
 }
 
 // -- helpers ---------------------------------------------------------------
+
+/// A case value as the bit pattern the scrutinee's width compares:
+/// the ordering used to build the search tree and the immediate
+/// compared against the register.
+fn case_bits(value: i128, width: Width) -> u64 {
+    match width {
+        Width::W8 => value as u8 as u64,
+        Width::W16 => value as u16 as u64,
+        Width::W32 => value as u32 as u64,
+        Width::W64 => value as u64,
+    }
+}
+
+fn cmp_case(sel: &mut FuncSel, scrut: crate::machine::VReg, width: Width, bits: u64) {
+    if (i32::MIN as i64..=i32::MAX as i64).contains(&(bits as i64)) {
+        sel.emit(MInst::new(
+            op_id(Op::CmpI),
+            width,
+            smallvec::smallvec![Operand::Reg(Reg::V(scrut)), Operand::Imm(bits as i64)],
+        ));
+    } else {
+        let c = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            sel.isa.const_move_op(bits as i64),
+            width,
+            smallvec::smallvec![Operand::Reg(Reg::V(c)), Operand::Imm(bits as i64)],
+        ));
+        sel.emit(MInst::new(
+            op_id(Op::CmpRR),
+            width,
+            smallvec::smallvec![Operand::Reg(Reg::V(scrut)), Operand::Reg(Reg::V(c))],
+        ));
+    }
+}
+
+/// Lower a `switch` as a balanced search over the cases sorted by their
+/// unsigned bit pattern: `log2(n)` compares instead of one per case, and
+/// the ordering is a valid total order for signed and unsigned cases
+/// alike. Each node tests equality against its pivot, then splits on the
+/// pivot; the default is every miss' target.
+fn switch_tree(sel: &mut FuncSel, scrut: crate::machine::VReg, width: Width, cases: &[(u64, Block)], default: BlockId) {
+    if cases.is_empty() {
+        sel.emit_branch(MInst::new(OpId::JMP, Width::W64, smallvec::smallvec![]), &[default], &[&[]]);
+        return;
+    }
+    let eq = icc(glcc_mir::IcmpPred::Eq) as i64;
+    if cases.len() == 1 {
+        cmp_case(sel, scrut, width, cases[0].0);
+        sel.emit_branch(
+            MInst::new(op_id(Op::Jcc), Width::W64, smallvec::smallvec![Operand::Imm(eq)]),
+            &[cases[0].1.index() as BlockId, default],
+            &[&[], &[]],
+        );
+        return;
+    }
+    let mid = cases.len() / 2;
+    let (bits, target) = cases[mid];
+    let probe = sel.new_block();
+    cmp_case(sel, scrut, width, bits);
+    sel.emit_branch(
+        MInst::new(op_id(Op::Jcc), Width::W64, smallvec::smallvec![Operand::Imm(eq)]),
+        &[target.index() as BlockId, probe],
+        &[&[], &[]],
+    );
+    sel.set_cur(probe);
+    cmp_case(sel, scrut, width, bits);
+    let lower = sel.new_block();
+    let upper = sel.new_block();
+    sel.emit_branch(
+        MInst::new(op_id(Op::Jcc), Width::W64, smallvec::smallvec![Operand::Imm(icc(glcc_mir::IcmpPred::Ult) as i64)]),
+        &[lower, upper],
+        &[&[], &[]],
+    );
+    sel.set_cur(lower);
+    switch_tree(sel, scrut, width, &cases[..mid], default);
+    sel.set_cur(upper);
+    switch_tree(sel, scrut, width, &cases[mid + 1..], default);
+}
 
 fn result_vreg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> crate::machine::VReg {
     sel.value_vreg(mir, mir.insts[inst].result.expect("instruction has a result"))
