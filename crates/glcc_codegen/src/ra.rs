@@ -5,13 +5,13 @@
 
 use regalloc2::{
     Allocation, Edit, Function as RaFunctionTrait, Inst as RaInst, InstRange, MachineEnv,
-    Operand as RaOperand, OperandConstraint, OperandKind, OperandPos, Output, PReg as RaPReg,
+    Operand as RaOperand, OperandConstraint, OperandKind, OperandPos, PReg as RaPReg,
     PRegSet, RegClass as RaRegClass, RegallocOptions, VReg as RaVReg,
 };
 use smallvec::SmallVec;
 
 use crate::isa::{Constraint, OpcodeTable, RegInfo, SlotKind, TargetIsa};
-use crate::machine::{BlockId, MBlock, MFunction, MInst, OpId, Operand, PReg, Reg, RegClass, VReg};
+use crate::machine::{BlockId, MFunction, MInst, OpId, Operand, PReg, Reg, RegClass, VReg};
 
 /// Run allocation over `f` and rewrite it in place: every virtual
 /// register operand resolves to a physical register or spill slot, the
@@ -73,7 +73,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         for (i, offs) in out.inst_alloc_offsets.iter().enumerate() {
             let end = out.inst_alloc_offsets.get(i + 1).map(|o| *o as usize).unwrap_or(out.allocs.len());
             let n = end - *offs as usize;
-            let want = ra_operands_of(f, isa, i);
+            let want = ra_operands_of(f, i);
             if n != want {
                 let mut seen = 0usize;
                 'outer: for b in &f.blocks {
@@ -104,7 +104,6 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                             regalloc2::InstOrEdit::Edit(Edit::Move { from, to }) => {
                                 eprintln!("RA SEQ b{bi}: edit {:?} -> {:?}", from, to)
                             }
-                            _ => eprintln!("RA SEQ b{bi}: other edit"),
                         }
                     }
                     match item {
@@ -388,21 +387,11 @@ fn resolve_entry_pins(plan: &mut Vec<MInst>, isa: &'static dyn TargetIsa) {
 }
 
 /// Operand count regalloc2 saw for flattened inst `i` (debug aid).
-fn ra_operands_of(f: &MFunction, isa: &'static dyn TargetIsa, i: usize) -> usize {
-    let mut n = 0usize;
-    let mut seen = 0usize;
-    for b in &f.blocks {
-        for inst in &b.insts {
-            if seen == i {
-                n = count_ra_operands(f, isa, inst);
-            }
-            seen += 1;
-        }
-    }
-    n
+fn ra_operands_of(f: &MFunction, i: usize) -> usize {
+    f.blocks.iter().flat_map(|b| &b.insts).nth(i).map(ra_operand_count).unwrap_or(0)
 }
 
-fn count_ra_operands(_f: &MFunction, _isa: &'static dyn TargetIsa, inst: &MInst) -> usize {
+fn ra_operand_count(inst: &MInst) -> usize {
     // What apply_allocs will map: every Reg::V in the operand list,
     // plus vreg bases/indices inside Mem operands.
     let mut n = 0usize;
@@ -485,7 +474,6 @@ fn ra_class(c: RegClass) -> RaRegClass {
 struct Adapter<'a> {
     f: &'a MFunction,
     ops: &'static OpcodeTable,
-    reginfo: &'static RegInfo,
     ret_preg: PReg,
     vec_ret_preg: PReg,
     /// regalloc2 instruction id → (block, index within block).
@@ -511,11 +499,9 @@ impl<'a> Adapter<'a> {
 
     fn new(f: &'a MFunction, isa: &'static dyn TargetIsa) -> Self {
         let ops = isa.opcodes();
-        let reginfo = isa.reginfo();
         let mut a = Adapter {
             f,
             ops,
-            reginfo,
             ret_preg: isa.abi().ret_reg(),
             vec_ret_preg: isa.abi().vec_ret_reg(),
             inst_loc: Vec::new(),
@@ -586,16 +572,13 @@ impl<'a> Adapter<'a> {
         }
 
         if std::env::var_os("GLCC_RA_DEBUG2").is_some() {
-            let mut start = 0usize;
             for (ri, chunk) in a.op_offsets.iter().enumerate() {
                 let end = a.op_offsets.get(ri + 1).copied().unwrap_or(a.operands.len() as u32) as usize;
                 let (bi, ii) = a.inst_loc[ri];
                 eprintln!("RA2: inst {ri} (b{bi}.{ii}) op {:?}", f.blocks[bi as usize].insts[ii].op);
                 for op in &a.operands[*chunk as usize..end] {
-                    let _ = start;
                     eprintln!("      {:?} v{} c{:?}", op.kind(), op.vreg().vreg(), op.constraint());
                 }
-                start += 1;
             }
         }
         if std::env::var_os("GLCC_RA_DEBUG").is_some() {
@@ -604,7 +587,7 @@ impl<'a> Adapter<'a> {
             for op in a.operands.iter() {
                 refs[op.vreg().vreg()] += 1;
             }
-            for (bi, b) in f.blocks.iter().enumerate() {
+            for b in &f.blocks {
                 for v in &b.params {
                     refs[v.0 as usize] += 1;
                 }

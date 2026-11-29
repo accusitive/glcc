@@ -75,17 +75,6 @@ impl CmpOp {
             CmpOp::Ge => x >= y,
         }
     }
-
-    pub(crate) fn spell(self) -> &'static str {
-        match self {
-            CmpOp::Eq => "==",
-            CmpOp::Ne => "!=",
-            CmpOp::Lt => "<",
-            CmpOp::Le => "<=",
-            CmpOp::Gt => ">",
-            CmpOp::Ge => ">=",
-        }
-    }
 }
 
 /// The fully-resolved shape of an expression value.

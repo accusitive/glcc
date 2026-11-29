@@ -7,6 +7,7 @@
 pub mod aarch64;
 pub mod arch;
 pub mod assemble;
+mod common;
 pub mod elf;
 pub mod encoding;
 pub mod expr;

@@ -639,13 +639,13 @@ pub fn plan_x86_64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mo
     // undeclared — a template scratch register must not hold a live
     // value across the block. rsp/rbp are never allocatable so their
     // mentions need no clobber (reading them is legitimate).
-    let pinned: Vec<PReg> = slots.iter().filter_map(|slot| slot.pin).collect();
+    let explicit_pins: Vec<PReg> = slots.iter().filter_map(|slot| slot.pin).collect();
     for name in mentioned_regs(&block.template) {
         let Some(preg) = reg_by_name(name) else { continue };
         if preg.class == crate::machine::RegClass::Gpr && matches!(preg.hw, 4 | 5) {
             continue;
         }
-        if !clobbers.contains(&preg) && !pinned.contains(&preg) {
+        if !clobbers.contains(&preg) && !explicit_pins.contains(&preg) {
             clobbers.push(preg);
         }
     }
@@ -655,7 +655,7 @@ pub fn plan_x86_64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mo
     // operand — so every operand referenced on a `%h` line joins the
     // same set. Regalloc has no class subsets, so pin each such slot to
     // a distinct register the rest of the plan leaves free.
-    let mut pinned: Vec<PReg> = slots.iter().filter_map(|slot| slot.pin).collect();
+    let mut pinned = explicit_pins;
     let mut used: Vec<u8> = pinned
         .iter()
         .map(|p| p.hw)
@@ -720,10 +720,28 @@ pub struct RenderCx<'a> {
     pub unique: u32,
 }
 
+/// Read a `[...]` name, leaving the cursor just past the `]`.
+fn bracket_name(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut name = String::new();
+    for c in chars.by_ref() {
+        if c == ']' {
+            break;
+        }
+        name.push(c);
+    }
+    name
+}
+
+fn named_slot(cx: &RenderCx, name: &str) -> usize {
+    cx.slots
+        .iter()
+        .position(|slot| slot.name.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("glcc native backend: asm template references unknown operand name [{name}]"))
+}
+
 /// Render the template for x86-64: `%%`, `%N`, `%cN`/`%nN`,
 /// `%bN`/`%wN`/`%kN`/`%qN`/`%hN`, `%[name]`, `%l[name]`, and `%=`.
 pub fn render_x86_64(template: &str, cx: &RenderCx) -> String {
-    let cx_template_debug = template;
     let mut out = String::with_capacity(template.len() + 16);
     let mut chars = template.chars().peekable();
     while let Some(c) = chars.next() {
@@ -745,13 +763,7 @@ pub fn render_x86_64(template: &str, cx: &RenderCx) -> String {
                 if chars.next() != Some('[') {
                     panic!("expected '[' after %l in asm template");
                 }
-                let mut name = String::new();
-                for c in chars.by_ref() {
-                    if c == ']' {
-                        break;
-                    }
-                    name.push(c);
-                }
+                let name = bracket_name(&mut chars);
                 let Some(index) = cx.labels.iter().position(|label| *label == name) else {
                     panic!("glcc native backend: asm template references unknown label [{name}]");
                 };
@@ -759,22 +771,9 @@ pub fn render_x86_64(template: &str, cx: &RenderCx) -> String {
             }
             Some('[') => {
                 chars.next();
-                let mut name = String::new();
-                for c in chars.by_ref() {
-                    if c == ']' {
-                        break;
-                    }
-                    name.push(c);
-                }
-                let Some(index) = cx.slots.iter().position(|slot| slot.name.as_deref() == Some(&name)) else {
-                    panic!("glcc native backend: asm template references unknown operand name [{name}]");
-                };
+                let name = bracket_name(&mut chars);
+                let index = named_slot(cx, &name);
                 out.push_str(&expand_x86_64(cx, index, None));
-            }
-            Some('%') => {
-                // GCC escapes a literal percent sign as `%%`.
-                chars.next();
-                out.push('%');
             }
             _ => {
                 let modifier = match chars.peek() {
@@ -789,16 +788,8 @@ pub fn render_x86_64(template: &str, cx: &RenderCx) -> String {
                 // (`%c[size]` prints the constant without the `$`).
                 if chars.peek() == Some(&'[') {
                     chars.next();
-                    let mut name = String::new();
-                    for c in chars.by_ref() {
-                        if c == ']' {
-                            break;
-                        }
-                        name.push(c);
-                    }
-                    let Some(index) = cx.slots.iter().position(|slot| slot.name.as_deref() == Some(&name)) else {
-                        panic!("glcc native backend: asm template references unknown operand name [{name}]");
-                    };
+                    let name = bracket_name(&mut chars);
+                    let index = named_slot(cx, &name);
                     out.push_str(&expand_x86_64(cx, index, modifier));
                     continue;
                 }
@@ -814,7 +805,7 @@ pub fn render_x86_64(template: &str, cx: &RenderCx) -> String {
                 let Ok(index) = digits.parse::<usize>() else {
                     panic!("bad `%` sequence in asm template: %{}{modifier:?}
 TEMPLATE:
-{}", digits, cx_template_debug);
+{}", digits, template);
                 };
                 if index >= cx.slots.len() {
                     panic!("glcc native backend: asm template references operand {index} which does not exist");
@@ -982,10 +973,14 @@ pub fn blob_x86_64(
     preg_of: &dyn Fn(usize) -> PReg,
 ) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>), String> {
     let cx = RenderCx { slots, preg_of, labels, unique };
+    let selector = if is_goto {
+        let slot = slots.iter().position(|slot| matches!(slot.kind, AsmSlotKind::Sel)).expect("goto block without a selector slot");
+        Some(GPR_K[(cx.preg_of)(slot).hw as usize])
+    } else {
+        None
+    };
     let mut text = String::new();
-    if is_goto {
-        let sel_slot = slots.iter().position(|slot| matches!(slot.kind, AsmSlotKind::Sel)).expect("goto block without a selector slot");
-        let sel = GPR_K[(cx.preg_of)(sel_slot).hw as usize];
+    if let Some(sel) = selector {
         // The stubs live before the template: control enters the blob
         // at its start, so a jump skips over them, and each stub writes
         // its selector number and rejoins after the fallthrough clear.
@@ -1003,9 +998,7 @@ pub fn blob_x86_64(
     if !text.ends_with('\n') {
         text.push('\n');
     }
-    if is_goto {
-        let sel_slot = slots.iter().position(|slot| matches!(slot.kind, AsmSlotKind::Sel)).expect("goto block without a selector slot");
-        let sel = GPR_K[(cx.preg_of)(sel_slot).hw as usize];
+    if let Some(sel) = selector {
         text.push_str(&format!("\txorl %{sel}, %{sel}\n\t.Lasm{unique}_merge:\n"));
     }
     assemble_x86_64(&text)

@@ -14,8 +14,10 @@
 
 use crate::arch::Backend;
 use crate::assemble::{Fixup, Reloc, Section, Symbol, Target};
+use crate::common::{err_op, fits_signed, sign_extend as sext};
 use crate::encoding::{Encoded, FieldLayout, FixupReq};
 use crate::expr::{EvalCtx, Expr, ModKind, RValue};
+use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
 use crate::gas::GTok;
 use object::{Architecture, Endianness};
 use std::collections::HashMap;
@@ -143,7 +145,7 @@ fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels
             Ok(Operand::Reg(reg))
         }
         _ => {
-            let disp = t.expr(lineno, numlabels)?;
+            let disp = t.rv_expr(lineno, numlabels)?;
             if t.eat_punct("(") {
                 let base = parse_reg_operand(t)?;
                 if !t.eat_punct(")") {
@@ -175,43 +177,17 @@ fn parse_modifier(name: &str, t: &mut GToks, lineno: usize, numlabels: &crate::g
         "pcrel_lo" => ModKind::PcrelLo,
         _ => return Err(format!("unknown relocation modifier `%{name}'")),
     };
-    let inner = t.expr(lineno, numlabels)?;
+    let inner = t.rv_expr(lineno, numlabels)?;
     if !t.eat_punct(")") {
         return Err("expected `)' after relocation modifier".into());
     }
     Ok(Expr::Mod { kind, inner: Box::new(inner) })
 }
 
-struct GToks<'a> {
-    g: &'a [GTok],
-    pos: usize,
-}
-
 impl GToks<'_> {
-    fn bump(&mut self) -> Option<&GTok> {
-        let t = self.g.get(self.pos);
-        if t.is_some() {
-            self.pos += 1;
-        }
-        t
-    }
-
-    fn peek(&self) -> Option<&GTok> {
-        self.g.get(self.pos)
-    }
-
-    fn eat_punct(&mut self, p: &str) -> bool {
-        if matches!(self.peek(), Some(GTok::Punct(q)) if *q == p) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Expression up to the next `(`, `)` or `,` (GAS syntax: parens are
+    /// RISC-V expression up to the next `(`, `)` or `,` (parens are
     /// register/memory syntax, not grouping).
-    fn expr(&mut self, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Expr, String> {
+    fn rv_expr(&mut self, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Expr, String> {
         let mut toks = Vec::new();
         while let Some(tok) = self.peek() {
             match tok {
@@ -226,9 +202,7 @@ impl GToks<'_> {
                     self.pos += 1;
                 }
                 GTok::NumRef(d, fwd) => {
-                    let name = if *fwd { numlabels.next_at(lineno + 1, *d) } else { numlabels.last_before(lineno, *d) }
-                        .ok_or_else(|| format!("no `{d}' label defined in that direction"))?;
-                    toks.push(crate::parse::Tok::Ident(name));
+                    toks.push(crate::parse::Tok::Ident(numeric_ref_name(numlabels, lineno, *d, *fwd)?));
                     self.pos += 1;
                 }
                 GTok::Punct(p) => {
@@ -241,8 +215,7 @@ impl GToks<'_> {
         if toks.is_empty() {
             return Err("expected expression".into());
         }
-        let mut t = crate::parse::Toks::new(toks);
-        crate::parse::parse_expr(&mut t, 0)
+        eval_expr_toks(toks)
     }
 }
 
@@ -391,19 +364,9 @@ const R_RISCV_LO12_I: u32 = 27;
 const R_RISCV_LO12_S: u32 = 28;
 const R_RISCV_RELAX: u32 = 51;
 
-/// Sign-extend the low `bits` of `v`.
-fn sext(v: i64, bits: u32) -> i64 {
-    let shift = 64 - bits;
-    (v << shift) >> shift
-}
-
 /// gas RISCV_CONST_HIGH_PART: hi such that hi + sext12(lo) == v.
 fn high_part(v: i64) -> i64 {
     (v + 0x800) & !0xfff
-}
-
-fn fits_signed(v: i64, bits: u32) -> bool {
-    sext(v, bits) == v
 }
 
 struct Enc {
@@ -418,6 +381,10 @@ impl Enc {
 
     fn push_c(&mut self, word: u32) {
         self.bytes.extend_from_slice(&word.to_le_bytes()[..2]);
+    }
+
+    fn fixup(&mut self, at: usize, size: u8, val: RValue, pcrel: bool, layout: FieldLayout) {
+        self.fixups.push(FixupReq { at, size, val, pcrel, rel_base: 0, layout });
     }
 }
 
@@ -1054,26 +1021,23 @@ fn encode_csr(enc: &mut Enc, mn: &str, ops: &[Operand]) -> Result<(), String> {
         (None, Some(_)) => csr_num(&ops[0])?,
         _ => unreachable!(),
     };
+    let zimm = |z: &i64| -> Result<u8, String> {
+        if (0..=31).contains(z) {
+            Ok(*z as u8)
+        } else {
+            Err(format!("{mn}: zimm {z} out of range"))
+        }
+    };
     let word = match (rd, rs) {
         (Some(_), Some(_)) => match &ops[2] {
             Operand::Reg(r) if !imm_form => enc_r(0, 0, *r, f3, rd_of(ops)?, OPC_SYSTEM),
-            Operand::Imm(Expr::Int(z)) if imm_form => {
-                if !(0..=31).contains(z) {
-                    return Err(format!("{mn}: zimm {z} out of range"));
-                }
-                enc_r(0, 0, *z as u8, f3, rd_of(ops)?, OPC_SYSTEM)
-            }
+            Operand::Imm(Expr::Int(z)) if imm_form => enc_r(0, 0, zimm(z)?, f3, rd_of(ops)?, OPC_SYSTEM),
             _ => return Err(err_op(base)),
         },
         (Some(_), None) => enc_r(0, 0, 0, f3, rd_of(ops)?, OPC_SYSTEM),
         (None, Some(_)) => match &ops[1] {
             Operand::Reg(r) if !imm_form => enc_r(0, 0, *r, f3, 0, OPC_SYSTEM),
-            Operand::Imm(Expr::Int(z)) if imm_form => {
-                if !(0..=31).contains(z) {
-                    return Err(format!("{mn}: zimm {z} out of range"));
-                }
-                enc_r(0, 0, *z as u8, f3, 0, OPC_SYSTEM)
-            }
+            Operand::Imm(Expr::Int(z)) if imm_form => enc_r(0, 0, zimm(z)?, f3, 0, OPC_SYSTEM),
             _ => return Err(err_op(base)),
         },
         _ => unreachable!(),
@@ -1087,17 +1051,11 @@ fn encode_csr(enc: &mut Enc, mn: &str, ops: &[Operand]) -> Result<(), String> {
 // ---------------------------------------------------------------------
 
 fn expect_ops_min(ops: &[Operand], n: usize, mn: &str) -> Result<(), String> {
-    if ops.len() < n {
-        return Err(format!("`{mn}': too few operands"));
-    }
-    Ok(())
+    crate::common::expect_ops_min(ops, n, mn)
 }
 
 fn expect_ops(ops: &[Operand], n: usize, mn: &str) -> Result<(), String> {
-    if ops.len() != n {
-        return Err(format!("`{mn}': expected {n} operands, got {}", ops.len()));
-    }
-    Ok(())
+    crate::common::expect_ops(ops, n, mn)
 }
 
 fn one_reg(ops: &[Operand], mn: &str) -> Result<u8, String> {
@@ -1129,10 +1087,6 @@ fn rd_of(ops: &[Operand]) -> Result<u8, String> {
         Operand::Reg(r) => Ok(*r),
         _ => Err("first operand must be a register".into()),
     }
-}
-
-fn err_op(mn: &str) -> String {
-    format!("`{mn}': bad operand forms")
 }
 
 fn imm_val(e: &Expr, ctx: &EvalCtx) -> Result<Imm, String> {
@@ -1296,27 +1250,13 @@ fn emit_i(enc: &mut Enc, rd: u8, rs1: u8, imm: Imm, funct3: u32, opc: u32) -> Re
                 return Err("%pcrel_lo label must reference an auipc".into());
             };
             let word = enc_i(0, rs1, funct3, rd, opc);
-            enc.bytes.extend_from_slice(&word.to_le_bytes());
-            enc.fixups.push(FixupReq {
-                at: enc.bytes.len() - 4,
-                size: 4,
-                val,
-                pcrel: false,
-                rel_base: 0,
-                layout: FieldLayout::RvPcrelLo12I,
-            });
+            enc.push(word);
+            enc.fixup(enc.bytes.len() - 4, 4, val, false, FieldLayout::RvPcrelLo12I);
         }
         Imm::Fix(val) => {
             let word = enc_i(0, rs1, funct3, rd, opc);
-            enc.bytes.extend_from_slice(&word.to_le_bytes());
-            enc.fixups.push(FixupReq {
-                at: enc.bytes.len() - 4,
-                size: 4,
-                val,
-                pcrel: false,
-                rel_base: 0,
-                layout: FieldLayout::RvLo12I,
-            });
+            enc.push(word);
+            enc.fixup(enc.bytes.len() - 4, 4, val, false, FieldLayout::RvLo12I);
         }
     }
     Ok(())
@@ -1337,15 +1277,8 @@ fn emit_lui(enc: &mut Enc, rd: u8, val: RValue, pcrel: bool) -> Result<(), Strin
         }
         v => {
             let word = enc_u(0, rd, OPC_LUI);
-            enc.bytes.extend_from_slice(&word.to_le_bytes());
-            enc.fixups.push(FixupReq {
-                at: enc.bytes.len() - 4,
-                size: 4,
-                val: v,
-                pcrel,
-                rel_base: 0,
-                layout: FieldLayout::RvHi20,
-            });
+            enc.push(word);
+            enc.fixup(enc.bytes.len() - 4, 4, v, pcrel, FieldLayout::RvHi20);
         }
     }
     Ok(())
@@ -1358,15 +1291,8 @@ fn emit_auipc(enc: &mut Enc, rd: u8, val: RValue, _pcrel: bool, _ctx: &EvalCtx) 
         }
         v => {
             let word = enc_u(0, rd, OPC_AUIPC);
-            enc.bytes.extend_from_slice(&word.to_le_bytes());
-            enc.fixups.push(FixupReq {
-                at: enc.bytes.len() - 4,
-                size: 4,
-                val: v,
-                pcrel: true,
-                rel_base: 0,
-                layout: FieldLayout::RvPcrelHi20,
-            });
+            enc.push(word);
+            enc.fixup(enc.bytes.len() - 4, 4, v, true, FieldLayout::RvPcrelHi20);
         }
     }
     Ok(())
@@ -1378,29 +1304,17 @@ fn emit_auipc(enc: &mut Enc, rd: u8, val: RValue, _pcrel: bool, _ctx: &EvalCtx) 
 fn emit_pcrel_lo(enc: &mut Enc, rd: u8, rs1: u8, auipc_off: i64, sect: usize, store: bool) -> Result<(), String> {
     let word = enc_i(0, rs1, 0x0, rd, OPC_OP_IMM);
     enc.bytes.extend_from_slice(&word.to_le_bytes());
-    enc.fixups.push(FixupReq {
-        at: enc.bytes.len() - 4,
-        size: 4,
-        val: RValue::SectVal { sect, off: auipc_off, sym: None },
-        pcrel: false,
-        rel_base: 0,
-        layout: if store { FieldLayout::RvPcrelLo12S } else { FieldLayout::RvPcrelLo12I },
-    });
+    let val = RValue::SectVal { sect, off: auipc_off, sym: None };
+    let layout = if store { FieldLayout::RvPcrelLo12S } else { FieldLayout::RvPcrelLo12I };
+    enc.fixup(enc.bytes.len() - 4, 4, val, false, layout);
     Ok(())
 }
 
 /// call/tail's jalr half: R_RISCV_CALL_PLT covers both words.
 fn emit_call_jalr(enc: &mut Enc, rd: u8, rs1: u8, val: RValue) -> Result<(), String> {
     let word = enc_i(0, rs1, 0x0, rd, OPC_JALR);
-    enc.bytes.extend_from_slice(&word.to_le_bytes());
-    enc.fixups.push(FixupReq {
-        at: enc.bytes.len() - 8,
-        size: 8,
-        val,
-        pcrel: false,
-        rel_base: 0,
-        layout: FieldLayout::RvCall,
-    });
+    enc.push(word);
+    enc.fixup(enc.bytes.len() - 8, 8, val, false, FieldLayout::RvCall);
     Ok(())
 }
 
@@ -1434,14 +1348,7 @@ fn emit_jal(enc: &mut Enc, rd: u8, target: Imm, ctx: &EvalCtx, relax_state: u8) 
             Imm::Fix(_) => {
                 let word = enc_cj(5, 0);
                 enc.bytes.extend_from_slice(&word.to_le_bytes()[..2]);
-                enc.fixups.push(FixupReq {
-                    at: 0,
-                    size: 2,
-                    val: branch_val(&target),
-                    pcrel: true,
-                    rel_base: 0,
-                    layout: FieldLayout::RvJal,
-                });
+                enc.fixup(0, 2, branch_val(&target), true, FieldLayout::RvJal);
                 return Ok(());
             }
             Imm::PcrelLo(_) => {}
@@ -1457,15 +1364,8 @@ fn emit_jal(enc: &mut Enc, rd: u8, target: Imm, ctx: &EvalCtx, relax_state: u8) 
         }
         Imm::Fix(val) => {
             let word = enc_j(0, rd, OPC_JAL);
-            enc.bytes.extend_from_slice(&word.to_le_bytes());
-            enc.fixups.push(FixupReq {
-                at: 0,
-                size: 4,
-                val,
-                pcrel: true,
-                rel_base: 0,
-                layout: FieldLayout::RvJal,
-            });
+            enc.push(word);
+            enc.fixup(0, 4, val, true, FieldLayout::RvJal);
         }
         Imm::PcrelLo(_) => return Err("%pcrel_lo is not a jump target".into()),
     }
@@ -1492,14 +1392,7 @@ fn emit_branch(enc: &mut Enc, funct3: u32, rs1: u8, rs2: u8, target: Imm, ctx: &
                 Imm::Fix(_) => {
                     let word = enc_cb(c_funct, rp, 0);
                     enc.bytes.extend_from_slice(&word.to_le_bytes()[..2]);
-                    enc.fixups.push(FixupReq {
-                        at: 0,
-                        size: 2,
-                        val: branch_val(&target),
-                        pcrel: true,
-                        rel_base: 0,
-                        layout: FieldLayout::RvBranch,
-                    });
+                    enc.fixup(0, 2, branch_val(&target), true, FieldLayout::RvBranch);
                     return Ok(());
                 }
                 Imm::PcrelLo(_) => {}
@@ -1553,15 +1446,8 @@ fn emit_branch(enc: &mut Enc, funct3: u32, rs1: u8, rs2: u8, target: Imm, ctx: &
         }
         Imm::Fix(val) => {
             let word = enc_b(0, rs2, rs1, funct3, OPC_BRANCH);
-            enc.bytes.extend_from_slice(&word.to_le_bytes());
-            enc.fixups.push(FixupReq {
-                at: 0,
-                size: 4,
-                val,
-                pcrel: true,
-                rel_base: 0,
-                layout: FieldLayout::RvBranch,
-            });
+            enc.push(word);
+            enc.fixup(0, 4, val, true, FieldLayout::RvBranch);
         }
         Imm::PcrelLo(_) => return Err("%pcrel_lo is not a branch target".into()),
     }
@@ -1592,14 +1478,7 @@ fn emit_load(enc: &mut Enc, rd: u8, op: &Operand, funct3: u32, ctx: &EvalCtx) ->
                 (Some(ModKind::Lo), v) => {
                     let word = enc_i(0, *base, funct3, rd, OPC_LOAD);
                     enc.bytes.extend_from_slice(&word.to_le_bytes());
-                    enc.fixups.push(FixupReq {
-                        at: 0,
-                        size: 4,
-                        val: v,
-                        pcrel: false,
-                        rel_base: 0,
-                        layout: FieldLayout::RvLo12I,
-                    });
+                    enc.fixup(0, 4, v, false, FieldLayout::RvLo12I);
                 }
                 (Some(ModKind::PcrelLo), v) => {
                     let RValue::SectVal { .. } = &v else {
@@ -1607,14 +1486,7 @@ fn emit_load(enc: &mut Enc, rd: u8, op: &Operand, funct3: u32, ctx: &EvalCtx) ->
                     };
                     let word = enc_i(0, *base, funct3, rd, OPC_LOAD);
                     enc.bytes.extend_from_slice(&word.to_le_bytes());
-                    enc.fixups.push(FixupReq {
-                        at: 0,
-                        size: 4,
-                        val: v,
-                        pcrel: false,
-                        rel_base: 0,
-                        layout: FieldLayout::RvPcrelLo12I,
-                    });
+                    enc.fixup(0, 4, v, false, FieldLayout::RvPcrelLo12I);
                 }
                 _ => return Err("load offset must be constant or %lo".into()),
             }
@@ -1626,19 +1498,13 @@ fn emit_load(enc: &mut Enc, rd: u8, op: &Operand, funct3: u32, ctx: &EvalCtx) ->
             let here = ctx.cur_off;
             emit_auipc(enc, rd, val, true, ctx)?;
             let word = enc_i(0, rd, funct3, rd, OPC_LOAD);
-            enc.bytes.extend_from_slice(&word.to_le_bytes());
-            enc.fixups.push(FixupReq {
-                at: 4,
-                size: 4,
-                val: RValue::SectVal {
-                    sect: ctx.cur_sect,
-                    off: here,
-                    sym: None,
-                },
-                pcrel: false,
-                rel_base: 0,
-                layout: FieldLayout::RvPcrelLo12I,
-            });
+            enc.push(word);
+            let lo = RValue::SectVal {
+                sect: ctx.cur_sect,
+                off: here,
+                sym: None,
+            };
+            enc.fixup(4, 4, lo, false, FieldLayout::RvPcrelLo12I);
             Ok(())
         }
         Operand::Reg(_) => Err("load needs a memory operand".into()),
@@ -1709,14 +1575,7 @@ fn emit_store(enc: &mut Enc, ops: &[Operand], funct3: u32, ctx: &EvalCtx) -> Res
                 (Some(ModKind::Lo), v) => {
                     let word = enc_s(0, rs2, *base, funct3, OPC_STORE);
                     enc.bytes.extend_from_slice(&word.to_le_bytes());
-                    enc.fixups.push(FixupReq {
-                        at: 0,
-                        size: 4,
-                        val: v,
-                        pcrel: false,
-                        rel_base: 0,
-                        layout: FieldLayout::RvLo12S,
-                    });
+                    enc.fixup(0, 4, v, false, FieldLayout::RvLo12S);
                 }
                 (Some(ModKind::PcrelLo), v) => {
                     let RValue::SectVal { .. } = &v else {
@@ -1724,14 +1583,7 @@ fn emit_store(enc: &mut Enc, ops: &[Operand], funct3: u32, ctx: &EvalCtx) -> Res
                     };
                     let word = enc_s(0, rs2, *base, funct3, OPC_STORE);
                     enc.bytes.extend_from_slice(&word.to_le_bytes());
-                    enc.fixups.push(FixupReq {
-                        at: 0,
-                        size: 4,
-                        val: v,
-                        pcrel: false,
-                        rel_base: 0,
-                        layout: FieldLayout::RvPcrelLo12S,
-                    });
+                    enc.fixup(0, 4, v, false, FieldLayout::RvPcrelLo12S);
                 }
                 _ => return Err("store offset must be constant or %lo".into()),
             }
@@ -1754,18 +1606,11 @@ fn emit_store(enc: &mut Enc, ops: &[Operand], funct3: u32, ctx: &EvalCtx) -> Res
             emit_auipc(enc, rt, val, true, ctx)?;
             let word = enc_s(0, rs2, rt, funct3, OPC_STORE);
             enc.bytes.extend_from_slice(&word.to_le_bytes());
-            enc.fixups.push(FixupReq {
-                at: 4,
-                size: 4,
-                val: RValue::SectVal {
+            enc.fixup(4, 4, RValue::SectVal {
                     sect: ctx.cur_sect,
                     off: here,
                     sym: None,
-                },
-                pcrel: false,
-                rel_base: 0,
-                layout: FieldLayout::RvPcrelLo12S,
-            });
+                }, false, FieldLayout::RvPcrelLo12S);
             Ok(())
         }
         Operand::Reg(_) => Err("store needs a memory operand".into()),

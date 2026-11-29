@@ -352,9 +352,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 self.emit(func, frame, combined, mir_ty.clone())
             }
             AtomicOp::Fence { .. } => {
-                for arg in args {
-                    let _ = self.expr_value(module, func, frame, funcs, externs, globals, arg);
-                }
+                let _ = self.expr_values(module, func, frame, funcs, externs, globals, args);
                 self.emit_unit(func, frame, mir::InstKind::AtomicFence);
                 self.iconst(func, 32, 0)
             }

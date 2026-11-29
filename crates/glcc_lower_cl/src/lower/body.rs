@@ -229,6 +229,13 @@ pub(crate) fn map_entry_params(&mut self, builder: &mut FunctionBuilder, mir_fun
     // creation and store emission are deterministic across runs
     // (`HashMap` iteration would permute them via its random seed).
     let mut pieces: BTreeMap<usize, (mir::Ty, Vec<(u64, ClifValue)>)> = BTreeMap::new();
+    let mut push_piece = |owner: usize, offset: u64, v: ClifValue| {
+        pieces
+            .entry(owner)
+            .or_insert_with(|| (param_mir_ty(mir_func, owner), Vec::new()))
+            .1
+            .push((offset, v));
+    };
     let mut addrs: BTreeMap<usize, ClifValue> = BTreeMap::new();
     // `StructArgument` already points at the callee's own copy in the
     // incoming stack area, so it can be used in place.
@@ -246,20 +253,14 @@ pub(crate) fn map_entry_params(&mut self, builder: &mut FunctionBuilder, mir_fun
             abi::SlotKind::Value { owner, offset } => {
                 let v = params[slot_idx];
                 slot_idx += 1;
-                let mir_ty = param_mir_ty(mir_func, owner);
-                if !mir_ty.is_aggregate() {
-                    // Scalars may still span slots (128-bit pairs);
-                    // collect them for joining below.
-                    pieces.entry(owner).or_insert_with(|| (mir_ty, Vec::new())).1.push((offset, v));
-                    continue;
-                }
-                pieces.entry(owner).or_insert_with(|| (mir_ty, Vec::new())).1.push((offset, v));
+                // Scalars may still span slots (128-bit pairs); both they
+                // and aggregates collect here for joining below.
+                push_piece(owner, offset, v);
             }
             abi::SlotKind::Chunk { owner, index } => {
                 let v = params[slot_idx];
                 slot_idx += 1;
-                let mir_ty = param_mir_ty(mir_func, owner);
-                pieces.entry(owner).or_insert_with(|| (mir_ty, Vec::new())).1.push((index * 8, v));
+                push_piece(owner, index * 8, v);
             }
             abi::SlotKind::StackAddr { owner } => {
                 let v = params[slot_idx];
@@ -273,6 +274,7 @@ pub(crate) fn map_entry_params(&mut self, builder: &mut FunctionBuilder, mir_fun
             }
         }
     }
+    drop(push_piece);
     for (owner, (mir_ty, parts)) in &pieces {
         let Some(mir_param) = mir_func.blocks[mir_func.entry].params.get(*owner).copied() else {
             continue;

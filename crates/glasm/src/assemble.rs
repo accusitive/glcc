@@ -3,7 +3,7 @@
 
 use crate::arch::{Backend, Insn};
 use crate::encoding::FieldLayout;
-use crate::expr::{EvalCtx, RValue, SymLookup, SymbolVal};
+use crate::expr::{EvalCtx, Expr, RValue, SymLookup, SymbolVal};
 use crate::insn::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -191,6 +191,8 @@ pub fn assemble_with(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: 
     let mut force_long: HashMap<usize, u8> = HashMap::new();
     for _attempt in 0..MAX_PASSES {
         let undefined = RefCell::new(Vec::new());
+        // Every pass starts from empty section buffers; symbol values
+        // persist as the previous pass's estimates.
         let prev_lens: Vec<i64> = sections.iter().map(|s| s.data.len() as i64).collect();
         let prev_syms: Vec<i64> = symbols.iter().map(|s| s.value).collect();
         for s in &mut sections {
@@ -202,7 +204,11 @@ pub fn assemble_with(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: 
             s.defined = false;
         }
         let (fixups, mut errors) = run_pass(&mut sections, &mut symbols, stmts, &force_long, &undefined, backend);
-        let changed = sections.iter().map(|s| s.data.len() as i64).collect::<Vec<_>>() != prev_lens || symbols.iter().map(|s| s.value).collect::<Vec<_>>() != prev_syms;
+        // A pass converges once no section grew/shrank and no symbol
+        // moved relative to the previous pass.
+        let lens_changed = sections.iter().map(|s| s.data.len() as i64).collect::<Vec<_>>() != prev_lens;
+        let syms_changed = symbols.iter().map(|s| s.value).collect::<Vec<_>>() != prev_syms;
+        let changed = lens_changed || syms_changed;
 
         // Relax branches whose displacement outgrew their field, based on
         // real section-relative targets. Externs and other sections have
@@ -230,9 +236,9 @@ pub fn assemble_with(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: 
         }
 
         if !changed && !relaxed {
-            // Lenient mode drops the undefined-symbol eval errors: the
-            // undeclared references become externs and the next pass
-            // resolves them through relocations.
+            // Stable layout: either finalize or, in lenient mode, adopt
+            // undeclared references as externs and run one more pass so
+            // their fixups relocate.
             if !strict_undefined {
                 errors.retain(|e| !e.msg.starts_with("undefined symbol"));
             }
@@ -380,16 +386,7 @@ fn run_pass(
                 }),
             },
             Stmt::Set { name, value, line } => {
-                let tab = SymTab { syms: symbols, undefined };
-                let ctx = EvalCtx {
-                    cur_sect,
-                    cur_off,
-                    syms: &tab,
-                    optimistic: true,
-                    unknown_hit: None,
-                };
-                let evaluated = value.eval(&ctx);
-                drop(ctx);
+                let evaluated = eval_expr(symbols, undefined, cur_sect, cur_off, value);
                 match evaluated {
                     Ok(RValue::Const(c)) => {
                         let i = intern(symbols, name);
@@ -433,15 +430,7 @@ fn run_pass(
                 }
             }
             Stmt::Align(e, line) => {
-                let tab = SymTab { syms: symbols, undefined };
-                let ctx = EvalCtx {
-                    cur_sect,
-                    cur_off,
-                    syms: &tab,
-                    optimistic: true,
-                    unknown_hit: None,
-                };
-                match e.eval(&ctx) {
+                match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
                     Ok(RValue::Const(a)) if a > 0 && (a & (a - 1)) == 0 => {
                         let pad = pad_to(cur_off, a);
                         emit_fill(sections, cur_sect, &mut cur_off, pad, backend.text_fill());
@@ -454,15 +443,7 @@ fn run_pass(
                 }
             }
             Stmt::Org(e, line) => {
-                let tab = SymTab { syms: symbols, undefined };
-                let ctx = EvalCtx {
-                    cur_sect,
-                    cur_off,
-                    syms: &tab,
-                    optimistic: true,
-                    unknown_hit: None,
-                };
-                match e.eval(&ctx) {
+                match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
                     // A same-section label operand (`2b+12`) reads as a
                     // section-relative value; patch counts stay within
                     // the section, so the offset is directly comparable.
@@ -486,25 +467,16 @@ fn run_pass(
                 }
             }
             Stmt::Data { size, items, line } => {
-                let tab = SymTab { syms: symbols, undefined };
-                let ctx = EvalCtx {
-                    cur_sect,
-                    cur_off,
-                    syms: &tab,
-                    optimistic: true,
-                    unknown_hit: None,
-                };
                 let mut vals: Vec<(Option<RValue>, u8, Vec<u8>)> = Vec::new();
                 for item in items {
                     match item {
                         DataItem::Str(bytes) => vals.push((None, *size, bytes.clone())),
-                        DataItem::Expr(e) => match e.eval(&ctx) {
+                        DataItem::Expr(e) => match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
                             Ok(v) => vals.push((Some(v), *size, Vec::new())),
                             Err(m) => errors.push(AsmError { line: *line, msg: m }),
                         },
                     }
                 }
-                drop(ctx);
                 for (v, size, bytes) in vals {
                     match v {
                         None => {
@@ -519,16 +491,7 @@ fn run_pass(
                 }
             }
             Stmt::Reserve { size, count, line } => {
-                let tab = SymTab { syms: symbols, undefined };
-                let ctx = EvalCtx {
-                    cur_sect,
-                    cur_off,
-                    syms: &tab,
-                    optimistic: true,
-                    unknown_hit: None,
-                };
-                let evaluated = count.eval(&ctx);
-                drop(ctx);
+                let evaluated = eval_expr(symbols, undefined, cur_sect, cur_off, count);
                 match evaluated {
                     Ok(RValue::Const(n)) if n >= 0 => {
                         let nobits = matches!(sections[cur_sect].flags, SectionFlags::Bss) || matches!(sections[cur_sect].flags, SectionFlags::Custom { nobits: true, .. });
@@ -553,28 +516,20 @@ fn run_pass(
                 }
             }
             Stmt::IncBin { path, skip, count, line } => {
-                let ctx = EvalCtx {
-                    cur_sect,
-                    cur_off,
-                    syms: &SymTab { syms: symbols, undefined },
-                    optimistic: true,
-                    unknown_hit: None,
-                };
-                let skip = match skip.eval(&ctx) {
+                let skip = match eval_expr(symbols, undefined, cur_sect, cur_off, skip) {
                     Ok(RValue::Const(v)) => v.max(0) as usize,
                     Ok(_) | Err(_) => {
                         errors.push(AsmError { line: *line, msg: "incbin skip must be constant".into() });
                         0
                     }
                 };
-                let count = match count.eval(&ctx) {
+                let count = match eval_expr(symbols, undefined, cur_sect, cur_off, count) {
                     Ok(RValue::Const(v)) => v.max(0),
                     Ok(_) | Err(_) => {
                         errors.push(AsmError { line: *line, msg: "incbin count must be constant".into() });
                         i64::MAX
                     }
                 };
-                drop(ctx);
                 match std::fs::read(path.as_str()) {
                     Ok(bytes) => {
                         for b in bytes.into_iter().skip(skip).take(count as usize) {
@@ -589,15 +544,7 @@ fn run_pass(
                 }
             }
             Stmt::Times { count, inner, line } => {
-                let tab = SymTab { syms: symbols, undefined };
-                let ctx = EvalCtx {
-                    cur_sect,
-                    cur_off,
-                    syms: &tab,
-                    optimistic: true,
-                    unknown_hit: None,
-                };
-                let count = match count.eval(&ctx) {
+                let count = match eval_expr(symbols, undefined, cur_sect, cur_off, count) {
                     // Negative counts clamp to zero (GAS); the kernel's
                     // `.skip -((diff) > 0) * diff` guards emit exactly -1.
                     Ok(RValue::Const(n)) => n.max(0),
@@ -619,14 +566,13 @@ fn run_pass(
                     for item in items {
                         match item {
                             DataItem::Str(bytes) => vals.push((None, *size, bytes.clone())),
-                            DataItem::Expr(e) => match e.eval(&ctx) {
+                            DataItem::Expr(e) => match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
                                 Ok(v) => vals.push((Some(v), *size, Vec::new())),
                                 Err(m) => errors.push(AsmError { line: *line, msg: m }),
                             },
                         }
                     }
                 }
-                drop(ctx);
                 for _ in 0..count {
                     match inner.as_ref() {
                         Stmt::Data { .. } => {
@@ -672,16 +618,8 @@ fn run_pass(
                 }
             }
             Stmt::Comm { name, size, align, global, line } => {
-                let tab = SymTab { syms: symbols, undefined };
-                let ctx = EvalCtx {
-                    cur_sect,
-                    cur_off,
-                    syms: &tab,
-                    optimistic: true,
-                    unknown_hit: None,
-                };
                 let default_align = |n: i64| (1..=63).find(|p| (1i64 << p) >= n).map_or(16, |p| (1i64 << p).min(16));
-                let (size, align) = match (size.eval(&ctx), align) {
+                let (size, align) = match (eval_expr(symbols, undefined, cur_sect, cur_off, size), align) {
                     (Ok(RValue::Const(n)), a) if n > 0 => (n, a.unwrap_or(default_align(n) as u64) as i64),
                     (Ok(_), _) => {
                         errors.push(AsmError {
@@ -695,7 +633,6 @@ fn run_pass(
                         (0, 1)
                     }
                 };
-                drop(ctx);
                 // Carve the block out of .bss regardless of the current
                 // section.
                 let bss = ensure_section(sections, ".bss", SectionFlags::Bss);
@@ -745,6 +682,20 @@ fn run_pass(
 
 fn pad_to(off: i64, align: i64) -> i64 {
     (-off).rem_euclid(align)
+}
+
+/// Evaluate one expression against the current symbol table. Optimistic:
+/// a forward reference uses the previous pass's value as an estimate.
+fn eval_expr(syms: &[Symbol], undefined: &RefCell<Vec<String>>, cur_sect: usize, cur_off: i64, e: &Expr) -> Result<RValue, String> {
+    let tab = SymTab { syms, undefined };
+    let ctx = EvalCtx {
+        cur_sect,
+        cur_off,
+        syms: &tab,
+        optimistic: true,
+        unknown_hit: None,
+    };
+    e.eval(&ctx)
 }
 
 fn emit_fill(sections: &mut [Section], sect: usize, cur_off: &mut i64, mut pad: i64, pattern: &[u8]) {

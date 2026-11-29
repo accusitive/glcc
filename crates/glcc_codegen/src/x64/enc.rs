@@ -104,7 +104,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                         other => panic!("glcc native backend: asm operand {other:?} was not allocated"),
                     }
                 }
-                let (bytes, frag_relocs, sides) = crate::asm::blob_x86_64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i))
+                let (bytes, _, _) = crate::asm::blob_x86_64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i))
                     .unwrap_or_else(|reason| panic!("glcc native backend: inline asm encoding failed: {reason}"));
                 out.bytes.extend_from_slice(&bytes);
                 for (rel, symop) in &blob.sym_relocs {

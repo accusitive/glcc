@@ -123,6 +123,17 @@ enum Tok {
     Comma,
 }
 
+/// C integer literal: hex (`0x`), octal (leading zero), or decimal.
+fn parse_int(text: &str) -> Option<u64> {
+    if let Some(h) = text.strip_prefix("0x").or(text.strip_prefix("0X")) {
+        u64::from_str_radix(h, 16).ok()
+    } else if text.len() > 1 && text.starts_with('0') {
+        u64::from_str_radix(&text[1..], 8).ok()
+    } else {
+        text.parse::<u64>().ok()
+    }
+}
+
 fn tokenize(s: &str) -> Vec<Tok> {
     let b: Vec<char> = s.chars().collect();
     let mut toks = Vec::new();
@@ -139,17 +150,10 @@ fn tokenize(s: &str) -> Vec<Tok> {
                 i += 1;
             }
             let text: String = b[start..i].iter().collect();
-            let v = if let Some(h) = text.strip_prefix("0x").or(text.strip_prefix("0X")) {
-                u64::from_str_radix(h, 16)
-            } else if text.len() > 1 && text.starts_with('0') {
-                u64::from_str_radix(&text[1..], 8)
-            } else {
-                text.parse::<u64>()
-            };
-            if let Ok(v) = v {
-                toks.push(Tok::Num(v));
-            } else {
-                toks.push(Tok::Id(text)); // e.g. UINT64_C handled as call
+            match parse_int(&text) {
+                Some(v) => toks.push(Tok::Num(v)),
+                // e.g. UINT64_C handled as a call.
+                None => toks.push(Tok::Id(text)),
             }
             continue;
         }
@@ -361,14 +365,8 @@ fn read_bytecodes(root: &Path) -> Vec<u8> {
         if tok.is_empty() {
             continue;
         }
-        let v = if let Some(h) = tok.strip_prefix("0x").or(tok.strip_prefix("0X")) {
-            u32::from_str_radix(h, 16)
-        } else if tok.len() > 1 && tok.starts_with('0') {
-            u32::from_str_radix(&tok[1..], 8)
-        } else {
-            tok.parse::<u32>()
-        };
-        out.push(v.expect("bytecode value") as u8);
+        let v = parse_int(tok).expect("bytecode value");
+        out.push(v as u8);
     }
     out
 }

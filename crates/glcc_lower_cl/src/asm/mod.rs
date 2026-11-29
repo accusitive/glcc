@@ -1422,12 +1422,7 @@ fn load_into(arch: Arch, info: &RegInfo, base: &str, offset: u64, size: u64) -> 
     let mem = area_ref(arch, base, offset);
     match arch {
         Arch::X86_64 => {
-            let op = match size {
-                1 => "movb",
-                2 => "movw",
-                4 => "movl",
-                _ => "movq",
-            };
+            let op = x86_mov_op(size);
             format!("{op} {mem}, %{dst}")
         }
         Arch::Aarch64 => {
@@ -1455,12 +1450,7 @@ fn store_from(arch: Arch, info: &RegInfo, base: &str, offset: u64, size: u64) ->
     let mem = area_ref(arch, base, offset);
     match arch {
         Arch::X86_64 => {
-            let op = match size {
-                1 => "movb",
-                2 => "movw",
-                4 => "movl",
-                _ => "movq",
-            };
+            let op = x86_mov_op(size);
             format!("{op} %{src}, {mem}")
         }
         Arch::Aarch64 => {
@@ -1480,6 +1470,16 @@ fn store_from(arch: Arch, info: &RegInfo, base: &str, offset: u64, size: u64) ->
             };
             format!("{op} {src}, {mem}")
         }
+    }
+}
+
+/// x86-64 `mov` mnemonic for one operand width.
+fn x86_mov_op(size: u64) -> &'static str {
+    match size {
+        1 => "movb",
+        2 => "movw",
+        4 => "movl",
+        _ => "movq",
     }
 }
 

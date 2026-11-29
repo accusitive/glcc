@@ -1,0 +1,849 @@
+//! Macro expansion, conditionals, and `.rept`/`.irp` — the textual
+//! preprocessing stage that runs before statement parsing.
+
+use super::lexer::{lex_line, split_statements};
+use super::labels::NumLabels;
+use super::cursor::GToks;
+use super::{LexMode, gas_reg_number};
+use crate::expr::{EvalCtx, RValue, SymLookup, SymbolVal};
+use crate::parse::ParseError;
+use std::collections::HashMap;
+
+// ---------------------------------------------------------------------
+// Macro + conditional preprocessor (.macro/.rept/.irp/.if)
+// ---------------------------------------------------------------------
+
+/// One `.macro` definition: formal parameters (with optional defaults,
+/// raw text) and the raw body lines.
+#[derive(Clone)]
+struct GasMacro {
+    params: Vec<(String, Option<String>)>,
+    body: Vec<String>,
+}
+
+/// An expanded line: text plus the 1-based source line it came from
+/// (for diagnostics and numeric-label reporting).
+pub(crate) type PPLine = (String, u32);
+
+enum PPStop {
+    /// `.exitm`: stop the enclosing macro body / `.rept` loop.
+    Exit,
+    Fatal(u32, String),
+}
+
+type PPResult<T> = Result<T, PPStop>;
+
+fn fatal(line: u32, msg: impl Into<String>) -> PPStop {
+    PPStop::Fatal(line, msg.into())
+}
+
+pub(crate) struct Preproc {
+    mode: LexMode,
+    macros: HashMap<String, GasMacro>,
+    /// Values of `.set`/`sym =` definitions, for `.if` evaluation.
+    syms: HashMap<String, i64>,
+    counter: u64,
+    /// A bare instruction prefix (`lock`/`rep` alone before its
+    /// instruction — `lock; addl ...` or `lock` on its own line).
+    pending_prefix: Option<String>,
+}
+
+impl Preproc {
+    pub(crate) fn new(mode: LexMode) -> Preproc {
+        Preproc {
+            mode,
+            macros: HashMap::new(),
+            syms: HashMap::new(),
+            counter: 0,
+            pending_prefix: None,
+        }
+    }
+
+    pub(crate) fn run(&mut self, raw: &[&str]) -> Result<Vec<PPLine>, Vec<ParseError>> {
+        // Join backslash-continuations first: a continued line behaves
+        // as one logical line (GAS), and macro machinery expects it.
+        let mut joined: Vec<(String, u32)> = Vec::with_capacity(raw.len());
+        let mut pending: Option<(String, u32)> = None;
+        for (i, text) in raw.iter().enumerate() {
+            let line = (i + 1) as u32;
+            let text = text.trim_end();
+            let (base, base_line) = match pending.take() {
+                Some((b, l)) => (b, l),
+                None => (String::new(), line),
+            };
+            if let Some(stripped) = text.strip_suffix('\\') {
+                pending = Some((format!("{base}{} ", stripped), base_line));
+            } else {
+                joined.push((format!("{base}{text}"), base_line));
+            }
+        }
+        if let Some((b, l)) = pending {
+            joined.push((b, l));
+        }
+        let lines = joined;
+        match self.process(lines, 0) {
+            Ok(out) => Ok(out),
+            Err(PPStop::Exit) => Ok(Vec::new()),
+            Err(PPStop::Fatal(line, msg)) => {
+                if std::env::var_os("GLCC_DUMP_FAILED_ASM").is_some()
+                    && let Ok(existing) = std::fs::read_to_string("/tmp/glcc-failed.s")
+                {
+                    let _ = std::fs::write("/tmp/glcc-pp-out.s", format!("{msg}
+--- at line {line} of:
+{existing}"));
+                }
+                Err(vec![ParseError { line, msg }])
+            }
+        }
+    }
+
+    fn process(&mut self, mut lines: Vec<PPLine>, depth: usize) -> PPResult<Vec<PPLine>> {
+        if depth > 64 {
+            let (_, line) = lines.first().cloned().unwrap_or_default();
+            return Err(fatal(line, "macro/conditional nesting too deep"));
+        }
+        let mut out = Vec::new();
+        // Conditional frames: (active, ever-taken). `active` already
+        // accounts for outer frames, so a false outer frame pins
+        // everything inside off.
+        let mut conds: Vec<(bool, bool)> = Vec::new();
+        let mut i = 0;
+        while i < lines.len() {
+            let (text, line) = lines[i].clone();
+            let code = strip_line_comment(&text, self.mode);
+            let active = conds.iter().all(|(a, _)| *a);
+            let word = first_word(&code);
+            if !active {
+                match word.as_deref() {
+                    Some("if" | "ifdef" | "ifndef" | "ifb" | "ifnb" | "ifc" | "ifnc") => conds.push((false, true)),
+                    Some("else") => {
+                        let parent_active = conds[..conds.len().saturating_sub(1)].iter().all(|(a, _)| *a);
+                        if let Some(frame) = conds.last_mut()
+                            && parent_active
+                            && !frame.1 {
+                                *frame = (true, true);
+                            }
+                    }
+                    Some("elseif" | "elif") => {
+                        // Outer frames active and nothing taken yet: the
+                        // arm is still eligible, so its condition must
+                        // be evaluated even though the region reads as
+                        // inactive (the `.if` itself was not taken).
+                        let parent_active = conds[..conds.len().saturating_sub(1)].iter().all(|(a, _)| *a);
+                        if parent_active
+                            && let Some(frame) = conds.last_mut()
+                            && !frame.1 {
+                                let taken = self.eval_cond("if", code.trim()[word.unwrap().len() + 1..].trim(), line)?;
+                                *frame = (taken, taken);
+                            }
+                    }
+                    Some("endif") => {
+                        conds.pop();
+                    }
+                    // Skip whole definitions and blocks as units so a
+                    // stray `.endm`/`.endr` inside them cannot unbalance
+                    // the nesting.
+                    Some("macro") => {
+                        i = self.skip_block(&lines, i, ".macro", ".endm");
+                        continue;
+                    }
+                    Some("rept" | "irp" | "irpc") => {
+                        i = self.skip_block(&lines, i, "", ".endr");
+                        continue;
+                    }
+                    _ => {}
+                }
+                i += 1;
+                continue;
+            }
+            match word.as_deref() {
+                Some(name) if matches!(name, "if" | "ifdef" | "ifndef" | "ifb" | "ifnb" | "ifc" | "ifnc") => {
+                    let taken = self.eval_cond(&name, code.trim()[name.len() + 1..].trim(), line)?;
+                    conds.push((taken, taken));
+                    i += 1;
+                }
+                Some("else") => {
+                    if let Some(frame) = conds.last_mut() {
+                        // Outer frames already fold into `active` above:
+                        // a frame is only reached while every outer one
+                        // is on, so reactivation depends on `taken`.
+                        let taken = frame.1;
+                        *frame = (!taken, true);
+                    }
+                    i += 1;
+                }
+                Some(name @ ("elseif" | "elif")) => {
+                    if let Some(frame) = conds.last_mut() {
+                        if frame.1 {
+                            *frame = (false, true);
+                        } else {
+                            let taken = self.eval_cond("if", code.trim()[name.len() + 1..].trim(), line)?;
+                            *frame = (taken, taken);
+                        }
+                    }
+                    i += 1;
+                }
+                Some("endif") => {
+                    conds.pop();
+                    i += 1;
+                }
+                Some("exitm") => return Err(PPStop::Exit),
+                Some("macro") => {
+                    let (name, params, body, end) = self.collect_macro(&lines, i, line)?;
+                    self.macros.insert(name, GasMacro { params, body });
+                    i = end;
+                }
+                Some("endm") => {
+                    // A stray `.endm` outside a definition: ignore, like
+                    // an unmatched directive would at least not crash.
+                    i += 1;
+                }
+                Some("rept") => {
+                    let (count_text, body, end, queued) = self.rept_block(&lines, i, &code, line)?;
+                    let count = self.eval_expr(&count_text, line)?;
+                    let mut reps = Vec::new();
+                    for _ in 0..count.max(0) {
+                        let rep: Vec<PPLine> = body.iter().map(|(text, l)| (text.clone(), *l)).collect();
+                        match self.process(rep, depth + 1) {
+                            Ok(lines) => reps.extend(lines),
+                            Err(PPStop::Exit) => break,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    out.extend(reps);
+                    i = end;
+                    if !queued.is_empty() {
+                        // Statements after a same-line `.endr` rejoin the
+                        // stream right after the block.
+                        let at = i.min(lines.len());
+                        lines.splice(at..at, queued);
+                    }
+                }
+                Some("irp" | "irpc") => {
+                    let (header, body, end, queued) = self.irp_block(&lines, i, &code, &word.unwrap(), line)?;
+                    let (sym, items) = self.parse_irp(&header, line)?;
+                    let mut reps = Vec::new();
+                    for item in items {
+                        let rep: Vec<PPLine> = body
+                            .iter()
+                            .map(|(text, l)| (substitute(text, &[(sym.clone(), item.clone())], self.counter), *l))
+                            .collect();
+                        match self.process(rep, depth + 1) {
+                            Ok(lines) => reps.extend(lines),
+                            Err(PPStop::Exit) => break,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    out.extend(reps);
+                    i = end;
+                    if !queued.is_empty() {
+                        let at = i.min(lines.len());
+                        lines.splice(at..at, queued);
+                    }
+                }
+                Some("endr") => {
+                    i += 1;
+                }
+                _ => {
+                    // GAS splits statements on top-level `;` before
+                    // anything else: a macro call followed by more
+                    // statements must not swallow them as arguments.
+                    let stmts = split_statements(&code);
+                    if stmts.len() > 1 {
+                        let rest: Vec<PPLine> = stmts[1..].iter().map(|s| (s.to_string(), line)).collect();
+                        let mut first_stmts: Vec<PPLine> = vec![(stmts[0].to_string(), line)];
+                        first_stmts.extend(rest);
+                        let expanded = self.process(first_stmts, depth)?;
+                        out.extend(expanded);
+                        i += 1;
+                        continue;
+                    }
+                    let (labels, rest) = split_leading_labels(&code);
+                    let rest = rest.trim_start();
+                    // A bare prefix statement (`lock; addl` splits into
+                    // `lock` + `addl ...`) defers to the next
+                    // instruction, even across directives.
+                    if !rest.is_empty() && is_bare_prefix(rest) {
+                        self.pending_prefix = Some(rest.to_string());
+                        i += 1;
+                        continue;
+                    }
+                    // The invocation name ends at whitespace or an
+                    // argument-opening paren (`MACRO(a, b)`).
+                    let first_len = rest
+                        .char_indices()
+                        .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_' || *c == '$' || *c == '.')
+                        .map(|(k, _)| k)
+                        .last()
+                        .map(|k| k + 1)
+                        .unwrap_or(0);
+                    let first = &rest[..first_len];
+                    if let Some(def) = self.macros.get(first).cloned() {
+                        for label in labels {
+                            out.push((format!("{label}:"), line));
+                        }
+                        // `MACRO(a, b)` parenthesizes the arguments;
+                        // `MACRO a, b` leaves them bare.
+                        let tail = rest[first_len..].trim();
+                        let arg_text = match paren_group(tail) {
+                            Some((inside, _)) => inside.to_string(),
+                            None => tail.to_string(),
+                        };
+                        let expanded = self.expand(&def, &arg_text, line, depth)?;
+                        out.extend(expanded);
+                        i += 1;
+                        continue;
+                    }
+                    if std::env::var_os("GLCC_AS_TRACE").is_some() {
+                        eprintln!("AS[{line}]: {code}");
+                    }
+                    if let Some((name, value)) = assignment(&code) {
+                        self.record_set(name, value, line)?;
+                    }
+                    // Attach a deferred prefix to this statement.
+                    let text = if let Some(prefix) = self.pending_prefix.take()
+                        && !rest.starts_with('.')
+                        && self.macros.get(rest.split([' ', '\t', '(']).next().unwrap_or("")).is_none()
+                    {
+                        format!("{prefix} {text}")
+                    } else {
+                        text
+                    };
+                    if labels.is_empty() {
+                        // Pass the untouched line through: the statement
+                        // parser handles its own comments and labels.
+                        out.push((text, line));
+                    } else {
+                        // Labels were split off for macro matching; emit
+                        // them ahead of the (label-less) remainder.
+                        for label in labels {
+                            out.push((format!("{label}:"), line));
+                        }
+                        if !rest.is_empty() {
+                            out.push((rest.to_string(), line));
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Skip to the line after the matching closer, counting nested
+    /// openers. `open` is empty when any `.rept`/`.irp`/`.irpc` opens.
+    fn skip_block(&self, lines: &[PPLine], start: usize, open: &str, close: &str) -> usize {
+        let mut depth = 1;
+        let mut i = start + 1;
+        while i < lines.len() {
+            let word = first_word(&strip_line_comment(&lines[i].0, self.mode)).unwrap_or_default();
+            let is_open = if open.is_empty() {
+                matches!(word.as_str(), "rept" | "irp" | "irpc")
+            } else {
+                word == open.trim_start_matches('.')
+            };
+            if is_open {
+                depth += 1;
+            } else if word == close.trim_start_matches('.') {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            i += 1;
+        }
+        lines.len()
+    }
+
+    /// Collect a `.macro` definition: parameters from the header, body
+    /// through the matching `.endm`.
+    fn collect_macro(&mut self, lines: &[PPLine], start: usize, line: u32) -> PPResult<(String, Vec<(String, Option<String>)>, Vec<String>, usize)> {
+        let header = strip_line_comment(&lines[start].0, self.mode);
+        let header = header.trim()[".macro".len()..].trim();
+        let mut parts = header.splitn(2, [' ', '\t']);
+        let name = parts.next().unwrap_or("").trim().to_string();
+        if name.is_empty() {
+            return Err(fatal(line, "`.macro' needs a name"));
+        }
+        let mut params = Vec::new();
+        if let Some(rest) = parts.next() {
+            for param in split_args(rest) {
+                if param.is_empty() {
+                    continue;
+                }
+                // `:req`/`:vararg`/`:green` qualifiers qualify the name
+                // (`type:req` binds `	ype`); split at the colon.
+                let param = param.split(':').next().unwrap_or(&param).trim().to_string();
+                match param.split_once('=') {
+                    Some((name, default)) => params.push((name.trim().to_string(), Some(default.trim().to_string()))),
+                    None => params.push((param, None)),
+                }
+            }
+        }
+        let (body, end) = collect_block(lines, start + 1, ".macro", ".endm", self.mode)?;
+        let body: Vec<String> = body.into_iter().map(|(text, _)| text).collect();
+        Ok((name, params, body, end))
+    }
+
+    fn expand(&mut self, def: &GasMacro, arg_text: &str, line: u32, depth: usize) -> PPResult<Vec<PPLine>> {
+        self.counter += 1;
+        // GNU as strips one layer of enclosing double quotes from
+        // macro arguments (`ALTERNATIVE "jmp x", ""` substitutes
+        // unquoted); directive arguments keep their quotes.
+        let args: Vec<String> = split_args(arg_text).into_iter().map(|a| unquote(&a)).collect();
+        // Bind keyword arguments first, then positionals to the rest.
+        let mut values: Vec<Option<String>> = vec![None; def.params.len()];
+        let mut positional = Vec::new();
+        for arg in &args {
+            if let Some((name, value)) = arg.split_once('=') {
+                if let Some(slot) = def.params.iter().position(|(p, _)| p == name.trim()) {
+                    values[slot] = Some(value.trim().to_string());
+                    continue;
+                }
+            }
+            positional.push(arg.clone());
+        }
+        for (slot, arg) in positional.into_iter().enumerate() {
+            if slot < values.len() {
+                values[slot] = Some(arg);
+            } else {
+                return Err(fatal(line, format!("too many macro arguments ({} given, {} expected)", args.len(), def.params.len())));
+            }
+        }
+        // An unbound parameter without a default is empty (GAS);
+        // leaving it raw would leak `\param` into the output.
+        let bindings: Vec<(String, String)> = def
+            .params
+            .iter()
+            .zip(values)
+            .map(|((name, default), value)| (name.clone(), value.or_else(|| default.clone()).unwrap_or_default()))
+            .collect();
+        let body: Vec<PPLine> = def
+            .body
+            .iter()
+            .map(|text| (substitute(text, &bindings, self.counter), line))
+            .collect();
+        self.process(body, depth + 1)
+    }
+
+    fn parse_irp(&self, header: &str, line: u32) -> PPResult<(String, Vec<String>)> {
+        let mut parts = split_args(header).into_iter();
+        let sym = parts.next().unwrap_or_default();
+        if sym.is_empty() {
+            return Err(fatal(line, "`.irp' needs a symbol name"));
+        }
+        Ok((sym, parts.collect()))
+    }
+
+    /// Evaluate a `.if`-family condition. `.ifc`/`.ifnc` compare two
+    /// (unquoted) strings; everything else is a numeric expression.
+    fn eval_cond(&mut self, name: &str, rest: &str, line: u32) -> PPResult<bool> {
+        let result = match name {
+            "ifc" => {
+                let mut parts = split_args(rest).into_iter();
+                let (a, b) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                unquote(&a) == unquote(&b)
+            }
+            "ifnc" => {
+                let mut parts = split_args(rest).into_iter();
+                let (a, b) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+                unquote(&a) != unquote(&b)
+            }
+            "ifdef" => {
+                let sym = rest.trim();
+                !sym.is_empty() && self.syms.contains_key(sym)
+            }
+            "ifndef" => {
+                let sym = rest.trim();
+                sym.is_empty() || !self.syms.contains_key(sym)
+            }
+            "ifb" => split_args(rest).into_iter().next().map(|a| a.trim().is_empty()).unwrap_or(true),
+            "ifnb" => !split_args(rest).into_iter().next().map(|a| a.trim().is_empty()).unwrap_or(true),
+            _ => self.eval_expr(rest, line)? != 0,
+        };
+        Ok(result)
+    }
+
+    /// Evaluate a constant expression over the preprocessor's own
+    /// `.set` symbols (register names count as their GAS numbers).
+    fn eval_expr(&self, text: &str, line: u32) -> PPResult<i64> {
+        if text.is_empty() {
+            return Err(fatal(line, "expected an expression"));
+        }
+        let g = lex_line(text, self.mode).map_err(|msg| fatal(line, msg))?;
+        let mut t = GToks { g: &g, pos: 0 };
+        let expr = t.expr(line as usize, &NumLabels::empty()).map_err(|msg| fatal(line, msg))?;
+        let syms = PPSyms(&self.syms);
+        let ctx = EvalCtx {
+            cur_sect: 0,
+            cur_off: 0,
+            syms: &syms,
+            optimistic: false,
+            unknown_hit: None,
+        };
+        match expr.eval(&ctx).map_err(|msg| fatal(line, msg))? {
+            RValue::Const(v) => Ok(v),
+            _ => Err(fatal(line, "conditional expression is not constant")),
+        }
+    }
+
+    fn record_set(&mut self, name: &str, value: &str, line: u32) -> PPResult<()> {
+        if let Ok(v) = self.eval_expr(value, line) {
+            self.syms.insert(name.to_string(), v);
+        }
+        Ok(())
+    }
+
+    /// `.rept` block layout: either a same-line body
+    /// (`.rept n ; stmts ; .endr ; tail`, common from macro
+    /// expansions) or the usual line-wise block. Returns (count
+    /// expression, body, index to resume at, statements after a
+    /// same-line `.endr` to re-queue).
+    fn rept_block(&self, lines: &[PPLine], i: usize, code: &str, line: u32) -> PPResult<(String, Vec<PPLine>, usize, Vec<PPLine>)> {
+        let stmts = split_statements(code);
+        if let Some(ep) = stmts.iter().position(|s| first_word(s).as_deref() == Some("endr")) {
+            let count_text = stmts[0].trim()[".rept".len()..].trim().to_string();
+            let body = stmts[1..ep].iter().filter(|s| !s.trim().is_empty()).map(|s| (s.to_string(), line)).collect();
+            let after = stmts[ep + 1..].iter().filter(|s| !s.trim().is_empty()).map(|s| (s.to_string(), line)).collect();
+            Ok((count_text, body, i + 1, after))
+        } else {
+            let (body, end) = collect_block(lines, i + 1, "", ".endr", self.mode)?;
+            let count_text = code.trim()[".rept".len()..].trim().to_string();
+            Ok((count_text, body, end, Vec::new()))
+        }
+    }
+
+    /// `.irp`/`.irpc` block layout, same split as `rept_block`.
+    fn irp_block(&self, lines: &[PPLine], i: usize, code: &str, word: &str, line: u32) -> PPResult<(String, Vec<PPLine>, usize, Vec<PPLine>)> {
+        let wlen = word.len() + 1; // the mnemonic plus its leading dot
+        let stmts = split_statements(code);
+        if let Some(ep) = stmts.iter().position(|s| first_word(s).as_deref() == Some("endr")) {
+            let header = stmts[0].trim()[wlen..].trim().to_string();
+            let body = stmts[1..ep].iter().filter(|s| !s.trim().is_empty()).map(|s| (s.to_string(), line)).collect();
+            let after = stmts[ep + 1..].iter().filter(|s| !s.trim().is_empty()).map(|s| (s.to_string(), line)).collect();
+            Ok((header, body, i + 1, after))
+        } else {
+            let (body, end) = collect_block(lines, i + 1, "", ".endr", self.mode)?;
+            let header = code.trim()[wlen..].trim().to_string();
+            Ok((header, body, end, Vec::new()))
+        }
+    }
+}
+
+/// Symbol table adapter for `.if` evaluation: the preprocessor's
+/// `.set` values, plus x86 register names at their GAS numbers (`.if
+/// \base == %rsp` compares register codes).
+struct PPSyms<'a>(&'a HashMap<String, i64>);
+
+impl SymLookup for PPSyms<'_> {
+    fn lookup(&self, name: &str) -> Option<SymbolVal> {
+        if let Some(v) = self.0.get(name) {
+            return Some(SymbolVal {
+                index: 0,
+                defined: true,
+                seen: true,
+                extern_: false,
+                sect: None,
+                value: *v,
+            });
+        }
+        let reg = name.strip_prefix('%')?;
+        Some(SymbolVal {
+            index: 0,
+            defined: true,
+            seen: true,
+            extern_: false,
+            sect: None,
+            value: gas_reg_number(reg)?,
+        })
+    }
+}
+
+/// Remove a line's comment tail (`#` in x86 mode), keeping quoted
+/// strings intact byte-for-byte. `;` is a statement separator on x86,
+/// not a comment, and stays in the code.
+fn strip_line_comment(line: &str, mode: LexMode) -> String {
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if c == b'"' || c == b'\'' {
+            let quote = c;
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            out.push_str(&line[start..i.min(line.len())]);
+            continue;
+        }
+        if c == b';' && mode != LexMode::X86 {
+            break;
+        }
+        if c == b'#' && mode != LexMode::A64 {
+            break;
+        }
+        if mode == LexMode::A64 && c == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            break;
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// The first directive word of a line (without the leading dot), when
+/// the line opens with one.
+fn first_word(code: &str) -> Option<String> {
+    let trimmed = code.trim_start();
+    if !trimmed.starts_with('.') {
+        return None;
+    }
+    let end = trimmed.find(|c: char| c.is_whitespace()).unwrap_or(trimmed.len());
+    Some(trimmed[1..end].trim_end().to_string())
+}
+
+/// Split macro arguments on commas and spaces outside quotes and
+/// bracketing punctuation (GAS separates macro arguments on either).
+fn split_args(text: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0u32;
+    let mut in_str = false;
+    let mut quote = ' ';
+    for c in text.chars() {
+        if in_str {
+            cur.push(c);
+            if c == quote {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                in_str = true;
+                quote = c;
+                cur.push(c);
+            }
+            // `<`/`>` are shift operators on x86, not argument
+            // grouping: `(a << 2)` must not swallow the commas after it.
+            '(' | '[' => {
+                depth += 1;
+                cur.push(c);
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                cur.push(c);
+            }
+            ',' if depth == 0 => {
+                args.push(cur.trim().to_string());
+                cur = String::new();
+            }
+            c if depth == 0 && (c == ' ' || c == '\t') => {
+                if !cur.trim().is_empty() {
+                    args.push(cur.trim().to_string());
+                    cur = String::new();
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.trim().is_empty() {
+        args.push(cur.trim().to_string());
+    }
+    args
+}
+
+/// A parenthesized group at the start of `text`: the contents and the
+/// offset just past the closing paren.
+fn paren_group(text: &str) -> Option<(&str, usize)> {
+    if !text.starts_with('(') {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut depth = 0u32;
+    let mut i = 0;
+    let mut in_str = false;
+    let mut quote = ' ';
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if in_str {
+            if c == quote {
+                in_str = false;
+            }
+        } else {
+            match c {
+                '"' | '\'' => {
+                    in_str = true;
+                    quote = c;
+                }
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some((&text[1..i], i + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Strip one layer of surrounding quotes (`.ifc` operands).
+fn unquote(text: &str) -> String {
+    let text = text.trim();
+    if text.len() >= 2 && (text.starts_with('"') && text.ends_with('"') || text.starts_with('\'') && text.ends_with('\'')) {
+        text[1..text.len() - 1].to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Expand `\param`, `\@` (invocation counter), and `\()` in a macro
+/// body line. Longest parameter name wins, and a name must end at a
+/// non-identifier boundary.
+fn substitute(text: &str, bindings: &[(String, String)], counter: u64) -> String {
+    if !text.contains('\\') {
+        return text.to_string();
+    }
+    let mut names: Vec<&(String, String)> = bindings.iter().collect();
+    names.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(text[i..].chars().next().unwrap());
+            i += text[i..].chars().next().unwrap().len_utf8();
+            continue;
+        }
+        if i + 2 < bytes.len() && bytes[i + 1] == b'(' && bytes[i + 2] == b')' {
+            i += 3;
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i + 1] == b'@' {
+            out.push_str(&counter.to_string());
+            i += 2;
+            continue;
+        }
+        let rest = &text[i + 1..];
+        let name_len = rest
+            .char_indices()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
+            .map(|(k, _)| k)
+            .last()
+            .map(|k| k + 1)
+            .unwrap_or(0);
+        let candidate = &rest[..name_len];
+        if let Some((_, value)) = names.iter().find(|(name, _)| name.as_str() == candidate) {
+            out.push_str(value);
+            i += 1 + name_len;
+        } else {
+            out.push('\\');
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Split leading `label:` pairs off a line, textually (idents and
+/// numeric labels; `%gs:`-style prefixes never match).
+fn split_leading_labels(code: &str) -> (Vec<String>, &str) {
+    let mut labels = Vec::new();
+    let mut rest = code;
+    loop {
+        let trimmed = rest.trim_start();
+        let end = trimmed
+            .char_indices()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '$')
+            .map(|(k, _)| k)
+            .last()
+            .map(|k| k + 1)
+            .unwrap_or(0);
+        if end == 0 {
+            break;
+        }
+        let name = &trimmed[..end];
+        if !name.bytes().all(|c| c.is_ascii_digit()) && !name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '.') {
+            break;
+        }
+        let after = trimmed[end..].trim_start();
+        if !after.starts_with(':') {
+            break;
+        }
+        labels.push(name.to_string());
+        rest = &after[1..];
+    }
+    (labels, rest)
+}
+
+/// Whether the statement is a lone instruction prefix.
+fn is_bare_prefix(stmt: &str) -> bool {
+    matches!(stmt.trim_end_matches([';', ' ', '\t']), "lock" | "rep" | "repe" | "repz" | "repne" | "repnz" | "bnd" | "xacquire" | "xrelease")
+}
+
+/// `sym = expr` assignment (the `.set` alias), recognized textually
+/// after label stripping.
+fn assignment(code: &str) -> Option<(&str, &str)> {
+    let (labels, rest) = split_leading_labels(code);
+    let _ = labels;
+    let rest = rest.trim_start();
+    let end = rest
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '$')
+        .map(|(k, _)| k)
+        .last()
+        .map(|k| k + 1)
+        .unwrap_or(0);
+    if end == 0 {
+        return None;
+    }
+    let name = &rest[..end];
+    let after = rest[end..].trim_start();
+    let value = after.strip_prefix('=')?.trim_start();
+    if value.is_empty() {
+        return None;
+    }
+    Some((name, value))
+}
+
+/// Collect the lines between `open`'s matching `close`, counting
+/// nested opens. `open` empty means any `.rept`/`.irp`/`.irpc`.
+fn collect_block(lines: &[PPLine], start: usize, open: &str, close: &str, mode: LexMode) -> PPResult<(Vec<PPLine>, usize)> {
+    let mut depth = 1u32;
+    let mut body = Vec::new();
+    let mut i = start;
+    while i < lines.len() {
+        let word = first_word(&strip_line_comment(&lines[i].0, mode)).unwrap_or_default();
+        let is_open = if open.is_empty() {
+            matches!(word.as_str(), "rept" | "irp" | "irpc")
+        } else {
+            word == open.trim_start_matches('.')
+        };
+        if is_open {
+            depth += 1;
+        } else if word == close.trim_start_matches('.') {
+            depth -= 1;
+            if depth == 0 {
+                return Ok((body, i + 1));
+            }
+        }
+        body.push(lines[i].clone());
+        i += 1;
+    }
+    let (_, line) = lines.last().cloned().unwrap_or_default();
+    Err(fatal(line, format!("missing `.{}`", close.trim_start_matches('.'))))
+}

@@ -1,0 +1,365 @@
+//! Line lexer and the token type shared by every GAS architecture.
+
+use super::LexMode;
+
+// ---------------------------------------------------------------------
+// Lexer
+// ---------------------------------------------------------------------
+
+/// GAS accepts C-style `/* ... */` block comments, which span lines and
+/// so cannot be handled by the per-line lexer. Strip them before
+/// splitting into lines, keeping newlines so line numbers survive.
+/// Quoted strings are left untouched; `//` is only a comment in AArch64
+/// mode (on x86 it is division) and stays with the line lexer.
+pub(crate) fn strip_block_comments(src: &str) -> String {
+    if !src.contains("/*") {
+        return src.to_string();
+    }
+    let mut out = String::with_capacity(src.len());
+    let mut chars = src.chars().peekable();
+    #[derive(PartialEq)]
+    enum S {
+        Code,
+        Block,
+        Str(char),
+    }
+    let mut state = S::Code;
+    while let Some(c) = chars.next() {
+        match state {
+            S::Code => {
+                if c == '/' && chars.peek() == Some(&'*') {
+                    chars.next();
+                    state = S::Block;
+                    out.push(' ');
+                } else if c == '"' || c == '\'' {
+                    state = S::Str(c);
+                    out.push(c);
+                } else {
+                    out.push(c);
+                }
+            }
+            S::Block => {
+                if c == '*' && chars.peek() == Some(&'/') {
+                    chars.next();
+                    state = S::Code;
+                } else if c == '\n' {
+                    out.push('\n');
+                }
+            }
+            S::Str(q) => {
+                out.push(c);
+                if c == '\\' && chars.peek().is_some() {
+                    out.push(chars.next().unwrap());
+                } else if c == q {
+                    state = S::Code;
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum GTok {
+    Ident(String),
+    Int(i64),
+    /// A literal wider than 64 bits (only `.octa` accepts it).
+    BigInt(u128),
+    /// Numeric local label reference: `1b` / `1f`.
+    NumRef(u32, bool),
+    Str(Vec<u8>),
+    Reg(String),
+    Punct(&'static str),
+    /// `$` immediate marker.
+    Imm,
+    Star,
+}
+
+pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
+    let b = line.as_bytes();
+    let mut i = 0;
+    let mut out = Vec::new();
+    while i < b.len() {
+        let c = b[i];
+        if c.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match c {
+            b';' => break, // statement separator (already split, but be safe)
+            b'#' => match mode {
+                LexMode::A64 => {
+                    out.push(GTok::Imm);
+                    i += 1;
+                }
+                _ => break, // comment
+            },
+            b'/' if mode == LexMode::A64 && b.get(i + 1) == Some(&b'/') => break,
+            b'$' => {
+                if mode != LexMode::X86 {
+                    return Err(format!("unexpected character `$'"));
+                }
+                out.push(GTok::Imm);
+                i += 1;
+            }
+            b'%' => {
+                if mode == LexMode::A64 {
+                    return Err(format!("unexpected character `%'"));
+                }
+                i += 1;
+                // GAS skips whitespace between `%` and the register name
+                // (kernel macros expand to `x (%rip)` with a space).
+                while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
+                    i += 1;
+                }
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                    i += 1;
+                }
+                if start == i {
+                    return Err("expected register name after `%'".into());
+                }
+                let mut name = line[start..i].to_ascii_lowercase();
+                // %st(N) / %st — x87 stack registers.
+                if name == "st" {
+                    let save = i;
+                    if i < b.len() && b[i] == b'(' {
+                        let close = line[i..].find(')').ok_or("unclosed %st(")?;
+                        let n = &line[i + 1..i + close];
+                        name = format!("st{n}");
+                        i += close + 1;
+                    } else {
+                        i = save;
+                        name = "st0".into();
+                    }
+                }
+                out.push(GTok::Reg(name));
+            }
+            b'"' | b'\'' => {
+                let (bytes, len) = lex_string(line, i)?;
+                out.push(GTok::Str(bytes));
+                i += len;
+            }
+            b'0'..=b'9' => {
+                let start = i;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
+                    i += 1;
+                }
+                let text = &line[start..i];
+                // `1b`/`1f` (and `42b`/`42f`) numeric local label
+                // references; GNU as allows any number of digits.
+                if let Some(rest) = text.strip_suffix(['b', 'f']) {
+                    if !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit()) {
+                        if let Ok(digit) = rest.parse::<u32>() {
+                            out.push(GTok::NumRef(digit, text.ends_with('f')));
+                            continue;
+                        }
+                    }
+                }
+                if let Some(v) = gas_parse_number(text) {
+                    out.push(GTok::Int(v));
+                } else {
+                    // A literal wider than 64 bits: only `.octa`
+                    // consumes it (BigInt carries the raw value).
+                    let v = gas_parse_wide_number(text).ok_or_else(|| format!("invalid number `{text}'"))?;
+                    out.push(GTok::BigInt(v));
+                }
+            }
+            b'(' => {
+                out.push(GTok::Punct("("));
+                i += 1;
+            }
+            b')' => {
+                out.push(GTok::Punct(")"));
+                i += 1;
+            }
+            b'[' | b']' if mode == LexMode::A64 => {
+                out.push(GTok::Punct(if c == b'[' { "[" } else { "]" }));
+                i += 1;
+            }
+            b',' => {
+                out.push(GTok::Punct(","));
+                i += 1;
+            }
+            b'*' => {
+                out.push(GTok::Star);
+                i += 1;
+            }
+            b'+' | b'-' | b'/' | b'|' | b'&' | b'^' | b'~' | b'!' | b'<' | b'>' | b':' | b'=' => {
+                // Two-character operators (`==`, `!=`, `<=`, `>=`, `&&`,
+                // `||`) matter for `.if`/`.skip` expressions.
+                let two: Option<&'static str> = match c {
+                    b'=' if b.get(i + 1) == Some(&b'=') => Some("=="),
+                    b'!' if b.get(i + 1) == Some(&b'=') => Some("!="),
+                    b'<' if b.get(i + 1) == Some(&b'=') => Some("<="),
+                    b'>' if b.get(i + 1) == Some(&b'=') => Some(">="),
+                    b'&' if b.get(i + 1) == Some(&b'&') => Some("&&"),
+                    b'|' if b.get(i + 1) == Some(&b'|') => Some("||"),
+                    _ => None,
+                };
+                if let Some(p) = two {
+                    out.push(GTok::Punct(p));
+                    i += 2;
+                    continue;
+                }
+                if c == b'<' && i + 1 < b.len() && b[i + 1] == b'<' {
+                    out.push(GTok::Punct("<<"));
+                    i += 2;
+                    continue;
+                }
+                if c == b'>' && i + 1 < b.len() && b[i + 1] == b'>' {
+                    out.push(GTok::Punct(">>"));
+                    i += 2;
+                    continue;
+                }
+                if c == b'/' && i + 1 < b.len() && b[i + 1] == b'/' {
+                    // GAS treats `//` as an operator; keep it simple.
+                    out.push(GTok::Punct("/"));
+                    i += 2;
+                    continue;
+                }
+                let p: &'static str = match c {
+                    b'+' => "+",
+                    b'-' => "-",
+                    b'/' => "/",
+                    b'|' => "|",
+                    b'&' => "&",
+                    b'^' => "^",
+                    b'~' => "~",
+                    b'!' => "!",
+                    b'<' => "<",
+                    b'>' => ">",
+                    b':' => ":",
+                    b'=' => "=",
+                    _ => unreachable!(),
+                };
+                out.push(GTok::Punct(p));
+                i += 1;
+            }
+            _ if is_ident_start(c) || c == b'@' => {
+                let start = i;
+                i += 1;
+                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                    i += 1;
+                }
+                out.push(GTok::Ident(line[start..i].to_string()));
+            }
+            _ => return Err(format!("unexpected character `{}'", c as char)),
+        }
+    }
+    Ok(out)
+}
+
+fn is_ident_start(c: u8) -> bool {
+    c.is_ascii_alphabetic() || c == b'_' || c == b'.'
+}
+
+fn gas_parse_number(text: &str) -> Option<i64> {
+    let (radix, digits) = gas_number_radix(text);
+    // Wrap like GNU as: 0xfffffffffffff7ff is -2049.
+    u64::from_str_radix(digits, radix).ok().map(|v| v as i64)
+}
+
+/// A literal wider than 64 bits (`.octa 0x...`); digits only.
+fn gas_parse_wide_number(text: &str) -> Option<u128> {
+    let (radix, digits) = gas_number_radix(text);
+    u128::from_str_radix(digits, radix).ok()
+}
+
+fn gas_number_radix(text: &str) -> (u32, &str) {
+    if let Some(h) = text.strip_prefix("0x").or(text.strip_prefix("0X")) {
+        (16, h)
+    } else if let Some(h) = text.strip_prefix("0b").or(text.strip_prefix("0B")) {
+        (2, h)
+    } else if let Some(h) = text.strip_prefix("0o").or(text.strip_prefix("0O")) {
+        (8, h)
+    } else if text.len() > 1 && text.starts_with('0') {
+        (8, &text[1..])
+    } else {
+        (10, text)
+    }
+}
+
+/// Lexes a quoted string starting at `at`, handling GAS backslash
+/// escapes. Returns the bytes and total length consumed.
+fn lex_string(line: &str, at: usize) -> Result<(Vec<u8>, usize), String> {
+    let b = line.as_bytes();
+    let quote = b[at];
+    let mut i = at + 1;
+    let mut out = Vec::new();
+    while i < b.len() && b[i] != quote {
+        if b[i] == b'\\' && i + 1 < b.len() {
+            i += 1;
+            let c = b[i];
+            match c {
+                b'n' => out.push(b'\n'),
+                b't' => out.push(b'\t'),
+                b'r' => out.push(b'\r'),
+                b'0' => out.push(0),
+                b'\\' => out.push(b'\\'),
+                b'"' => out.push(b'"'),
+                b'\'' => out.push(b'\''),
+                b'a' => out.push(7),
+                b'b' => out.push(8),
+                b'f' => out.push(12),
+                b'v' => out.push(11),
+                b'x' => {
+                    let mut v = 0u32;
+                    let mut n = 0;
+                    while n < 2 && i + 1 + n < b.len() && (b[i + 1 + n] as char).is_ascii_hexdigit() {
+                        v = v * 16 + (b[i + 1 + n] as char).to_digit(16).unwrap();
+                        n += 1;
+                    }
+                    if n == 0 {
+                        return Err("invalid \\x escape".into());
+                    }
+                    out.push(v as u8);
+                    i += n;
+                }
+                other => out.push(other),
+            }
+            i += 1;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    if i >= b.len() {
+        return Err("unterminated string".into());
+    }
+    Ok((out, i - at + 1))
+}
+
+/// Splits on `;` outside string literals.
+pub(crate) fn split_statements(line: &str) -> Vec<&str> {
+    let b = line.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut i = 0;
+    // Parens group macro-call arguments: a `;` inside them (from a
+    // substituted argument that itself carried statements) stays put.
+    let mut depth = 0u32;
+    while i < b.len() {
+        match b[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b'"' | b'\'' => {
+                i += 1;
+                while i < b.len() && b[i] != b'"' && b[i] != b'\'' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            b';' if depth == 0 => {
+                parts.push(&line[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    parts.push(&line[start..]);
+    parts
+}

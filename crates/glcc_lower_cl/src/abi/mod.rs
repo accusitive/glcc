@@ -806,14 +806,14 @@ fn arm_aggregate(ty: &mir::Ty, size: u64, counters: &mut Counters) -> ValueClass
     if let Some(pieces) = hfa_pieces(ty, size) {
         let need = pieces.len();
         if counters.fp + need > 8 {
-            return arm_stack(size, counters);
+            return arm_stack(size);
         }
         counters.fp += need;
         return ValueClass::Regs(pieces);
     }
     let chunks = size.div_ceil(8) as usize;
     if counters.gp + chunks > 8 {
-        return arm_stack(size, counters);
+        return arm_stack(size);
     }
     counters.gp += chunks;
     ValueClass::Regs((0..chunks).map(|i| ((i * 8) as u64, types::I64)).collect())
@@ -822,7 +822,7 @@ fn arm_aggregate(ty: &mir::Ty, size: u64, counters: &mut Counters) -> ValueClass
 /// Round register consumption for stack-bound aggregates. The padding
 /// that forces the overflow is emitted at expansion time; here we only
 /// record the bytes for overflow computation.
-fn arm_stack(size: u64, _counters: &Counters) -> ValueClass {
+fn arm_stack(size: u64) -> ValueClass {
     ValueClass::Stack { bytes: size.next_multiple_of(8) }
 }
 
@@ -1024,7 +1024,7 @@ pub fn emit_prelude(target: Target, builder: &mut cranelift_frontend::FunctionBu
             gp += 1;
         }
     }
-    let skip = layout.named_gp.saturating_sub(target.gp_regs()) as i64 * 8 + layout.named_fp.saturating_sub(target.fp_regs()) as i64 * 8 + layout.named_stack_bytes as i64;
+    let skip = overflow_skip(layout, target.gp_regs(), target.fp_regs());
     let frame = builder.ins().get_frame_pointer(types::I64);
     let overflow = builder.ins().iadd_imm_u(frame, 16 + skip);
     VaCtx { save_base, overflow }
@@ -1075,37 +1075,34 @@ fn x86_starts(layout: &SigLayout) -> (i32, i32) {
 pub fn emit_va_start(target: Target, builder: &mut cranelift_frontend::FunctionBuilder, ap: cranelift_codegen::ir::Value, ctx: &VaCtx, layout: &SigLayout) {
     use cranelift_codegen::ir::Value as ClifValue;
     use cranelift_codegen::ir::immediates::Offset32;
-    let store32 = |builder: &mut cranelift_frontend::FunctionBuilder, v: ClifValue, off: i32| {
-        builder.ins().store(memflags::trusted(), v, ap, Offset32::new(off));
-    };
-    let storeptr = |builder: &mut cranelift_frontend::FunctionBuilder, v: ClifValue, off: i32| {
+    let store_field = |builder: &mut cranelift_frontend::FunctionBuilder, v: ClifValue, off: i32| {
         builder.ins().store(memflags::trusted(), v, ap, Offset32::new(off));
     };
     match target.arch {
         Arch::X86_64 if target.os == Os::Windows => {
             // Win64's `va_list` is the walking pointer itself: seed it
             // with the first unnamed-argument slot from the prelude.
-            storeptr(builder, ctx.overflow, 0);
+            store_field(builder, ctx.overflow, 0);
         }
         Arch::X86_64 => {
             let (gp_start, fp_start) = x86_starts(layout);
             let gp = builder.ins().iconst(types::I32, gp_start as i64);
             let fp = builder.ins().iconst(types::I32, fp_start as i64);
-            store32(builder, gp, 0);
-            store32(builder, fp, 4);
-            storeptr(builder, ctx.overflow, 8);
-            storeptr(builder, ctx.save_base, 16);
+            store_field(builder, gp, 0);
+            store_field(builder, fp, 4);
+            store_field(builder, ctx.overflow, 8);
+            store_field(builder, ctx.save_base, 16);
         }
         Arch::Aarch64 => {
             let gr_top = builder.ins().iadd_imm_u(ctx.save_base, 64);
             let vr_top = builder.ins().iadd_imm_u(ctx.save_base, 192);
             let gr_offs = builder.ins().iconst(types::I32, (layout.named_gp as i32 - 8) as i64 * 8);
             let vr_offs = builder.ins().iconst(types::I32, (layout.named_fp as i32 - 8) as i64 * 16);
-            storeptr(builder, ctx.overflow, 0);
-            storeptr(builder, gr_top, 8);
-            storeptr(builder, vr_top, 16);
-            store32(builder, gr_offs, 24);
-            store32(builder, vr_offs, 28);
+            store_field(builder, ctx.overflow, 0);
+            store_field(builder, gr_top, 8);
+            store_field(builder, vr_top, 16);
+            store_field(builder, gr_offs, 24);
+            store_field(builder, vr_offs, 28);
         }
         Arch::Riscv64 => {
             let addr = if layout.named_gp >= 8 {
@@ -1113,7 +1110,7 @@ pub fn emit_va_start(target: Target, builder: &mut cranelift_frontend::FunctionB
             } else {
                 builder.ins().iadd_imm_u(ctx.save_base, layout.named_gp as i64 * 8)
             };
-            storeptr(builder, addr, 0);
+            store_field(builder, addr, 0);
         }
     }
 }
@@ -1126,6 +1123,14 @@ pub enum VaArgValue {
 
 /// Emit `va_arg` for a requested MIR type: scalars read through one
 /// register/stack path, aggregates piece by piece into a fresh slot.
+fn temp_slot(builder: &mut cranelift_frontend::FunctionBuilder, size: u64) -> cranelift_codegen::ir::StackSlot {
+    builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
+        cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
+        size as u32,
+        4,
+    ))
+}
+
 pub fn emit_va_arg(
     target: Target,
     builder: &mut cranelift_frontend::FunctionBuilder,
@@ -1142,17 +1147,17 @@ pub fn emit_va_arg(
         // A zero-size aggregate crosses nothing (the caller side skips
         // it too): hand back an empty slot so the copy is a no-op.
         ValueClass::Skip if req_ty.is_aggregate() => {
-            let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(cranelift_codegen::ir::StackSlotKind::ExplicitSlot, 0, 4));
+            let slot = temp_slot(builder, 0);
             VaArgValue::Addr(builder.ins().stack_addr(types::I64, slot, 0))
         }
         ValueClass::Skip => panic!("va_arg of void type"),
-        ValueClass::Regs(pieces) if pieces.len() == 1 && !is_aggregate(req_ty) => VaArgValue::Scalar(va_scalar(target, builder, ap, ctx, layout, pieces[0].1)),
+        ValueClass::Regs(pieces) if pieces.len() == 1 && !req_ty.is_aggregate() => VaArgValue::Scalar(va_scalar(target, builder, ap, ctx, layout, pieces[0].1)),
         ValueClass::Regs(pieces) => {
             // AAPCS64 and RISC-V start 16-byte-aligned composites at
             // an even slot; RISC-V also starts 16-byte scalars (quads)
             // there. Callers materialize the same skip as a dummy
             // register (see `classify_next`).
-            let quad_scalar = target.arch == Arch::Riscv64 && req_ty.size_bytes() == 16 && !is_aggregate(req_ty);
+            let quad_scalar = target.arch == Arch::Riscv64 && req_ty.size_bytes() == 16 && !req_ty.is_aggregate();
             if even_slot_skip(target, req_ty) || quad_scalar {
                 match target.arch {
                     Arch::Aarch64 => arm_gp_align16(builder, ap),
@@ -1163,7 +1168,7 @@ pub fn emit_va_arg(
             // RISC-V's walk is linear, so a multi-piece aggregate that
             // the caller sent whole to the stack must skip the spill
             // padding instead of reading it as pieces.
-            if target.arch == Arch::Riscv64 && is_aggregate(req_ty) && pieces.len() > 1 {
+            if target.arch == Arch::Riscv64 && req_ty.is_aggregate() && pieces.len() > 1 {
                 riscv_va_whole(builder, ap, ctx, layout, pieces.len());
             }
             // Multi-piece aggregates follow the whole-argument rule:
@@ -1171,7 +1176,7 @@ pub fn emit_va_arg(
             // together, mirroring the caller-side decision
             // (`x86_aggregate` / `arm_aggregate`). RISC-V's walking
             // cursor takes its own path below.
-            if is_aggregate(req_ty) && pieces.len() > 1 {
+            if req_ty.is_aggregate() && pieces.len() > 1 {
                 let size = req_ty.size_bytes();
                 match target.arch {
                     Arch::X86_64 => {
@@ -1184,17 +1189,13 @@ pub fn emit_va_arg(
                 }
             }
             let size = req_ty.size_bytes();
-            let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                size as u32,
-                4,
-            ));
+            let slot = temp_slot(builder, size);
             let addr = builder.ins().stack_addr(types::I64, slot, 0);
             for (off, ty) in &pieces {
                 let v = va_piece(target, builder, ap, ctx, layout, *ty);
                 builder.ins().stack_store(types::I64, v, slot, *off as i32);
             }
-            if is_aggregate(req_ty) {
+            if req_ty.is_aggregate() {
                 VaArgValue::Addr(addr)
             } else {
                 // Multi-piece scalars (128-bit pairs) reassemble to a
@@ -1216,11 +1217,7 @@ pub fn emit_va_arg(
             let (overflow, bumped) = x86_overflow_next(builder, ap, bytes);
             let _ = bumped;
             if req_ty.is_aggregate() {
-                let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                    cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                    bytes as u32,
-                    4,
-                ));
+                let slot = temp_slot(builder, bytes);
                 let dst = builder.ins().stack_addr(types::I64, slot, 0);
                 crate::lower::emit_memcpy_pub(builder, dst, overflow, bytes);
                 VaArgValue::Addr(dst)
@@ -1234,20 +1231,12 @@ pub fn emit_va_arg(
         ValueClass::Pointer => {
             let ptr = va_scalar(target, builder, ap, ctx, layout, types::I64);
             let size = req_ty.size_bytes();
-            let slot = builder.create_sized_stack_slot(cranelift_codegen::ir::StackSlotData::new(
-                cranelift_codegen::ir::StackSlotKind::ExplicitSlot,
-                size as u32,
-                4,
-            ));
+            let slot = temp_slot(builder, size);
             let dst = builder.ins().stack_addr(types::I64, slot, 0);
             crate::lower::emit_memcpy_pub(builder, dst, ptr, size);
             VaArgValue::Addr(dst)
         }
     }
-}
-
-fn is_aggregate(ty: &mir::Ty) -> bool {
-    ty.is_aggregate()
 }
 
 /// One scalar `va_arg` read of Clif type `ty` through the class path.
@@ -1585,9 +1574,18 @@ fn arm_gp_align16(builder: &mut cranelift_frontend::FunctionBuilder, ap: craneli
 fn riscv_overflow_base(builder: &mut cranelift_frontend::FunctionBuilder, layout: &SigLayout) -> cranelift_codegen::ir::Value {
     use cranelift_codegen::ir::InstBuilder;
     use cranelift_codegen::ir::types;
-    let skip = layout.named_gp.saturating_sub(8) as i64 * 8 + layout.named_fp.saturating_sub(8) as i64 * 8 + layout.named_stack_bytes as i64;
+    let skip = overflow_skip(layout, 8, 8);
     let frame = builder.ins().get_frame_pointer(types::I64);
     builder.ins().iadd_imm_u(frame, 16 + skip)
+}
+
+/// Bytes of named arguments that spilled past the register files, i.e.
+/// where the caller's anonymous stack area begins. Shared by the
+/// prelude and the RISC-V walking cursor, which must agree on it.
+fn overflow_skip(layout: &SigLayout, gp_regs: usize, fp_regs: usize) -> i64 {
+    layout.named_gp.saturating_sub(gp_regs) as i64 * 8
+        + layout.named_fp.saturating_sub(fp_regs) as i64 * 8
+        + layout.named_stack_bytes as i64
 }
 
 /// Redirect a RISC-V walking `va_list` to the overflow area when the
@@ -1652,9 +1650,7 @@ fn riscv_gp_arg(builder: &mut cranelift_frontend::FunctionBuilder, ap: cranelift
     let value = builder.ins().load(types::I64, memflags::trusted(), ptr, Offset32::new(0));
     let next = builder.ins().iadd_imm_u(ptr, 8);
     // At the spill boundary, redirect onto the overflow area once.
-    let skip = layout.named_gp.saturating_sub(8) as i64 * 8 + layout.named_fp.saturating_sub(8) as i64 * 8 + layout.named_stack_bytes as i64;
-    let frame = builder.ins().get_frame_pointer(types::I64);
-    let overflow_base = builder.ins().iadd_imm_u(frame, 16 + skip);
+    let overflow_base = riscv_overflow_base(builder, layout);
     let at_end = builder.ins().icmp(IntCC::Equal, next, spill_end);
     let redirected = builder.ins().select(at_end, overflow_base, next);
     builder.ins().store(memflags::trusted(), redirected, ap, Offset32::new(0));

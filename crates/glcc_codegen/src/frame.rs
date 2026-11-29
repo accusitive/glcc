@@ -4,7 +4,7 @@
 //! registers and fixed stack-pointer adjustments only.
 
 use crate::isa::TargetIsa;
-use crate::machine::{MFunction, PReg, Reg};
+use crate::machine::{MFunction, Reg};
 
 /// Assign offsets to frame slots (user slots, then the allocator's
 /// spill slots, which `ra.rs` already appended) and fix the total frame

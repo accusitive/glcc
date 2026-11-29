@@ -78,14 +78,7 @@ pub(crate) fn emit_call<M: Module>(
     let sret_temp = match &callee_layout.ret {
         abi::RetLoc::Sret => {
             let size = result_ty.as_ref().map(|t| t.size_bytes()).expect("sret needs a result type");
-            let slot = stack_slot(
-                builder,
-                &mir::Ty::Array {
-                    elem: Box::new(mir::Ty::int(8)),
-                    len: size,
-                },
-            );
-            let addr = builder.ins().stack_addr(types::I64, slot, 0);
+            let addr = byte_slot_addr(builder, size);
             clif_args.push(addr);
             sig_tys.push((types::I64, ArgumentPurpose::StructReturn));
             Some(addr)
@@ -150,10 +143,7 @@ pub(crate) fn emit_call<M: Module>(
                     // Scalar behind a stack slot (x86-64 `long
                     // double`): spill to a temp first.
                     let v = body.operand(builder, arg);
-                    let slot = stack_slot(builder, &arg_ty);
-                    let addr = builder.ins().stack_addr(types::I64, slot, 0);
-                    builder.ins().store(memflags::trusted(), v, addr, Offset32::new(0));
-                    clif_args.push(addr);
+                    clif_args.push(spill_scalar(builder, &arg_ty, v));
                 }
                 sig_tys.push((slot.ty, slot.purpose));
             }
@@ -561,10 +551,7 @@ pub(crate) fn emit_call_tail(
                         self.operand(builder, arg)
                     } else {
                         let v = self.operand(builder, arg);
-                        let slot = stack_slot(builder, &mir_ty);
-                        let addr = builder.ins().stack_addr(types::I64, slot, 0);
-                        builder.ins().store(memflags::trusted(), v, addr, Offset32::new(0));
-                        addr
+                        spill_scalar(builder, &mir_ty, v)
                     };
                     clif_args.push(base);
                     sig_tys.push((types::I64, ArgumentPurpose::StructArgument(bytes as u32)));

@@ -11,7 +11,7 @@ use glcc_mir::{Const, Def, Function, Inst, InstKind, Value};
 use smallvec::{SmallVec, smallvec};
 
 use crate::isa::TargetIsa;
-use crate::machine::{BlockId, MBlock, MFunction, MInst, OpId, Operand, PReg, Reg, RegClass, VReg, Width};
+use crate::machine::{BlockId, MBlock, MFunction, MInst, OpId, Operand, Reg, VReg, Width};
 
 /// One selection pattern: match a MIR instruction of `kind` whose
 /// result type and operand shapes satisfy the predicates, then emit the
@@ -679,6 +679,115 @@ pub fn value_width(ty: &glcc_mir::Ty) -> crate::machine::Width {
         b if (33..=64).contains(&b) => crate::machine::Width::W64,
         b => panic!("glcc native backend: unsupported scalar width {b} for type {:?}", ty),
     }
+}
+
+/// The result register of `inst`, materializing it if needed.
+pub fn result_vreg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> VReg {
+    sel.value_vreg(mir, mir.insts[inst].result.expect("instruction has a result"))
+}
+
+/// Width of the result type of `inst`.
+pub fn result_width(mir: &Function, inst: Inst) -> crate::machine::Width {
+    value_width(&mir.values[mir.insts[inst].result.expect("instruction has a result")].ty)
+}
+
+/// The first (often only) MIR operand of `inst`.
+pub fn single_value(mir: &Function, inst: Inst) -> Value {
+    let mut operands: Vec<Value> = Vec::new();
+    mir.insts[inst].kind.for_each_operand(&mut |v| operands.push(v));
+    operands[0]
+}
+
+/// The register holding `inst`'s first operand.
+pub fn single_operand(sel: &mut FuncSel, mir: &Function, inst: Inst) -> VReg {
+    sel.value_vreg(mir, single_value(mir, inst))
+}
+
+/// Bits of a value's scalar type.
+pub fn scalar_bits_of(mir: &Function, v: Value) -> u32 {
+    scalar_bits(&mir.values[v].ty)
+}
+
+pub fn is_const(mir: &Function, v: Value) -> bool {
+    matches!(mir.values[v].def, Def::Const(_))
+}
+
+pub fn is_f64(mir: &Function, v: Value) -> bool {
+    matches!(mir.values[v].ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F64))
+}
+
+/// Mirror a compare predicate for `cmp b, a`.
+pub fn swap_pred(pred: glcc_mir::IcmpPred) -> glcc_mir::IcmpPred {
+    use glcc_mir::IcmpPred::*;
+    match pred {
+        Eq => Eq,
+        Ne => Ne,
+        Ult => Ugt,
+        Ule => Uge,
+        Ugt => Ult,
+        Uge => Ule,
+        Slt => Sgt,
+        Sle => Sge,
+        Sgt => Slt,
+        Sge => Sle,
+    }
+}
+
+/// Operands of an `Icmp` as `(predicate, left, right)`, with a constant
+/// left operand swapped to the right so `pred` describes `left - right`.
+pub fn cmp_operands(mir: &Function, inst: Inst, pred: glcc_mir::IcmpPred) -> (glcc_mir::IcmpPred, Value, Value) {
+    let InstKind::Icmp { lhs, rhs, .. } = mir.insts[inst].kind else { unreachable!() };
+    if is_const(mir, lhs) && !is_const(mir, rhs) {
+        (swap_pred(pred), rhs, lhs)
+    } else {
+        (pred, lhs, rhs)
+    }
+}
+
+/// A case value as the bit pattern the scrutinee's width compares.
+pub fn case_bits(value: i128, width: Width) -> u64 {
+    match width {
+        Width::W8 => value as u8 as u64,
+        Width::W16 => value as u16 as u64,
+        Width::W32 => value as u32 as u64,
+        Width::W64 => value as u64,
+    }
+}
+
+/// Byte stride of one GEP step through `ty`: array indexing steps by the
+/// element size; a scalar step is pointer arithmetic over a single
+/// element, sized by the pointee itself.
+pub fn step_size(ty: &glcc_mir::Ty) -> u64 {
+    match ty {
+        glcc_mir::Ty::Array { elem, .. } => elem.size_bytes(),
+        t => t.size_bytes(),
+    }
+}
+
+/// Fold a GEP's constant steps into a displacement and collect its
+/// dynamic terms as `(index, byte stride)`.
+pub fn gep_layout(mir: &Function, base: Value, indices: &[glcc_mir::GepIndex]) -> (i64, Vec<(Value, u64)>) {
+    let mut ty = match &mir.values[base].ty {
+        glcc_mir::Ty::Ptr { pointee, .. } => (**pointee).clone(),
+        t => panic!("glcc native backend: GEP through {t:?}"),
+    };
+    let mut disp: i64 = 0;
+    let mut dyn_terms: Vec<(Value, u64)> = Vec::new();
+    for idx in indices {
+        let step = glcc_mir::Signature::gep_step(&ty, idx).unwrap_or_else(|| panic!("glcc native backend: bad GEP step"));
+        match idx {
+            glcc_mir::GepIndex::Field(i) => {
+                let glcc_mir::Ty::Struct { offsets, .. } = &ty else {
+                    panic!("glcc native backend: Field step through {ty:?}")
+                };
+                disp += offsets[*i as usize] as i64;
+            }
+            glcc_mir::GepIndex::ConstIndex(c) => disp += *c as i64 * step_size(&ty) as i64,
+            glcc_mir::GepIndex::Index(v) => dyn_terms.push((*v, step_size(&ty))),
+        }
+        ty = step;
+    }
+    (disp, dyn_terms)
 }
 
 /// regalloc2 requires critical edges (multi-way branch into a block

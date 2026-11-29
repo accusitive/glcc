@@ -1,0 +1,525 @@
+use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, Ty};
+
+use crate::machine::{MInst, Operand, Reg, SymOperand, SymTarget, Width};
+use crate::sel::{
+    FuncSel, is_f64, result_vreg, result_width, scalar_bits_of, single_operand, single_value,
+    value_width,
+};
+
+use super::arith::{alu, divide, mulh, shift};
+use super::call::call;
+use super::cond::{cond_cc, emit_icmp};
+use super::enc;
+use super::float::{fcmp, fusable_fcmp, single_cond_fcmp};
+use super::helpers::{check_no_quad, float_width};
+use super::mem::{addr, copy_bytes, gep, mem_intrinsic};
+use super::tables::{Op, op_id};
+use super::vaarg::{va_arg, va_start};
+
+pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
+    let kind = &mir.insts[inst].kind;
+    match kind {
+        InstKind::Alloca { pointee, .. } => {
+            let res = mir.insts[inst].result.expect("alloca has a result");
+            let size = pointee.size_bytes().max(1) as u32;
+            let align = glcc_mir::ty::ty_align(pointee).max(1) as u32;
+            let slot = sel.slot(size, align);
+            sel.note_slot(res, slot);
+            // The address materializes at the alloca (the frontend
+            // places them in the entry block, so the definition
+            // dominates every use). Reuse the value's preassigned
+            // vreg: a use in a lower-index block may already have been
+            // selected against it.
+            let addr = sel.value_vreg(mir, res);
+            sel.emit(MInst::new(
+                sel.isa.lea_op(),
+                Width::W64,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::V(addr)),
+                    Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None })
+                ],
+            ));
+            true
+        }
+        InstKind::GetElementPtr { .. } => {
+            gep(sel, mir, inst);
+            true
+        }
+        InstKind::FuncAddr { func } => {
+            addr(sel, mir, inst, SymTarget::Func(*func));
+            true
+        }
+        InstKind::ExternAddr { target } => {
+            addr(sel, mir, inst, SymTarget::Extern(*target));
+            true
+        }
+        InstKind::GlobalAddr { global } => {
+            addr(sel, mir, inst, SymTarget::Global(*global));
+            true
+        }
+        InstKind::Call { callee, args } => {
+            call(sel, mir, inst, glcc_mir::InvokeCallee::Func(*callee), args, None);
+            true
+        }
+        InstKind::CallExtern { target, args } => {
+            call(sel, mir, inst, glcc_mir::InvokeCallee::Extern(*target), args, None);
+            true
+        }
+        InstKind::CallIndirect { callee, args, sig } => {
+            call(sel, mir, inst, glcc_mir::InvokeCallee::Indirect(*callee), args, Some(sig.clone()));
+            true
+        }
+        InstKind::Icmp { pred, .. } => {
+            if sel.is_fused(mir.insts[inst].result.expect("icmp has a result")) {
+                return true;
+            }
+            let dst = result_vreg(sel, mir, inst);
+            let cond = emit_icmp(sel, mir, inst, *pred);
+            sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cond as i64)]));
+            true
+        }
+        InstKind::Select { .. } => {
+            select(sel, mir, inst);
+            true
+        }
+        InstKind::Udiv(..) | InstKind::Sdiv(..) | InstKind::Urem(..) | InstKind::Srem(..) => {
+            divide(sel, mir, inst);
+            true
+        }
+        InstKind::Umulh(..) | InstKind::Smulh(..) => {
+            mulh(sel, mir, inst);
+            true
+        }
+        InstKind::Trunc(_) => {
+            let dst = result_vreg(sel, mir, inst);
+            let src = single_operand(sel, mir, inst);
+            sel.emit(MInst::new(op_id(Op::MovRR), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            true
+        }
+        InstKind::Zext(_) => {
+            let dst = result_vreg(sel, mir, inst);
+            let src = single_operand(sel, mir, inst);
+            let src_bits = scalar_bits_of(mir, single_value(mir, inst));
+            // A 32-bit write zero-extends into the upper half, which
+            // 64-bit consumers (shifts, div) rely on.
+            let (op, width) = match src_bits {
+                b if b <= 8 => (Op::Uxtb, Width::W32),
+                b if b <= 16 => (Op::Uxth, Width::W32),
+                b if b <= 32 => (Op::MovRR, Width::W32),
+                _ => (Op::MovRR, Width::W64),
+            };
+            sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            true
+        }
+        InstKind::Sext(_) => {
+            let dst = result_vreg(sel, mir, inst);
+            let src = single_operand(sel, mir, inst);
+            let src_ty = &mir.values[single_value(mir, inst)].ty;
+            // A Bool is one bit: sign-extending true means all ones,
+            // not `sxtb` of the 0/1 byte.
+            if *src_ty == Ty::Bool {
+                // Canonicalize the 0/1 byte first: `neg` reads the full
+                // result width, and a bool's upper bits may be garbage.
+                sel.emit(MInst::new(op_id(Op::Uxtb), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+                sel.emit(MInst::new(op_id(Op::Neg), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(dst))]));
+                return true;
+            }
+            let src_bits = scalar_bits_of(mir, single_value(mir, inst));
+            let (op, width) = match src_bits {
+                b if b <= 8 => (Op::Sxtb, Width::W64),
+                b if b <= 16 => (Op::Sxth, Width::W64),
+                b if b <= 32 => (Op::Sxtw, Width::W64),
+                _ => (Op::MovRR, Width::W64),
+            };
+            sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            true
+        }
+        InstKind::PtrToInt(_) | InstKind::IntToPtr(_) | InstKind::Bitcast(_) => {
+            let dst = result_vreg(sel, mir, inst);
+            let src_v = single_value(mir, inst);
+            let src = single_operand(sel, mir, inst);
+            let src_float = matches!(mir.values[src_v].ty, Ty::Float(_));
+            let dst_float = matches!(mir.values[mir.insts[inst].result.expect("cast has a result")].ty, Ty::Float(_));
+            let op = match (src_float, dst_float) {
+                (false, false) => Op::MovRR,
+                (true, false) => Op::VecToGpr,
+                (false, true) => Op::GprToVec,
+                (true, true) => Op::FMovRR,
+            };
+            sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            true
+        }
+        InstKind::Memcpy { dst, src, len } => {
+            mem_intrinsic(sel, mir, inst, "memcpy", &[*dst, *src], Some((*len as i64, 0)));
+            true
+        }
+        InstKind::Memset { dst, byte, len } => {
+            mem_intrinsic(sel, mir, inst, "memset", &[*dst], Some((*len as i64, *byte as i64)));
+            true
+        }
+        // seqcst scalar load/store are plain moves; a full fence is dmb
+        // ish. Read-modify-write and CAS panic (like x86-64 for RMW).
+        InstKind::AtomicLoad { addr } => {
+            let dst = result_vreg(sel, mir, inst);
+            if matches!(mir.values[mir.insts[inst].result.expect("load has a result")].ty, Ty::Float(_)) {
+                panic!("glcc native backend: atomic float load is not yet supported");
+            }
+            let mem = sel.mem_of(mir, *addr);
+            sel.emit(MInst::new(op_id(Op::Load), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+            true
+        }
+        InstKind::AtomicStore { addr, val } => {
+            let ty = mir.values[*val].ty.clone();
+            if matches!(ty, Ty::Float(_)) {
+                panic!("glcc native backend: atomic float store is not yet supported");
+            }
+            let src = sel.value_vreg(mir, *val);
+            let mem = sel.mem_of(mir, *addr);
+            sel.emit(MInst::new(op_id(Op::Store), value_width(&ty), smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(mem)]));
+            true
+        }
+        InstKind::AtomicFence => {
+            sel.emit(MInst::new(op_id(Op::Dmb), Width::W64, smallvec::smallvec![]));
+            true
+        }
+        InstKind::AtomicRmw { .. } | InstKind::AtomicCas { .. } => {
+            panic!("glcc native backend: atomic read-modify-write is not yet supported")
+        }
+        InstKind::InlineAsm { .. } => panic!("glcc native backend: inline asm is not yet supported"),
+        InstKind::VaStart { ap } => {
+            va_start(sel, mir, *ap);
+            true
+        }
+        InstKind::VaArg { .. } => {
+            va_arg(sel, mir, inst);
+            true
+        }
+        InstKind::VaEnd { .. } => true,
+        InstKind::VaCopy { dst, src } => {
+            // The 32-byte tag: four 8-byte words (the last covers both
+            // 32-bit offset fields).
+            for k in 0..4i64 {
+                let tmp = sel.alloc_vreg();
+                let mut sm = sel.mem_of(mir, *src);
+                sm.disp += k * 8;
+                sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(sm)]));
+                let mut dm = sel.mem_of(mir, *dst);
+                dm.disp += k * 8;
+                sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(dm)]));
+            }
+            true
+        }
+        InstKind::GetFramePointer => panic!("glcc native backend: GetFramePointer is not yet supported"),
+        InstKind::EhTypeId { .. } => panic!("glcc native backend: EH is not yet supported"),
+        InstKind::Ceil(_) | InstKind::Floor(_) => {
+            // Baseline ARMv8-A has no rounding instruction, so these go
+            // through libm.
+            let src = single_value(mir, inst);
+            let dst = result_vreg(sel, mir, inst);
+            let arg = sel.value_vreg(mir, src);
+            let name = match (kind, is_f64(mir, src)) {
+                (InstKind::Ceil(_), true) => "ceil",
+                (InstKind::Ceil(_), false) => "ceilf",
+                (InstKind::Floor(_), true) => "floor",
+                (InstKind::Floor(_), false) => "floorf",
+                _ => unreachable!(),
+            };
+            let mut ops = smallvec::SmallVec::new();
+            ops.push(Operand::FixedReg(Reg::V(dst), sel.isa.abi().vec_ret_reg()));
+            ops.push(Operand::Sym(SymOperand { target: SymTarget::Named(name), reloc: crate::machine::RelocKind::Plt32, addend: 0 }));
+            ops.push(Operand::Reg(Reg::V(arg)));
+            let mut call = MInst::new(op_id(Op::Bl), Width::W64, ops);
+            call.call_args = Some(smallvec::smallvec![sel.isa.abi().vec_arg_regs()[0]]);
+            sel.emit(call);
+            true
+        }
+        InstKind::FAdd(..) | InstKind::FSub(..) | InstKind::FMul(..) | InstKind::FDiv(..) | InstKind::FNeg(_) => {
+            let (op, a, b) = match kind {
+                InstKind::FAdd(a, b) => (Op::FAddRR, *a, *b),
+                InstKind::FSub(a, b) => (Op::FSubRR, *a, *b),
+                InstKind::FMul(a, b) => (Op::FMulRR, *a, *b),
+                InstKind::FDiv(a, b) => (Op::FDivRR, *a, *b),
+                InstKind::FNeg(_) => {
+                    let dst = result_vreg(sel, mir, inst);
+                    let src = single_operand(sel, mir, inst);
+                    let width = float_width(mir, single_value(mir, inst));
+                    sel.emit(MInst::new(op_id(Op::FNeg), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+                    return true;
+                }
+                _ => unreachable!(),
+            };
+            let width = float_width(mir, a);
+            let dst = result_vreg(sel, mir, inst);
+            let a = sel.value_vreg(mir, a);
+            let b = sel.value_vreg(mir, b);
+            sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
+            true
+        }
+        InstKind::Sqrt(_) => {
+            let src_v = single_value(mir, inst);
+            let src = single_operand(sel, mir, inst);
+            let dst = result_vreg(sel, mir, inst);
+            let width = float_width(mir, src_v);
+            sel.emit(MInst::new(op_id(Op::FSqrt), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            true
+        }
+        InstKind::Fcmp { .. } => {
+            fcmp(sel, mir, inst);
+            true
+        }
+        InstKind::SItoF(_) | InstKind::UItoF(_) => {
+            let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
+            let to_f64 = matches!(mir.values[mir.insts[inst].result.expect("cast has a result")].ty, Ty::Float(FloatKind::F64));
+            let bits = scalar_bits_of(mir, single_value(mir, inst));
+            let op = if matches!(kind, InstKind::SItoF(_)) { Op::Scvtf } else { Op::Ucvtf };
+            // Width = source size; the imm slot names the destination
+            // precision.
+            let w = if bits <= 32 { Width::W32 } else { Width::W64 };
+            sel.emit(MInst::new(
+                op_id(op),
+                w,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(to_f64 as i64)],
+            ));
+            true
+        }
+        InstKind::SFtoI(_) | InstKind::UFtoI(_) => {
+            let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
+            let op = if matches!(kind, InstKind::SFtoI(_)) { Op::Fcvtzs } else { Op::Fcvtzu };
+            let dst_bits = scalar_bits_of(mir, mir.insts[inst].result.expect("cast has a result"));
+            // Width = destination size; the imm slot names the source
+            // precision.
+            let w = if dst_bits <= 32 { Width::W32 } else { Width::W64 };
+            let src_d = is_f64(mir, single_value(mir, inst));
+            sel.emit(MInst::new(
+                op_id(op),
+                w,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(src_d as i64)],
+            ));
+            true
+        }
+        InstKind::Fptrunc(_) | InstKind::Fpext(_) => {
+            let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
+            let op = match kind {
+                InstKind::Fptrunc(_) => Op::FCvtDS, // f64 -> f32
+                _ => Op::FCvtSD,                    // f32 -> f64
+            };
+            sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            true
+        }
+        InstKind::Load { addr, .. } => {
+            let res = mir.insts[inst].result.expect("load has a result");
+            let ty = mir.values[res].ty.clone();
+            check_no_quad(&ty);
+            if matches!(ty, Ty::Float(_)) {
+                let dst = result_vreg(sel, mir, inst);
+                let mem = sel.mem_of(mir, *addr);
+                let width = float_width(mir, res);
+                sel.emit(MInst::new(op_id(Op::FLoad), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+                return true;
+            }
+            if ty.is_aggregate() {
+                // Aggregate values are addresses: load into a fresh
+                // scratch slot; its address is the value.
+                let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
+                sel.set_slot(res, slot);
+                let src = sel.mem_of(mir, *addr);
+                let dstm = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                copy_bytes(sel, &dstm, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1) as u64);
+                return true;
+            }
+            let dst = result_vreg(sel, mir, inst);
+            let mem = sel.mem_of(mir, *addr);
+            sel.emit(MInst::new(op_id(Op::Load), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+            true
+        }
+        InstKind::Store { addr, val, .. } => {
+            let ty = mir.values[*val].ty.clone();
+            check_no_quad(&ty);
+            if matches!(ty, Ty::Float(_)) {
+                let v = sel.value_vreg(mir, *val);
+                let mem = sel.mem_of(mir, *addr);
+                let width = float_width(mir, *val);
+                sel.emit(MInst::new(op_id(Op::FStore), width, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(mem)]));
+                return true;
+            }
+            if ty.is_aggregate() {
+                let src = sel.mem_of(mir, *val);
+                let dst = sel.mem_of(mir, *addr);
+                copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1) as u64);
+                return true;
+            }
+            let src = sel.value_vreg(mir, *val);
+            let mem = sel.mem_of(mir, *addr);
+            sel.emit(MInst::new(op_id(Op::Store), value_width(&ty), smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(mem)]));
+            true
+        }
+        InstKind::ExtractValue { agg, index } => {
+            let res = mir.insts[inst].result.expect("extractvalue has a result");
+            let agg_ty = mir.values[*agg].ty.clone();
+            let (off, field_ty) = crate::sel::aggregate_field(&agg_ty, *index);
+            check_no_quad(&field_ty);
+            if field_ty.is_aggregate() {
+                let slot = sel.slot(field_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&field_ty).max(1) as u32);
+                sel.set_slot(res, slot);
+                let src = crate::machine::MemOperand { disp: off as i64, ..sel.mem_of(mir, *agg) };
+                let dstm = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                copy_bytes(sel, &dstm, &src, field_ty.size_bytes(), glcc_mir::ty::ty_align(&field_ty).max(1) as u64);
+            } else {
+                let dst = result_vreg(sel, mir, inst);
+                let base = sel.mem_of(mir, *agg);
+                if matches!(field_ty, Ty::Float(_)) {
+                    let width = match field_ty {
+                        Ty::Float(FloatKind::F64) => Width::W64,
+                        _ => Width::W32,
+                    };
+                    sel.emit(MInst::new(
+                        op_id(Op::FLoad),
+                        width,
+                        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(crate::machine::MemOperand { disp: base.disp + off as i64, ..base })],
+                    ));
+                } else {
+                    sel.emit(MInst::new(
+                        op_id(Op::Load),
+                        value_width(&field_ty),
+                        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(crate::machine::MemOperand { disp: base.disp + off as i64, ..base })],
+                    ));
+                }
+            }
+            true
+        }
+        InstKind::InsertValue { agg, elem, index } => {
+            let res = mir.insts[inst].result.expect("insertvalue has a result");
+            let agg_ty = mir.values[*agg].ty.clone();
+            let (off, field_ty) = crate::sel::aggregate_field(&agg_ty, *index);
+            check_no_quad(&field_ty);
+            let slot = sel.slot(agg_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&agg_ty).max(1) as u32);
+            sel.set_slot(res, slot);
+            let src = sel.mem_of(mir, *agg);
+            let dstm = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+            if !matches!(mir.values[*agg].def, Def::Const(Const::Undef) | Def::Const(Const::Zero)) {
+                copy_bytes(sel, &dstm, &src, agg_ty.size_bytes(), glcc_mir::ty::ty_align(&agg_ty).max(1) as u64);
+            }
+            let field_src = sel.mem_of(mir, *elem);
+            let field_dst = crate::machine::MemOperand { disp: off as i64, ..dstm };
+            if field_ty.is_aggregate() {
+                copy_bytes(sel, &field_dst, &field_src, field_ty.size_bytes(), glcc_mir::ty::ty_align(&field_ty).max(1) as u64);
+            } else {
+                let v = sel.value_vreg(mir, *elem);
+                if matches!(field_ty, Ty::Float(_)) {
+                    let width = match field_ty {
+                        Ty::Float(FloatKind::F64) => Width::W64,
+                        _ => Width::W32,
+                    };
+                    sel.emit(MInst::new(op_id(Op::FStore), width, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(field_dst)]));
+                } else {
+                    sel.emit(MInst::new(op_id(Op::Store), value_width(&field_ty), smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(field_dst)]));
+                }
+            }
+            true
+        }
+        // Integer ALU, loads, stores: the narrow-width invariant keeps
+        // most of these canonicalization-free.
+        InstKind::Add(..) | InstKind::Sub(..) | InstKind::And(..) | InstKind::Or(..) | InstKind::Xor(..) | InstKind::Mul(..) => {
+            alu(sel, mir, inst);
+            true
+        }
+        InstKind::Shl(..) | InstKind::LShr(..) | InstKind::AShr(..) => {
+            shift(sel, mir, inst);
+            true
+        }
+        InstKind::Neg(_) => {
+            let dst = result_vreg(sel, mir, inst);
+            let src = single_operand(sel, mir, inst);
+            sel.emit(MInst::new(op_id(Op::Neg), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            true
+        }
+        InstKind::Not(_) => {
+            let dst = result_vreg(sel, mir, inst);
+            let src = single_operand(sel, mir, inst);
+            sel.emit(MInst::new(op_id(Op::Not), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            true
+        }
+        InstKind::Bswap(_) => panic!("glcc native backend: bswap is not yet supported on aarch64"),
+        _ => panic!("glcc native backend: cannot select {:?}", kind),
+    }
+}
+
+/// Integer select: csel defines a fresh register (no reuse constraint).
+/// Float select rides fcsel when the condition is a fusable compare
+/// with a single condition code; pair predicates (eq/ne/le) and plain
+/// bool conditions go through GPR copies.
+fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
+    let InstKind::Select { cond, then_val, else_val } = mir.insts[inst].kind else { unreachable!() };
+    let dst = result_vreg(sel, mir, inst);
+    let then_vr = sel.value_vreg(mir, then_val);
+    let else_vr = sel.value_vreg(mir, else_val);
+    if matches!(mir.values[mir.insts[inst].result.expect("select has a result")].ty, Ty::Float(_)) {
+        let width = float_width(mir, then_val);
+        let mut cc: Option<u8> = None;
+        if let Some((pred, a, b)) = fusable_fcmp(sel, mir, cond) {
+            let fa = sel.value_vreg(mir, a);
+            let fb = sel.value_vreg(mir, b);
+            sel.emit(MInst::new(op_id(Op::FCmp), width, smallvec::smallvec![Operand::Reg(Reg::V(fa)), Operand::Reg(Reg::V(fb))]));
+            if let Some(single) = single_cond_fcmp(pred) {
+                sel.emit(MInst::new(
+                    op_id(Op::FCsel),
+                    width,
+                    smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(then_vr)), Operand::Reg(Reg::V(else_vr)), Operand::Imm(single as i64)],
+                ));
+                return;
+            }
+            // Pair predicate: materialize the bool from the live flags
+            // (fcmp's), then csel through GPR copies below.
+            use glcc_mir::FcmpPred;
+            let (cc1, cc2, logic) = match pred {
+                FcmpPred::Eq => (enc::cc::EQ, Some(enc::cc::VC), Op::AndRR),
+                FcmpPred::Ne => (enc::cc::NE, Some(enc::cc::VS), Op::OrRR),
+                FcmpPred::Le => (enc::cc::LS, Some(enc::cc::VC), Op::AndRR),
+                _ => unreachable!(),
+            };
+            let t1 = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(t1)), Operand::Imm(cc1 as i64)]));
+            let bool_vr = match cc2 {
+                Some(cc2) => {
+                    let t2 = sel.alloc_vreg();
+                    sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(t2)), Operand::Imm(cc2 as i64)]));
+                    let b = sel.alloc_vreg();
+                    sel.emit(MInst::new(
+                        op_id(logic),
+                        Width::W32,
+                        smallvec::smallvec![Operand::Reg(Reg::V(b)), Operand::Reg(Reg::V(t1)), Operand::Reg(Reg::V(t2))],
+                    ));
+                    b
+                }
+                None => t1,
+            };
+            sel.emit(MInst::new(
+                op_id(Op::TstRR),
+                Width::W32,
+                smallvec::smallvec![Operand::Reg(Reg::V(bool_vr)), Operand::Reg(Reg::V(bool_vr))],
+            ));
+            cc = Some(enc::cc::NE);
+        }
+        let cc = cc.unwrap_or_else(|| cond_cc(sel, mir, cond));
+        let g_else = sel.alloc_vreg();
+        let g_then = sel.alloc_vreg();
+        let wv = if is_f64(mir, then_val) { Width::W64 } else { Width::W32 };
+        sel.emit(MInst::new(op_id(Op::VecToGpr), wv, smallvec::smallvec![Operand::Reg(Reg::V(g_else)), Operand::Reg(Reg::V(else_vr))]));
+        sel.emit(MInst::new(op_id(Op::VecToGpr), wv, smallvec::smallvec![Operand::Reg(Reg::V(g_then)), Operand::Reg(Reg::V(then_vr))]));
+        let g_res = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::Csel),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(g_res)), Operand::Reg(Reg::V(g_then)), Operand::Reg(Reg::V(g_else)), Operand::Imm(cc as i64)],
+        ));
+        sel.emit(MInst::new(op_id(Op::GprToVec), wv, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(g_res))]));
+        return;
+    }
+    let cc = cond_cc(sel, mir, cond);
+    sel.emit(MInst::new(
+        op_id(Op::Csel),
+        result_width(mir, inst),
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(then_vr)), Operand::Reg(Reg::V(else_vr)), Operand::Imm(cc as i64)],
+    ));
+}
+

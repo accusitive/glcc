@@ -28,8 +28,7 @@ impl SchedModel {
     }
 }
 
-pub fn schedule(f: &mut MFunction, _model: &SchedModel) {
+pub fn schedule(_f: &mut MFunction, _model: &SchedModel) {
     // Program order is always correct; the list scheduler that reorders
     // within dependency bounds is a later milestone.
-    let _ = f;
 }

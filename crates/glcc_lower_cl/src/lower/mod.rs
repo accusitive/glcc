@@ -1,3 +1,24 @@
+//! MIR → Clif lowering for one module.
+//!
+//! [`lower_module_impl`] is the whole pipeline:
+//!
+//! 1. classify every MIR function signature with `crate::abi::layout_sig`
+//!    and declare the Clif function;
+//! 2. scan the module for actually-referenced externs and globals and
+//!    declare only those (unused imports would leave undefined symbols);
+//! 3. define every global's data image, then declare the runtime helpers
+//!    the module needs (x87/quad, variadic trampoline, libc `memcpy`);
+//! 4. lower each function with `lower_function` — entry params, the
+//!    variadic prelude, basic blocks in dominance-safe fill order, and
+//!    the terminator;
+//! 5. append the out-of-line inline-asm wrappers to the TU's asm text.
+//!
+//! `Body` is the per-function state: resolved values, constants, block
+//! map, and the aggregate convention that every aggregate-typed value is
+//! the address of a stack slot. Instruction lowering is split by family
+//! under `inst`; calls, data, and memory helpers live in `call`,
+//! `data`, and `mem`.
+
 use std::collections::HashMap;
 
 use cranelift_codegen::ir::types::{self};

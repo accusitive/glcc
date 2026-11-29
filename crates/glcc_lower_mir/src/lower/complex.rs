@@ -16,10 +16,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// stores into a fresh slot (no initial copy).
     pub(crate) fn complex_build(&self, func: &mut mir::Function, frame: &mut Frame, fe_ty: &fe::parse::Ty, re: mir::Value, im: mir::Value) -> mir::Value {
         let pair = lower_ty(fe_ty, self.sema, self.interner);
-        let base = func.values.push(mir::ValueData {
-            ty: pair.clone(),
-            def: mir::Def::Const(mir::Const::Undef),
-        });
+        let base = self.undef_value(func, pair.clone());
         let with_re = self.emit(func, frame, mir::InstKind::InsertValue { agg: base, elem: re, index: 0 }, pair.clone());
         self.emit(func, frame, mir::InstKind::InsertValue { agg: with_re, elem: im, index: 1 }, pair)
     }

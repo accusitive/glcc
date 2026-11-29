@@ -215,7 +215,7 @@ pub(crate) fn sp_adjust(insts: &mut Vec<MInst>, d: PReg, a: PReg, imm: i64) {
     let (add, amount) = if imm > 0 { (true, imm) } else { (false, -imm) };
     let hi = (amount / 4096) * 4096;
     let lo = amount % 4096;
-    let mut adj = |d2: PReg, base: PReg, v: i64| {
+    let adj = |d2: PReg, base: PReg, v: i64| {
         if add {
             add_i(d2, base, v)
         } else {

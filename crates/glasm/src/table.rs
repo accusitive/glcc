@@ -69,9 +69,7 @@ fn mode_to_op(bits: u8) -> u64 {
 
 // Prefix states (subset of nasm's `enum prefixes`).
 const P_NONE: i32 = 0;
-#[allow(dead_code)]
 const P_A16: i32 = 1;
-#[allow(dead_code)]
 const P_A32: i32 = 2;
 const P_A64: i32 = 3;
 const P_ASP: i32 = 4;
@@ -108,9 +106,7 @@ const P_GS: i32 = 33;
 
 const PFE_NULL: i32 = -1;
 const PFE_ERR: i32 = -2;
-#[allow(dead_code)]
 const PFE_WHAT: i32 = -3;
-#[allow(dead_code)]
 const PFE_MULTI: i32 = -4;
 
 fn prefix_byte(pfx: i32, bits: u8) -> i32 {
@@ -273,7 +269,6 @@ struct InsState {
 
 // Prefix slots, in emit order.
 const PPS_WAIT: usize = 0;
-#[allow(dead_code)]
 const PPS_SEG: usize = 1;
 const PPS_ASIZE: usize = 2;
 const PPS_LOCK: usize = 3;

@@ -147,12 +147,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             if let Some(init) = self.sema.inits.get(&id) {
                 let init = init.clone();
                 let (mir_ty, image, relocs) = self.sized_unsized(module, funcs, externs, globals, binding, &init);
-                let (relocs, relocs32) = split_global_relocs(relocs);
-                let shell = &mut module.module.globals[gid];
-                shell.ty = mir_ty;
-                shell.init = Some(mir::Const::Bytes(image));
-                shell.relocs = relocs;
-                shell.relocs32 = relocs32;
+                self.install_global_image(module, gid, mir_ty, Some(mir::Const::Bytes(image)), relocs);
             }
             return;
         }
@@ -183,25 +178,47 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     // a reloc.
                     Some(folded) if !matches!(mir_ty, mir::Ty::Ptr { .. }) => (Some(self.const_of_folded(&folded, &mir_ty)), Vec::new()),
                     _ => {
-                        let mut image = vec![0u8; size];
-                        let mut relocs = Vec::new();
                         let init = self.sema.inits.get(&id).unwrap().clone();
-                        self.fold_global_bytes(module, &mut image, 0, &binding.ty, &mir_ty, &init, None, funcs, externs, globals, &mut relocs);
+                        let (image, relocs) = self.fold_global_image(module, &binding.ty, &mir_ty, &init, size, funcs, externs, globals);
                         (Some(mir::Const::Bytes(image)), relocs)
                     }
                 }
             }
             Some(init) => {
-                let mut image = vec![0u8; size];
-                let mut relocs = Vec::new();
                 let init = init.clone();
-                self.fold_global_bytes(module, &mut image, 0, &binding.ty, &mir_ty, &init, None, funcs, externs, globals, &mut relocs);
+                let (image, relocs) = self.fold_global_image(module, &binding.ty, &mir_ty, &init, size, funcs, externs, globals);
                 (Some(mir::Const::Bytes(image)), relocs)
             }
         };
+        self.install_global_image(module, gid, mir_ty, init, relocs);
+    }
+
+    /// Fold one initializer into a zeroed `size`-byte image, plus the
+    /// address patches it records.
+    #[allow(clippy::too_many_arguments)]
+    fn fold_global_image(
+        &self,
+        module: &mut mir::ModuleBuilder,
+        fe_ty: &fe::parse::Ty,
+        mir_ty: &mir::Ty,
+        init: &fe::parse::Initializer,
+        size: usize,
+        funcs: &HashMap<fe::sema::DeclId, mir::Func>,
+        externs: &HashMap<fe::sema::DeclId, mir::Extern>,
+        globals: &HashMap<fe::sema::DeclId, mir::Global>,
+    ) -> (Vec<u8>, GlobalRelocs) {
+        let mut image = vec![0u8; size];
+        let mut relocs = Vec::new();
+        self.fold_global_bytes(module, &mut image, 0, fe_ty, mir_ty, init, None, funcs, externs, globals, &mut relocs);
+        (image, relocs)
+    }
+
+    /// Install a folded image and its address patches into a global
+    /// shell, splitting narrow (`__ptr32`) relocations out.
+    fn install_global_image(&self, module: &mut mir::ModuleBuilder, gid: mir::Global, ty: mir::Ty, init: Option<mir::Const>, relocs: GlobalRelocs) {
         let (relocs, relocs32) = split_global_relocs(relocs);
         let shell = &mut module.module.globals[gid];
-        shell.ty = mir_ty;
+        shell.ty = ty;
         shell.init = init;
         shell.relocs = relocs;
         shell.relocs32 = relocs32;
@@ -355,9 +372,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 }
                 let mir_ty = mir::Ty::Array { elem: Box::new(elem_mir), len };
                 let elem_size = self.sema.type_size(elem, self.interner).expect("sized array element") as usize;
-                let mut image = vec![0u8; len as usize * elem_size];
-                let mut relocs = Vec::new();
-                self.fold_global_bytes(module, &mut image, 0, &binding.ty, &mir_ty, init, None, funcs, externs, globals, &mut relocs);
+                let (image, relocs) = self.fold_global_image(module, &binding.ty, &mir_ty, init, len as usize * elem_size, funcs, externs, globals);
                 (mir_ty, image, relocs)
             }
         }
@@ -658,9 +673,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     ) -> mir::Global {
         let size = self.sema.type_size(ty, self.interner).expect("compound literal of complete type") as usize;
         let mir_ty = lower_ty(ty, self.sema, self.interner);
-        let mut image = vec![0u8; size];
-        let mut relocs = Vec::new();
-        self.fold_global_bytes(module, &mut image, 0, ty, &mir_ty, init, None, funcs, externs, globals, &mut relocs);
+        let (image, relocs) = self.fold_global_image(module, ty, &mir_ty, init, size, funcs, externs, globals);
         let n = self.str_count.get();
         self.str_count.set(n + 1);
         let gid = module.module.push_global(&format!("__compound.{n}"), mir_ty, Some(mir::Const::Bytes(image)));

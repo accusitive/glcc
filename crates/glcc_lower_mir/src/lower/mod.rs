@@ -59,51 +59,6 @@ pub struct Lowerer<'s, 'i> {
     pub(crate) debug_ty_cache: RefCell<Vec<(fe::parse::Ty, mir::DebugTypeId)>>,
 }
 
-/// Which `<complex.h>`-style accessor a call lowers to inline.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ComplexBuiltin {
-    Real,
-    Imag,
-    Conj,
-    Abs,
-}
-
-/// A `va_*` builtin call target.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum VaBuiltin {
-    Start,
-    End,
-    Copy,
-    /// MSVC's `vadefs.h` spells `va_start` as `__va_start(&ap, x)` —
-    /// the same operation as [`VaBuiltin::Start`], with the list
-    /// passed by pointer.
-    MsvcStart,
-}
-
-/// A single-instruction compiler builtin call target: bit counts,
-/// byte swaps, float rounding, traps, and fences.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScalarBuiltin {
-    Abs,
-    Clz,
-    Ctz,
-    Clrsb,
-    Parity,
-    Popcnt,
-    Copysign,
-    Bswap,
-    Ceil,
-    Floor,
-    Trap,
-    Sync,
-    /// prism (`-fprism`) lane-wise float minimum.
-    Min,
-    /// prism (`-fprism`) lane-wise float maximum.
-    Max,
-    /// prism (`-fprism`) square root (declared by prism.h as `sqrtf`).
-    Sqrt,
-}
-
 /// One function frame: a slot address per local, the block new
 /// instructions append to, the loop stack for continue, the combined
 /// break stack (loops and `switch`es push; `break` takes the top),
@@ -135,6 +90,25 @@ pub(crate) struct Frame {
     /// The pointer slots of the function's VLA objects, drained at every
     /// return. Each slot holds the site's current allocation or null.
     pub(crate) vla_slots: Vec<mir::Value>,
+}
+
+impl Frame {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: HashMap::new(),
+            current: None,
+            loc: None,
+            loops: Vec::new(),
+            breaks: Vec::new(),
+            switches: Vec::new(),
+            pending_loop_labels: Vec::new(),
+            labels: HashMap::new(),
+            computed_goto: None,
+            alloca_head: None,
+            vla_extents: HashMap::new(),
+            vla_slots: Vec::new(),
+        }
+    }
 }
 
 pub(crate) struct LoopTarget {
@@ -479,20 +453,7 @@ pub fn lower_translation_unit(sema: &fe::sema::Sema, interner: &fe::lexer::Inter
                 // result (`func_sig` above handed the symbol the handle
                 // return instead).
                 func.coroutine = module.module.funcs[funcs[id]].coroutine.clone();
-                let mut frame = Frame {
-                    slots: HashMap::new(),
-                    current: None,
-                    loc: None,
-                    loops: Vec::new(),
-                    breaks: Vec::new(),
-                    switches: Vec::new(),
-                    pending_loop_labels: Vec::new(),
-                    labels: HashMap::new(),
-                    computed_goto: None,
-                    alloca_head: None,
-                    vla_extents: HashMap::new(),
-                    vla_slots: Vec::new(),
-                };
+                let mut frame = Frame::new();
                 lx.lower_function(&mut module, &mut func, &mut frame, &funcs, &externs, &globals, *id);
                 module.module.funcs[funcs[id]] = func;
             }
@@ -548,20 +509,7 @@ pub fn lower_translation_unit(sema: &fe::sema::Sema, interner: &fe::lexer::Inter
             func.force_inline = binding.forceinline;
             func.noinline = binding.noinline;
             func.coroutine = module.module.funcs[fid].coroutine.clone();
-            let mut frame = Frame {
-                slots: HashMap::new(),
-                current: None,
-                loc: None,
-                loops: Vec::new(),
-                breaks: Vec::new(),
-                switches: Vec::new(),
-                pending_loop_labels: Vec::new(),
-                labels: HashMap::new(),
-                computed_goto: None,
-                alloca_head: None,
-                vla_extents: HashMap::new(),
-                vla_slots: Vec::new(),
-            };
+            let mut frame = Frame::new();
             // Map the declaration before lowering so the body's own
             // calls (and later lookups) bind to the copy.
             funcs.insert(decl_id, fid);

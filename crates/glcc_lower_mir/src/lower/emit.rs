@@ -69,6 +69,15 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         self.emit_unit(func, frame, mir::InstKind::Store { addr, val, flags });
     }
 
+    /// A value with no definition: an uninitialized object, an omitted
+    /// argument, or an undef vector lane.
+    pub(crate) fn undef_value(&self, func: &mut mir::Function, ty: mir::Ty) -> mir::Value {
+        func.values.push(mir::ValueData {
+            ty,
+            def: mir::Def::Const(mir::Const::Undef),
+        })
+    }
+
     pub(crate) fn emit(&self, func: &mut mir::Function, frame: &mut Frame, kind: mir::InstKind, ty: mir::Ty) -> mir::Value {
         let block = self.live_block(func, frame);
         let result = func.values.push(mir::ValueData {

@@ -21,8 +21,10 @@
 
 use crate::arch::Backend;
 use crate::assemble::{Fixup, Reloc, Section, Symbol, Target};
+use crate::common::{err_op, expect_ops, fits_signed};
 use crate::encoding::{Encoded, FieldLayout, FixupReq};
 use crate::expr::{EvalCtx, Expr, ModKind, RValue};
+use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
 use crate::gas::GTok;
 use object::{Architecture, Endianness};
 use object::elf::{R_AARCH64_ABS32, R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_LO21, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, R_AARCH64_CONDBR19, R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_TSTBR14};
@@ -168,7 +170,7 @@ pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::ga
                         return Err(format!("`{kind:?}' suffix is not valid on immediates"));
                     }
                     t.bump();
-                    let lsl = t.expr(lineno, numlabels)?;
+                    let lsl = t.a64_expr(lineno, numlabels)?;
                     match operands.last_mut() {
                         Some(Operand::Imm { lsl: slot, .. }) => *slot = Some(lsl),
                         _ => unreachable!(),
@@ -181,7 +183,7 @@ pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::ga
                 };
                 t.bump();
                 let amount = if t.peek_is_imm_or_expr() {
-                    t.expr(lineno, numlabels)?
+                    t.a64_expr(lineno, numlabels)?
                 } else if kind.is_extend() {
                     Expr::Int(0)
                 } else {
@@ -193,7 +195,7 @@ pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::ga
             if t.peek_is_lsl() {
                 // `lsl #n` on an immediate (movz/movk/movn, add/sub imm).
                 t.bump();
-                let lsl = t.expr(lineno, numlabels)?;
+                let lsl = t.a64_expr(lineno, numlabels)?;
                 match operands.last_mut() {
                     Some(Operand::Imm { lsl: slot, .. }) => *slot = Some(lsl),
                     _ => return Err("`lsl' suffix is only valid on immediates".into()),
@@ -287,7 +289,7 @@ fn parse_mem(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) ->
         return Ok(MemOp { base, off, mode: MemMode::PreIndex });
     }
     if t.eat_punct(",") {
-        let post = t.expr(lineno, numlabels)?;
+        let post = t.a64_expr(lineno, numlabels)?;
         return Ok(MemOp { base, off: Some(MemOff::Expr(post)), mode: MemMode::PostIndex });
     }
     Ok(MemOp { base, off, mode: MemMode::Offset })
@@ -296,7 +298,7 @@ fn parse_mem(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) ->
 fn parse_mem_off(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<MemOff, String> {
     // `:lo12:`-style modifiers lex as `:` `name` `:`.
     if let Some(GTok::Punct(":")) = t.peek() {
-        let e = t.expr(lineno, numlabels)?;
+        let e = t.a64_expr(lineno, numlabels)?;
         return Ok(MemOff::Expr(e));
     }
     if let Some(GTok::Ident(n)) = t.peek()
@@ -312,48 +314,22 @@ fn parse_mem_off(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels
             };
             kind = ShiftKind::from_name(&sk.to_ascii_lowercase()).ok_or_else(|| format!("unknown shift `{sk}'"))?;
             if t.peek_is_imm_or_expr() {
-                let e = t.expr(lineno, numlabels)?;
+                let e = t.a64_expr(lineno, numlabels)?;
                 amount = match e { Expr::Int(v) => v, _ => return Err("register index shift amount must be constant".into()) };
             }
         }
         return Ok(MemOff::RegIndex(r, kind, amount));
     }
-    let e = t.expr(lineno, numlabels)?;
+    let e = t.a64_expr(lineno, numlabels)?;
     Ok(MemOff::Expr(e))
 }
 
 // ---------------------------------------------------------------------
-// Token cursor (shared shape with riscv.rs, adapted for A64 lexing:
-// `#` immediates, `:mod:` prefixes, `[`/`]` memory syntax).
+// Operand expressions (the token cursor itself lives in gas::cursor):
+// `#` immediates, `:mod:` prefixes, `[`/`]` memory syntax.
 // ---------------------------------------------------------------------
 
-struct GToks<'a> {
-    g: &'a [GTok],
-    pos: usize,
-}
-
 impl GToks<'_> {
-    fn bump(&mut self) -> Option<&GTok> {
-        let t = self.g.get(self.pos);
-        if t.is_some() {
-            self.pos += 1;
-        }
-        t
-    }
-
-    fn peek(&self) -> Option<&GTok> {
-        self.g.get(self.pos)
-    }
-
-    fn eat_punct(&mut self, p: &str) -> bool {
-        if matches!(self.peek(), Some(GTok::Punct(q)) if *q == p) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
     fn peek_shift(&self) -> Option<ShiftKind> {
         if let Some(GTok::Ident(n)) = self.peek()
             && let Some(k) = ShiftKind::from_name(&n.to_ascii_lowercase())
@@ -376,7 +352,7 @@ impl GToks<'_> {
 
     /// Expression up to the next `,`, `]` or register; `#` immediate
     /// markers are transparent; a leading `:mod:` becomes Expr::Mod.
-    fn expr(&mut self, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Expr, String> {
+    fn a64_expr(&mut self, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Expr, String> {
         let (e, _) = self.expr_opt(lineno, numlabels)?;
         Ok(e)
     }
@@ -405,11 +381,11 @@ impl GToks<'_> {
             }
             let mut inner_toks = Vec::new();
             self.collect_expr_toks(&mut inner_toks, lineno, numlabels)?;
-            let inner = eval_toks(inner_toks)?;
+            let inner = eval_expr_toks(inner_toks)?;
             return Ok((Expr::Mod { kind, inner: Box::new(inner) }, had_hash));
         }
         self.collect_expr_toks(&mut toks, lineno, numlabels)?;
-        Ok((eval_toks(toks)?, had_hash))
+        Ok((eval_expr_toks(toks)?, had_hash))
     }
 
     fn collect_expr_toks(&mut self, toks: &mut Vec<crate::parse::Tok>, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<(), String> {
@@ -427,9 +403,7 @@ impl GToks<'_> {
                     self.pos += 1;
                 }
                 GTok::NumRef(d, fwd) => {
-                    let name = if *fwd { numlabels.next_at(lineno + 1, *d) } else { numlabels.last_before(lineno, *d) }
-                        .ok_or_else(|| format!("no `{d}' label defined in that direction"))?;
-                    toks.push(crate::parse::Tok::Ident(name));
+                    toks.push(crate::parse::Tok::Ident(numeric_ref_name(numlabels, lineno, *d, *fwd)?));
                     self.pos += 1;
                 }
                 GTok::Punct(p) => {
@@ -451,11 +425,6 @@ impl GToks<'_> {
         }
         Ok(())
     }
-}
-
-fn eval_toks(toks: Vec<crate::parse::Tok>) -> Result<Expr, String> {
-    let mut t = crate::parse::Toks::new(toks);
-    crate::parse::parse_expr(&mut t, 0)
 }
 
 // ---------------------------------------------------------------------
@@ -528,6 +497,9 @@ impl Enc {
         self.bytes.extend_from_slice(&word.to_le_bytes());
     }
 
+    fn fixup(&mut self, at: usize, size: u8, val: RValue, pcrel: bool, layout: FieldLayout) {
+        self.fixups.push(FixupReq { at, size, val, pcrel, rel_base: 0, layout });
+    }
 }
 
 pub struct A64Backend;
@@ -813,7 +785,7 @@ fn arith(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx, is_sub: bool, 
                 (Some(ModKind::Lo12), v) => {
                     let word = add_imm_word(rn.wide, is_sub, sets_flags, 0, 0, rn.field(), rd.field());
                     enc.push(word);
-                    enc.fixups.push(FixupReq { at: 0, size: 4, val: v, pcrel: false, rel_base: 0, layout: FieldLayout::A64Imm12 });
+                    enc.fixup(0, 4, v, false, FieldLayout::A64Imm12);
                     return Ok(());
                 }
                 (kind, _) => return Err(format!("{mn}: immediate must be constant{}", if kind.is_some() { " (only :lo12: is allowed)" } else { "" })),
@@ -1233,11 +1205,11 @@ fn ldst(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), S
                         return Err(format!("{mn}: :lo12: needs the scaled form"));
                     }
                     enc.push(scaled_word(0));
-                    enc.fixups.push(FixupReq { at: 0, size: 4, val: v, pcrel: false, rel_base: 0, layout: FieldLayout::A64LdstImm12 });
+                    enc.fixup(0, 4, v, false, FieldLayout::A64LdstImm12);
                 }
                 (Some(ModKind::GotLo12), v) => {
                     enc.push(scaled_word(0));
-                    enc.fixups.push(FixupReq { at: 0, size: 4, val: v, pcrel: false, rel_base: 0, layout: FieldLayout::A64GotLo12 });
+                    enc.fixup(0, 4, v, false, FieldLayout::A64GotLo12);
                 }
                 _ => return Err(format!("{mn}: offset must be constant or :lo12:")),
             }
@@ -1350,7 +1322,7 @@ fn adr(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), St
                 _ if mn == "adrp" => FieldLayout::A64AdrpImm21,
                 _ => FieldLayout::A64Imm21,
             };
-            enc.fixups.push(FixupReq { at: 0, size: 4, val: v, pcrel: true, rel_base: 0, layout });
+            enc.fixup(0, 4, v, true, layout);
         }
     }
     Ok(())
@@ -1382,35 +1354,23 @@ fn emit_branch(enc: &mut Enc, ops: &[Operand], cond: Option<u32>, link: bool, ct
         }
         v => {
             enc.push(base);
-            enc.fixups.push(FixupReq { at: 0, size: 4, val: v, pcrel: true, rel_base: 0, layout });
+            enc.fixup(0, 4, v, true, layout);
         }
     }
     Ok(())
 }
 
 fn emit_imm19(enc: &mut Enc, word: u32, rt: u8, target_op: &Operand, ctx: &EvalCtx) -> Result<(), String> {
-    let target = match target_op {
-        Operand::Imm { expr, lsl: None } => expr,
-        _ => return Err("branch target must be an address".into()),
-    };
-    let word = word | rt as u32;
-    match target.eval(ctx)? {
-        RValue::Const(c) => {
-            let d = c - ctx.cur_off;
-            if d & 3 != 0 || !fits_signed(d >> 2, 19) {
-                return Err(format!("branch target {c:#x} out of range or misaligned"));
-            }
-            enc.push(word | ((d as u32 >> 2) & 0x7ffff) << 5);
-        }
-        v => {
-            enc.push(word);
-            enc.fixups.push(FixupReq { at: 0, size: 4, val: v, pcrel: true, rel_base: 0, layout: FieldLayout::A64Imm19 });
-        }
-    }
-    Ok(())
+    emit_imm_branch(enc, word, rt, target_op, ctx, 19, FieldLayout::A64Imm19)
 }
 
 fn emit_imm14(enc: &mut Enc, word: u32, rt: u8, target_op: &Operand, ctx: &EvalCtx) -> Result<(), String> {
+    emit_imm_branch(enc, word, rt, target_op, ctx, 14, FieldLayout::A64Imm14)
+}
+
+/// Emit a compare-and-branch with an `imm19`/`imm14` PC-relative field
+/// at bit 5, scaled by four.
+fn emit_imm_branch(enc: &mut Enc, word: u32, rt: u8, target_op: &Operand, ctx: &EvalCtx, bits: u32, layout: FieldLayout) -> Result<(), String> {
     let target = match target_op {
         Operand::Imm { expr, lsl: None } => expr,
         _ => return Err("branch target must be an address".into()),
@@ -1419,14 +1379,15 @@ fn emit_imm14(enc: &mut Enc, word: u32, rt: u8, target_op: &Operand, ctx: &EvalC
     match target.eval(ctx)? {
         RValue::Const(c) => {
             let d = c - ctx.cur_off;
-            if d & 3 != 0 || !fits_signed(d >> 2, 14) {
+            if d & 3 != 0 || !fits_signed(d >> 2, bits) {
                 return Err(format!("branch target {c:#x} out of range or misaligned"));
             }
-            enc.push(word | ((d as u32 >> 2) & 0x3fff) << 5);
+            let field = (d as u32 >> 2) & ((1u32 << bits) - 1);
+            enc.push(word | field << 5);
         }
         v => {
             enc.push(word);
-            enc.fixups.push(FixupReq { at: 0, size: 4, val: v, pcrel: true, rel_base: 0, layout: FieldLayout::A64Imm14 });
+            enc.fixup(0, 4, v, true, layout);
         }
     }
     Ok(())
@@ -1700,17 +1661,6 @@ fn reg_of(op: &Operand, mn: &str) -> Result<Reg, String> {
     }
 }
 
-fn expect_ops(ops: &[Operand], n: usize, mn: &str) -> Result<(), String> {
-    if ops.len() != n {
-        return Err(format!("`{mn}': expected {n} operands, got {}", ops.len()));
-    }
-    Ok(())
-}
-
-fn err_op(mn: &str) -> String {
-    format!("`{mn}': bad operand forms")
-}
-
 fn imm_const(e: &Expr, ctx: &EvalCtx, mn: &str) -> Result<i64, String> {
     match e.eval(ctx)? {
         RValue::Const(c) => Ok(c),
@@ -1722,10 +1672,7 @@ fn imm_const_val(e: &Expr, lsl: Option<&Expr>, ctx: &EvalCtx, mn: &str) -> Resul
     if lsl.is_some() {
         return Err(format!("`{mn}': this immediate does not take an `lsl' suffix"));
     }
-    match e.eval(ctx)? {
-        RValue::Const(c) => Ok(c),
-        _ => Err(format!("`{mn}': immediate must be constant")),
-    }
+    imm_const(e, ctx, mn)
 }
 
 fn amount_const(e: &Expr, mn: &str) -> Result<i64, String> {
@@ -1737,11 +1684,6 @@ fn amount_const(e: &Expr, mn: &str) -> Result<i64, String> {
 
 fn shift_field(kind: ShiftKind) -> Result<u32, String> {
     Ok(kind.field())
-}
-
-fn fits_signed(v: i64, bits: u32) -> bool {
-    let shift = 64 - bits;
-    (v << shift) >> shift == v
 }
 
 /// GNU as's logical-immediate encoding: the value must repeat with

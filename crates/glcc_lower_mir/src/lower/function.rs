@@ -77,10 +77,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let zero = self.iconst(func, 32, 0);
                 self.terminate(func, frame, mir::Terminator::Return { val: Some(zero) });
             } else {
-                let undef = func.values.push(mir::ValueData {
-                    ty: result_ty,
-                    def: mir::Def::Const(mir::Const::Undef),
-                });
+                let undef = self.undef_value(func, result_ty);
                 self.terminate(func, frame, mir::Terminator::Return { val: Some(undef) });
             }
         }
@@ -473,10 +470,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     None
                 } else {
                     Some(val.unwrap_or_else(|| {
-                        func.values.push(mir::ValueData {
-                            ty: result_ty,
-                            def: mir::Def::Const(mir::Const::Undef),
-                        })
+                        self.undef_value(func, result_ty)
                     }))
                 };
                 self.terminate(func, frame, mir::Terminator::Return { val });

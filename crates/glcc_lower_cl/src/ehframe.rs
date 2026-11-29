@@ -251,7 +251,7 @@ impl RelocateWriter for FrameSection {
 pub fn emit_unwind(
     product: &mut cranelift_object::ObjectProduct,
     funcs: &[FuncEh],
-    global_names: &[String],
+    _global_names: &[String],
     isa: &dyn TargetIsa,
 ) -> Result<(), String> {
     let func_symbols: std::collections::HashMap<FuncId, object::write::SymbolId> =

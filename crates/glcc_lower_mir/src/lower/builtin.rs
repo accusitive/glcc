@@ -2,6 +2,8 @@ use smallvec::SmallVec;
 
 use super::*;
 
+use fe::check::{ComplexKind, ScalarKind, VaKind};
+
 impl<'s, 'i> Lowerer<'s, 'i> {
     /// The module extern for `name`, declaring it on first use so a
     /// source declaration of the same function is reused instead of
@@ -16,29 +18,23 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     }
 
     /// Which `va_*` builtin a call target names, if any.
-    pub(crate) fn va_builtin(&self, id: fe::sema::DeclId) -> Option<VaBuiltin> {
+    pub(crate) fn va_builtin(&self, id: fe::sema::DeclId) -> Option<VaKind> {
         let binding = &self.sema.decls[id.0 as usize];
         if !matches!(binding.kind, fe::sema::BindingKind::Func) {
             return None;
         }
         let name = binding.name.and_then(|n| self.interner.resolve(n))?;
         match fe::check::builtin_class(name)? {
-            fe::check::BuiltinClass::Va(kind) => Some(match kind {
-                fe::check::VaKind::Start => VaBuiltin::Start,
-                fe::check::VaKind::End => VaBuiltin::End,
-                fe::check::VaKind::Copy => VaBuiltin::Copy,
-                fe::check::VaKind::MsvcStart => VaBuiltin::MsvcStart,
-            }),
+            fe::check::BuiltinClass::Va(kind) => Some(kind),
             _ => None,
         }
     }
 
-    /// A single-instruction compiler builtin call target: bit counts,
-    /// byte swaps, float rounding, traps, and fences. These have no
-    /// library symbol behind them, so they lower inline like the
-    /// legacy backend instead of calling out.
-    /// Which single-instruction builtin a call target names, if any.
-    pub(crate) fn scalar_builtin(&self, id: fe::sema::DeclId) -> Option<ScalarBuiltin> {
+    /// Which single-instruction builtin a call target names, if any:
+    /// bit counts, byte swaps, float rounding, traps, and fences. These
+    /// have no library symbol behind them, so they lower inline like
+    /// the legacy backend instead of calling out.
+    pub(crate) fn scalar_builtin(&self, id: fe::sema::DeclId) -> Option<ScalarKind> {
         let binding = &self.sema.decls[id.0 as usize];
         if !matches!(binding.kind, fe::sema::BindingKind::Func) {
             return None;
@@ -52,29 +48,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         if !spec.guard.allows(self.sema.lang.prism, arity) {
             return None;
         }
-        Some(match spec.class {
-            fe::check::BuiltinClass::Scalar(kind) => match kind {
-                fe::check::ScalarKind::Abs => ScalarBuiltin::Abs,
-                fe::check::ScalarKind::Clz => ScalarBuiltin::Clz,
-                fe::check::ScalarKind::Ctz => ScalarBuiltin::Ctz,
-                fe::check::ScalarKind::Clrsb => ScalarBuiltin::Clrsb,
-                fe::check::ScalarKind::Parity => ScalarBuiltin::Parity,
-                fe::check::ScalarKind::Popcnt => ScalarBuiltin::Popcnt,
-                fe::check::ScalarKind::Copysign => ScalarBuiltin::Copysign,
-                fe::check::ScalarKind::Bswap => ScalarBuiltin::Bswap,
-                fe::check::ScalarKind::Ceil => ScalarBuiltin::Ceil,
-                fe::check::ScalarKind::Floor => ScalarBuiltin::Floor,
-                fe::check::ScalarKind::Trap => ScalarBuiltin::Trap,
-                fe::check::ScalarKind::Sync => ScalarBuiltin::Sync,
-                fe::check::ScalarKind::Min => ScalarBuiltin::Min,
-                fe::check::ScalarKind::Max => ScalarBuiltin::Max,
-                fe::check::ScalarKind::Sqrt => ScalarBuiltin::Sqrt,
-            },
+        match spec.class {
+            fe::check::BuiltinClass::Scalar(kind) => Some(kind),
             // The checker turns a direct bswap call into its own node;
             // the spelling is still a scalar byte swap here.
-            fe::check::BuiltinClass::Bswap { .. } => ScalarBuiltin::Bswap,
-            _ => return None,
-        })
+            fe::check::BuiltinClass::Bswap { .. } => Some(ScalarKind::Bswap),
+            _ => None,
+        }
     }
 
     /// prism (`-fprism`) vector builtins declared by `prism.h`:
@@ -212,22 +192,20 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         funcs: &HashMap<fe::sema::DeclId, mir::Func>,
         externs: &HashMap<fe::sema::DeclId, mir::Extern>,
         globals: &HashMap<fe::sema::DeclId, mir::Global>,
-        builtin: ScalarBuiltin,
+        builtin: ScalarKind,
         args: &[fe::check::CheckedExpr],
         fe_ty: &fe::parse::Ty,
         _mir_ty: &mir::Ty,
     ) -> mir::Value {
         // `trap` terminates the block, so materialize the dummy result
         // first: anything appended after a terminator panics.
-        if matches!(builtin, ScalarBuiltin::Trap) {
+        if matches!(builtin, ScalarKind::Trap) {
             let dummy = self.iconst(func, 32, 0);
             self.terminate(func, frame, mir::Terminator::Unreachable);
             return dummy;
         }
-        if matches!(builtin, ScalarBuiltin::Sync) {
-            for arg in args {
-                self.expr_value(module, func, frame, funcs, externs, globals, arg);
-            }
+        if matches!(builtin, ScalarKind::Sync) {
+            let _ = self.expr_values(module, func, frame, funcs, externs, globals, args);
             self.emit_unit(func, frame, mir::InstKind::AtomicFence);
             return self.iconst(func, 32, 0);
         }
@@ -235,7 +213,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         // Floats clear the sign bit (a select would keep `-0.0`);
         // integers are `x < 0 ? -x : x`, where the negative extreme
         // wraps, like the machine sequence GCC emits.
-        if matches!(builtin, ScalarBuiltin::Abs) {
+        if matches!(builtin, ScalarKind::Abs) {
             let arg = &args[0];
             let operand_mir = lower_ty(&arg.ty, self.sema, self.interner);
             let value = self.expr_value(module, func, frame, funcs, externs, globals, arg);
@@ -272,7 +250,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         // `x` for a non-negative operand and `~x` for a negative one
         // (the shift is arithmetic), so `clz` of it counts the sign
         // extension; `clz(0) == w` makes a zero operand count `w - 1`.
-        if matches!(builtin, ScalarBuiltin::Clrsb) {
+        if matches!(builtin, ScalarKind::Clrsb) {
             let arg = &args[0];
             let operand_mir = lower_ty(&arg.ty, self.sema, self.interner);
             let value = self.expr_value(module, func, frame, funcs, externs, globals, arg);
@@ -286,7 +264,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             return self.convert(func, frame, raw, &arg.ty, fe_ty);
         }
         // `parity(x)`: `int` 0/1 of the low bit of the popcount.
-        if matches!(builtin, ScalarBuiltin::Parity) {
+        if matches!(builtin, ScalarKind::Parity) {
             let arg = &args[0];
             let operand_mir = lower_ty(&arg.ty, self.sema, self.interner);
             let value = self.expr_value(module, func, frame, funcs, externs, globals, arg);
@@ -301,7 +279,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         // is the top bit of the integer form (bit 79 for x87 long
         // doubles, whose register form keeps the 80-bit pattern padded
         // to 128 bits).
-        if matches!(builtin, ScalarBuiltin::Copysign) {
+        if matches!(builtin, ScalarKind::Copysign) {
             let (x, y) = (&args[0], &args[1]);
             let operand_mir = lower_ty(&x.ty, self.sema, self.interner);
             let (int_ty, top) = float_int_form(&operand_mir);
@@ -322,13 +300,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         }
         // prism (`-fprism`): `min`/`max` are lane-wise MIR operations
         // (the checker's prototype validates the float shape).
-        if matches!(builtin, ScalarBuiltin::Min | ScalarBuiltin::Max) {
+        if matches!(builtin, ScalarKind::Min | ScalarKind::Max) {
             let lhs = &args[0];
             let rhs = &args[1];
             let operand_mir = lower_ty(&lhs.ty, self.sema, self.interner);
             let a = self.expr_value(module, func, frame, funcs, externs, globals, lhs);
             let b = self.expr_value(module, func, frame, funcs, externs, globals, rhs);
-            let kind = if matches!(builtin, ScalarBuiltin::Min) {
+            let kind = if matches!(builtin, ScalarKind::Min) {
                 mir::InstKind::Min { a, b }
             } else {
                 mir::InstKind::Max { a, b }
@@ -336,7 +314,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             let raw = self.emit(func, frame, kind, operand_mir);
             return self.convert(func, frame, raw, &lhs.ty, fe_ty);
         }
-        if matches!(builtin, ScalarBuiltin::Sqrt) {
+        if matches!(builtin, ScalarKind::Sqrt) {
             let arg = &args[0];
             let operand_mir = lower_ty(&arg.ty, self.sema, self.interner);
             let value = self.expr_value(module, func, frame, funcs, externs, globals, arg);
@@ -347,14 +325,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         let operand_mir = lower_ty(&arg.ty, self.sema, self.interner);
         let value = self.expr_value(module, func, frame, funcs, externs, globals, arg);
         let kind = match builtin {
-            ScalarBuiltin::Clz => mir::InstKind::Clz(value),
-            ScalarBuiltin::Ctz => mir::InstKind::Ctz(value),
-            ScalarBuiltin::Popcnt => mir::InstKind::Popcnt(value),
-            ScalarBuiltin::Bswap => mir::InstKind::Bswap(value),
-            ScalarBuiltin::Ceil => mir::InstKind::Ceil(value),
-            ScalarBuiltin::Floor => mir::InstKind::Floor(value),
-            ScalarBuiltin::Trap | ScalarBuiltin::Sync | ScalarBuiltin::Abs | ScalarBuiltin::Clrsb | ScalarBuiltin::Parity | ScalarBuiltin::Copysign
-            | ScalarBuiltin::Min | ScalarBuiltin::Max | ScalarBuiltin::Sqrt => {
+            ScalarKind::Clz => mir::InstKind::Clz(value),
+            ScalarKind::Ctz => mir::InstKind::Ctz(value),
+            ScalarKind::Popcnt => mir::InstKind::Popcnt(value),
+            ScalarKind::Bswap => mir::InstKind::Bswap(value),
+            ScalarKind::Ceil => mir::InstKind::Ceil(value),
+            ScalarKind::Floor => mir::InstKind::Floor(value),
+            ScalarKind::Trap | ScalarKind::Sync | ScalarKind::Abs | ScalarKind::Clrsb | ScalarKind::Parity | ScalarKind::Copysign
+            | ScalarKind::Min | ScalarKind::Max | ScalarKind::Sqrt => {
                 unreachable!("handled above")
             }
         };
@@ -365,7 +343,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// Which complex accessor `id` names, if any: the real part,
     /// imaginary part, conjugate, or magnitude getters (plain, `f`/`l`
     /// suffixed, and `__builtin_` spellings).
-    pub(crate) fn complex_builtin(&self, id: fe::sema::DeclId) -> Option<ComplexBuiltin> {
+    pub(crate) fn complex_builtin(&self, id: fe::sema::DeclId) -> Option<ComplexKind> {
         let binding = &self.sema.decls[id.0 as usize];
         if !matches!(binding.kind, fe::sema::BindingKind::Func) {
             return None;
@@ -374,12 +352,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         let fe::check::BuiltinClass::Complex(kind) = fe::check::builtin_spec(name)?.class else {
             return None;
         };
-        Some(match kind {
-            fe::check::ComplexKind::Real => ComplexBuiltin::Real,
-            fe::check::ComplexKind::Imag => ComplexBuiltin::Imag,
-            fe::check::ComplexKind::Conj => ComplexBuiltin::Conj,
-            fe::check::ComplexKind::Abs => ComplexBuiltin::Abs,
-        })
+        Some(kind)
     }
 
     /// Lower a complex accessor call directly off the components, or
@@ -417,13 +390,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             };
             let comp = inner.as_ref().clone();
             let want_ret = match op {
-                ComplexBuiltin::Conj => param.clone(),
-                ComplexBuiltin::Real | ComplexBuiltin::Imag | ComplexBuiltin::Abs => comp.clone(),
+                ComplexKind::Conj => param.clone(),
+                ComplexKind::Real | ComplexKind::Imag | ComplexKind::Abs => comp.clone(),
             };
             if ret.unqualified() != want_ret.unqualified() {
                 return None;
             }
-            if matches!(op, ComplexBuiltin::Abs) && !matches!(comp.unqualified(), fe::parse::Ty::Float | fe::parse::Ty::Double | fe::parse::Ty::LongDouble) {
+            if matches!(op, ComplexKind::Abs) && !matches!(comp.unqualified(), fe::parse::Ty::Float | fe::parse::Ty::Double | fe::parse::Ty::LongDouble) {
                 return None;
             }
         }
@@ -433,12 +406,12 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         }
         let lowered = self.expr_value(module, func, frame, funcs, externs, globals, arg);
         match op {
-            ComplexBuiltin::Real | ComplexBuiltin::Imag => {
-                let index = if matches!(op, ComplexBuiltin::Real) { 0 } else { 1 };
+            ComplexKind::Real | ComplexKind::Imag => {
+                let index = if matches!(op, ComplexKind::Real) { 0 } else { 1 };
                 Some(self.complex_extract(func, frame, lowered, &arg.ty, index))
             }
-            ComplexBuiltin::Conj => Some(self.complex_conj(func, frame, lowered, &arg.ty)),
-            ComplexBuiltin::Abs => {
+            ComplexKind::Conj => Some(self.complex_conj(func, frame, lowered, &arg.ty)),
+            ComplexKind::Abs => {
                 let comp_fe = complex_component(&arg.ty);
                 let comp_mir = lower_ty(&comp_fe, self.sema, self.interner);
                 if !matches!(comp_mir, mir::Ty::Float(_)) {
@@ -464,17 +437,17 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         funcs: &HashMap<fe::sema::DeclId, mir::Func>,
         externs: &HashMap<fe::sema::DeclId, mir::Extern>,
         globals: &HashMap<fe::sema::DeclId, mir::Global>,
-        builtin: VaBuiltin,
+        builtin: VaKind,
         args: &[fe::check::CheckedExpr],
         mir_ty: &mir::Ty,
     ) -> mir::Value {
         let kind = match builtin {
-            VaBuiltin::Start => mir::InstKind::VaStart {
+            VaKind::Start => mir::InstKind::VaStart {
                 ap: self.place(module, func, frame, funcs, externs, globals, &args[0]).0,
             },
             // `__va_start(&ap, x)`: peel the `&` so the list place is
             // the operand, exactly like `__builtin_va_start(ap, x)`.
-            VaBuiltin::MsvcStart => {
+            VaKind::MsvcStart => {
                 let fe::check::CheckedExprKind::Unary(fe::parse::UnaryOp::AddrOf, ap_expr) = &args[0].kind else {
                     let span = args[0].span;
                     panic!("__va_start expects &va_list as its first argument at {span:?}");
@@ -483,10 +456,10 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     ap: self.place(module, func, frame, funcs, externs, globals, ap_expr).0,
                 }
             }
-            VaBuiltin::End => mir::InstKind::VaEnd {
+            VaKind::End => mir::InstKind::VaEnd {
                 ap: self.place(module, func, frame, funcs, externs, globals, &args[0]).0,
             },
-            VaBuiltin::Copy => mir::InstKind::VaCopy {
+            VaKind::Copy => mir::InstKind::VaCopy {
                 dst: self.place(module, func, frame, funcs, externs, globals, &args[0]).0,
                 src: self.place(module, func, frame, funcs, externs, globals, &args[1]).0,
             },

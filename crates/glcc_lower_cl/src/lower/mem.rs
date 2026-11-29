@@ -468,3 +468,57 @@ pub(crate) fn emit_memcpy_offset(&self, builder: &mut FunctionBuilder, dst_base:
 pub(crate) fn emit_memcpy_pub(builder: &mut FunctionBuilder, dst: ClifValue, src: ClifValue, len: u64) {
     emit_memcpy(builder, dst, src, len)
 }
+
+/// Spill a scalar to a fresh declaration-typed slot and return the slot
+/// address, the by-reference form stack-class arguments use.
+pub(crate) fn spill_scalar(builder: &mut FunctionBuilder, ty: &mir::Ty, value: ClifValue) -> ClifValue {
+    let slot = stack_slot(builder, ty);
+    let addr = builder.ins().stack_addr(types::I64, slot, 0);
+    builder.ins().store(memflags::trusted(), value, addr, Offset32::new(0));
+    addr
+}
+
+/// Address of a fresh byte array of `size` bytes, for results assembled
+/// from pieces whose MIR type is not known (aggregate call returns).
+pub(crate) fn byte_slot_addr(builder: &mut FunctionBuilder, size: u64) -> ClifValue {
+    let slot = stack_slot(
+        builder,
+        &mir::Ty::Array {
+            elem: Box::new(mir::Ty::int(8)),
+            len: size,
+        },
+    );
+    builder.ins().stack_addr(types::I64, slot, 0)
+}
+
+impl<'m> Body<'m> {
+    /// Copy an aggregate into a fresh slot and return its address. Volatile
+    /// copies are fenced on both sides and use the inline sequence, since
+    /// the libc `memcpy` call would not carry the caller's ordering.
+    pub(crate) fn emit_copy_to_slot(&self, builder: &mut FunctionBuilder, ty: &mir::Ty, src: ClifValue, volatile: bool) -> ClifValue {
+        if volatile {
+            builder.ins().fence();
+        }
+        let slot = stack_slot(builder, ty);
+        let dst = builder.ins().stack_addr(types::I64, slot, 0);
+        if volatile {
+            emit_memcpy(builder, dst, src, ty.size_bytes());
+            builder.ins().fence();
+        } else {
+            self.emit_copy(builder, dst, src, ty.size_bytes());
+        }
+        dst
+    }
+
+    /// Copy between two memory images, fencing a volatile transfer on both
+    /// sides. The operands must already be materialized.
+    pub(crate) fn emit_transfer(&self, builder: &mut FunctionBuilder, dst: ClifValue, src: ClifValue, len: u64, volatile: bool) {
+        if volatile {
+            builder.ins().fence();
+            emit_memcpy(builder, dst, src, len);
+            builder.ins().fence();
+        } else {
+            self.emit_copy(builder, dst, src, len);
+        }
+    }
+}
