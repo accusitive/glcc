@@ -1,25 +1,23 @@
 //! Lowered debug records and the DWARF writer.
 //!
-//! [`LoweredDebug`] is what `glcc_lower_cl` hands over once every Clif
-//! function and data object exists: interned source locations, one
-//! [`FuncDebug`] per defined function (machine size, source map, frame-
-//! relative variable homes), and module-level [`GlobalDebug`] records.
-//! [`emit_with_debug`] turns them, plus the MIR module's C-free file
-//! and type tables, into `.debug_*` sections appended to a
-//! `cranelift-object` product. DWARF specifics (gimli, section
-//! relocations, line programs) live only in this module.
+//! [`LoweredDebug`] is what a backend hands over once every function
+//! and data object exists: interned source locations, one [`FuncDebug`]
+//! per defined function (machine size, source map, frame-relative
+//! variable homes), and module-level [`GlobalDebug`] records.
+//! [`build_sections`] turns them, plus the MIR module's C-free file and
+//! type tables, into `.debug_*` section bytes and relocations. DWARF
+//! specifics (gimli, line programs) live only in this module.
 
 use std::collections::HashMap;
 use std::path::Path;
 
-use cranelift_module::{DataId, FuncId};
 use gimli::write::{
     Address, AttributeValue, DwarfUnit, EndianVec, Expression, FileId, LineProgram, LineString, RelocateWriter, Relocation, RelocationTarget, Sections, Unit, UnitEntryId,
 };
 use gimli::{Encoding, Format, LineEncoding, SectionId};
 use glcc_mir as mir;
 use glcc_mir::debug::{BaseEncoding, DebugType, DebugTypeId, Location, MemberLocation, Qualifier};
-use object::write::{Object, SectionKind, SymbolId};
+use object::write::{Object, SectionKind};
 use object::{RelocationEncoding, RelocationKind};
 
 /// One machine-code range of a function and the source location index
@@ -33,10 +31,11 @@ pub struct SrcLocRow {
     pub loc: u32,
 }
 
-/// One defined function's debug record.
+/// One defined function's debug record. `name` is both the source
+/// spelling and the object symbol the line rows and `DW_AT_low_pc`
+/// reference.
 #[derive(Debug, Clone)]
 pub struct FuncDebug {
-    pub func_id: FuncId,
     pub name: String,
     pub decl: Option<Location>,
     pub size: u32,
@@ -61,15 +60,16 @@ pub struct VarDebug {
     pub loc: VarLoc,
 }
 
-/// Where a variable lives: a CFA-relative frame offset for automatics
+/// Where a variable lives: a frame-base-relative offset for automatics
 /// homed in explicit stack slots, a data symbol for globals and
 /// block-scope statics, or nowhere describable.
 #[derive(Debug, Clone, Copy)]
 pub enum VarLoc {
-    /// Offset from the CFA (`DW_OP_fbreg`).
+    /// Offset from the frame base (`DW_OP_fbreg`): the CFA by default,
+    /// or a frame-pointer register when the backend selects one.
     Fbreg(i64),
     /// Link-time address (`DW_OP_addr` against the data symbol).
-    Static(DataId),
+    Static(mir::Global),
     /// The variable exists in the source but has no home in the emitted
     /// code: its slot was promoted and folded away, or its value lives
     /// only in registers. The DIE keeps the name and type but carries no
@@ -96,8 +96,20 @@ pub struct GlobalDebug {
     /// Link-time home; `None` for an `extern` declaration with no
     /// storage in this module, emitted as `DW_AT_declaration` without
     /// a location.
-    pub data: Option<DataId>,
+    pub data: Option<mir::Global>,
     pub external: bool,
+}
+
+/// How a backend anchors `DW_AT_frame_base`. `DW_OP_fbreg` offsets in
+/// [`VarLoc::Fbreg`] are relative to this.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum FrameBase {
+    /// `DW_OP_call_frame_cfa`: the usual choice when unwind CFI exists.
+    #[default]
+    CallFrameCfa,
+    /// `DW_OP_breg<register> <offset>`, for backends that keep a frame
+    /// pointer but do not emit unwind tables (the native backend).
+    Register { register: u16, offset: i64 },
 }
 
 /// Everything lowered during one module's code generation.
@@ -106,6 +118,8 @@ pub struct LoweredDebug {
     /// Location table; index 0 is the "no location" slot.
     locations: Vec<Option<Location>>,
     loc_index: HashMap<Location, u32>,
+    /// Anchor for `DW_OP_fbreg` offsets. Defaults to the CFA.
+    pub frame_base: FrameBase,
     pub funcs: Vec<FuncDebug>,
     pub globals: Vec<GlobalDebug>,
 }
@@ -397,15 +411,15 @@ fn intern_file(file_ids: &mut [Option<FileId>], line_prog: &mut LineProgram, fil
 /// Location expression for one variable home: `DW_OP_fbreg` into its
 /// slot or `DW_OP_addr` of its data symbol. `None` (an optimized-out
 /// home, or a data symbol that never got one) emits no `DW_AT_location`.
-fn location_expr(loc: VarLoc, data_sym: &dyn Fn(DataId) -> Option<usize>) -> Option<Expression> {
+fn location_expr(loc: VarLoc, data_sym: &dyn Fn(mir::Global) -> Option<usize>) -> Option<Expression> {
     let mut expr = Expression::new();
     match loc {
         VarLoc::Fbreg(off) => {
             expr.op_fbreg(off);
             Some(expr)
         }
-        VarLoc::Static(did) => {
-            let idx = data_sym(did)?;
+        VarLoc::Static(global) => {
+            let idx = data_sym(global)?;
             expr.op_addr(Address::Symbol { symbol: idx, addend: 0 });
             Some(expr)
         }
@@ -436,7 +450,7 @@ fn emit_var(
     file_ids: &[Option<FileId>],
     types: &[DebugType],
     type_cache: &mut [Option<UnitEntryId>],
-    data_sym: &dyn Fn(DataId) -> Option<usize>,
+    data_sym: &dyn Fn(mir::Global) -> Option<usize>,
 ) {
     use gimli::constants::*;
     let declaration = var.loc.is_none();
@@ -495,7 +509,7 @@ struct ScopeCtx<'a> {
     rows: &'a [(u32, u32, Option<Location>)],
     file_ids: &'a [Option<FileId>],
     types: &'a [DebugType],
-    data_sym: &'a dyn Fn(DataId) -> Option<usize>,
+    data_sym: &'a dyn Fn(mir::Global) -> Option<usize>,
     sym_idx: usize,
 }
 
@@ -544,71 +558,100 @@ fn var_die(var: &VarDebug, external: bool) -> VarDie<'_> {
     }
 }
 
-/// Emit the object with `.debug_*` sections appended: line table, a
-/// compile unit with subprograms (parameters, scoped variables),
-/// file-scope variables, and the deduplicated type tree. Unwind
-/// (`.eh_frame`) is already handled by `cranelift-object`.
-pub fn emit_with_debug(product: cranelift_object::ObjectProduct, debug: &LoweredDebug, module: &mir::Module) -> Vec<u8> {
-    let cranelift_object::ObjectProduct {
-        mut object,
-        functions,
-        data_objects,
-    } = product;
+/// One `.debug_*` section ready to be placed in an object file.
+#[derive(Debug, Clone)]
+pub struct DebugOutputSection {
+    pub name: &'static str,
+    pub data: Vec<u8>,
+    pub align: u64,
+}
+
+/// Where one relocation field points. Symbols are named so backends
+/// can resolve them in their own symbol tables.
+#[derive(Debug, Clone)]
+pub enum DebugRelocTarget {
+    Symbol(String),
+    /// Another debug section, by name (section-relative reference).
+    Section(&'static str),
+}
+
+/// One relocation in a [`DebugOutputSection`].
+#[derive(Debug, Clone)]
+pub struct DebugReloc {
+    /// Index into [`DwarfSections::sections`].
+    pub section: usize,
+    pub offset: u64,
+    pub size: u8,
+    pub addend: i64,
+    pub target: DebugRelocTarget,
+}
+
+/// The generated `.debug_*` sections and their relocations.
+#[derive(Debug, Default)]
+pub struct DwarfSections {
+    pub sections: Vec<DebugOutputSection>,
+    pub relocs: Vec<DebugReloc>,
+}
+
+/// Build `.debug_*` sections: line table, a compile unit with
+/// subprograms (parameters, scoped variables), file-scope variables,
+/// and the deduplicated type tree. Symbol references are reported by
+/// name, so the result is independent of the object writer.
+pub fn build_sections(debug: &LoweredDebug, module: &mir::Module) -> DwarfSections {
     if debug.funcs.is_empty() && debug.globals.is_empty() {
-        return object.write().unwrap();
+        return DwarfSections::default();
     }
 
     // gimli symbol indices: functions first (line rows and subprogram
     // addresses use these positions), then data symbols appended below.
-    let mut symbols: Vec<SymbolId> = Vec::with_capacity(debug.funcs.len());
+    let mut symbols: Vec<String> = Vec::with_capacity(debug.funcs.len());
     for f in &debug.funcs {
-        let sym = functions[f.func_id].expect("defined function without a symbol").0;
-        symbols.push(sym);
+        symbols.push(f.name.clone());
     }
     // gimli index for one data symbol, appending on first use.
-    let mut data_idx: Vec<(DataId, usize)> = Vec::new();
-    let intern_data = |did: DataId, symbols: &mut Vec<SymbolId>, data_idx: &mut Vec<(DataId, usize)>| -> Option<usize> {
-        if let Some((_, idx)) = data_idx.iter().find(|(d, _)| *d == did) {
+    let mut data_idx: Vec<(mir::Global, usize)> = Vec::new();
+    let intern_data = |global: mir::Global, symbols: &mut Vec<String>, data_idx: &mut Vec<(mir::Global, usize)>| -> Option<usize> {
+        if let Some((_, idx)) = data_idx.iter().find(|(g, _)| *g == global) {
             return Some(*idx);
         }
-        let sym = data_objects[did]?.0;
+        let name = &module.globals.get(global)?.name;
         let idx = symbols.len();
-        symbols.push(sym);
-        data_idx.push((did, idx));
+        symbols.push(name.clone());
+        data_idx.push((global, idx));
         Some(idx)
     };
     // Pre-resolve every referenced data symbol (globals plus static
     // homes) so later lookups never mutate the symbol table.
-    fn resolve_scope_dids(scope: &ScopeDebug, out: &mut Vec<DataId>) {
+    fn resolve_scope_globals(scope: &ScopeDebug, out: &mut Vec<mir::Global>) {
         for var in &scope.vars {
-            if let VarLoc::Static(did) = var.loc {
-                out.push(did);
+            if let VarLoc::Static(global) = var.loc {
+                out.push(global);
             }
         }
         for child in &scope.children {
-            resolve_scope_dids(child, out);
+            resolve_scope_globals(child, out);
         }
     }
-    let mut referenced: Vec<DataId> = Vec::new();
+    let mut referenced: Vec<mir::Global> = Vec::new();
     for global in &debug.globals {
-        if let Some(did) = global.data {
-            referenced.push(did);
+        if let Some(id) = global.data {
+            referenced.push(id);
         }
     }
     for func in &debug.funcs {
         for var in func.params.iter().chain(func.vars.iter()) {
-            if let VarLoc::Static(did) = var.loc {
-                referenced.push(did);
+            if let VarLoc::Static(global) = var.loc {
+                referenced.push(global);
             }
         }
         for block in &func.scopes {
-            let mut dids = Vec::new();
-            resolve_scope_dids(block, &mut dids);
-            referenced.extend(dids);
+            let mut globals = Vec::new();
+            resolve_scope_globals(block, &mut globals);
+            referenced.extend(globals);
         }
     }
-    for did in referenced {
-        intern_data(did, &mut symbols, &mut data_idx);
+    for id in referenced {
+        intern_data(id, &mut symbols, &mut data_idx);
     }
 
     let endian = gimli::RunTimeEndian::Little;
@@ -696,7 +739,7 @@ pub fn emit_with_debug(product: cranelift_object::ObjectProduct, debug: &Lowered
     let mut type_cache: Vec<Option<UnitEntryId>> = vec![None; module.debug_types.len()];
     // Data-symbol resolver for `DW_OP_addr` locations. Symbols were
     // pre-resolved above, so this never mutates.
-    let data_sym = |did: DataId| data_idx.iter().find(|(d, _)| *d == did).map(|(_, i)| *i);
+    let data_sym = |global: mir::Global| data_idx.iter().find(|(g, _)| *g == global).map(|(_, i)| *i);
     for global in &debug.globals {
         emit_var(
             &mut dwarf.unit,
@@ -729,7 +772,10 @@ pub fn emit_with_debug(product: cranelift_object::ObjectProduct, debug: &Lowered
         entry.set(gimli::constants::DW_AT_low_pc, AttributeValue::Address(Address::Symbol { symbol: sym_idx, addend: 0 }));
         entry.set(gimli::constants::DW_AT_high_pc, AttributeValue::Udata(u64::from(func.size)));
         let mut frame_base = Expression::new();
-        frame_base.op(gimli::constants::DW_OP_call_frame_cfa);
+        match debug.frame_base {
+            FrameBase::CallFrameCfa => frame_base.op(gimli::constants::DW_OP_call_frame_cfa),
+            FrameBase::Register { register, offset } => frame_base.op_breg(gimli::Register(register), offset),
+        }
         entry.set(gimli::constants::DW_AT_frame_base, AttributeValue::Exprloc(frame_base));
         if func.external {
             entry.set(gimli::constants::DW_AT_external, AttributeValue::Flag(true));
@@ -779,11 +825,6 @@ pub fn emit_with_debug(product: cranelift_object::ObjectProduct, debug: &Lowered
     let mut sections = Sections::new(DebugSection::new(endian));
     dwarf.write(&mut sections).expect("DWARF emission failed");
 
-    append_debug_sections(&mut object, sections, &symbols);
-    object.write().unwrap()
-}
-
-fn append_debug_sections(object: &mut Object, sections: Sections<DebugSection>, symbols: &[SymbolId]) {
     let Sections {
         debug_abbrev,
         debug_info,
@@ -797,8 +838,7 @@ fn append_debug_sections(object: &mut Object, sections: Sections<DebugSection>, 
         debug_frame,
         ..
     } = sections;
-    // (gimli section, ELF name, contents). `.eh_frame` is owned by
-    // cranelift-object already; never duplicate it here.
+    // (gimli section, ELF name, contents).
     let parts: Vec<(SectionId, &'static str, DebugSection)> = vec![
         (SectionId::DebugAbbrev, ".debug_abbrev", debug_abbrev.0),
         (SectionId::DebugInfo, ".debug_info", debug_info.0),
@@ -811,76 +851,128 @@ fn append_debug_sections(object: &mut Object, sections: Sections<DebugSection>, 
         (SectionId::DebugStr, ".debug_str", debug_str.0),
         (SectionId::DebugFrame, ".debug_frame", debug_frame.0),
     ];
-    // Create object sections for non-empty data first, so section
-    // relocations always have a target symbol to point at.
-    let mut map: HashMap<SectionId, object::write::SectionId> = HashMap::new();
-    for (id, name, part) in parts.iter() {
+
+    // Create output sections for non-empty data first, so section
+    // relocations always have a target to point at. Empty targets are
+    // added lazily below.
+    let mut out = DwarfSections::default();
+    let mut map: HashMap<SectionId, usize> = HashMap::new();
+    for (id, name, part) in &parts {
         if part.writer.slice().is_empty() {
             continue;
         }
-        let obj_id = object.add_section(Vec::new(), name.as_bytes().to_vec(), SectionKind::Debug);
-        object.append_section_data(obj_id, part.writer.slice(), 1);
-        map.insert(*id, obj_id);
+        map.insert(*id, out.sections.len());
+        out.sections.push(DebugOutputSection {
+            name,
+            data: part.writer.slice().to_vec(),
+            align: 1,
+        });
     }
-    // Second pass: relocations. Symbol targets are function symbols;
-    // section targets are the debug sections created above.
     for (id, _name, part) in &parts {
-        if part.relocations.is_empty() {
-            continue;
-        }
-        let Some(&obj_id) = map.get(id) else {
+        let Some(&section) = map.get(id) else {
             continue;
         };
         for reloc in &part.relocations {
             // References between debug sections (abbrev offsets, string
             // offsets, line-program offsets) are section-relative;
-            // symbol references (function addresses) are absolute.
-            //
-            // COFF encodes those section-relative references as
-            // `SECREL`. Wider absolute relocations would both encode the
-            // wrong value and make MSVC's linker reject the object
-            // (LNK2017, "ADDR32 relocation ... invalid"). ELF keeps
-            // absolute references to section symbols: non-allocated
-            // sections link at address zero, so the value lands on the
-            // offset — and the ELF writer has no `SECREL` equivalent.
-            let coff = matches!(object.format(), object::BinaryFormat::Coff);
-            let (target, kind) = match reloc.target {
+            // symbol references (function and data addresses) are named.
+            let target = match reloc.target {
                 RelocationTarget::Symbol(idx) => match symbols.get(idx) {
-                    Some(&sym) => (sym, RelocationKind::Absolute),
+                    Some(name) => DebugRelocTarget::Symbol(name.clone()),
                     None => continue,
                 },
                 RelocationTarget::Section(target_id) => {
-                    // Lazily create empty targets (e.g. an empty
-                    // `.debug_line_str` under DWARF-4): the relocation
-                    // still needs a section symbol.
-                    let sym = if let Some(&obj_id) = map.get(&target_id) {
-                        object.section_symbol(obj_id)
-                    } else {
-                        let name = target_id.name();
-                        let obj_id = object.add_section(Vec::new(), name.as_bytes().to_vec(), SectionKind::Debug);
-                        map.insert(target_id, obj_id);
-                        object.section_symbol(obj_id)
-                    };
-                    let kind = if coff { RelocationKind::SectionOffset } else { RelocationKind::Absolute };
-                    (sym, kind)
+                    let section = *map.entry(target_id).or_insert_with(|| {
+                        out.sections.push(DebugOutputSection {
+                            name: target_id.name(),
+                            data: Vec::new(),
+                            align: 1,
+                        });
+                        out.sections.len() - 1
+                    });
+                    DebugRelocTarget::Section(out.sections[section].name)
                 }
             };
-            let flags = object::RelocationFlags::Generic {
-                kind,
-                encoding: RelocationEncoding::Generic,
-                size: reloc.size * 8,
-            };
-            object
-                .add_relocation(
-                    obj_id,
-                    object::write::Relocation {
-                        offset: reloc.offset as u64,
-                        symbol: target,
-                        addend: reloc.addend,
-                        flags,
-                    },
-                )
-                .expect("debug relocation failed");
+            out.relocs.push(DebugReloc {
+                section,
+                offset: reloc.offset as u64,
+                size: reloc.size,
+                addend: reloc.addend,
+                target,
+            });
         }
+    }
+    out
+}
+
+/// Append [`build_sections`] output to an `object` product. This is the
+/// Cranelift backend's path; the native backend adds the same sections
+/// to its glasm module directly.
+pub fn emit_with_debug(object: &mut Object, debug: &LoweredDebug, module: &mir::Module) {
+    let built = build_sections(debug, module);
+    append_debug_sections(object, &built);
+}
+
+fn append_debug_sections(object: &mut Object, built: &DwarfSections) {
+    // Create object sections first, so section relocations always have
+    // a section symbol to point at.
+    let mut map: HashMap<&'static str, object::write::SectionId> = HashMap::new();
+    for section in &built.sections {
+        let obj_id = object.add_section(Vec::new(), section.name.as_bytes().to_vec(), SectionKind::Debug);
+        object.append_section_data(obj_id, &section.data, section.align.max(1));
+        map.insert(section.name, obj_id);
+    }
+    for reloc in &built.relocs {
+        let Some(&obj_id) = built.sections.get(reloc.section).and_then(|section| map.get(section.name)) else {
+            continue;
+        };
+        // References between debug sections are section-relative;
+        // symbol references (function addresses) are absolute.
+        //
+        // COFF encodes those section-relative references as `SECREL`.
+        // Wider absolute relocations would both encode the wrong value
+        // and make MSVC's linker reject the object (LNK2017, "ADDR32
+        // relocation ... invalid"). ELF keeps absolute references to
+        // section symbols: non-allocated sections link at address zero,
+        // so the value lands on the offset — and the ELF writer has no
+        // `SECREL` equivalent.
+        let coff = matches!(object.format(), object::BinaryFormat::Coff);
+        let (target, kind) = match &reloc.target {
+            DebugRelocTarget::Symbol(name) => match object.symbol_id(name.as_bytes()) {
+                Some(sym) => (sym, RelocationKind::Absolute),
+                None => continue,
+            },
+            DebugRelocTarget::Section(name) => {
+                // Lazily create empty targets (e.g. an empty
+                // `.debug_line_str` under DWARF-4): the relocation still
+                // needs a section symbol.
+                let obj_id = match map.get(name) {
+                    Some(&obj_id) => obj_id,
+                    None => {
+                        let obj_id = object.add_section(Vec::new(), name.as_bytes().to_vec(), SectionKind::Debug);
+                        map.insert(name, obj_id);
+                        obj_id
+                    }
+                };
+                let kind = if coff { RelocationKind::SectionOffset } else { RelocationKind::Absolute };
+                (object.section_symbol(obj_id), kind)
+            }
+        };
+        let flags = object::RelocationFlags::Generic {
+            kind,
+            encoding: RelocationEncoding::Generic,
+            size: reloc.size * 8,
+        };
+        object
+            .add_relocation(
+                obj_id,
+                object::write::Relocation {
+                    offset: reloc.offset,
+                    symbol: target,
+                    addend: reloc.addend,
+                    flags,
+                },
+            )
+            .expect("debug relocation failed");
     }
 }

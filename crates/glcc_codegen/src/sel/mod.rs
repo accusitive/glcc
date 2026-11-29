@@ -115,6 +115,9 @@ pub struct FuncSel<'a> {
     /// Values whose computation was folded into a consumer (compare +
     /// branch fusion).
     fused: std::collections::HashSet<Value>,
+    /// Source position of the MIR instruction currently being selected;
+    /// appended instructions inherit it.
+    cur_loc: Option<glcc_mir::Location>,
 }
 
 impl<'a> FuncSel<'a> {
@@ -127,6 +130,7 @@ impl<'a> FuncSel<'a> {
             frame: Default::default(),
             num_vregs: 0,
             vreg_class: Vec::new(),
+            value_slots: Vec::new(),
         };
         for _ in mir.blocks.iter() {
             f.blocks.push(MBlock {
@@ -152,6 +156,7 @@ impl<'a> FuncSel<'a> {
             va_fp_off: 48,
             sret_loc: None,
             fused: std::collections::HashSet::new(),
+            cur_loc: None,
         }
     }
 
@@ -287,7 +292,10 @@ impl<'a> FuncSel<'a> {
     }
 
     /// Append to the current block.
-    pub fn emit(&mut self, inst: MInst) {
+    pub fn emit(&mut self, mut inst: MInst) {
+        if inst.loc.is_none() {
+            inst.loc = self.cur_loc;
+        }
         self.f.blocks[self.cur as usize].insts.push(inst);
     }
 
@@ -306,11 +314,13 @@ impl<'a> FuncSel<'a> {
         assert_eq!(targets.len(), args.len(), "branch targets/args mismatch");
         let b = self.cur as usize;
         self.f.blocks[b].succs = targets.iter().copied().collect();
+        let loc = inst.loc.or(self.cur_loc);
         self.f.blocks[b].insts.push(MInst {
             branch: Some(crate::machine::BranchInfo {
                 targets: targets.iter().copied().collect(),
                 args: args.iter().map(|a| a.iter().copied().collect()).collect(),
             }),
+            loc,
             ..inst
         });
     }
@@ -335,9 +345,21 @@ impl<'a> FuncSel<'a> {
         self.cur = block;
     }
 
-    /// Map a MIR value to a frame slot (allocas).
+    /// Map a MIR value to a frame slot (parameters homed in a slot).
     pub fn set_slot(&mut self, v: Value, slot: u32) {
         self.locs.insert(v, ValLoc::Slot(slot));
+        self.note_slot(v, slot);
+    }
+
+    /// Record a MIR value's debug home without changing where selection
+    /// keeps its value. Alloca addresses live in a vreg, but debug
+    /// records name the frame slot the address points at.
+    pub fn note_slot(&mut self, v: Value, slot: u32) {
+        if let Some(entry) = self.f.value_slots.iter_mut().find(|(value, _)| *value == v) {
+            entry.1 = slot;
+        } else {
+            self.f.value_slots.push((v, slot));
+        }
     }
 
     /// Pre-assign a MIR value to a vreg (definitions selected at their
@@ -404,6 +426,7 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
             if mir.insts[inst].result.is_some_and(|r| sel.is_fused(r)) {
                 continue;
             }
+            sel.cur_loc = mir.insts[inst].loc;
             if isa.select_custom(&mut sel, mir, crate::isa::SelItem::Inst(inst)) {
                 continue;
             }
@@ -412,6 +435,9 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
             }
             panic!("glcc native backend: cannot select {:?} in function {}", mir.insts[inst].kind, mir.name);
         }
+        // Terminators carry no location of their own; attribute the
+        // branch and its fused condition to the block's last instruction.
+        sel.cur_loc = data.insts.last().and_then(|inst| mir.insts[*inst].loc);
         if !isa.select_custom(&mut sel, mir, crate::isa::SelItem::Term(b)) {
             panic!("glcc native backend: unhandled terminator in block {b:?}");
         }

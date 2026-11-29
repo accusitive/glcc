@@ -1570,7 +1570,7 @@ fn emit_object(
         #[cfg(feature = "native")]
         Backend::Native => {
             let _ = asm_text;
-            emit_object_native(&mir_module, target)
+            emit_object_native(&mir_module, target, debug)
         }
         #[cfg(not(feature = "native"))]
         Backend::Native => {
@@ -1655,7 +1655,9 @@ fn emit_object_cranelift(
         }
         emit_eh_frame(&mut product, &eh, isa.clone());
         apply_narrow_relocs(&mut product, &narrow);
-        glcc_dwarf::emit_with_debug(product, &lowered, &mir_module)
+        let cranelift_object::ObjectProduct { mut object, .. } = product;
+        glcc_dwarf::emit_with_debug(&mut object, &lowered, &mir_module);
+        object.write().unwrap()
     } else {
         let (ids, narrow) = glcc_lower_cl::lower_module_collecting_with_ids(&mir_module, &mut obj, cl_target, &mut asm_text, &mut unwind, &mut eh);
         let mut product = obj.finish();
@@ -1683,7 +1685,7 @@ fn cranelift_hint() -> &'static str {
 /// The in-repo machine-code backend: MIR → machine IR → regalloc2 →
 /// encoded ELF, without cranelift. Unsupported targets error cleanly.
 #[cfg(feature = "native")]
-fn emit_object_native(mir_module: &glcc_mir::Module, target: Target) -> std::result::Result<(Vec<u8>, String), ()> {
+fn emit_object_native(mir_module: &glcc_mir::Module, target: Target, debug: bool) -> std::result::Result<(Vec<u8>, String), ()> {
     if let Some(path) = std::env::var_os("GLCC_NATIVE_MIR_DUMP") {
         let text = glcc_mir::display::dump_module(mir_module);
         if let Err(e) = std::fs::write(&path, text) {
@@ -1706,7 +1708,7 @@ fn emit_object_native(mir_module: &glcc_mir::Module, target: Target) -> std::res
         eprintln!("glcc: error: the native backend does not yet support exception handling{}", cranelift_hint());
         return Err(());
     }
-    match glcc_codegen::emit_module(mir_module, arch) {
+    match glcc_codegen::emit_module_with_debug(mir_module, arch, debug) {
         // The printer dump is debug output, not linkable GAS text;
         // per-TU assembly (naked asm) is not yet lowered natively.
         Ok(out) => {
@@ -3818,7 +3820,7 @@ mod tests {
 
     /// Byte scan for a section name in an emitted object (ELF section
     /// header string tables spell names in full).
-    #[cfg(feature = "cranelift")]
+    #[cfg(any(feature = "cranelift", feature = "native"))]
     fn has_section(bytes: &[u8], name: &[u8]) -> bool {
         bytes.windows(name.len()).any(|w| w == name)
     }
@@ -3864,6 +3866,78 @@ mod tests {
             .0;
         assert!(has_section(&bytes, b".debug_info"));
         assert!(has_section(&bytes, b".debug_line"));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn native_debug_flag_controls_debug_sections() {
+        let src = "int add(int a, int b) { return a + b; }\nint main() { return add(2, 3); }\n";
+        let compile = |debug, opt| {
+            compile_source(src, Flavor::C, Target::LP64, debug, true, opt, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+                .expect("compiles")
+                .0
+        };
+        let with = compile(true, OptLevel::None);
+        assert!(has_section(&with, b".debug_info"), "missing .debug_info with -g");
+        assert!(has_section(&with, b".debug_line"), "missing .debug_line with -g");
+        let without = compile(false, OptLevel::None);
+        assert!(!has_section(&without, b".debug_info"), "unexpected .debug_info with -g0");
+        assert!(!has_section(&without, b".debug_line"), "unexpected .debug_line with -g0");
+        let optimized = compile(true, OptLevel::Speed);
+        assert!(has_section(&optimized, b".debug_info"), "missing .debug_info at -O2 -g");
+        assert!(has_section(&optimized, b".debug_line"), "missing .debug_line at -O2 -g");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn native_debug_info_records_vars_and_original_lines() {
+        use gimli::constants::*;
+        let src = "# 100 \"orig.c\"\n\
+             struct Point { int x; int y; };\n\
+             int g;\n\
+             int add(int a, int b) {\n\
+                 int total = a + b;\n\
+                 struct Point p = {total, b};\n\
+                 return total + p.x + g;\n\
+             }\n\
+             int main() { g = 1; return add(2, 3); }\n";
+        let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+            .expect("compiles")
+            .0;
+        assert!(has_section(&bytes, b"orig.c"), "line program lost the original file name");
+        let (dies, rows) = read_dies(&bytes);
+        let add = find(&dies, DW_TAG_subprogram, "add");
+        assert_eq!(add.decl_line, Some(102));
+        assert_eq!(find(&dies, DW_TAG_subprogram, "main").decl_line, Some(107));
+        let params: Vec<_> = dies
+            .iter()
+            .filter(|d| d.tag == DW_TAG_formal_parameter && d.depth == 2)
+            .map(|d| d.name.clone().unwrap())
+            .collect();
+        assert_eq!(params, ["a", "b"]);
+        let total = find(&dies, DW_TAG_variable, "total");
+        assert_eq!(total.decl_line, Some(103));
+        assert!(total.has_location, "local lost its frame location");
+        assert!(params.iter().all(|name| dies.iter().any(|d| d.tag == DW_TAG_formal_parameter && d.name.as_deref() == Some(name) && d.has_location)));
+        let global = find(&dies, DW_TAG_variable, "g");
+        assert_eq!(global.depth, 1);
+        assert_eq!(global.decl_line, Some(101));
+        assert!(global.has_location, "global lost its address");
+        assert!(rows.contains(&102) && rows.contains(&103) && rows.contains(&107), "missing original lines in {rows:?}");
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn native_debug_extern_declaration_has_no_location() {
+        let src = "extern int x;\nint main() { return 0; }\n";
+        let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+            .expect("compiles")
+            .0;
+        let (dies, _) = read_dies(&bytes);
+        let x = find(&dies, gimli::constants::DW_TAG_variable, "x");
+        assert!(x.flags.contains(&gimli::constants::DW_AT_declaration));
+        assert!(x.flags.contains(&gimli::constants::DW_AT_external));
+        assert!(!x.has_location);
     }
 
     /// An `extern` declaration names storage defined elsewhere: its DIE
@@ -4051,7 +4125,8 @@ mod tests {
 
     /// DIE summary for DWARF read-back: enough to pin names, original
     /// lines, and layout facts without gdb.
-    #[cfg(feature = "cranelift")]
+    #[cfg(any(feature = "cranelift", feature = "native"))]
+    #[cfg_attr(not(feature = "cranelift"), allow(dead_code))]
     struct DieSummary {
         depth: u32,
         tag: gimli::constants::DwTag,
@@ -4065,7 +4140,7 @@ mod tests {
 
     /// Parse `bytes` as an object and summarize every DIE plus the
     /// non-empty line rows of the line program.
-    #[cfg(feature = "cranelift")]
+    #[cfg(any(feature = "cranelift", feature = "native"))]
     fn read_dies(bytes: &[u8]) -> (Vec<DieSummary>, Vec<u64>) {
         use gimli::read::EndianSlice;
         use object::{Object as _, ObjectSection as _};
@@ -4151,7 +4226,7 @@ mod tests {
         (out, rows)
     }
 
-    #[cfg(feature = "cranelift")]
+    #[cfg(any(feature = "cranelift", feature = "native"))]
     fn find<'a>(dies: &'a [DieSummary], tag: gimli::constants::DwTag, name: &str) -> &'a DieSummary {
         dies.iter()
             .find(|d| d.tag == tag && d.name.as_deref() == Some(name))

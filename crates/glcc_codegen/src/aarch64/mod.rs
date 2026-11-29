@@ -470,6 +470,7 @@ fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let size = pointee.size_bytes().max(1) as u32;
             let align = glcc_mir::ty::ty_align(pointee).max(1) as u32;
             let slot = sel.slot(size, align);
+            sel.note_slot(res, slot);
             // The address materializes at the alloca (the frontend
             // places them in the entry block, so the definition
             // dominates every use). Reuse the value's preassigned

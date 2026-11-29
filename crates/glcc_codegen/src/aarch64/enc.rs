@@ -631,6 +631,7 @@ mod tests {
             frame: Default::default(),
             num_vregs: 0,
             vreg_class: Vec::new(),
+            value_slots: Vec::new(),
         }
     }
 

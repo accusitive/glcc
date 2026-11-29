@@ -7,6 +7,7 @@ license = "MIT OR Apache-2.0"
 [dependencies]
 glcc_mir = { path = "../glcc_mir" }
 glasm = { path = "../glasm" }
+glcc_dwarf = { path = "../glcc_dwarf" }
 # The register allocator. Cranelift itself runs on this allocator, so the
 # behavior (spilling, move elision, reuse constraints) is the battle-tested
 # one; the coupling to our machine IR is the thin adapter in `ra.rs`.

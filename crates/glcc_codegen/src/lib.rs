@@ -10,6 +10,7 @@ use isa::TargetIsa;
 
 pub mod aarch64;
 pub mod asm;
+mod debug;
 pub mod frame;
 pub mod isa;
 pub mod machine;
@@ -42,9 +43,15 @@ pub struct CodegenOutput {
     pub asm: String,
 }
 
-/// Full pipeline over one MIR module.
+/// Full pipeline over one MIR module, without debug sections.
 pub fn emit_module(mir: &glcc_mir::Module, arch: Arch) -> Result<CodegenOutput, String> {
+    emit_module_with_debug(mir, arch, false)
+}
+
+/// Full pipeline over one MIR module. With `debug`, the object also
+/// carries `.debug_info`/`.debug_line` and the rest of the DWARF set.
+pub fn emit_module_with_debug(mir: &glcc_mir::Module, arch: Arch, debug: bool) -> Result<CodegenOutput, String> {
     let isa = arch.isa();
-    let emitted = object::emit(mir, isa)?;
+    let emitted = object::emit(mir, isa, debug)?;
     Ok(CodegenOutput { object: emitted.object, asm: emitted.asm })
 }

@@ -25,6 +25,7 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
             SectionFlags::Data | SectionFlags::Custom { nobits: false, .. } => SectionKind::Data,
             SectionFlags::Bss | SectionFlags::Custom { nobits: true, .. } => SectionKind::UninitializedData,
             SectionFlags::Rodata => SectionKind::ReadOnlyData,
+            SectionFlags::Debug => SectionKind::Debug,
         };
         let id = obj.add_section(Vec::new(), s.name.as_bytes().to_vec(), kind);
         section_ids.push(id);
