@@ -290,10 +290,10 @@ fn read_http_request(reader: &mut impl BufRead) -> Option<(String, String, Vec<u
             break;
         }
         let trimmed = line.trim_end();
-        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
-            content_length = rest.trim().parse().unwrap_or(0);
-        } else if let Some(rest) = trimmed.strip_prefix("content-length:") {
-            content_length = rest.trim().parse().unwrap_or(0);
+        if let Some((name, value)) = trimmed.split_once(':') {
+            if name.eq_ignore_ascii_case("Content-Length") {
+                content_length = value.trim().parse().unwrap_or(0);
+            }
         }
     }
     // Read the POST body through the same buffered reader: headers and

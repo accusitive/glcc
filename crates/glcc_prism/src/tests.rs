@@ -10,6 +10,7 @@ use glcc_frontend as fe;
 use glcc_mir as mir;
 
 use crate::ir::{Alu, Program, Stmt};
+use crate::spirv::opcodes;
 
 /// One shader source through the pipeline, returning the ISA text and
 /// the built program.
@@ -438,6 +439,63 @@ fn validate_catches_continue_arity() {
     assert!(error.contains("continue carries 1 values, the loop carries 2"), "{error}");
 }
 
+/// The ISA name tables are one source for both directions: every
+/// printable type and ALU mnemonic parses back to the same value.
+#[test]
+fn isa_name_tables_round_trip() {
+    use crate::isa::tables::{ALU_NAMES, AluForm, TYPES, alu_from_text, alu_name, ty_from_text, ty_text};
+
+    for (name, ty) in TYPES {
+        assert_eq!(ty_from_text(name), Some(*ty), "type {name}");
+        assert_eq!(ty_text(ty), *name, "type {name}");
+    }
+    for (name, kind) in ALU_NAMES {
+        assert_eq!(alu_name(kind), Some(*name), "op {name}");
+        match alu_from_text(name) {
+            Some(AluForm::Fixed(parsed)) => assert_eq!(&parsed, kind, "op {name}"),
+            _ => panic!("{name} did not parse as a fixed ALU form"),
+        }
+    }
+    assert!(matches!(alu_from_text("shuffle"), Some(AluForm::Shuffle)));
+    assert!(alu_from_text("cmp").is_none());
+}
+
+/// Comparison codes are shared by `cmp`/`setp` text and target
+/// lowering; the inverse is its own inverse.
+#[test]
+fn comparison_codes_round_trip() {
+    use crate::ir::CmpCode;
+
+    for code in [CmpCode::Lt, CmpCode::Le, CmpCode::Gt, CmpCode::Ge, CmpCode::Eq, CmpCode::Ne] {
+        assert_eq!(CmpCode::from_mnemonic(code.mnemonic()), Some(code));
+        assert_ne!(code.invert(), code);
+        assert_eq!(code.invert().invert(), code);
+    }
+}
+
+/// The structurizer's control collector walks nested regions in source
+/// order: an arm's breaks count before the loop nested inside it.
+#[test]
+fn structurizer_counts_nested_controls() {
+    use crate::ir::{Body, VReg};
+
+    let mut inner = Body::new();
+    inner.stmts.push(Stmt::Continue(vec![VReg(2)].into()));
+
+    let mut then = Body::new();
+    then.stmts.push(Stmt::Break(vec![VReg(0)].into()));
+    then.stmts.push(Stmt::Loop { carried: vec![], body: inner, results: vec![] });
+
+    let mut els = Body::new();
+    els.stmts.push(Stmt::Continue(vec![VReg(1)].into()));
+
+    let mut outer = Body::new();
+    outer.stmts.push(Stmt::If { pred: VReg(3), then, els, results: vec![] });
+    outer.stmts.push(Stmt::Break(vec![VReg(4)].into()));
+
+    assert_eq!(crate::build::test_controls(&outer), (2, 2));
+}
+
 // ---------------------------------------------------------------------
 // SPIR-V
 
@@ -471,22 +529,22 @@ fn spirv_fragment_module() {
     let (_, program) = compile(&format!("{PRISM_PRELUDE}\n{FRAG_SHADER}"));
     let bytes = crate::spirv::emit(&program).expect("spirv");
     let words = spirv_words(&bytes);
-    assert_eq!(words[0], 0x0723_0203, "magic");
-    assert_eq!(words[1], 0x0001_0000, "SPIR-V 1.0");
-    assert_eq!(words[4], 0, "schema");
+    assert_eq!(words[0], opcodes::MAGIC, "magic");
+    assert_eq!(words[1], opcodes::VERSION, "SPIR-V 1.0");
+    assert_eq!(words[4], opcodes::SCHEMA, "schema");
     assert!(words[3] > 1, "bound");
 
-    let entries = spirv_ops(&words, 15); // OpEntryPoint
+    let entries = spirv_ops(&words, opcodes::OP_ENTRY_POINT);
     assert_eq!(entries.len(), 1, "one entry point");
-    assert_eq!(words[entries[0] + 1], 4, "Fragment execution model");
+    assert_eq!(words[entries[0] + 1], opcodes::EXEC_FRAGMENT, "Fragment execution model");
     let interface = ((words[entries[0]] >> 16) as usize) - 5;
     assert_eq!(interface, 2, "one input and one output variable");
 
-    assert!(spirv_count(&words, 87) >= 1, "fragment sample uses implicit LOD");
-    assert!(spirv_count(&words, 247) >= 1, "OpSelectionMerge");
-    assert!(spirv_count(&words, 246) >= 1, "OpLoopMerge");
-    assert!(spirv_count(&words, 245) >= 2, "join and loop phis");
-    assert_eq!(words.last().copied(), Some((1 << 16) | 56), "OpFunctionEnd");
+    assert!(spirv_count(&words, opcodes::OP_IMAGE_SAMPLE_IMPLICIT_LOD) >= 1, "fragment sample uses implicit LOD");
+    assert!(spirv_count(&words, opcodes::OP_SELECTION_MERGE) >= 1, "OpSelectionMerge");
+    assert!(spirv_count(&words, opcodes::OP_LOOP_MERGE) >= 1, "OpLoopMerge");
+    assert!(spirv_count(&words, opcodes::OP_PHI) >= 2, "join and loop phis");
+    assert_eq!(words.last().map(|word| word & 0xffff), Some(opcodes::OP_FUNCTION_END), "OpFunctionEnd");
 }
 
 #[test]
@@ -495,17 +553,19 @@ fn spirv_vertex_module() {
     let bytes = crate::spirv::emit(&program).expect("spirv");
     let words = spirv_words(&bytes);
 
-    let entries = spirv_ops(&words, 15);
-    assert_eq!(words[entries[0] + 1], 0, "Vertex execution model");
-    assert_eq!(spirv_count(&words, 148), 4, "four OpDot from mul4x4");
+    let entries = spirv_ops(&words, opcodes::OP_ENTRY_POINT);
+    assert_eq!(words[entries[0] + 1], opcodes::EXEC_VERTEX, "Vertex execution model");
+    assert_eq!(spirv_count(&words, opcodes::OP_DOT), 4, "four OpDot from mul4x4");
 
     // The output struct's POSITION is the Position builtin.
-    let position_builtin = spirv_ops(&words, 71).into_iter().any(|offset| words[offset + 2] == 11 && words[offset + 3] == 0);
+    let position_builtin = spirv_ops(&words, opcodes::OP_DECORATE)
+        .into_iter()
+        .any(|offset| words[offset + 2] == opcodes::DECOR_BUILT_IN && words[offset + 3] == opcodes::BUILTIN_POSITION);
     assert!(position_builtin, "OpDecorate ... BuiltIn Position");
 
     // The mvp UBO: four vec4 members at std140 offsets 0/16/32/48.
     let mut layouts = Vec::new();
-    for offset in spirv_ops(&words, 30) {
+    for offset in spirv_ops(&words, opcodes::OP_TYPE_STRUCT) {
         let count = (words[offset] >> 16) as usize;
         if count != 6 {
             continue; // opcode + result id + four vec4 members
@@ -513,9 +573,9 @@ fn spirv_vertex_module() {
         let struct_id = words[offset + 1];
         let mut offsets = Vec::new();
         for member in 0..4u32 {
-            let decoration = spirv_ops(&words, 72)
+            let decoration = spirv_ops(&words, opcodes::OP_MEMBER_DECORATE)
                 .into_iter()
-                .find(|&d| words[d + 1] == struct_id && words[d + 2] == member && words[d + 3] == 35)
+                .find(|&d| words[d + 1] == struct_id && words[d + 2] == member && words[d + 3] == opcodes::DECOR_OFFSET)
                 .map(|d| (words[d + 4], words[d + 3]));
             if let Some((value, _)) = decoration {
                 offsets.push(value);

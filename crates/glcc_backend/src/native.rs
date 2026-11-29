@@ -1,9 +1,9 @@
 //! Adapter for the in-repo machine-code backend (`glcc_codegen`).
 
-use glcc_frontend::target::{Arch, Os};
+use glcc_frontend::target::Arch;
 use glcc_mir::Module;
 
-use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target};
+use crate::{support, BackendError, EmitOptions, Emitted, MirBackend, Target};
 
 /// MIR → machine IR → regalloc2 → encoded ELF, without Cranelift.
 ///
@@ -23,13 +23,24 @@ impl NativeBackend {
     }
 }
 
+/// The `glcc_codegen` architecture for `target`, when this backend has
+/// one. `supports` and `emit` both go through this, so they cannot
+/// disagree about which targets exist.
+fn codegen_arch(target: &Target) -> Option<glcc_codegen::Arch> {
+    match target.arch {
+        Arch::X86_64 => Some(glcc_codegen::Arch::X86_64),
+        Arch::Aarch64 => Some(glcc_codegen::Arch::Aarch64),
+        Arch::Riscv64 => None,
+    }
+}
+
 impl MirBackend for NativeBackend {
     fn name(&self) -> &'static str {
         "native"
     }
 
     fn supports(&self, target: &Target) -> bool {
-        target.os == Os::Linux && matches!(target.arch, Arch::X86_64 | Arch::Aarch64)
+        support::is_linux(target) && codegen_arch(target).is_some()
     }
 
     fn emit(&self, module: &Module, options: &EmitOptions) -> Result<Emitted, BackendError> {
@@ -42,16 +53,12 @@ impl MirBackend for NativeBackend {
                 );
             }
         }
-        let arch = match options.target.arch {
-            Arch::X86_64 => glcc_codegen::Arch::X86_64,
-            Arch::Aarch64 => glcc_codegen::Arch::Aarch64,
-            Arch::Riscv64 => return Err("does not support this target yet".into()),
-        };
-        if options.target.os != Os::Linux {
+        let arch = codegen_arch(&options.target).ok_or_else(|| support::unsupported("this target"))?;
+        if !support::is_linux(&options.target) {
             return Err("only emits ELF objects (the target OS is not Linux)".into());
         }
-        if module.funcs.iter().any(|func| func.personality.is_some()) {
-            return Err("does not support exception handling yet".into());
+        if support::has_personality(module) {
+            return Err(support::unsupported("exception handling"));
         }
         let output = glcc_codegen::emit_module_with_debug(module, arch, options.debug).map_err(|error| format!("code generation failed: {error}"))?;
         // `CodegenOutput::asm` is the printer's disassembly listing for

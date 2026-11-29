@@ -123,6 +123,7 @@
 #![deny(missing_docs)]
 
 mod registry;
+mod support;
 
 #[cfg(feature = "cranelift")]
 pub mod cranelift;

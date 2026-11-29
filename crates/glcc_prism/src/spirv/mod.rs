@@ -26,148 +26,23 @@
 //! compiled stages link; `POSITION` is the `Position`/`FragCoord`
 //! builtin depending on direction; fragment outputs are `COLORn` →
 //! `Location n` or `DEPTH` → `FragDepth`.
+//!
+//! The opcode/enum tables live in `opcodes`; register shaping and the
+//! type/constant cache live in `types`.
+
+pub(crate) mod opcodes;
+mod types;
 
 use std::collections::HashMap;
 use std::format;
-use std::string::{String, ToString};
-use std::vec;
+use std::string::String;
 use std::vec::Vec;
 
 use crate::interface::InterfaceLeaf;
-use crate::ir::{Alu, Body, CmpCode, Lod, Op, Program, RegTy, Scalar, Setp, Src, Stage, Stmt, Swizzle, Tex, VReg};
+use crate::ir::{Alu, Body, Lod, Op, Program, RegTy, Scalar, Setp, Src, Stage, Stmt, Swizzle, Tex, VReg};
 
-// ---------------------------------------------------------------------
-// opcodes, enums, and the binary layout
-
-const MAGIC: u32 = 0x0723_0203;
-const VERSION: u32 = 0x0001_0000;
-const GENERATOR: u32 = 0;
-const SCHEMA: u32 = 0;
-
-const OP_NAME: u32 = 5;
-const OP_EXT_INST_IMPORT: u32 = 11;
-const OP_EXT_INST: u32 = 12;
-const OP_MEMORY_MODEL: u32 = 14;
-const OP_ENTRY_POINT: u32 = 15;
-const OP_EXECUTION_MODE: u32 = 16;
-const OP_CAPABILITY: u32 = 17;
-const OP_TYPE_VOID: u32 = 19;
-const OP_TYPE_BOOL: u32 = 20;
-const OP_TYPE_INT: u32 = 21;
-const OP_TYPE_FLOAT: u32 = 22;
-const OP_TYPE_VECTOR: u32 = 23;
-const OP_TYPE_IMAGE: u32 = 25;
-const OP_TYPE_SAMPLED_IMAGE: u32 = 27;
-const OP_TYPE_STRUCT: u32 = 30;
-const OP_TYPE_POINTER: u32 = 32;
-const OP_TYPE_FUNCTION: u32 = 33;
-const OP_CONSTANT: u32 = 43;
-const OP_CONSTANT_COMPOSITE: u32 = 44;
-const OP_FUNCTION: u32 = 54;
-const OP_FUNCTION_END: u32 = 56;
-const OP_VARIABLE: u32 = 59;
-const OP_LOAD: u32 = 61;
-const OP_STORE: u32 = 62;
-const OP_ACCESS_CHAIN: u32 = 65;
-const OP_DECORATE: u32 = 71;
-const OP_MEMBER_DECORATE: u32 = 72;
-const OP_VECTOR_SHUFFLE: u32 = 79;
-const OP_COMPOSITE_CONSTRUCT: u32 = 80;
-const OP_COMPOSITE_EXTRACT: u32 = 81;
-const OP_UNDEF: u32 = 1;
-const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u32 = 87;
-const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
-const OP_CONVERT_F_TO_S: u32 = 110;
-const OP_CONVERT_F_TO_U: u32 = 109;
-const OP_CONVERT_S_TO_F: u32 = 111;
-const OP_CONVERT_U_TO_F: u32 = 112;
-const OP_U_CONVERT: u32 = 113;
-const OP_S_CONVERT: u32 = 114;
-const OP_BITCAST: u32 = 124;
-const OP_S_NEGATE: u32 = 126;
-const OP_F_NEGATE: u32 = 127;
-const OP_I_ADD: u32 = 128;
-const OP_F_ADD: u32 = 129;
-const OP_I_SUB: u32 = 130;
-const OP_F_SUB: u32 = 131;
-const OP_I_MUL: u32 = 132;
-const OP_F_MUL: u32 = 133;
-const OP_U_DIV: u32 = 134;
-const OP_S_DIV: u32 = 135;
-const OP_F_DIV: u32 = 136;
-const OP_U_MOD: u32 = 137;
-const OP_S_REM: u32 = 138;
-const OP_DOT: u32 = 148;
-const OP_SELECT: u32 = 169;
-const OP_I_EQUAL: u32 = 170;
-const OP_I_NOT_EQUAL: u32 = 171;
-const OP_S_GREATER_THAN: u32 = 173;
-const OP_S_GREATER_THAN_EQUAL: u32 = 175;
-const OP_S_LESS_THAN: u32 = 177;
-const OP_S_LESS_THAN_EQUAL: u32 = 179;
-const OP_F_ORD_EQUAL: u32 = 180;
-const OP_F_ORD_NOT_EQUAL: u32 = 182;
-const OP_F_ORD_LESS_THAN: u32 = 184;
-const OP_F_ORD_GREATER_THAN: u32 = 186;
-const OP_F_ORD_LESS_THAN_EQUAL: u32 = 188;
-const OP_F_ORD_GREATER_THAN_EQUAL: u32 = 190;
-const OP_SHIFT_RIGHT_LOGICAL: u32 = 194;
-const OP_SHIFT_RIGHT_ARITHMETIC: u32 = 195;
-const OP_SHIFT_LEFT_LOGICAL: u32 = 196;
-const OP_BITWISE_OR: u32 = 197;
-const OP_BITWISE_XOR: u32 = 198;
-const OP_BITWISE_AND: u32 = 199;
-const OP_NOT: u32 = 200;
-const OP_PHI: u32 = 245;
-const OP_LOOP_MERGE: u32 = 246;
-const OP_SELECTION_MERGE: u32 = 247;
-const OP_LABEL: u32 = 248;
-const OP_BRANCH: u32 = 249;
-const OP_BRANCH_CONDITIONAL: u32 = 250;
-const OP_RETURN: u32 = 253;
-const OP_UNREACHABLE: u32 = 255;
-
-const CAP_SHADER: u32 = 1;
-const CAP_INT16: u32 = 22;
-const CAP_INT64: u32 = 11;
-const CAP_INT8: u32 = 39;
-
-const EXEC_VERTEX: u32 = 0;
-const EXEC_FRAGMENT: u32 = 4;
-const EXEC_MODE_ORIGIN_UPPER_LEFT: u32 = 7;
-const EXEC_MODE_DEPTH_REPLACING: u32 = 12;
-
-const STORAGE_UNIFORM_CONSTANT: u32 = 0;
-const STORAGE_INPUT: u32 = 1;
-const STORAGE_UNIFORM: u32 = 2;
-const STORAGE_OUTPUT: u32 = 3;
-
-const DECOR_BLOCK: u32 = 2;
-const DECOR_BUILT_IN: u32 = 11;
-const DECOR_LOCATION: u32 = 30;
-const DECOR_BINDING: u32 = 33;
-const DECOR_DESCRIPTOR_SET: u32 = 34;
-const DECOR_OFFSET: u32 = 35;
-
-const BUILTIN_POSITION: u32 = 0;
-const BUILTIN_FRAG_COORD: u32 = 15;
-const BUILTIN_FRAG_DEPTH: u32 = 22;
-
-const DIM_2D: u32 = 1;
-const IMAGE_OPERAND_LOD: u32 = 0x2;
-
-// GLSL.std.450 instruction numbers.
-const GLSL_FABS: u32 = 4;
-const GLSL_SABS: u32 = 5;
-const GLSL_FLOOR: u32 = 8;
-const GLSL_CEIL: u32 = 9;
-const GLSL_FRACT: u32 = 10;
-const GLSL_SQRT: u32 = 31;
-const GLSL_INVERSE_SQRT: u32 = 32;
-const GLSL_FMIN: u32 = 37;
-const GLSL_SMIN: u32 = 39;
-const GLSL_FMAX: u32 = 40;
-const GLSL_SMAX: u32 = 42;
+use opcodes::*;
+use types::{elem_of, is_float, shape, swizzle_of};
 
 /// Assemble one instruction: `(word count << 16) | opcode`, operands.
 fn inst(opcode: u32, operands: &[u32]) -> Vec<u32> {
@@ -196,29 +71,6 @@ fn string_words(text: &str) -> Vec<u32> {
     words
 }
 
-/// A scalar-or-vector shape (the bit of `RegTy` operations care about).
-fn shape(elem: Scalar, lanes: u8) -> RegTy {
-    if lanes <= 1 { RegTy::Scalar(elem) } else { RegTy::Vector { elem, lanes } }
-}
-
-fn elem_of(ty: RegTy) -> Scalar {
-    match ty {
-        RegTy::Scalar(elem) => elem,
-        RegTy::Vector { elem, .. } => elem,
-        RegTy::Pred => Scalar::i32(),
-    }
-}
-
-fn is_float(ty: RegTy) -> bool {
-    matches!(elem_of(ty), Scalar::F32)
-}
-
-fn swizzle_of(src: &Src) -> Option<&Swizzle> {
-    match src {
-        Src::VReg { swizzle, .. } | Src::Input { swizzle, .. } | Src::Uniform { swizzle, .. } => swizzle.as_ref(),
-        _ => None,
-    }
-}
 
 // ---------------------------------------------------------------------
 // entry point
@@ -396,227 +248,6 @@ impl<'a> Builder<'a> {
         if !self.capabilities.contains(&capability) {
             self.capabilities.push(capability);
         }
-    }
-
-    fn void_ty(&mut self) -> u32 {
-        if let Some(id) = self.ty_void {
-            return id;
-        }
-        let id = self.new_type(OP_TYPE_VOID, &[]);
-        self.ty_void = Some(id);
-        id
-    }
-
-    fn bool_ty(&mut self) -> u32 {
-        if let Some(id) = self.ty_bool {
-            return id;
-        }
-        let id = self.new_type(OP_TYPE_BOOL, &[]);
-        self.ty_bool = Some(id);
-        id
-    }
-
-    fn int_ty(&mut self, bits: u8) -> u32 {
-        if let Some(&id) = self.ty_int.get(&bits) {
-            return id;
-        }
-        match bits {
-            8 => self.capability(CAP_INT8),
-            16 => self.capability(CAP_INT16),
-            64 => self.capability(CAP_INT64),
-            _ => {}
-        }
-        let id = self.new_type(OP_TYPE_INT, &[u32::from(bits), 1]);
-        self.ty_int.insert(bits, id);
-        id
-    }
-
-    /// The unsigned twin of an integer type. PrismIR integers are
-    /// signless; unsigned operations reinterpret at their boundary
-    /// (`OpConvertFToU`, `OpUDiv`, ...) and bitcast back.
-    fn uint_ty(&mut self, bits: u8) -> u32 {
-        if let Some(&id) = self.ty_uint.get(&bits) {
-            return id;
-        }
-        match bits {
-            8 => self.capability(CAP_INT8),
-            16 => self.capability(CAP_INT16),
-            64 => self.capability(CAP_INT64),
-            _ => {}
-        }
-        let id = self.new_type(OP_TYPE_INT, &[u32::from(bits), 0]);
-        self.ty_uint.insert(bits, id);
-        id
-    }
-
-    fn float_ty(&mut self, bits: u8) -> u32 {
-        if let Some(&id) = self.ty_float.get(&bits) {
-            return id;
-        }
-        let id = self.new_type(OP_TYPE_FLOAT, &[u32::from(bits)]);
-        self.ty_float.insert(bits, id);
-        id
-    }
-
-    fn scalar_ty(&mut self, scalar: Scalar) -> u32 {
-        match scalar {
-            Scalar::F32 => self.float_ty(32),
-            Scalar::Int { bits } => self.int_ty(bits),
-        }
-    }
-
-    fn vector_ty(&mut self, component: u32, lanes: u8) -> u32 {
-        if let Some(&id) = self.ty_vector.get(&(component, lanes)) {
-            return id;
-        }
-        let id = self.new_type(OP_TYPE_VECTOR, &[component, u32::from(lanes)]);
-        self.ty_vector.insert((component, lanes), id);
-        id
-    }
-
-    /// The SPIR-V type of one PrismIR register type.
-    fn reg_ty(&mut self, ty: RegTy) -> u32 {
-        match ty {
-            RegTy::Pred => self.bool_ty(),
-            RegTy::Scalar(scalar) => self.scalar_ty(scalar),
-            RegTy::Vector { elem, lanes } => {
-                let component = self.scalar_ty(elem);
-                self.vector_ty(component, lanes)
-            }
-        }
-    }
-
-    /// The same shape as `ty` with unsigned integer components.
-    fn unsigned_ty_of(&mut self, ty: RegTy) -> u32 {
-        match ty {
-            RegTy::Scalar(Scalar::Int { bits }) => self.uint_ty(bits),
-            RegTy::Vector {
-                elem: Scalar::Int { bits },
-                lanes,
-            } => {
-                let element = self.uint_ty(bits);
-                self.vector_ty(element, lanes)
-            }
-            _ => self.reg_ty(ty),
-        }
-    }
-
-    fn as_unsigned(&mut self, value: u32, ty: RegTy, block: usize) -> u32 {
-        let target = self.unsigned_ty_of(ty);
-        if target == self.reg_ty(ty) {
-            return value;
-        }
-        self.result_inst(block, OP_BITCAST, target, &[value])
-    }
-
-    fn as_signed(&mut self, value: u32, ty: RegTy, block: usize) -> u32 {
-        let target = self.reg_ty(ty);
-        self.result_inst(block, OP_BITCAST, target, &[value])
-    }
-
-    fn pointer_ty(&mut self, storage: u32, pointee: u32) -> u32 {
-        if let Some(&id) = self.ty_pointer.get(&(storage, pointee)) {
-            return id;
-        }
-        let id = self.new_type(OP_TYPE_POINTER, &[storage, pointee]);
-        self.ty_pointer.insert((storage, pointee), id);
-        id
-    }
-
-    fn function_ty(&mut self) -> u32 {
-        if let Some(id) = self.ty_function {
-            return id;
-        }
-        let void = self.void_ty();
-        let id = self.new_type(OP_TYPE_FUNCTION, &[void]);
-        self.ty_function = Some(id);
-        id
-    }
-
-    fn image_ty(&mut self) -> u32 {
-        if let Some(id) = self.ty_image {
-            return id;
-        }
-        let float = self.float_ty(32);
-        // Sampled Type, Dim, Depth, Arrayed, MS, Sampled, Format.
-        let id = self.new_type(OP_TYPE_IMAGE, &[float, DIM_2D, 0, 0, 0, 1, 0]);
-        self.ty_image = Some(id);
-        id
-    }
-
-    fn sampled_image_ty(&mut self) -> u32 {
-        if let Some(id) = self.ty_sampled_image {
-            return id;
-        }
-        let image = self.image_ty();
-        let id = self.new_type(OP_TYPE_SAMPLED_IMAGE, &[image]);
-        self.ty_sampled_image = Some(id);
-        id
-    }
-
-    fn new_type(&mut self, opcode: u32, operands: &[u32]) -> u32 {
-        let id = self.fresh();
-        let mut words = vec![id];
-        words.extend_from_slice(operands);
-        self.types.extend(inst(opcode, &words));
-        id
-    }
-
-    /// A scalar literal. Widths above 32 bits take a second word
-    /// (sign-extended: `Src::ConstI32` is the only literal form the IR
-    /// has). The profile has no 64-bit source integers, but lowering
-    /// can leave i64 magic-multiply intermediates in unoptimized MIR.
-    fn constant(&mut self, ty: u32, width: u8, value: u32) -> u32 {
-        if let Some(&id) = self.constants.get(&(ty, value)) {
-            return id;
-        }
-        let id = self.fresh();
-        let mut operands = vec![ty, id, value];
-        if width > 32 {
-            let high = if value & 0x8000_0000 != 0 { u32::MAX } else { 0 };
-            operands.push(high);
-        }
-        self.types.extend(inst(OP_CONSTANT, &operands));
-        self.constants.insert((ty, value), id);
-        id
-    }
-
-    fn i32_const(&mut self, value: i32) -> u32 {
-        let ty = self.int_ty(32);
-        self.constant(ty, 32, value as u32)
-    }
-
-    fn f32_const(&mut self, value: f32) -> u32 {
-        let ty = self.float_ty(32);
-        self.constant(ty, 32, value.to_bits())
-    }
-
-    fn int_const(&mut self, bits: u8, value: i32) -> u32 {
-        let ty = self.int_ty(bits);
-        let mask = if bits >= 32 { u32::MAX } else { (1u32 << bits) - 1 };
-        self.constant(ty, bits, value as u32 & mask)
-    }
-
-    fn composite(&mut self, ty: u32, component: u32, lanes: u8) -> u32 {
-        if let Some(&id) = self.composites.get(&(ty, component)) {
-            return id;
-        }
-        let id = self.fresh();
-        let mut operands = vec![ty, id];
-        operands.extend(std::iter::repeat_n(component, usize::from(lanes)));
-        self.types.extend(inst(OP_CONSTANT_COMPOSITE, &operands));
-        self.composites.insert((ty, component), id);
-        id
-    }
-
-    fn undef(&mut self, ty: u32) -> u32 {
-        if let Some(&id) = self.undefs.get(&ty) {
-            return id;
-        }
-        let id = self.fresh();
-        self.types.extend(inst(OP_UNDEF, &[ty, id]));
-        self.undefs.insert(ty, id);
-        id
     }
 
     fn glsl_set(&mut self) -> u32 {
@@ -1102,7 +733,7 @@ impl<'a> Builder<'a> {
         }
         let sampled_value = self.result_inst(current, opcode, vec4, &operands);
 
-        let result = self.reshape(sampled_value, shape(Scalar::F32, 4), dst_ty, current)?;
+        let result = self.coerce(sampled_value, shape(Scalar::F32, 4), dst_ty, current)?;
         self.env.insert(tex.dst, result);
         Ok(())
     }
@@ -1556,10 +1187,6 @@ impl<'a> Builder<'a> {
         Err(format!("prism spirv: cannot widen {lanes} lanes to {want_lanes}"))
     }
 
-    fn reshape(&mut self, id: u32, current: RegTy, want: RegTy, block: usize) -> Result<u32, String> {
-        self.coerce(id, current, want, block)
-    }
-
     // -----------------------------------------------------------------
     // uniforms
 
@@ -1763,34 +1390,6 @@ fn output_binding(stage: Stage, _index: usize, leaf: &InterfaceLeaf) -> Result<B
         },
     }
 }
-
-// ---------------------------------------------------------------------
-// comparisons
-
-fn compare_opcode(elem: Scalar, code: CmpCode) -> u32 {
-    match elem {
-        Scalar::F32 => match code {
-            CmpCode::Lt => OP_F_ORD_LESS_THAN,
-            CmpCode::Le => OP_F_ORD_LESS_THAN_EQUAL,
-            CmpCode::Gt => OP_F_ORD_GREATER_THAN,
-            CmpCode::Ge => OP_F_ORD_GREATER_THAN_EQUAL,
-            CmpCode::Eq => OP_F_ORD_EQUAL,
-            CmpCode::Ne => OP_F_ORD_NOT_EQUAL,
-        },
-        // PrismIR does not retain integer comparison signedness; C
-        // integers are signed, and unsigned comparisons are a known
-        // limitation of the shared IR.
-        Scalar::Int { .. } => match code {
-            CmpCode::Lt => OP_S_LESS_THAN,
-            CmpCode::Le => OP_S_LESS_THAN_EQUAL,
-            CmpCode::Gt => OP_S_GREATER_THAN,
-            CmpCode::Ge => OP_S_GREATER_THAN_EQUAL,
-            CmpCode::Eq => OP_I_EQUAL,
-            CmpCode::Ne => OP_I_NOT_EQUAL,
-        },
-    }
-}
-
 // ---------------------------------------------------------------------
 // structural self-check
 

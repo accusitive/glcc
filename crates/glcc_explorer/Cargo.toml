@@ -21,11 +21,10 @@ glcc_frontend = { path = "../glcc_frontend" }
 glcc_pp = { path = "../glcc_pp" }
 glcc_mir = { path = "../glcc_mir" }
 glcc_lower_mir = { path = "../glcc_lower_mir" }
-glcc_lower_cl = { path = "../glcc_lower_cl" }
-cranelift-codegen = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", default-features = false, features = ["x86", "arm64", "riscv64"] }
-cranelift-module = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype" }
-cranelift-native = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype" }
-cranelift-object = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype" }
+# "MIR → object" lives in glcc_backend. Only the Cranelift adapter is
+# needed (and only it has to stay wasm32-compatible); the native adapter
+# would pull in the machine-code backend.
+glcc_backend = { path = "../glcc_backend", default-features = false, features = ["cranelift"] }
 [[bin]]
 name = "glcc-explorer"
 path = "src/main.rs"

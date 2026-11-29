@@ -110,7 +110,30 @@ fn default_for_is_none_without_support() {
 }
 
 #[test]
-#[should_panic(expected = "registered twice")]
+fn takes_asm_prefix_defaults_to_false() {
+    assert!(!FakeBackend::new("fake", true).leak().takes_asm_prefix());
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn native_does_not_take_the_asm_prefix() {
+    assert!(!crate::NativeBackend.takes_asm_prefix());
+}
+
+#[cfg(feature = "template")]
+#[test]
+fn template_does_not_take_the_asm_prefix() {
+    assert!(!crate::TemplateBackend.takes_asm_prefix());
+}
+
+#[cfg(feature = "cranelift")]
+#[test]
+fn cranelift_takes_the_asm_prefix() {
+    assert!(crate::CraneliftBackend.takes_asm_prefix());
+}
+
+#[test]
+#[should_panic(expected = "backend 'dup' registered twice")]
 fn duplicate_backend_names_panic() {
     let mut registry = Registry::new();
     registry.register(FakeBackend::new("dup", true).leak());
@@ -158,20 +181,27 @@ fn emit_options_default_to_the_host_target() {
 fn builtins_expose_enabled_adapters_in_preference_order() {
     let registry = Registry::with_builtins();
 
+    let mut expected = Vec::new();
     #[cfg(feature = "cranelift")]
-    {
-        assert!(registry.find("cranelift").is_some());
-        assert_eq!(registry.iter().next().map(MirBackend::name), Some("cranelift"));
-    }
+    expected.push("cranelift");
     #[cfg(feature = "native")]
-    assert!(registry.find("native").is_some());
+    expected.push("native");
     #[cfg(feature = "template")]
-    assert!(registry.find("template").is_some());
+    expected.push("template");
 
+    assert_eq!(registry.iter().map(MirBackend::name).collect::<Vec<_>>(), expected);
+    for name in &expected {
+        assert!(registry.find(name).is_some(), "{name} should be registered");
+    }
+
+    // `default_for` is first-past-the-post: Cranelift wins when built in,
+    // otherwise native, and template only when it is the only candidate.
     #[cfg(feature = "cranelift")]
     assert_eq!(registry.default_for(&Target::X86_64).map(MirBackend::name), Some("cranelift"));
     #[cfg(all(feature = "native", not(feature = "cranelift")))]
     assert_eq!(registry.default_for(&Target::X86_64).map(MirBackend::name), Some("native"));
+    #[cfg(all(feature = "template", not(any(feature = "native", feature = "cranelift"))))]
+    assert_eq!(registry.default_for(&Target::X86_64).map(MirBackend::name), Some("template"));
 }
 
 #[cfg(feature = "native")]

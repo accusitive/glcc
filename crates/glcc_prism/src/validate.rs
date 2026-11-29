@@ -8,8 +8,6 @@
 use std::collections::HashMap;
 use std::format;
 
-use smallvec::SmallVec;
-
 use crate::ir::{Alu, Program, RegTy, Scalar, Src, Stmt, VReg};
 
 /// Checks to run after building. Returns driver-renderable errors.
@@ -80,39 +78,38 @@ impl Validator<'_> {
         match stmt {
             Stmt::Op(op) => {
                 self.define(op.dst, "op result", index);
-                let dst_ty = self.ty(op.dst, "op result", index);
+                self.ty(op.dst, "op result", index);
                 for (position, src) in op.srcs.iter().enumerate() {
-                    self.src(src, &dst_ty, index, position);
+                    self.src(src, index, position);
                 }
-                self.alu(op.kind_arity(), op, index);
+                self.alu(op, index);
             }
             Stmt::Tex(tex) => {
                 self.define(tex.dst, "sample result", index);
                 if tex.sampler as usize >= self.program.interface.samplers.len() {
                     self.errors.push(format!("statement {index}: sampler s{} is not declared", tex.sampler));
                 }
-                let dst_ty = self.ty(tex.dst, "sample result", index);
-                self.src(&tex.coord, &dst_ty, index, 0);
+                self.ty(tex.dst, "sample result", index);
+                self.src(&tex.coord, index, 0);
             }
             Stmt::Setp(setp) => {
                 self.define(setp.dst, "setp result", index);
                 if self.ty(setp.dst, "setp result", index) != RegTy::Pred {
-                    self.errors.push(format!("%{}: setp result must be pred", setp.dst.0));
+                    self.errors.push(format!("%{}: setp result must be pred (statement {index})", setp.dst.0));
                 }
                 for (position, src) in [&setp.a, &setp.b].iter().enumerate() {
-                    self.src(src, &RegTy::Pred, index, position);
+                    self.src(src, index, position);
                 }
             }
             Stmt::If { pred, then, els, results } => {
                 if self.ty(*pred, "if predicate", index) != RegTy::Pred {
-                    self.errors.push(format!("%{}: if predicate must be pred", pred.0));
+                    self.errors.push(format!("%{}: if predicate must be pred (statement {index})", pred.0));
                 }
                 self.body(then, context);
                 self.body(els, context);
-                for (join, then_v, else_v) in results {
+                for (join, _, _) in results {
                     self.define(*join, "if join", index);
                     self.ty(*join, "if join", index);
-                    let _ = (then_v, else_v);
                 }
             }
             Stmt::Loop { carried, body: loop_body, results } => {
@@ -122,7 +119,7 @@ impl Validator<'_> {
                     self.ty(*init, "carried init", index);
                     if let Some(init_ty) = self.reg_ty(*init) {
                         if init_ty != &ty {
-                            self.errors.push(format!("%{phi}: carried register type {ty:?} does not match its init {init_ty:?}"));
+                            self.errors.push(format!("%{phi}: carried register type {ty:?} does not match its init {init_ty:?} (statement {index})"));
                         }
                     }
                 }
@@ -132,11 +129,6 @@ impl Validator<'_> {
                     depth: context.depth + 1,
                 };
                 self.body(loop_body, &inner);
-                if carried.is_empty() && results.is_empty() {
-                    // A loop with no carried state and no exits never
-                    // contributes values; still legal (it must contain
-                    // a break or the program diverges — targets decide).
-                }
                 for result in results {
                     self.define(*result, "loop exit", index);
                 }
@@ -192,7 +184,7 @@ impl Validator<'_> {
     }
 
     /// Operand shape checks per operation.
-    fn alu(&mut self, _arity: usize, op: &crate::ir::Op, index: usize) {
+    fn alu(&mut self, op: &crate::ir::Op, index: usize) {
         let dst_ty = self.reg_ty(op.dst).cloned();
         let Some(dst_ty) = dst_ty else { return };
         let src_tys: Vec<Option<RegTy>> = op
@@ -245,7 +237,7 @@ impl Validator<'_> {
                     && width != 1
                     && width != u32::from(lanes)
                 {
-                    self.errors.push(format!("statement {index}: mov width {width} into {lanes}"));
+                    self.errors.push(format!("statement {index}: mov source width {width} does not match the {lanes}-lane result"));
                 }
             }
             Alu::Dp3 | Alu::Dp4 => {
@@ -258,7 +250,7 @@ impl Validator<'_> {
                         && width != 1
                         && width < dot
                     {
-                        self.errors.push(format!("statement {index}: dp sources must cover the dot width"));
+                        self.errors.push(format!("statement {index}: dot source width {width} is below the dot width {dot}"));
                     }
                 }
             }
@@ -281,7 +273,7 @@ impl Validator<'_> {
                     && width != u32::from(lanes)
                     && width != 1
                 {
-                    self.errors.push(format!("statement {index}: unary width mismatch"));
+                    self.errors.push(format!("statement {index}: unary source width {width} does not match the {lanes}-lane result"));
                 }
             }
             Alu::IToF { .. } => {
@@ -311,8 +303,8 @@ impl Validator<'_> {
                 }
             }
             Alu::Shuffle { lanes: perm } => {
+                let total = src_tys.iter().flatten().map(|t| u32::from(t.lanes())).sum::<u32>();
                 for lane in perm {
-                    let total = src_tys.iter().flatten().map(|t| t.lanes() as u32).sum::<u32>();
                     if u32::from(*lane) >= total.max(1) {
                         self.errors.push(format!("statement {index}: shuffle lane {lane} out of range"));
                     }
@@ -322,7 +314,7 @@ impl Validator<'_> {
         }
     }
 
-    fn src(&mut self, src: &Src, dst_ty: &RegTy, index: usize, position: usize) {
+    fn src(&mut self, src: &Src, index: usize, position: usize) {
         match src {
             Src::VReg { v, swizzle, .. } => {
                 let width = self.reg_ty(*v).map(|ty| ty.lanes()).unwrap_or(0);
@@ -338,7 +330,7 @@ impl Validator<'_> {
                     .unwrap_or(0);
                 self.check_swizzle(swizzle, width, index, position);
             }
-            Src::Uniform { object, reg, swizzle, rel, .. } => {
+            Src::Uniform { object, reg, rel, .. } => {
                 let uniform = match self.program.interface.uniforms.get(*object as usize) {
                     Some(uniform) => uniform,
                     None => {
@@ -354,10 +346,6 @@ impl Validator<'_> {
                         self.errors.push(format!("statement {index}: relative index must be an integer register"));
                     }
                 }
-                if let Some(lanes) = swizzle {
-                    let _ = lanes;
-                }
-                let _ = dst_ty;
             }
             Src::ConstF32(_) | Src::ConstI32(_) | Src::Undef => {}
         }
@@ -382,11 +370,5 @@ impl Validator<'_> {
             Src::VReg { v, .. } => Some(*v),
             _ => None,
         }
-    }
-}
-
-impl crate::ir::Op {
-    fn kind_arity(&self) -> usize {
-        self.srcs.len()
     }
 }

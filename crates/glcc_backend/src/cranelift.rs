@@ -7,6 +7,8 @@
 //! 32-bit relocations — and finally the `.debug_*` sections. Patchup
 //! failures degrade to a warning on stderr, as they always have.
 
+use std::collections::HashMap;
+
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_module::default_libcall_names;
 use cranelift_object::{ObjectBuilder, ObjectModule, ObjectProduct};
@@ -15,7 +17,7 @@ use glcc_mir::Module;
 use object::write::{Relocation, SymbolId, SymbolSection};
 use object::{RelocationEncoding, RelocationFlags, RelocationKind};
 
-use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target};
+use crate::{support, BackendError, EmitOptions, Emitted, MirBackend, Target};
 
 use super::winunwind;
 
@@ -103,8 +105,7 @@ impl MirBackend for CraneliftBackend {
         // backtraces work with or without `-g`: the DWARF variable
         // locations are CFA-relative, so gdb needs the CFI to resolve
         // them too.
-        let has_eh = module.funcs.iter().any(|func| func.personality.is_some());
-        builder.unwind_info(!has_eh);
+        builder.unwind_info(!support::has_personality(module));
 
         let mut obj = ObjectModule::new(builder);
         let mut asm = String::new();
@@ -113,37 +114,48 @@ impl MirBackend for CraneliftBackend {
         let bytes = if options.debug {
             let (ids, lowered, narrow) = glcc_lower_cl::lower_module_with_debug(module, &mut obj, cl_target, &mut asm, &mut unwind, &mut eh);
             let mut product = obj.finish();
-            emit_init_array(&mut product, module, &ids);
-            if let Err(error) = winunwind::emit(&mut product, &unwind) {
-                eprintln!("glcc: warning: {error}");
-            }
-            emit_eh_frame(&mut product, &eh, isa.clone());
-            apply_narrow_relocs(&mut product, &narrow);
+            finish_product(&mut product, module, &ids, &unwind, &eh, &isa, &narrow);
             let ObjectProduct { mut object, .. } = product;
             glcc_dwarf::emit_with_debug(&mut object, &lowered, module);
             object.write().expect("object write")
         } else {
             let (ids, narrow) = glcc_lower_cl::lower_module_collecting_with_ids(module, &mut obj, cl_target, &mut asm, &mut unwind, &mut eh);
             let mut product = obj.finish();
-            emit_init_array(&mut product, module, &ids);
-            if let Err(error) = winunwind::emit(&mut product, &unwind) {
-                eprintln!("glcc: warning: {error}");
-            }
-            emit_eh_frame(&mut product, &eh, isa.clone());
-            apply_narrow_relocs(&mut product, &narrow);
+            finish_product(&mut product, module, &ids, &unwind, &eh, &isa, &narrow);
             product.emit().expect("object emit")
         };
         Ok(Emitted::new(bytes, asm))
     }
 }
 
+/// Apply the patchups that operate on the finished object: constructors,
+/// Win64 unwind tables, our own EH frame, and `__ptr32` relocations. This
+/// runs before the debug sections are appended (and before the bytes are
+/// written) so both lowering paths share it.
+fn finish_product(
+    product: &mut ObjectProduct,
+    module: &Module,
+    ids: &HashMap<glcc_mir::Func, cranelift_module::FuncId>,
+    unwind: &[glcc_lower_cl::WinUnwindEntry],
+    eh: &[glcc_lower_cl::FuncEh],
+    isa: &cranelift_codegen::isa::OwnedTargetIsa,
+    narrow: &[glcc_lower_cl::NarrowReloc],
+) {
+    emit_init_array(product, module, ids);
+    if let Err(error) = winunwind::emit(product, unwind) {
+        eprintln!("glcc: warning: {error}");
+    }
+    emit_eh_frame(product, eh, isa);
+    apply_narrow_relocs(product, narrow);
+}
+
 /// Append our own `.eh_frame` + `.gcc_except_table` for EH modules (the
 /// plain-CFI case keeps cranelift's section).
-fn emit_eh_frame(product: &mut ObjectProduct, eh: &[glcc_lower_cl::FuncEh], isa: cranelift_codegen::isa::OwnedTargetIsa) {
+fn emit_eh_frame(product: &mut ObjectProduct, eh: &[glcc_lower_cl::FuncEh], isa: &cranelift_codegen::isa::OwnedTargetIsa) {
     if !eh.iter().any(|func| func.eh) {
         return;
     }
-    if let Err(error) = glcc_lower_cl::emit_unwind(product, eh, &[], &*isa) {
+    if let Err(error) = glcc_lower_cl::emit_unwind(product, eh, &[], &**isa) {
         eprintln!("glcc: warning: cannot emit EH unwind metadata: {error}");
     }
 }
@@ -151,7 +163,7 @@ fn emit_eh_frame(product: &mut ObjectProduct, eh: &[glcc_lower_cl::FuncEh], isa:
 /// Append `.init_array` entries for the module's declared constructors.
 /// The lowerings hand back the MIR Func → Cranelift FuncId map; a
 /// non-ELF target degrades to a warning, like winunwind.
-fn emit_init_array(product: &mut ObjectProduct, module: &Module, ids: &std::collections::HashMap<glcc_mir::Func, cranelift_module::FuncId>) {
+fn emit_init_array(product: &mut ObjectProduct, module: &Module, ids: &HashMap<glcc_mir::Func, cranelift_module::FuncId>) {
     if module.init_funcs.is_empty() {
         return;
     }

@@ -94,7 +94,7 @@
 //!
 //! 1. Pick one `InstKind` variant. Decide its operand and result widths.
 //! 2. Add a match arm in [`Emitter::emit_inst`]. Load operands with
-//!    `load_to`, compute, then call `store_result`.
+//!    `load_to`, compute, then call `store_from_reg`.
 //! 3. If it needs a new instruction, check the glasm table
 //!    (`crates/glasm_data`) or add the encoding there; this file only
 //!    writes text.
@@ -110,10 +110,10 @@
 
 use std::fmt::Write as _;
 
-use glcc_frontend::target::{Arch, Os};
+use glcc_frontend::target::Arch;
 use glcc_mir::{Block, Const, Def, Function, GepIndex, IcmpPred, Inst, InstKind, Module, Signature, Terminator, Ty, Value};
 
-use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target};
+use crate::{support, BackendError, EmitOptions, Emitted, MirBackend, Target};
 
 /// The reference backend: integer-only x86-64 System V.
 ///
@@ -136,7 +136,7 @@ impl MirBackend for TemplateBackend {
     }
 
     fn supports(&self, target: &Target) -> bool {
-        target.arch == Arch::X86_64 && target.os == Os::Linux
+        is_supported_target(target)
     }
 
     fn emit(&self, module: &Module, options: &EmitOptions) -> Result<Emitted, BackendError> {
@@ -145,23 +145,29 @@ impl MirBackend for TemplateBackend {
     }
 }
 
+/// Targets this backend implements: System V ELF on x86-64. `supports`
+/// and `translate` share it so they cannot drift apart.
+fn is_supported_target(target: &Target) -> bool {
+    target.arch == Arch::X86_64 && support::is_linux(target)
+}
+
 /// Translate `module` to assembler text, assemble it, and return the ELF
 /// object image.
 fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendError> {
-    if !(options.target.arch == Arch::X86_64 && options.target.os == Os::Linux) {
+    if !is_supported_target(&options.target) {
         return Err("only emits x86-64 System V ELF for Linux; use --target=x86_64 or pick another backend".into());
     }
     if !module.init_funcs.is_empty() {
-        return Err("does not support module constructors (.init_array) yet".into());
+        return Err(support::unsupported("module constructors (.init_array)"));
     }
 
     let mut text = String::from("; glcc template backend: integer-only x86-64 System V\n");
     for externed in module.externs.iter() {
-        writeln!(text, "extern {}", externed.name).expect("writing to a String cannot fail");
+        write_line(&mut text, format_args!("extern {}", externed.name));
     }
     for global in module.globals.iter() {
         if global.external {
-            writeln!(text, "extern {}", global.name).expect("writing to a String cannot fail");
+            write_line(&mut text, format_args!("extern {}", global.name));
         }
     }
 
@@ -183,18 +189,24 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
     })
 }
 
+/// Append one formatted line. Writing to a `String` cannot fail.
+fn write_line(out: &mut String, args: std::fmt::Arguments<'_>) {
+    out.write_fmt(args).expect("writing to a String cannot fail");
+    out.push('\n');
+}
+
 fn emit_function(module: &Module, func: &Function, text: &mut String) -> Result<(), String> {
     if func.personality.is_some() {
-        return Err(format!("@{}: exception handling (personality) is not supported", func.name));
+        return Err(function_error(&func.name, "exception handling (personality) is not supported"));
     }
     if func.coroutine.is_some() {
-        return Err(format!("@{}: async coroutines are not supported", func.name));
+        return Err(function_error(&func.name, "async coroutines are not supported"));
     }
     if func.sig.variadic {
-        return Err(format!("@{}: variadic function definitions are not supported", func.name));
+        return Err(function_error(&func.name, "variadic function definitions are not supported"));
     }
     if func.weak {
-        return Err(format!("@{}: weak function definitions are not supported", func.name));
+        return Err(function_error(&func.name, "weak function definitions are not supported"));
     }
     for (index, ty) in func.sig.params.iter().enumerate() {
         check_scalar(ty, "parameter", &func.name, index)?;
@@ -206,19 +218,23 @@ fn emit_function(module: &Module, func: &Function, text: &mut String) -> Result<
     let entry = func.entry;
     let entry_params = &func.blocks[entry].params;
     if entry_params.len() != func.sig.params.len() {
-        return Err(format!(
-            "@{}: entry block has {} parameters but the signature has {}",
-            func.name,
-            entry_params.len(),
-            func.sig.params.len()
+        return Err(function_error(
+            &func.name,
+            format_args!(
+                "entry block has {} parameters but the signature has {}",
+                entry_params.len(),
+                func.sig.params.len()
+            ),
         ));
     }
     if entry_params.len() > ARG_REGS.len() {
-        return Err(format!(
-            "@{}: {} arguments exceed the {} SysV integer argument registers",
-            func.name,
-            entry_params.len(),
-            ARG_REGS.len()
+        return Err(function_error(
+            &func.name,
+            format_args!(
+                "{} arguments exceed the {} SysV integer argument registers",
+                entry_params.len(),
+                ARG_REGS.len()
+            ),
         ));
     }
 
@@ -250,7 +266,9 @@ fn emit_function(module: &Module, func: &Function, text: &mut String) -> Result<
         for &inst in &block.insts {
             emitter.emit_inst(inst)?;
         }
-        let term = block.term.as_ref().ok_or_else(|| format!("@{}: block {} has no terminator", func.name, block_id.index()))?;
+        let term = block.term.as_ref().ok_or_else(|| {
+            function_error(&func.name, format_args!("block {} has no terminator", block_id.index()))
+        })?;
         emitter.emit_term(term)?;
     }
 
@@ -260,19 +278,19 @@ fn emit_function(module: &Module, func: &Function, text: &mut String) -> Result<
 
 fn emit_global(global: &glcc_mir::GlobalData, text: &mut String) -> Result<(), String> {
     if global.tls {
-        return Err(format!("global '{}': thread-local storage is not supported", global.name));
+        return Err(global_error(&global.name, "thread-local storage is not supported"));
     }
     if global.weak {
-        return Err(format!("global '{}': weak definitions are not supported", global.name));
+        return Err(global_error(&global.name, "weak definitions are not supported"));
     }
     if global.section.is_some() {
-        return Err(format!("global '{}': explicit sections are not supported", global.name));
+        return Err(global_error(&global.name, "explicit sections are not supported"));
     }
     if !global.relocs.is_empty() || !global.relocs32.is_empty() {
-        return Err(format!("global '{}': pointer-bearing initializers (relocations) are not supported", global.name));
+        return Err(global_error(&global.name, "pointer-bearing initializers (relocations) are not supported"));
     }
     if has_float(&global.ty) {
-        return Err(format!("global '{}': floating-point objects are not supported", global.name));
+        return Err(global_error(&global.name, "floating-point objects are not supported"));
     }
 
     let size = global.ty.size_bytes();
@@ -286,20 +304,20 @@ fn emit_global(global: &glcc_mir::GlobalData, text: &mut String) -> Result<(), S
     } else {
         ".rodata"
     };
-    writeln!(text, "section {section}").expect("writing to a String cannot fail");
-    writeln!(text, "align {align}").expect("writing to a String cannot fail");
+    write_line(text, format_args!("section {section}"));
+    write_line(text, format_args!("align {align}"));
     if !global.local {
-        writeln!(text, "global {}", global.name).expect("writing to a String cannot fail");
+        write_line(text, format_args!("global {}", global.name));
     }
-    writeln!(text, "{}:", global.name).expect("writing to a String cannot fail");
+    write_line(text, format_args!("{}:", global.name));
 
     match &global.init {
         None | Some(Const::Zero) | Some(Const::Undef) => {
             let count = size.max(1);
             if zero_initialized && global.writable {
-                writeln!(text, "    resb {count}").expect("writing to a String cannot fail");
+                write_line(text, format_args!("    resb {count}"));
             } else {
-                writeln!(text, "    times {count} db 0").expect("writing to a String cannot fail");
+                write_line(text, format_args!("    times {count} db 0"));
             }
         }
         Some(Const::Int { value, .. }) => {
@@ -309,28 +327,28 @@ fn emit_global(global: &glcc_mir::GlobalData, text: &mut String) -> Result<(), S
                 4 => "dd",
                 8 => "dq",
                 other => {
-                    return Err(format!("global '{}': {other}-byte integer initializers are not supported", global.name));
+                    return Err(global_error(&global.name, format_args!("{other}-byte integer initializers are not supported")));
                 }
             };
-            writeln!(text, "    {directive} {}", signed_for_size(*value, size)).expect("writing to a String cannot fail");
+            write_line(text, format_args!("    {directive} {}", signed_for_size(*value, size)));
         }
         Some(Const::Null) => {
             if size > 8 || size == 0 {
-                return Err(format!("global '{}': unusual pointer size {size}", global.name));
+                return Err(global_error(&global.name, format_args!("unusual pointer size {size}")));
             }
             let directive = ["db", "dw", "dd", "dq"][size.trailing_zeros() as usize];
-            writeln!(text, "    {directive} 0").expect("writing to a String cannot fail");
+            write_line(text, format_args!("    {directive} 0"));
         }
         Some(Const::Bytes(bytes)) => {
             let mut image = bytes.clone();
             image.resize(size as usize, 0);
             for chunk in image.chunks(16) {
                 let items: Vec<String> = chunk.iter().map(u8::to_string).collect();
-                writeln!(text, "    db {}", items.join(", ")).expect("writing to a String cannot fail");
+                write_line(text, format_args!("    db {}", items.join(", ")));
             }
         }
         Some(Const::Float { .. }) => {
-            return Err(format!("global '{}': floating-point initializers are not supported", global.name));
+            return Err(global_error(&global.name, "floating-point initializers are not supported"));
         }
     }
     Ok(())
@@ -365,8 +383,13 @@ impl<'a> Emitter<'a> {
     }
 
     fn line(&mut self, args: std::fmt::Arguments<'_>) {
-        self.out.write_fmt(args).expect("writing to a String cannot fail");
-        self.out.push('\n');
+        write_line(&mut self.out, args);
+    }
+
+    /// Phrase an error for this function. The driver adds the backend
+    /// prefix.
+    fn error(&self, message: impl std::fmt::Display) -> String {
+        function_error(&self.func.name, message)
     }
 
     fn fresh_label(&mut self, stem: &str) -> String {
@@ -384,7 +407,7 @@ impl<'a> Emitter<'a> {
                 let size = pointee
                     .size_bytes()
                     .checked_mul(*count)
-                    .ok_or_else(|| format!("@{}: alloca is too large", self.func.name))?;
+                    .ok_or_else(|| self.error("alloca is too large"))?;
                 let align = glcc_mir::ty::ty_align(pointee).max(1);
                 self.alloca_off[id.index()] = Some(allocate(&mut self.frame, size, align)?);
             }
@@ -395,6 +418,13 @@ impl<'a> Emitter<'a> {
 
     fn ty_of(&self, value: Value) -> Ty {
         self.func.values[value].ty.clone()
+    }
+
+    /// The result value of `id` and its type. Every instruction this
+    /// backend selects produces one.
+    fn result(&self, id: Inst) -> Result<(Value, Ty), String> {
+        let value = self.func.insts[id].result.ok_or_else(|| self.error("instruction expected a result"))?;
+        Ok((value, self.ty_of(value)))
     }
 
     fn value_slot(&self, value: Value) -> String {
@@ -417,15 +447,15 @@ impl<'a> Emitter<'a> {
                 }
                 Const::Zero => {
                     if ty.size_bytes() > 8 {
-                        return Err(format!("@{}: aggregate constant values are not supported", self.func.name));
+                        return Err(self.error("aggregate constant values are not supported"));
                     }
                     self.line(format_args!("    xor eax, eax"));
                 }
                 Const::Float { .. } => {
-                    return Err(format!("@{}: floating-point constants are not supported", self.func.name));
+                    return Err(self.error("floating-point constants are not supported"));
                 }
                 Const::Bytes(_) => {
-                    return Err(format!("@{}: byte-image constants are not supported as values", self.func.name));
+                    return Err(self.error("byte-image constants are not supported as values"));
                 }
             }
             self.store_from_reg("rax", id, &ty)?;
@@ -435,83 +465,56 @@ impl<'a> Emitter<'a> {
 
     fn emit_inst(&mut self, id: Inst) -> Result<(), String> {
         let kind = self.func.insts[id].kind.clone();
-        let result = self.func.insts[id].result;
         let name = self.func.name.clone();
-        let context = |what: &str| format!("@{name}: {what} is not supported");
+        let not_supported = |what: &str| function_error(&name, format_args!("{what} is not supported"));
 
         match kind {
-            InstKind::Add(a, b) => self.binary(id, result, a, b, "add")?,
-            InstKind::Sub(a, b) => self.binary(id, result, a, b, "sub")?,
-            InstKind::Mul(a, b) => self.binary(id, result, a, b, "imul")?,
-            InstKind::And(a, b) => self.binary(id, result, a, b, "and")?,
-            InstKind::Or(a, b) => self.binary(id, result, a, b, "or")?,
-            InstKind::Xor(a, b) => self.binary(id, result, a, b, "xor")?,
-            InstKind::Udiv(a, b) => self.division(result, a, b, false, false)?,
-            InstKind::Sdiv(a, b) => self.division(result, a, b, true, false)?,
-            InstKind::Urem(a, b) => self.division(result, a, b, false, true)?,
-            InstKind::Srem(a, b) => self.division(result, a, b, true, true)?,
-            InstKind::Shl(a, b) => self.shift(id, result, a, b, "shl")?,
-            InstKind::LShr(a, b) => self.shift(id, result, a, b, "shr")?,
-            InstKind::AShr(a, b) => self.shift(id, result, a, b, "sar")?,
-            InstKind::Neg(a) => {
-                let ty = self.result_ty(id)?;
-                let width = op_width(&ty)?;
-                self.load_to(a, "rax")?;
-                self.line(format_args!("    neg {}", reg("rax", width / 8)));
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
-            }
-            InstKind::Not(a) => {
-                let ty = self.result_ty(id)?;
-                let width = op_width(&ty)?;
-                self.load_to(a, "rax")?;
-                self.line(format_args!("    not {}", reg("rax", width / 8)));
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
-            }
-            InstKind::Icmp { pred, lhs, rhs } => self.compare(result, pred, lhs, rhs)?,
+            InstKind::Add(a, b) => self.binary(id, a, b, "add")?,
+            InstKind::Sub(a, b) => self.binary(id, a, b, "sub")?,
+            InstKind::Mul(a, b) => self.binary(id, a, b, "imul")?,
+            InstKind::And(a, b) => self.binary(id, a, b, "and")?,
+            InstKind::Or(a, b) => self.binary(id, a, b, "or")?,
+            InstKind::Xor(a, b) => self.binary(id, a, b, "xor")?,
+            InstKind::Udiv(a, b) => self.division(id, a, b, false, false)?,
+            InstKind::Sdiv(a, b) => self.division(id, a, b, true, false)?,
+            InstKind::Urem(a, b) => self.division(id, a, b, false, true)?,
+            InstKind::Srem(a, b) => self.division(id, a, b, true, true)?,
+            InstKind::Shl(a, b) => self.shift(id, a, b, "shl")?,
+            InstKind::LShr(a, b) => self.shift(id, a, b, "shr")?,
+            InstKind::AShr(a, b) => self.shift(id, a, b, "sar")?,
+            InstKind::Neg(a) => self.unary(id, a, "neg")?,
+            InstKind::Not(a) => self.unary(id, a, "not")?,
+            InstKind::Icmp { pred, lhs, rhs } => self.compare(id, pred, lhs, rhs)?,
             InstKind::FAdd(..) | InstKind::FSub(..) | InstKind::FMul(..) | InstKind::FDiv(..) | InstKind::FNeg(..) => {
-                return Err(context("floating-point arithmetic"));
+                return Err(not_supported("floating-point arithmetic"));
             }
-            InstKind::Fcmp { .. } => return Err(context("floating-point comparison")),
-            InstKind::Trunc(a) => {
-                let ty = self.result_ty(id)?;
+            InstKind::Fcmp { .. } => return Err(not_supported("floating-point comparison")),
+            // These only change how many low bits survive, which the
+            // load/store widths already handle.
+            InstKind::Trunc(a) | InstKind::Zext(a) | InstKind::PtrToInt(a) | InstKind::IntToPtr(a) => {
+                let (out, ty) = self.result(id)?;
                 self.load_to(a, "rax")?;
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
-            }
-            InstKind::Zext(a) => {
-                let ty = self.result_ty(id)?;
-                self.load_to(a, "rax")?;
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                self.store_from_reg("rax", out, &ty)?;
             }
             InstKind::Sext(a) => {
-                let ty = self.result_ty(id)?;
-                self.load_sext_to_rax(a)?;
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                let (out, ty) = self.result(id)?;
+                self.load_sext_to(a, "rax")?;
+                self.store_from_reg("rax", out, &ty)?;
             }
             InstKind::Bitcast(a) => {
-                let ty = self.result_ty(id)?;
+                let (out, ty) = self.result(id)?;
                 let source_ty = self.ty_of(a);
                 if scalar_size(&source_ty)? != scalar_size(&ty)? {
-                    return Err(format!("@{name}: bitcast between different-size values is not supported"));
+                    return Err(not_supported("bitcast between different-size values"));
                 }
                 self.load_to(a, "rax")?;
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                self.store_from_reg("rax", out, &ty)?;
             }
             InstKind::SItoF(_) | InstKind::UItoF(_) | InstKind::SFtoI(_) | InstKind::UFtoI(_) | InstKind::Fptrunc(_) | InstKind::Fpext(_) => {
-                return Err(context("floating-point conversion"));
-            }
-            InstKind::PtrToInt(a) => {
-                let ty = self.result_ty(id)?;
-                self.load_to(a, "rax")?;
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
-            }
-            InstKind::IntToPtr(a) => {
-                let ty = self.result_ty(id)?;
-                self.load_to(a, "rax")?;
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                return Err(not_supported("floating-point conversion"));
             }
             InstKind::Select { cond, then_val, else_val } => {
-                let ty = self.result_ty(id)?;
-                let out = result_value(id, result)?;
+                let (out, ty) = self.result(id)?;
                 let else_label = self.fresh_label("sel");
                 let done_label = self.fresh_label("sel");
                 self.load_to(cond, "rax")?;
@@ -526,42 +529,34 @@ impl<'a> Emitter<'a> {
                 self.line(format_args!("{done_label}:"));
             }
             InstKind::Alloca { .. } => {
-                let ty = self.result_ty(id)?;
-                let offset = self.alloca_off[id.index()].ok_or_else(|| format!("@{name}: missing alloca frame slot"))?;
+                let (out, ty) = self.result(id)?;
+                let offset = self.alloca_off[id.index()].ok_or_else(|| self.error("missing alloca frame slot"))?;
                 self.line(format_args!("    lea rax, [rbp-{offset}]"));
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                self.store_from_reg("rax", out, &ty)?;
             }
             InstKind::Load { addr, .. } => {
-                let ty = self.result_ty(id)?;
+                let (out, ty) = self.result(id)?;
                 let size = scalar_size(&ty)?;
                 self.load_to(addr, "rcx")?;
                 match size {
-                    1 => self.line(format_args!("    movzx eax, byte [rcx]")),
-                    2 => self.line(format_args!("    movzx eax, word [rcx]")),
-                    4 => self.line(format_args!("    mov eax, dword [rcx]")),
-                    8 => self.line(format_args!("    mov rax, qword [rcx]")),
+                    1 | 2 => self.line(format_args!("    movzx {}, {} [rcx]", reg("rax", 4), size_name(size))),
+                    4 | 8 => self.line(format_args!("    mov {}, {} [rcx]", reg("rax", size), size_name(size))),
                     _ => unreachable!("scalar_size only returns 1/2/4/8"),
                 }
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                self.store_from_reg("rax", out, &ty)?;
             }
             InstKind::Store { addr, val, .. } => {
                 let ty = self.ty_of(val);
                 let size = scalar_size(&ty)?;
                 self.load_to(val, "rax")?;
                 self.load_to(addr, "rcx")?;
-                match size {
-                    1 => self.line(format_args!("    mov byte [rcx], al")),
-                    2 => self.line(format_args!("    mov word [rcx], ax")),
-                    4 => self.line(format_args!("    mov dword [rcx], eax")),
-                    8 => self.line(format_args!("    mov qword [rcx], rax")),
-                    _ => unreachable!("scalar_size only returns 1/2/4/8"),
-                }
+                self.line(format_args!("    mov {} [rcx], {}", size_name(size), reg("rax", size)));
             }
             InstKind::GetElementPtr { base, indices } => {
-                let ty = self.result_ty(id)?;
+                let (out, ty) = self.result(id)?;
                 let base_ty = self.ty_of(base);
                 let Ty::Ptr { pointee, .. } = base_ty else {
-                    return Err(format!("@{name}: getelementptr base is not a pointer"));
+                    return Err(function_error(&name, "getelementptr base is not a pointer"));
                 };
                 let mut current = *pointee;
                 self.load_to(base, "rax")?;
@@ -569,10 +564,10 @@ impl<'a> Emitter<'a> {
                     match step {
                         GepIndex::Field(field) => {
                             let Ty::Struct { fields, offsets, .. } = &current else {
-                                return Err(format!("@{name}: field index into a non-struct"));
+                                return Err(function_error(&name, "field index into a non-struct"));
                             };
                             let slot = *field as usize;
-                            let offset = *offsets.get(slot).ok_or_else(|| format!("@{name}: struct field {field} out of range"))?;
+                            let offset = *offsets.get(slot).ok_or_else(|| function_error(&name, format_args!("struct field {field} out of range")))?;
                             if offset != 0 {
                                 self.line(format_args!("    add rax, {offset}"));
                             }
@@ -580,7 +575,7 @@ impl<'a> Emitter<'a> {
                         }
                         GepIndex::ConstIndex(index) => {
                             let stride = stride_of(&current);
-                            let delta = index.checked_mul(stride).ok_or_else(|| format!("@{name}: getelementptr offset overflow"))?;
+                            let delta = index.checked_mul(stride).ok_or_else(|| function_error(&name, "getelementptr offset overflow"))?;
                             if delta != 0 {
                                 self.line(format_args!("    add rax, {delta}"));
                             }
@@ -599,7 +594,7 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                self.store_from_reg("rax", out, &ty)?;
             }
             InstKind::ExtractValue { .. }
             | InstKind::InsertValue { .. }
@@ -607,59 +602,59 @@ impl<'a> Emitter<'a> {
             | InstKind::ExtractLane { .. }
             | InstKind::ShuffleVector { .. }
             | InstKind::SampleImage { .. } => {
-                return Err(context("aggregate or vector value"));
+                return Err(not_supported("aggregate or vector value"));
             }
             InstKind::Min { .. } | InstKind::Max { .. } => {
-                return Err(context("floating-point min/max"));
+                return Err(not_supported("floating-point min/max"));
             }
             InstKind::Memcpy { .. } | InstKind::Memset { .. } => {
-                return Err(context("bulk memory operation"));
+                return Err(not_supported("bulk memory operation"));
             }
             InstKind::FuncAddr { func } => {
-                let ty = self.result_ty(id)?;
+                let (out, ty) = self.result(id)?;
                 let target = self.module.funcs[func].name.clone();
                 self.line(format_args!("    lea rax, [rel {target}]"));
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                self.store_from_reg("rax", out, &ty)?;
             }
             InstKind::ExternAddr { target } => {
-                let ty = self.result_ty(id)?;
+                let (out, ty) = self.result(id)?;
                 let symbol = self.module.externs[target].name.clone();
                 self.line(format_args!("    lea rax, [rel {symbol}]"));
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                self.store_from_reg("rax", out, &ty)?;
             }
             InstKind::GlobalAddr { global } => {
-                let ty = self.result_ty(id)?;
+                let (out, ty) = self.result(id)?;
                 let symbol = self.module.globals[global].name.clone();
                 self.line(format_args!("    lea rax, [rel {symbol}]"));
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                self.store_from_reg("rax", out, &ty)?;
             }
             InstKind::Call { callee, args } => {
                 let sig = self.module.funcs[callee].sig.clone();
                 let symbol = self.module.funcs[callee].name.clone();
-                self.direct_call(&symbol, &sig, &args, id, result)?;
+                self.direct_call(&symbol, &sig, &args, id)?;
             }
             InstKind::CallExtern { target, args } => {
                 let sig = self.module.externs[target].sig.clone();
                 let symbol = self.module.externs[target].name.clone();
-                self.direct_call(&symbol, &sig, &args, id, result)?;
+                self.direct_call(&symbol, &sig, &args, id)?;
             }
-            InstKind::CallIndirect { .. } => return Err(context("indirect call")),
-            InstKind::VaStart { .. } | InstKind::VaArg { .. } | InstKind::VaEnd { .. } | InstKind::VaCopy { .. } => return Err(context("variadic argument handling")),
+            InstKind::CallIndirect { .. } => return Err(not_supported("indirect call")),
+            InstKind::VaStart { .. } | InstKind::VaArg { .. } | InstKind::VaEnd { .. } | InstKind::VaCopy { .. } => return Err(not_supported("variadic argument handling")),
             InstKind::AtomicLoad { .. } | InstKind::AtomicStore { .. } | InstKind::AtomicRmw { .. } | InstKind::AtomicCas { .. } | InstKind::AtomicFence => {
-                return Err(context("atomic operation"));
+                return Err(not_supported("atomic operation"));
             }
-            InstKind::InlineAsm { .. } => return Err(context("inline assembly")),
-            InstKind::Await { .. } => return Err(context("async await")),
+            InstKind::InlineAsm { .. } => return Err(not_supported("inline assembly")),
+            InstKind::Await { .. } => return Err(not_supported("async await")),
             InstKind::GetFramePointer => {
-                let ty = self.result_ty(id)?;
+                let (out, ty) = self.result(id)?;
                 self.line(format_args!("    mov rax, rbp"));
-                self.store_from_reg("rax", result_value(id, result)?, &ty)?;
+                self.store_from_reg("rax", out, &ty)?;
             }
             InstKind::Ceil(_) | InstKind::Floor(_) | InstKind::Sqrt(_) | InstKind::Clz(_) | InstKind::Ctz(_) | InstKind::Popcnt(_) | InstKind::Bswap(_) => {
-                return Err(context("this builtin/float operation"));
+                return Err(not_supported("this builtin/float operation"));
             }
-            InstKind::Umulh(..) | InstKind::Smulh(..) => return Err(context("wide multiply")),
-            InstKind::EhTypeId { .. } => return Err(context("exception-handling type id")),
+            InstKind::Umulh(..) | InstKind::Smulh(..) => return Err(not_supported("wide multiply")),
+            InstKind::EhTypeId { .. } => return Err(not_supported("exception-handling type id")),
         }
         Ok(())
     }
@@ -688,10 +683,10 @@ impl<'a> Emitter<'a> {
                 self.line(format_args!("    jmp .Lbb{}", else_block.index()));
             }
             Terminator::Switch { .. } => {
-                return Err(format!("@{}: switch terminators are not supported", self.func.name));
+                return Err(self.error("switch terminators are not supported"));
             }
             Terminator::Invoke { .. } => {
-                return Err(format!("@{}: exception-handling invokes are not supported", self.func.name));
+                return Err(self.error("exception-handling invokes are not supported"));
             }
             Terminator::Return { val } => {
                 if let Some(value) = val {
@@ -701,7 +696,7 @@ impl<'a> Emitter<'a> {
                 self.line(format_args!("    ret"));
             }
             Terminator::Resume { .. } => {
-                return Err(format!("@{}: exception resume is not supported", self.func.name));
+                return Err(self.error("exception resume is not supported"));
             }
             Terminator::Unreachable => {
                 self.line(format_args!("    ud2"));
@@ -713,13 +708,12 @@ impl<'a> Emitter<'a> {
     fn copy_branch_args(&mut self, args: &[Value], dest: Block) -> Result<(), String> {
         let params = &self.func.blocks[dest].params;
         if args.len() != params.len() {
-            return Err(format!(
-                "@{}: branch to block {} passes {} values but it takes {}",
-                self.func.name,
+            return Err(self.error(format_args!(
+                "branch to block {} passes {} values but it takes {}",
                 dest.index(),
                 args.len(),
                 params.len()
-            ));
+            )));
         }
         for (arg, param) in args.iter().zip(params) {
             let ty = self.ty_of(*param);
@@ -729,25 +723,23 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
-    fn direct_call(&mut self, symbol: &str, sig: &Signature, args: &[Value], id: Inst, result: Option<Value>) -> Result<(), String> {
+    fn direct_call(&mut self, symbol: &str, sig: &Signature, args: &[Value], id: Inst) -> Result<(), String> {
         if sig.variadic {
-            return Err(format!("@{}: call to variadic '{symbol}' is not supported", self.func.name));
+            return Err(self.error(format_args!("call to variadic '{symbol}' is not supported")));
         }
         if args.len() > ARG_REGS.len() {
-            return Err(format!(
-                "@{}: call to '{symbol}' has {} arguments; at most {} fit in registers",
-                self.func.name,
+            return Err(self.error(format_args!(
+                "call to '{symbol}' has {} arguments; at most {} fit in registers",
                 args.len(),
                 ARG_REGS.len()
-            ));
+            )));
         }
         if args.len() != sig.params.len() {
-            return Err(format!(
-                "@{}: call to '{symbol}' passes {} arguments but the signature has {}",
-                self.func.name,
+            return Err(self.error(format_args!(
+                "call to '{symbol}' passes {} arguments but the signature has {}",
                 args.len(),
                 sig.params.len()
-            ));
+            )));
         }
         for (index, ty) in sig.params.iter().enumerate() {
             check_scalar(ty, "call argument", &self.func.name, index)?;
@@ -761,27 +753,31 @@ impl<'a> Emitter<'a> {
         }
         self.line(format_args!("    call {symbol}"));
         if !sig.ret.is_void() {
-            let out = result_value(id, result)?;
+            let (out, _) = self.result(id)?;
             self.store_from_reg("rax", out, &sig.ret)?;
         }
         Ok(())
     }
 
-    fn binary(&mut self, id: Inst, result: Option<Value>, a: Value, b: Value, mnemonic: &str) -> Result<(), String> {
-        let ty = self.result_ty(id)?;
+    fn binary(&mut self, id: Inst, a: Value, b: Value, mnemonic: &str) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
         let width = op_width(&ty)? / 8;
         self.load_to(a, "rax")?;
         self.load_to(b, "rcx")?;
         self.line(format_args!("    {mnemonic} {}, {}", reg("rax", width), reg("rcx", width)));
-        self.store_from_reg("rax", result_value(id, result)?, &ty)?;
-        Ok(())
+        self.store_from_reg("rax", out, &ty)
     }
 
-    fn division(&mut self, result: Option<Value>, a: Value, b: Value, signed: bool, remainder: bool) -> Result<(), String> {
-        let ty = match result {
-            Some(value) => self.ty_of(value),
-            None => return Err(format!("@{}: division without a result", self.func.name)),
-        };
+    fn unary(&mut self, id: Inst, a: Value, mnemonic: &str) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
+        let width = op_width(&ty)? / 8;
+        self.load_to(a, "rax")?;
+        self.line(format_args!("    {mnemonic} {}", reg("rax", width)));
+        self.store_from_reg("rax", out, &ty)
+    }
+
+    fn division(&mut self, id: Inst, a: Value, b: Value, signed: bool, remainder: bool) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
         let width = op_width(&ty)? / 8;
         self.load_to(a, "rax")?;
         self.load_to(b, "rcx")?;
@@ -793,21 +789,20 @@ impl<'a> Emitter<'a> {
             self.line(format_args!("    div {}", reg("rcx", width)));
         }
         let source = if remainder { "rdx" } else { "rax" };
-        self.store_from_reg(source, result_value(Inst::from_usize(0), result)?, &ty)
+        self.store_from_reg(source, out, &ty)
     }
 
-    fn shift(&mut self, id: Inst, result: Option<Value>, a: Value, b: Value, mnemonic: &str) -> Result<(), String> {
-        let ty = self.result_ty(id)?;
+    fn shift(&mut self, id: Inst, a: Value, b: Value, mnemonic: &str) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
         let width = op_width(&ty)? / 8;
         self.load_to(a, "rax")?;
         self.load_to(b, "rcx")?;
         self.line(format_args!("    {mnemonic} {}, cl", reg("rax", width)));
-        self.store_from_reg("rax", result_value(id, result)?, &ty)?;
-        Ok(())
+        self.store_from_reg("rax", out, &ty)
     }
 
-    fn compare(&mut self, result: Option<Value>, pred: IcmpPred, lhs: Value, rhs: Value) -> Result<(), String> {
-        let out = result_value(Inst::from_usize(0), result)?;
+    fn compare(&mut self, id: Inst, pred: IcmpPred, lhs: Value, rhs: Value) -> Result<(), String> {
+        let (out, result_ty) = self.result(id)?;
         let operand_ty = self.ty_of(lhs);
         let width = op_width(&operand_ty)? / 8;
         self.load_to(lhs, "rax")?;
@@ -827,13 +822,7 @@ impl<'a> Emitter<'a> {
         };
         self.line(format_args!("    {condition} al"));
         self.line(format_args!("    movzx eax, al"));
-        let result_ty = self.ty_of(out);
         self.store_from_reg("rax", out, &result_ty)
-    }
-
-    fn result_ty(&self, id: Inst) -> Result<Ty, String> {
-        let result = self.func.insts[id].result.ok_or_else(|| format!("@{}: instruction expected a result", self.func.name))?;
-        Ok(self.ty_of(result))
     }
 
     /// Load `value` zero-extended into a 64-bit register name (`rax`,
@@ -843,18 +832,12 @@ impl<'a> Emitter<'a> {
         let size = scalar_size(&ty)?;
         let slot = self.value_slot(value);
         match size {
-            1 => self.line(format_args!("    movzx {}, byte {slot}", reg(register, 4))),
-            2 => self.line(format_args!("    movzx {}, word {slot}", reg(register, 4))),
-            4 => self.line(format_args!("    mov {}, dword {slot}", reg(register, 4))),
-            8 => self.line(format_args!("    mov {}, qword {slot}", reg(register, 8))),
+            1 | 2 => self.line(format_args!("    movzx {}, {} {slot}", reg(register, 4), size_name(size))),
+            4 => self.line(format_args!("    mov {}, {} {slot}", reg(register, 4), size_name(size))),
+            8 => self.line(format_args!("    mov {}, {} {slot}", reg(register, 8), size_name(size))),
             _ => unreachable!("scalar_size only returns 1/2/4/8"),
         }
         Ok(())
-    }
-
-    /// Load `value` sign-extended to 64 bits in `rax`.
-    fn load_sext_to_rax(&mut self, value: Value) -> Result<(), String> {
-        self.load_sext_to(value, "rax")
     }
 
     /// Load `value` sign-extended to 64 bits in `register`.
@@ -862,13 +845,13 @@ impl<'a> Emitter<'a> {
         let ty = self.ty_of(value);
         let size = scalar_size(&ty)?;
         let slot = self.value_slot(value);
-        match size {
-            1 => self.line(format_args!("    movsx {}, byte {slot}", reg(register, 8))),
-            2 => self.line(format_args!("    movsx {}, word {slot}", reg(register, 8))),
-            4 => self.line(format_args!("    movsxd {}, dword {slot}", reg(register, 8))),
-            8 => self.line(format_args!("    mov {}, qword {slot}", reg(register, 8))),
+        let mnemonic = match size {
+            1 | 2 => "movsx",
+            4 => "movsxd",
+            8 => "mov",
             _ => unreachable!("scalar_size only returns 1/2/4/8"),
-        }
+        };
+        self.line(format_args!("    {mnemonic} {}, {} {slot}", reg(register, 8), size_name(size)));
         Ok(())
     }
 
@@ -877,15 +860,7 @@ impl<'a> Emitter<'a> {
     fn store_from_reg(&mut self, register: &str, value: Value, ty: &Ty) -> Result<(), String> {
         let size = scalar_size(ty)?;
         let slot = self.value_slot(value);
-        let source = reg(register, size);
-        let prefix = match size {
-            1 => "byte",
-            2 => "word",
-            4 => "dword",
-            8 => "qword",
-            _ => unreachable!("scalar_size only returns 1/2/4/8"),
-        };
-        self.line(format_args!("    mov {prefix} {slot}, {source}"));
+        self.line(format_args!("    mov {} {slot}, {}", size_name(size), reg(register, size)));
         Ok(())
     }
 
@@ -926,8 +901,25 @@ fn align_up(value: u64, align: u64) -> u64 {
     value.div_ceil(align) * align
 }
 
-fn result_value(id: Inst, result: Option<Value>) -> Result<Value, String> {
-    result.ok_or_else(|| format!("instruction {id:?} expected a result"))
+/// The assembler's operand-size spelling for a scalar byte width.
+fn size_name(size: u32) -> &'static str {
+    match size {
+        1 => "byte",
+        2 => "word",
+        4 => "dword",
+        8 => "qword",
+        _ => unreachable!("scalar_size only returns 1/2/4/8"),
+    }
+}
+
+/// `@function: message`, the shape of every per-function error.
+fn function_error(function: &str, message: impl std::fmt::Display) -> String {
+    format!("@{function}: {message}")
+}
+
+/// `global 'name': message`, the shape of every per-global error.
+fn global_error(global: &str, message: impl std::fmt::Display) -> String {
+    format!("global '{global}': {message}")
 }
 
 /// Byte width of a scalar value, or an actionable error.
@@ -965,9 +957,9 @@ fn op_width(ty: &Ty) -> Result<u32, String> {
 fn check_scalar(ty: &Ty, role: &str, function: &str, index: usize) -> Result<(), String> {
     scalar_size(ty).map(|_| ()).map_err(|error| {
         if index == 0 {
-            format!("@{function}: {role}: {error}")
+            function_error(function, format_args!("{role}: {error}"))
         } else {
-            format!("@{function}: {role} {index}: {error}")
+            function_error(function, format_args!("{role} {index}: {error}"))
         }
     })
 }
@@ -980,7 +972,7 @@ fn stride_of(ty: &Ty) -> u64 {
 }
 
 fn step_type(ty: &Ty, index: &GepIndex, function: &str) -> Result<Ty, String> {
-    Signature::gep_step(ty, index).ok_or_else(|| format!("@{function}: invalid getelementptr step through {ty:?}"))
+    Signature::gep_step(ty, index).ok_or_else(|| function_error(function, format_args!("invalid getelementptr step through {ty:?}")))
 }
 
 fn has_float(ty: &Ty) -> bool {
@@ -1002,47 +994,32 @@ fn signed_for_size(value: i128, size: u64) -> i64 {
     }
 }
 
+/// The 64-bit registers this backend writes, with their 1/2/4/8-byte
+/// spellings.
+const REGISTER_NAMES: [(&str, [&str; 4]); 7] = [
+    ("rax", ["al", "ax", "eax", "rax"]),
+    ("rcx", ["cl", "cx", "ecx", "rcx"]),
+    ("rdx", ["dl", "dx", "edx", "rdx"]),
+    ("rdi", ["dil", "di", "edi", "rdi"]),
+    ("rsi", ["sil", "si", "esi", "rsi"]),
+    ("r8", ["r8b", "r8w", "r8d", "r8"]),
+    ("r9", ["r9b", "r9w", "r9d", "r9"]),
+];
+
 /// The requested byte-width spelling of a 64-bit register.
 fn reg(register: &str, size: u32) -> &'static str {
-    match (register, size) {
-        ("rax", 1) => "al",
-        ("rax", 2) => "ax",
-        ("rax", 4) => "eax",
-        ("rax", 8) => "rax",
-        ("rcx", 1) => "cl",
-        ("rcx", 2) => "cx",
-        ("rcx", 4) => "ecx",
-        ("rcx", 8) => "rcx",
-        ("rdx", 1) => "dl",
-        ("rdx", 2) => "dx",
-        ("rdx", 4) => "edx",
-        ("rdx", 8) => "rdx",
-        ("rdi", 1) => "dil",
-        ("rdi", 2) => "di",
-        ("rdi", 4) => "edi",
-        ("rdi", 8) => "rdi",
-        ("rsi", 1) => "sil",
-        ("rsi", 2) => "si",
-        ("rsi", 4) => "esi",
-        ("rsi", 8) => "rsi",
-        ("r8", 1) => "r8b",
-        ("r8", 2) => "r8w",
-        ("r8", 4) => "r8d",
-        ("r8", 8) => "r8",
-        ("r9", 1) => "r9b",
-        ("r9", 2) => "r9w",
-        ("r9", 4) => "r9d",
-        ("r9", 8) => "r9",
-        ("r10", 1) => "r10b",
-        ("r10", 2) => "r10w",
-        ("r10", 4) => "r10d",
-        ("r10", 8) => "r10",
-        ("r11", 1) => "r11b",
-        ("r11", 2) => "r11w",
-        ("r11", 4) => "r11d",
-        ("r11", 8) => "r11",
+    let width = match size {
+        1 => 0,
+        2 => 1,
+        4 => 2,
+        8 => 3,
         _ => panic!("unsupported register {register} at width {size}"),
-    }
+    };
+    let (_, names) = REGISTER_NAMES
+        .iter()
+        .find(|(name, _)| *name == register)
+        .unwrap_or_else(|| panic!("unsupported register {register} at width {size}"));
+    names[width]
 }
 
 #[cfg(test)]

@@ -13,7 +13,6 @@
 
 use std::format;
 use std::string::{String, ToString};
-use std::vec;
 
 use glcc_frontend::lexer::Interner;
 use glcc_frontend::parse::{ArrayBound, PrismStage, Ty};
@@ -92,14 +91,6 @@ impl Interface {
     pub fn uniform_leaf(&self, object: u32, path: &[u32]) -> Option<&UniformLeaf> {
         let uniform = &self.uniforms[object as usize];
         uniform.leaves.iter().find(|leaf| leaf.path == path)
-    }
-
-    /// The c-register a uniform leaf reads (its own, or the object's
-    /// base plus the leaf offset — leaves store absolute registers, so
-    /// the leaf's own).
-    pub fn uniform_creg(&self, object: u32, path: &[u32]) -> Option<(u8, u8)> {
-        let leaf = self.uniform_leaf(object, path)?;
-        Some((leaf.creg, leaf.lane))
     }
 }
 
@@ -235,7 +226,6 @@ fn collect_resources(sema: &Sema, interner: &Interner, interface: &mut Interface
             Some(attrs) => *attrs,
             None => continue,
         };
-        let _id = index;
         if attrs.stage.is_some() {
             continue;
         }

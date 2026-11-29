@@ -1,4 +1,5 @@
 use super::*;
+use std::process::Command;
 
 fn opts() -> Options {
     Options {
@@ -64,6 +65,23 @@ fn opt_levels_parse() {
     assert_eq!(OptLevel::from_str("0"), OptLevel::None);
     assert_eq!(OptLevel::from_str("2"), OptLevel::Speed);
     assert_eq!(OptLevel::from_str("z"), OptLevel::Size);
+}
+
+#[test]
+fn options_map_to_target_and_std_flags() {
+    let default = Options::default();
+    assert_eq!(default.target_or_native(), FrontendTarget::native());
+    assert_eq!(default.std_flag(), None);
+
+    let explicit = Options {
+        target: Some(FrontendTarget::AARCH64),
+        std: Some(Std::C23),
+        ..Options::default()
+    };
+    assert_eq!(explicit.target_or_native(), FrontendTarget::AARCH64);
+    assert_eq!(explicit.std, Some(Std::C23));
+    assert_eq!(explicit.std_flag(), Some("-std=c23"));
+    assert_eq!(Std::parse("c23"), Some(Std::C23));
 }
 
 #[test]

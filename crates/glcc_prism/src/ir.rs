@@ -25,7 +25,6 @@
 //! once by [`Stmt::Exit`].
 
 use std::format;
-use std::vec;
 use std::vec::Vec;
 
 use smallvec::SmallVec;
@@ -52,13 +51,18 @@ pub enum Scalar {
 }
 
 impl Scalar {
-    pub fn i32() -> Scalar {
+    pub const fn i32() -> Scalar {
         Scalar::Int { bits: 32 }
     }
 }
 
 /// Register type: scalars, the prism vector shapes, or a predicate
 /// (produced by `setp`, consumed by `if`).
+///
+/// Vectors always have 2–4 lanes; a width-1 value is a scalar, never a
+/// one-lane vector. Integer scalars are at most 32 bits (the profile
+/// rejects wider source integers), and predicates occupy the same
+/// register arena as values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RegTy {
     Scalar(Scalar),
@@ -67,7 +71,7 @@ pub enum RegTy {
 }
 
 impl RegTy {
-    /// Lane count: 1 for scalars and predicates.
+    /// Lane count: 1 for scalars and predicates, 2–4 for vectors.
     pub fn lanes(self) -> u8 {
         match self {
             RegTy::Scalar(_) | RegTy::Pred => 1,
@@ -128,6 +132,15 @@ pub enum CmpCode {
     Ne,
 }
 
+const CMP_CODES: &[(CmpCode, &str)] = &[
+    (CmpCode::Lt, "lt"),
+    (CmpCode::Le, "le"),
+    (CmpCode::Gt, "gt"),
+    (CmpCode::Ge, "ge"),
+    (CmpCode::Eq, "eq"),
+    (CmpCode::Ne, "ne"),
+];
+
 impl CmpCode {
     /// The code testing the opposite condition (NaN semantics are the
     /// ordered family throughout; era ISAs have no unordered forms).
@@ -142,15 +155,14 @@ impl CmpCode {
         }
     }
 
+    /// The textual code used by `cmp` and `setp`.
     pub fn mnemonic(self) -> &'static str {
-        match self {
-            CmpCode::Lt => "lt",
-            CmpCode::Le => "le",
-            CmpCode::Gt => "gt",
-            CmpCode::Ge => "ge",
-            CmpCode::Eq => "eq",
-            CmpCode::Ne => "ne",
-        }
+        CMP_CODES.iter().find(|(code, _)| *code == self).map(|(_, name)| *name).expect("every code is named")
+    }
+
+    /// Parse the textual code of `cmp` and `setp`.
+    pub fn from_mnemonic(text: &str) -> Option<CmpCode> {
+        CMP_CODES.iter().find(|(_, name)| *name == text).map(|(code, _)| *code)
     }
 }
 
@@ -331,7 +343,7 @@ pub struct Program {
 
 impl Program {
     pub fn reg_ty(&self, v: VReg) -> RegTy {
-        self.regs[v.0 as usize].clone()
+        self.regs[v.0 as usize]
     }
 
     pub fn push_reg(&mut self, ty: RegTy) -> VReg {

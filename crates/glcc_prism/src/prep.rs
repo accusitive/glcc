@@ -15,12 +15,11 @@
 //! calls) — the frontend checker already rejected them at the source
 //! level, so surviving instances are lowering bugs, not diagnostics.
 
-use std::collections::HashMap;
 use std::format;
 
 use glcc_mir::ir::{InstKind, Module, Terminator};
 use glcc_mir::passes::DomInfo;
-use glcc_mir::pass::{FunctionPass, ModulePass, PassManager};
+use glcc_mir::pass::{ModulePass, PassManager};
 use glcc_mir::passes;
 
 /// Prepare a copy of `module` for PrismIR construction.
@@ -73,9 +72,6 @@ fn prepare_in_place(module: &mut Module) -> Result<(), String> {
         eprintln!("=== prep: after pipeline ===\n{}", glcc_mir::display::dump_module(module));
     }
 
-    if std::env::var_os("GLCC_PRISM_DEBUG").is_some() {
-        eprintln!("{}", glcc_mir::display::dump_module(module));
-    }
     validate_profile(module)?;
     let errors = glcc_mir::verify::verify_module(module);
     if !errors.is_empty() {

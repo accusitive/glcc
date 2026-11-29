@@ -13,6 +13,15 @@ fn coalesced_headers_and_body_are_preserved() {
 }
 
 #[test]
+fn header_names_are_case_insensitive() {
+    let src = "int x;";
+    let raw = format!("POST /disasm HTTP/1.1\r\ncontent-length: {}\r\n\r\n{src}", src.len());
+    let mut reader = BufReader::new(Cursor::new(raw.into_bytes()));
+    let (_, _, body) = read_http_request(&mut reader).expect("request");
+    assert_eq!(body, src.as_bytes());
+}
+
+#[test]
 fn wasm_module_is_resolved_from_the_crate_dir() {
     let path = resolve_wasm(None);
     if let Some(path) = path {

@@ -6,12 +6,8 @@ version = 4
 name = "abi_probe"
 version = "0.1.0"
 dependencies = [
- "cranelift-codegen",
- "cranelift-module",
- "cranelift-native",
- "cranelift-object",
+ "glcc_backend",
  "glcc_frontend",
- "glcc_lower_cl",
  "glcc_lower_mir",
  "glcc_mir",
 ]
@@ -467,12 +463,8 @@ dependencies = [
 name = "glcc_explorer"
 version = "0.1.0"
 dependencies = [
- "cranelift-codegen",
- "cranelift-module",
- "cranelift-native",
- "cranelift-object",
+ "glcc_backend",
  "glcc_frontend",
- "glcc_lower_cl",
  "glcc_lower_mir",
  "glcc_mir",
  "glcc_pp",

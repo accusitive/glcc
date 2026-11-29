@@ -1,5 +1,8 @@
 //! Windows x64 unwind tables (`.pdata`/`.xdata`).
 //!
+//! This is the canonical emitter: the driver re-exports it from
+//! `glcc_backend::winunwind` rather than keeping its own copy.
+//!
 //! Cranelift computes a `UNWIND_INFO` record for every function on
 //! Windows, but `cranelift-object` has no COFF unwind path (its
 //! `unwind.rs` silently drops Windows infos), so the backend appends
@@ -16,6 +19,10 @@ use glcc_lower_cl::WinUnwindEntry;
 /// Both sections are read-only data; records are naturally 4-byte
 /// aligned.
 const SECTION_KIND: SectionKind = SectionKind::ReadOnlyData;
+
+/// Size of one `.pdata` `RUNTIME_FUNCTION`: begin RVA, end RVA,
+/// unwind-info RVA.
+const RUNTIME_FUNCTION_SIZE: usize = 12;
 
 /// Append `.pdata`/`.xdata` for `entries` (definition order, which is
 /// ascending `.text` order) to a finished object. No-op on modules
@@ -44,12 +51,12 @@ pub fn emit(product: &mut ObjectProduct, entries: &[WinUnwindEntry]) -> Result<(
         }));
         xdata_data.extend_from_slice(&entry.xdata);
     }
-    let pdata_data = vec![0u8; entries.len() * 12];
+    let pdata_data = vec![0u8; entries.len() * RUNTIME_FUNCTION_SIZE];
     object.append_section_data(xdata, &xdata_data, 4);
     object.append_section_data(pdata, &pdata_data, 4);
 
     for (i, entry) in entries.iter().enumerate() {
-        let row = i as u64 * 12;
+        let row = (i * RUNTIME_FUNCTION_SIZE) as u64;
         let relocs = [(row, func_syms[i], 0), (row + 4, func_syms[i], entry.size as i64), (row + 8, anchors[i], 0)];
         for (offset, symbol, addend) in relocs {
             add_rva(object, pdata, offset, symbol, addend)?;
