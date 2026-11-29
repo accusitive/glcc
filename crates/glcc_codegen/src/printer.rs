@@ -27,6 +27,7 @@ impl Printer {
                 let name = if inst.op.is_pseudo() {
                     match inst.op {
                         crate::machine::OpId::MOVE => "mov",
+                        crate::machine::OpId::NOP => "nop",
                         crate::machine::OpId::RET => "ret",
                         crate::machine::OpId::JMP => "jmp",
                         crate::machine::OpId::ASM => {

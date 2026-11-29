@@ -748,7 +748,7 @@ impl<'a> Adapter<'a> {
                 }
                 return;
             }
-            OpId::SPILL | OpId::RELOAD | OpId::JMP | OpId::UNREACHABLE => return,
+            OpId::SPILL | OpId::RELOAD | OpId::JMP | OpId::UNREACHABLE | OpId::NOP => return,
             _ => {}
         }
 

@@ -38,6 +38,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
     if inst.op.is_pseudo() {
         return match inst.op {
             crate::machine::OpId::MOVE => move_encoded(f, inst, out),
+            crate::machine::OpId::NOP => {}
             crate::machine::OpId::RET => word(out, 0xD65F0000 | (regs::X30 as u32) << 5), // ret x30
             crate::machine::OpId::UNREACHABLE => word(out, 0xD4200000),                   // brk #0
             crate::machine::OpId::JMP => {

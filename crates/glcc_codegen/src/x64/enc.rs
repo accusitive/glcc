@@ -71,6 +71,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
     if inst.op.is_pseudo() {
         return match inst.op {
             crate::machine::OpId::MOVE => move_encoded(f, inst, out),
+            crate::machine::OpId::NOP => {}
             crate::machine::OpId::RET => out.bytes.push(0xC3),
             crate::machine::OpId::UNREACHABLE => out.bytes.extend_from_slice(&[0x0F, 0x0B]),
             crate::machine::OpId::JMP => {

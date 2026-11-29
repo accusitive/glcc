@@ -38,6 +38,9 @@ impl OpId {
     /// [`MInst::asm`]. Targets render it post-RA with the assigned
     /// physical registers and splice the assembled bytes into `.text`.
     pub const ASM: OpId = OpId(6);
+    /// Encodes to nothing. Separates runs of MOVEs that are separate
+    /// parallel move sets (entry pins from block-argument copies).
+    pub const NOP: OpId = OpId(7);
 
     pub fn is_pseudo(self) -> bool {
         self.0 < 16

@@ -256,6 +256,37 @@ fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             }
         }
     }
+    // The variadic tail may arrive in any of the argument registers:
+    // pin the whole register file (named arguments plus anonymous pads)
+    // together with the named pins so the entry moves resolve as one
+    // parallel set. Slots for registers the caller did not use hold
+    // garbage; va_arg never reads past the offsets it tracks.
+    let mut tail_gp: Vec<(usize, crate::machine::VReg)> = Vec::new();
+    let mut tail_fp: Vec<(usize, crate::machine::VReg)> = Vec::new();
+    if mir.sig.variadic {
+        for k in (gp_off / 8) as usize..regs::ARG_REGS.len() {
+            let vr = sel.alloc_vreg();
+            sel.emit(MInst::new(
+                OpId::MOVE,
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(regs::ARG_REGS[k]))],
+            ));
+            tail_gp.push((k, vr));
+        }
+        for k in ((fp_off - 48) / 16) as usize..regs::VEC_ARG_REGS.len() {
+            let vr = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
+            sel.emit(MInst::new(
+                OpId::MOVE,
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(regs::VEC_ARG_REGS[k]))],
+            ));
+            tail_fp.push((k, vr));
+        }
+    }
+    // The pins are one parallel move set; the stores below and any
+    // block-argument copies at the entry block's branch are later and
+    // must not be merged into it by the post-RA resolver.
+    sel.emit(MInst::new(OpId::NOP, Width::W64, smallvec::smallvec![]));
     for (pv, class, piece_bytes, slot, i) in piece_stores {
         let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: i * 8, sym: None };
         match class {
@@ -312,32 +343,7 @@ fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         }
     }
     if mir.sig.variadic {
-        // The variadic tail may arrive in any of the argument
-        // registers: pin the whole register file (named arguments plus
-        // anonymous pads) so the entry moves resolve as one parallel
-        // set, then spill every register's value into the save area.
-        // Slots for registers the caller did not use hold garbage;
-        // va_arg never reads past the offsets it tracks.
-        let mut tail_gp: Vec<(usize, crate::machine::VReg)> = Vec::new();
-        for k in (gp_off / 8) as usize..regs::ARG_REGS.len() {
-            let vr = sel.alloc_vreg();
-            sel.emit(MInst::new(
-                OpId::MOVE,
-                Width::W64,
-                smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(regs::ARG_REGS[k]))],
-            ));
-            tail_gp.push((k, vr));
-        }
-        let mut tail_fp: Vec<(usize, crate::machine::VReg)> = Vec::new();
-        for k in ((fp_off - 48) / 16) as usize..regs::VEC_ARG_REGS.len() {
-            let vr = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
-            sel.emit(MInst::new(
-                OpId::MOVE,
-                Width::W64,
-                smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(regs::VEC_ARG_REGS[k]))],
-            ));
-            tail_fp.push((k, vr));
-        }
+        // Spill every pinned register's value into the save area.
         for (k, vr, float) in gp_save.iter() {
             spill_save_area(sel, save_slot, k * 8, *vr, *float);
         }
