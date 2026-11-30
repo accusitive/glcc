@@ -3,13 +3,14 @@
 use std::process::ExitCode;
 
 fn usage() -> ! {
-    eprintln!("usage: glasm [-f elf64] [-o outfile] infile");
+    eprintln!("usage: glasm [-f elf64] [-a arch] [--gas] [-o outfile] infile");
     std::process::exit(2);
 }
 
 fn main() -> ExitCode {
     let mut format = String::from("elf64");
     let mut arch = glasm::Arch::X86_64;
+    let mut gas_frontend = false;
     let mut output: Option<String> = None;
     let mut input: Option<String> = None;
     let mut args = std::env::args().skip(1);
@@ -28,12 +29,14 @@ fn main() -> ExitCode {
                     }
                 }
             }
+            "-g" | "--gas" => gas_frontend = true,
             "-o" => {
                 output = Some(args.next().unwrap_or_else(|| usage()));
             }
             "-h" | "--help" => {
-                println!("usage: glasm [-f elf64] [-a arch] [-o outfile] infile");
-                println!("arch: x86_64 (default) | riscv32 | riscv64 | aarch64");
+                println!("usage: glasm [-f elf64] [-a arch] [--gas] [-o outfile] infile");
+                println!("arch: x86_64 (default) | riscv32 | riscv64 | aarch64 | ppc64");
+                println!("--gas: parse GAS/AT&T syntax (also selects it for x86_64)");
                 return ExitCode::SUCCESS;
             }
             a if a.starts_with('-') => {
@@ -61,7 +64,9 @@ fn main() -> ExitCode {
         }
     };
     // Intel syntax is x86-only; the GAS frontend covers every arch.
-    let result = if arch == glasm::Arch::X86_64 {
+    let result = if gas_frontend {
+        glasm::gas::assemble_to_elf(&src, arch)
+    } else if arch == glasm::Arch::X86_64 {
         glasm::assemble_to_elf64(&src)
     } else {
         glasm::gas::assemble_to_elf(&src, arch)
