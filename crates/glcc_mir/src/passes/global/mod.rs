@@ -499,8 +499,17 @@ impl ModulePass for MergeReadOnlyGlobals {
                 if !resident[id] {
                     continue;
                 }
-                if let InstKind::GlobalAddr { global } = &mut inst.kind {
-                    *global = targets[global.index()];
+                match &mut inst.kind {
+                    InstKind::GlobalAddr { global } => *global = targets[global.index()],
+                    InstKind::EhTypeId { typeinfo } => *typeinfo = targets[typeinfo.index()],
+                    _ => {}
+                }
+            }
+            for block in func.blocks.iter_mut() {
+                for clause in block.lpad.iter_mut().flatten() {
+                    if let LpadClause::Catch(global) = clause {
+                        *global = targets[global.index()];
+                    }
                 }
             }
             if let Some(debug) = &mut func.debug {

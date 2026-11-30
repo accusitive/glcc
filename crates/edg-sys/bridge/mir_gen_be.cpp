@@ -424,7 +424,18 @@ unsigned long long int_const_text_value(a_constant_ptr con) {
   conv_integer_value_to_host_large_integer(
       &con->variant.integer_value,
       pointer ? (a_boolean)FALSE : il_int_signed(con->type), &value, &err);
-  if (err) unsupported("integer constant conversion failed");
+  if (err) {
+    // The stored value may be sign-extended even for an unsigned type
+    // (a char constant above 0x7f when the target's plain char is
+    // unsigned); the low bits are what the type width keeps.
+    conv_integer_value_to_host_large_integer(
+        &con->variant.integer_value, (a_boolean)TRUE, &value, &err);
+  }
+  if (err) {
+    unsupported_f("integer constant conversion failed (type %s, size %u) while emitting %s",
+                  ty_name(con->type).c_str(), (unsigned)skip_typerefs(con->type)->size,
+                  current_entity.c_str());
+  }
   return (unsigned long long)value;
 }
 
@@ -1173,7 +1184,18 @@ struct FuncEmitter {
     conv_integer_value_to_host_large_integer(
         &con->variant.integer_value,
         pointer ? (a_boolean)FALSE : il_int_signed(con->type), &value, &err);
-    if (err) unsupported("integer constant conversion failed");
+    if (err) {
+      // The stored value may be sign-extended even for an unsigned type
+      // (a char constant above 0x7f when the target's plain char is
+      // unsigned); the low bits are what the type width keeps.
+      conv_integer_value_to_host_large_integer(
+          &con->variant.integer_value, (a_boolean)TRUE, &value, &err);
+    }
+    if (err) {
+      unsupported_f("integer constant conversion failed (type %s, size %u) while emitting %s",
+                    ty_name(con->type).c_str(), (unsigned)skip_typerefs(con->type)->size,
+                    current_entity.c_str());
+    }
     return (long long)value;
   }
 
@@ -1335,6 +1357,15 @@ struct FuncEmitter {
     return val(n, synth_ptr_il_type(elem_ty));
   }
 
+  // Address-width value number for a non-constant index, widened with
+  // the IL type's signedness: the lowering sign-extends sub-word
+  // indices, so an `unsigned char` above 0x7f would become negative.
+  int index_wide_value(Val idx) {
+    if (idx.const_kind != Val::NotConst) return idx.n;
+    a_type i64 = synth_int_type(64, TRUE);
+    return convert(idx, idx.ty, &i64).n;
+  }
+
   // GEP step text for an index: a constant index spells a bare
   // ConstIndex (the `index %v` form requires a value operand);
   // non-constant indices use `index %n`.
@@ -1344,7 +1375,7 @@ struct FuncEmitter {
       return std::to_string(idx.int_val);
     }
     *is_const = false;
-    return "index %" + std::to_string(idx.n);
+    return "index %" + std::to_string(index_wide_value(idx));
   }
 
   // base + offset bytes, retyped to ptr(result_pointee) -- used to
@@ -2069,7 +2100,7 @@ Val FuncEmitter::place(an_expr_node_ptr expr) {
             }
             if (!idx_int_const) {
               return gep(base, skip_typerefs(expr->type),
-                         "index %" + std::to_string(idx.n));
+                         "index %" + std::to_string(index_wide_value(idx)));
             }
             // Negative constant index into an array lvalue: byte
             // arithmetic (ConstIndex steps are unsigned), scaled by
@@ -2109,7 +2140,7 @@ Val FuncEmitter::place(an_expr_node_ptr expr) {
                                       skip_typerefs(expr->type));
             }
             return gep(base, skip_typerefs(expr->type),
-                       "index %" + std::to_string(idx.n));
+                       "index %" + std::to_string(index_wide_value(idx)));
           }
           // A negative constant index goes through scaled byte
           // arithmetic (ConstIndex steps are unsigned).

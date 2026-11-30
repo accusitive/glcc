@@ -127,6 +127,14 @@ fn main() {
         if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64") {
             defs.insert("TARG_JMP_BUF_NUM_ELEMENTS".to_string(), Some("39".to_string()));
             defs.insert("TARG_JMP_BUF_ELEMENT_INT_KIND".to_string(), Some("((an_integer_kind)ik_long_long)".to_string()));
+            // EDG's linux_aarch64 target configuration claims a 64-bit
+            // long-double mantissa (the x87 shape). AAPCS64 long double
+            // is IEEE binary128, so conversions of negated literals went
+            // through the x87 path and kept only the low 10 bytes.
+            defs.insert(
+                "TARG_LDBL_MANT_DIG_linux_aarch64".to_string(),
+                Some("113".to_string()),
+            );
         }
     }
 

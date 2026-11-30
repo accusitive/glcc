@@ -43,8 +43,10 @@ pub struct FuncEh {
     /// Cranelift's SystemV CFI for the function (`None` on Windows; the
     /// driver's `winunwind` path covers those objects).
     pub sysv: Option<systemv::UnwindInfo>,
-    /// `(return-address offset, landing-pad offset)` per invoke call
-    /// site, ascending. Empty for non-EH functions.
+    /// `(return-address offset, landing-pad offset)` per call site,
+    /// ascending; a zero landing pad means the call has no handler. Every
+    /// call in an EH function must be listed: the personality terminates
+    /// on an IP it cannot find in the table.
     pub sites: Vec<(u32, u32)>,
     /// Type table in clause order: typeinfo global names; an empty
     /// entry is a catch-all slot (a null type_info pointer).
@@ -84,12 +86,16 @@ pub(crate) fn collect_func_eh(
     let sites = if eh {
         code.buffer
             .call_sites()
-            .filter_map(|cs| {
-                let lpad = cs.exception_handlers.iter().find_map(|h| match h {
-                    MachExceptionHandler::Default(offset) => Some(offset.as_offset()),
-                    _ => None,
-                })?;
-                Some((cs.ret_addr, lpad))
+            .map(|cs| {
+                let lpad = cs
+                    .exception_handlers
+                    .iter()
+                    .find_map(|h| match h {
+                        MachExceptionHandler::Default(offset) => Some(offset.as_offset()),
+                        _ => None,
+                    })
+                    .unwrap_or(0);
+                (cs.ret_addr, lpad)
             })
             .collect()
     } else {
@@ -193,12 +199,22 @@ fn build_lsda(sites: &[(u32, u32)], type_table: &[String], cleanup: bool) -> (Ve
 
     let (actions, action) = build_action_table(type_table.len(), cleanup);
     let mut cs = Vec::new();
+    // The personality looks up `return_address - 1` (libgcc subtracts
+    // one to land inside the call instruction). Covering just that byte
+    // keeps the entry from spilling onto a preceding *plain* call: with
+    // the conservative `[previous return address, this one)` range, an
+    // exception from a non-invoking call before the first invoke would
+    // be attributed to that invoke's landing pad, running destructors for
+    // objects that were never constructed.
     let mut prev = 0;
     for &(ret, lpad) in sites {
-        write_uleb(&mut cs, prev as u64);
-        write_uleb(&mut cs, (ret - prev) as u64);
+        let start = ret.saturating_sub(1);
+        write_uleb(&mut cs, start as u64);
+        write_uleb(&mut cs, (ret - start) as u64);
         write_uleb(&mut cs, lpad as u64);
-        write_uleb(&mut cs, action);
+        // A call without a landing pad gets a null action: its exceptions
+        // keep unwinding instead of reaching the terminate fallback.
+        write_uleb(&mut cs, if lpad == 0 { 0 } else { action });
         prev = ret;
     }
     if !sites.is_empty() {

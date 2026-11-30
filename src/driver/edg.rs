@@ -7,6 +7,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use glcc_frontend::decode_source;
+use glcc_frontend::target::{Arch, LongDoubleKind, Os, Target};
 
 use super::env::home_dir;
 use super::job::{Action, Input, Job, Lang};
@@ -46,6 +47,26 @@ fn cpfe_argv(job: &Job, input_path: &OsStr, mode: EdgMode, extra: &[OsString]) -
         }
     };
     fe.push(OsString::from(format!("--gnu_version={}", scrape.version)));
+    // EDG's macro/ABI configuration: the build default is the legacy
+    // x86_64 Linux target, which predefines __x86_64__ even on an
+    // aarch64 host (and selects x86-specific header branches). Map the
+    // driver's target to EDG's configuration name.
+    if let Some(name) = edg_target_name(job.target) {
+        fe.push(OsString::from(format!("--target={name}")));
+    }
+    if job.target.long_double == LongDoubleKind::F128 {
+        // EDG's aarch64/riscv64 predefined macros carry x87-derived long
+        // double precision (64-bit mantissa, 18 digits). AAPCS64 and the
+        // RISC-V psABI use IEEE binary128.
+        for def in [
+            "-D__LDBL_MANT_DIG__=113",
+            "-D__LDBL_DIG__=33",
+            "-D__LDBL_EPSILON__=1.92592994438723585305597794258492732e-34L",
+            "-D__LDBL_DENORM_MIN__=6.47517511943802511092443895822764655e-4966L",
+        ] {
+            fe.push(OsString::from(def));
+        }
+    }
     fe.push(OsString::from("-D_POSIX_SOURCE"));
     fe.push(OsString::from("-D__CHAR_BIT__=8"));
     for d in includes.split(':') {
@@ -61,6 +82,19 @@ fn cpfe_argv(job: &Job, input_path: &OsStr, mode: EdgMode, extra: &[OsString]) -
     fe.push(canon.into_os_string());
     set_edg_env(root, &scrape);
     Ok(fe)
+}
+
+/// The EDG target configuration matching a frontend target. EDG knows
+/// these names from the `TARGET_CONFIGURATION_n` defines in its macro
+/// configuration; `linux_x86_64` is its legacy default.
+fn edg_target_name(target: Target) -> Option<&'static str> {
+    match (target.arch, target.os) {
+        (Arch::X86_64, Os::Linux) => Some("linux_x86_64"),
+        (Arch::Aarch64, Os::Linux) => Some("linux_aarch64"),
+        (Arch::Riscv64, Os::Linux) => Some("linux_riscv64"),
+        (Arch::X86_64, Os::Windows) => Some("win64"),
+        _ => None,
+    }
 }
 
 /// Which cpfe backend runs after translation. `cgen` is the legacy
