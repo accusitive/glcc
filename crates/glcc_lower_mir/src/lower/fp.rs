@@ -342,6 +342,95 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         self.emit(func, frame, kind, wide)
     }
 
+    /// One operand of an overflow builtin widened to 64 bits, as a
+    /// two-limb value: the low limb is the operand's exact value and
+    /// the high limb is all-ones for a negative signed value, zero
+    /// otherwise.
+    fn overflow_operand_limbs(&self, func: &mut mir::Function, frame: &mut Frame, value: mir::Value, ty: &fe::parse::Ty) -> (mir::Value, mir::Value) {
+        let signed = is_signed(ty, self.sema);
+        let bits = int_bits(&lower_ty(ty, self.sema, self.interner));
+        let lo = if bits == 64 {
+            value
+        } else if signed {
+            self.emit(func, frame, mir::InstKind::Sext(value), mir::Ty::int(64))
+        } else {
+            self.emit(func, frame, mir::InstKind::Zext(value), mir::Ty::int(64))
+        };
+        let hi = if signed {
+            let shift = self.iconst(func, 64, 63);
+            self.emit(func, frame, mir::InstKind::AShr(lo, shift), mir::Ty::int(64))
+        } else {
+            self.iconst(func, 64, 0)
+        };
+        (lo, hi)
+    }
+
+    /// The exact sum/difference/product of two 64-bit-limb values,
+    /// returned as `(low, high)` limbs.
+    fn overflow_arith(&self, func: &mut mir::Function, frame: &mut Frame, op: &fe::check::OverflowOp, a: (mir::Value, mir::Value), b: (mir::Value, mir::Value)) -> (mir::Value, mir::Value) {
+        let i64_ty = mir::Ty::int(64);
+        let (a_lo, a_hi) = a;
+        let (b_lo, b_hi) = b;
+        match op {
+            fe::check::OverflowOp::Add => {
+                let lo = self.emit(func, frame, mir::InstKind::Add(a_lo, b_lo), i64_ty.clone());
+                let carry = self.icmp(func, frame, mir::IcmpPred::Ult, lo, a_lo);
+                let carry = self.emit(func, frame, mir::InstKind::Zext(carry), i64_ty.clone());
+                let hi = self.emit(func, frame, mir::InstKind::Add(a_hi, b_hi), i64_ty.clone());
+                let hi = self.emit(func, frame, mir::InstKind::Add(hi, carry), i64_ty);
+                (lo, hi)
+            }
+            fe::check::OverflowOp::Sub => {
+                let lo = self.emit(func, frame, mir::InstKind::Sub(a_lo, b_lo), i64_ty.clone());
+                let borrow = self.icmp(func, frame, mir::IcmpPred::Ult, a_lo, b_lo);
+                let borrow = self.emit(func, frame, mir::InstKind::Zext(borrow), i64_ty.clone());
+                let hi = self.emit(func, frame, mir::InstKind::Sub(a_hi, b_hi), i64_ty.clone());
+                let hi = self.emit(func, frame, mir::InstKind::Sub(hi, borrow), i64_ty);
+                (lo, hi)
+            }
+            fe::check::OverflowOp::Mul => {
+                let lo = self.emit(func, frame, mir::InstKind::Mul(a_lo, b_lo), i64_ty.clone());
+                let cross_lo = self.emit(func, frame, mir::InstKind::Mul(a_lo, b_hi), i64_ty.clone());
+                let cross_hi = self.emit(func, frame, mir::InstKind::Mul(a_hi, b_lo), i64_ty.clone());
+                let hi = self.emit(func, frame, mir::InstKind::Umulh(a_lo, b_lo), i64_ty.clone());
+                let hi = self.emit(func, frame, mir::InstKind::Add(hi, cross_lo), i64_ty.clone());
+                let hi = self.emit(func, frame, mir::InstKind::Add(hi, cross_hi), i64_ty);
+                (lo, hi)
+            }
+        }
+    }
+
+    /// Whether the exact two-limb value overflows the result type.
+    fn overflow_check(&self, func: &mut mir::Function, frame: &mut Frame, value: (mir::Value, mir::Value), bits: u32, signed: bool) -> mir::Value {
+        let i64_ty = mir::Ty::int(64);
+        let (lo, hi) = value;
+        let zero = self.iconst(func, 64, 0);
+        let high_zero = self.icmp(func, frame, mir::IcmpPred::Eq, hi, zero);
+        let fits = if signed {
+            let sign = self.iconst(func, 64, 63);
+            let sign = self.emit(func, frame, mir::InstKind::AShr(lo, sign), i64_ty.clone());
+            let high_ok = self.icmp(func, frame, mir::IcmpPred::Eq, hi, sign);
+            if bits == 64 {
+                high_ok
+            } else {
+                let min = self.iconst(func, 64, -(1i128 << (bits - 1)));
+                let max = self.iconst(func, 64, (1i128 << (bits - 1)) - 1);
+                let above_min = self.icmp(func, frame, mir::IcmpPred::Sge, lo, min);
+                let below_max = self.icmp(func, frame, mir::IcmpPred::Sle, lo, max);
+                let in_range = self.emit(func, frame, mir::InstKind::And(above_min, below_max), mir::Ty::Bool);
+                self.emit(func, frame, mir::InstKind::And(high_ok, in_range), mir::Ty::Bool)
+            }
+        } else if bits == 64 {
+            high_zero
+        } else {
+            let max = self.iconst(func, 64, (1i128 << bits) - 1);
+            let in_range = self.icmp(func, frame, mir::IcmpPred::Ule, lo, max);
+            self.emit(func, frame, mir::InstKind::And(high_zero, in_range), mir::Ty::Bool)
+        };
+        let false_value = self.iconst(func, 1, 0);
+        self.icmp(func, frame, mir::IcmpPred::Eq, fits, false_value)
+    }
+
     /// GCC's overflow builtins: the operation runs exactly in i128
     /// (every operand value and product of 64-bit or narrower types
     /// fits), the wrapped result stores through the pointer, and the
@@ -367,61 +456,79 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         let a = self.expr_value(module, func, frame, funcs, externs, globals, lhs);
         let b = self.expr_value(module, func, frame, funcs, externs, globals, rhs);
         let addr = self.expr_value(module, func, frame, funcs, externs, globals, res);
-        let a = self.overflow_operand(func, frame, a, &lhs.ty);
-        let b = self.overflow_operand(func, frame, b, &rhs.ty);
-        let wide = mir::Ty::int(128);
-        let value = match op {
-            fe::check::OverflowOp::Add => self.emit(func, frame, mir::InstKind::Add(a, b), wide.clone()),
-            fe::check::OverflowOp::Sub => self.emit(func, frame, mir::InstKind::Sub(a, b), wide.clone()),
-            fe::check::OverflowOp::Mul => self.emit(func, frame, mir::InstKind::Mul(a, b), wide.clone()),
-        };
         let res_mir = lower_ty(res_ty, self.sema, self.interner);
         let res_bits = match res_ty.unqualified() {
             fe::parse::Ty::BitInt { width, .. } => *width,
             _ => int_bits(&res_mir),
         };
+        let lhs_bits = int_bits(&lower_ty(&lhs.ty, self.sema, self.interner));
+        let rhs_bits = int_bits(&lower_ty(&rhs.ty, self.sema, self.interner));
         let signed = is_signed(res_ty, self.sema);
-        let unsigned_product = matches!(op, fe::check::OverflowOp::Mul)
-            && !is_signed(&lhs.ty, self.sema)
-            && !is_signed(&rhs.ty, self.sema)
-            && int_bits(&lower_ty(&lhs.ty, self.sema, self.interner)) == 64
-            && int_bits(&lower_ty(&rhs.ty, self.sema, self.interner)) == 64;
-        let overflow = if unsigned_product {
-            // A non-negative exact u128: only the result type's
-            // maximum can be exceeded, compared unsigned because the
-            // i128 bits of large products read as negative.
-            if res_bits == 128 {
-                self.iconst(func, 1, 0)
+        // 64-bit operands and results fit two limbs exactly, which
+        // keeps the arithmetic in the native backend's scalar widths.
+        let (overflow, stored) = if lhs_bits <= 64 && rhs_bits <= 64 && res_bits <= 64 {
+            let a = self.overflow_operand_limbs(func, frame, a, &lhs.ty);
+            let b = self.overflow_operand_limbs(func, frame, b, &rhs.ty);
+            let value = self.overflow_arith(func, frame, op, a, b);
+            let overflow = self.overflow_check(func, frame, value, res_bits, signed);
+            let stored = if res_bits == 64 {
+                value.0
             } else {
-                let max = if signed { (1i128 << (res_bits - 1)) - 1 } else { (1i128 << res_bits) - 1 };
-                let hi = self.iconst(func, 128, max);
-                self.icmp(func, frame, mir::IcmpPred::Ugt, value, hi)
-            }
-        } else if res_bits == 128 {
-            // Every i128 fits a 128-bit result, and a signed one
-            // always does; only unsigned results reject negatives.
-            if signed {
-                self.iconst(func, 1, 0)
-            } else {
-                let zero = self.iconst(func, 128, 0);
-                self.icmp(func, frame, mir::IcmpPred::Slt, value, zero)
-            }
-        } else {
-            let (lo, hi) = if signed {
-                (-(1i128 << (res_bits - 1)), (1i128 << (res_bits - 1)) - 1)
-            } else {
-                (0, (1i128 << res_bits) - 1)
+                self.emit(func, frame, mir::InstKind::Trunc(value.0), res_mir.clone())
             };
-            let hi = self.iconst(func, 128, hi);
-            let lo = self.iconst(func, 128, lo);
-            let too_high = self.icmp(func, frame, mir::IcmpPred::Sgt, value, hi);
-            let too_low = self.icmp(func, frame, mir::IcmpPred::Slt, value, lo);
-            self.emit(func, frame, mir::InstKind::Or(too_low, too_high), mir::Ty::Bool)
-        };
-        let stored = if res_bits == 128 {
-            value
+            (overflow, stored)
         } else {
-            self.emit(func, frame, mir::InstKind::Trunc(value), res_mir)
+            let a = self.overflow_operand(func, frame, a, &lhs.ty);
+            let b = self.overflow_operand(func, frame, b, &rhs.ty);
+            let wide = mir::Ty::int(128);
+            let value = match op {
+                fe::check::OverflowOp::Add => self.emit(func, frame, mir::InstKind::Add(a, b), wide.clone()),
+                fe::check::OverflowOp::Sub => self.emit(func, frame, mir::InstKind::Sub(a, b), wide.clone()),
+                fe::check::OverflowOp::Mul => self.emit(func, frame, mir::InstKind::Mul(a, b), wide.clone()),
+            };
+            let unsigned_product = matches!(op, fe::check::OverflowOp::Mul)
+                && !is_signed(&lhs.ty, self.sema)
+                && !is_signed(&rhs.ty, self.sema)
+                && lhs_bits == 64
+                && rhs_bits == 64;
+            let overflow = if unsigned_product {
+                // A non-negative exact u128: only the result type's
+                // maximum can be exceeded, compared unsigned because the
+                // i128 bits of large products read as negative.
+                if res_bits == 128 {
+                    self.iconst(func, 1, 0)
+                } else {
+                    let max = if signed { (1i128 << (res_bits - 1)) - 1 } else { (1i128 << res_bits) - 1 };
+                    let hi = self.iconst(func, 128, max);
+                    self.icmp(func, frame, mir::IcmpPred::Ugt, value, hi)
+                }
+            } else if res_bits == 128 {
+                // Every i128 fits a 128-bit result, and a signed one
+                // always does; only unsigned results reject negatives.
+                if signed {
+                    self.iconst(func, 1, 0)
+                } else {
+                    let zero = self.iconst(func, 128, 0);
+                    self.icmp(func, frame, mir::IcmpPred::Slt, value, zero)
+                }
+            } else {
+                let (lo, hi) = if signed {
+                    (-(1i128 << (res_bits - 1)), (1i128 << (res_bits - 1)) - 1)
+                } else {
+                    (0, (1i128 << res_bits) - 1)
+                };
+                let hi = self.iconst(func, 128, hi);
+                let lo = self.iconst(func, 128, lo);
+                let too_high = self.icmp(func, frame, mir::IcmpPred::Sgt, value, hi);
+                let too_low = self.icmp(func, frame, mir::IcmpPred::Slt, value, lo);
+                self.emit(func, frame, mir::InstKind::Or(too_low, too_high), mir::Ty::Bool)
+            };
+            let stored = if res_bits == 128 {
+                value
+            } else {
+                self.emit(func, frame, mir::InstKind::Trunc(value), res_mir.clone())
+            };
+            (overflow, stored)
         };
         self.store(func, frame, addr, stored, false);
         self.convert_bool(func, frame, overflow, mir_ty)

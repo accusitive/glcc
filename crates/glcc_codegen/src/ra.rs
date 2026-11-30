@@ -28,6 +28,11 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
         eprintln!("TRACE: regalloc2::run {}", f.name);
     }
+    if let Some(path) = std::env::var_os("GLCC_RA_DUMP") {
+        let mut printer = crate::printer::Printer::new();
+        printer.function(f, isa);
+        let _ = std::fs::write(&path, printer.finish());
+    }
     let out = {
         let ra = Adapter::new(f, isa);
         let mut options = RegallocOptions::default();
@@ -791,6 +796,21 @@ impl<'a> Adapter<'a> {
             }
             return;
         }
+        // Table constraints index slots, but regalloc2 indexes the
+        // instruction's operand list, which omits memory and immediate
+        // slots. Resolve each reusing def through the operand index its
+        // source slot actually got.
+        let operand_base = self.operands.len();
+        let mut slot_operand: Vec<Option<usize>> = Vec::with_capacity(spec.slots.len());
+        let mut next_operand = operand_base;
+        for (slot, op) in spec.slots.iter().zip(&inst.ops) {
+            if matches!((slot.kind, op), (SlotKind::Reg(_), Operand::Reg(Reg::V(_)))) {
+                slot_operand.push(Some(next_operand));
+                next_operand += 1;
+            } else {
+                slot_operand.push(None);
+            }
+        }
         for (slot, op) in spec.slots.iter().zip(&inst.ops) {
             match (slot.kind, op) {
                 (SlotKind::Reg(_), Operand::Reg(Reg::V(v))) => {
@@ -798,7 +818,10 @@ impl<'a> Adapter<'a> {
                         Constraint::Any => OperandConstraint::Any,
                         Constraint::Reg => OperandConstraint::Reg,
                         Constraint::Fixed(p) => OperandConstraint::FixedReg(RaPReg::new(p.hw as usize, ra_class(p.class))),
-                        Constraint::Reuse(n) => OperandConstraint::Reuse(n as usize),
+                        Constraint::Reuse(n) => match slot_operand.get(n as usize).copied().flatten() {
+                            Some(index) => OperandConstraint::Reuse(index - operand_base),
+                            None => OperandConstraint::Any,
+                        },
                         Constraint::ImmRange(..) => unreachable!("imm range on register slot"),
                     };
                     // Reuse defs land late (regalloc2 requires it);

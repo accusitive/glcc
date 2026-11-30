@@ -470,3 +470,47 @@ fn gas_kernel_macros() {
         Err(errs) => panic!("macro expansion failed: {errs:?}"),
     }
 }
+
+#[test]
+fn gas_set_conditionals_and_purgem() {
+    // arch/x86 asm.h defines an extable macro whose `.set` counters are
+    // read by a later `.if`; `.purgem` drops the definition again.
+    let src = r#"
+.text
+.macro extable_type_reg type:req reg:req
+.set .Lfound, 0
+.irp rs,rax,rcx
+.ifc \reg, %\rs
+.set .Lfound, .Lfound+1
+.long \type
+.endif
+.endr
+.if (.Lfound != 1)
+.error "bad register argument"
+.endif
+.endm
+extable_type_reg reg=%rax, type=11
+.purgem extable_type_reg
+"#;
+    match glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64) {
+        Ok(_) => {}
+        Err(errs) => panic!("`.set`/`.purgem` macro failed: {errs:?}"),
+    }
+}
+
+#[test]
+fn gas_assembles_feature_gated_instructions() {
+    // The kernel's ALTERNATIVE alternatives are assembled even when
+    // the feature bit is off, so feature-gated encodings must work.
+    let src = r#"
+.text
+popcntq %rax, %rbx
+popcntl %eax, %ebx
+lzcntq %rcx, %rdx
+xsetbv
+"#;
+    match glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64) {
+        Ok(_) => {}
+        Err(errs) => panic!("feature-gated instruction failed: {errs:?}"),
+    }
+}

@@ -124,8 +124,11 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             if *src_ty == glcc_mir::Ty::Bool {
                 // Canonicalize the 0/1 byte first: `setcc` leaves the
                 // upper bits alone and `neg` reads the result width.
-                sel.emit(MInst::new(op_id(Op::Movzx8), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
-                sel.emit(MInst::new(op_id(Op::Neg), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(dst))]));
+                // The zero-extended value is a fresh vreg so `neg`'s
+                // in-place def does not redefine it.
+                let zero_ext = sel.alloc_vreg();
+                sel.emit(MInst::new(op_id(Op::Movzx8), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(zero_ext)), Operand::Reg(Reg::V(src))]));
+                sel.emit(MInst::new(op_id(Op::Neg), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(zero_ext))]));
                 return true;
             }
             let src_bits = scalar_bits_of(mir, single_value(mir, inst));

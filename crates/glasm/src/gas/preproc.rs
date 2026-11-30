@@ -193,6 +193,11 @@ impl Preproc {
                     self.macros.insert(name, GasMacro { params, body });
                     i = end;
                 }
+                Some("purgem") => {
+                    let name = code.trim()[".purgem".len()..].trim();
+                    self.macros.remove(name);
+                    i += 1;
+                }
                 Some("endm") => {
                     // A stray `.endm` outside a definition: ignore, like
                     // an unmatched directive would at least not crash.
@@ -297,7 +302,7 @@ impl Preproc {
                     if std::env::var_os("GLCC_AS_TRACE").is_some() {
                         eprintln!("AS[{line}]: {code}");
                     }
-                    if let Some((name, value)) = assignment(&code) {
+                    if let Some((name, value)) = assignment(&code).or_else(|| set_directive(&code)) {
                         self.record_set(name, value, line)?;
                     }
                     // Attach a deferred prefix to this statement.
@@ -814,6 +819,34 @@ fn assignment(code: &str) -> Option<(&str, &str)> {
     let name = &rest[..end];
     let after = rest[end..].trim_start();
     let value = after.strip_prefix('=')?.trim_start();
+    if value.is_empty() {
+        return None;
+    }
+    Some((name, value))
+}
+
+/// `.set sym, expr` / `.equ sym, expr`: the same symbol definition as
+/// `sym = expr`, which GAS also allows to be redefined.
+fn set_directive(code: &str) -> Option<(&str, &str)> {
+    let (_, rest) = split_leading_labels(code);
+    let rest = rest.trim_start();
+    let rest = rest.strip_prefix(".set").or_else(|| rest.strip_prefix(".equ"))?;
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let end = rest
+        .char_indices()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '$')
+        .map(|(k, _)| k)
+        .last()
+        .map(|k| k + 1)
+        .unwrap_or(0);
+    if end == 0 {
+        return None;
+    }
+    let name = &rest[..end];
+    let value = rest[end..].trim_start().strip_prefix(',')?.trim_start();
     if value.is_empty() {
         return None;
     }
