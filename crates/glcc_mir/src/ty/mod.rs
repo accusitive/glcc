@@ -209,11 +209,16 @@ pub struct Signature {
     pub params: Vec<Ty>,
     pub ret: Ty,
     pub variadic: bool,
+    /// The first parameter is the hidden out-pointer of a by-value
+    /// aggregate return (EDG spells it explicitly when the class has a
+    /// copy constructor). It travels in the ABI's struct-return
+    /// location (x8 on AAPCS64, the first GP register elsewhere).
+    pub sret: bool,
 }
 
 impl Signature {
     pub fn new(params: Vec<Ty>, ret: Ty) -> Self {
-        Signature { params, ret, variadic: false }
+        Signature { params, ret, variadic: false, sret: false }
     }
 
     /// One step of a GEP through this type: field selection into structs,

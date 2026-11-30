@@ -598,7 +598,10 @@ fn rewrite_aggregate(func: &mut Function, block: Block, out: &mut Vec<Inst>, agg
         out.push(inst);
         chain = Some(insert_leaf(func, block, out, chain, value, path, &agg.agg_ty, loc));
     }
-    value_replacements.insert(result, chain.expect("aggregate decomposes into at least one leaf"));
+    // A zero-sized aggregate (empty class, zero-length array) has no
+    // leaves to load; any value of the type serves.
+    let loaded = chain.unwrap_or_else(|| push_undef(func, &agg.agg_ty));
+    value_replacements.insert(result, loaded);
 }
 
 /// `extractvalue` chain reading the leaf at `path` out of an

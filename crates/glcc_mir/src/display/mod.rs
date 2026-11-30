@@ -87,7 +87,7 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
         InstKind::Fpext(a) => format!("fpext {}", val_name(func, *a)),
         InstKind::PtrToInt(a) => format!("ptrtoint {}", val_name(func, *a)),
         InstKind::IntToPtr(a) => format!("inttoptr {}", val_name(func, *a)),
-        InstKind::Select { cond, then_val, else_val } => format!("select {} {} {}", val_name(func, *cond), val_name(func, *then_val), val_name(func, *else_val)),
+        InstKind::Select { cond, then_val, else_val } => format!("select {}, {}, {}", val_name(func, *cond), val_name(func, *then_val), val_name(func, *else_val)),
         InstKind::Alloca { pointee, count } => {
             format!("alloca {} x{count}", ty_str(pointee))
         }
@@ -227,7 +227,10 @@ fn term_str(func: &Function, term: &Terminator) -> String {
 
 /// Signature in the parser's spelling: `sig=(i32, ptr(void)) -> i32`.
 fn sig_str(sig: &crate::ty::Signature) -> String {
-    let params: Vec<_> = sig.params.iter().map(ty_str).collect();
+    let mut params: Vec<_> = sig.params.iter().map(ty_str).collect();
+    if sig.sret && let Some(first) = params.first_mut() {
+        *first = format!("sret {first}");
+    }
     format!("({}) -> {}", params.join(", "), ty_str(&sig.ret))
 }
 

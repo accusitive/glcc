@@ -27,6 +27,7 @@
 #include <map>
 #include <string>
 #include <utility>
+#include <set>
 #include <vector>
 
 #include "fe_common.h"
@@ -57,6 +58,11 @@ namespace {
 
 // Entity being emitted, for diagnostics that lack a source position.
 std::string current_entity;
+// File-scope routine list of the current TU, for symbol lookups
+// (alternate constructor/destructor entries are not linked from the
+// routine the call names).
+a_scope_ptr primary_scope = NULL;
+std::map<std::string, a_routine_ptr> routines_by_symbol;
 
 bool type_is_aggregate(a_type_ptr type) {
   a_type_kind kind = type->kind;
@@ -114,13 +120,15 @@ unsigned int_bits(a_type_ptr type) {
     if (type->variant.integer.bool_type) return 8;
     return int_prim_bits(type->variant.integer.int_kind);
   }
-  unsupported_f("int bits of non-integer type kind %d", (int)type->kind);
+  unsupported_f("int bits of non-integer type kind %d (while emitting %s)",
+                (int)type->kind, current_entity.c_str());
 }
 
 bool il_int_signed(a_type_ptr type) {
   type = skip_typerefs(type);
   if (type->kind != (a_type_kind)tk_integer) {
-    unsupported_f("signedness of non-integer type kind %d", (int)type->kind);
+    unsupported_f("signedness of non-integer type kind %d (while emitting %s)",
+                (int)type->kind, current_entity.c_str());
   }
   return int_kind_is_signed(type->variant.integer.int_kind);
 }
@@ -406,13 +414,16 @@ a_type synth_float_type(const char *mir_name) {
 std::string const_init_text(a_constant_ptr con);
 
 unsigned long long int_const_text_value(a_constant_ptr con) {
-  unsigned bits = int_bits(con->type);
+  // Pointer-typed integer constants are absolute addresses; they have
+  // no integer kind of their own.
+  bool pointer = skip_typerefs(con->type)->kind == (a_type_kind)tk_pointer;
+  unsigned bits = pointer ? 64 : int_bits(con->type);
   if (bits > 64) unsupported("integer constant wider than 64 bits");
   a_host_large_integer value;
   a_boolean err;
-  conv_integer_value_to_host_large_integer(&con->variant.integer_value,
-                                           il_int_signed(con->type),
-                                           &value, &err);
+  conv_integer_value_to_host_large_integer(
+      &con->variant.integer_value,
+      pointer ? (a_boolean)FALSE : il_int_signed(con->type), &value, &err);
   if (err) unsupported("integer constant conversion failed");
   return (unsigned long long)value;
 }
@@ -560,9 +571,11 @@ std::string address_const_text(a_constant_ptr con) {
 std::string const_init_text(a_constant_ptr con) {
   switch (con->kind) {
     case ck_integer:
-      // A null pointer constant is a zero integer cast to a pointer
-      // type (make_zero_of_proper_type).
-      if (skip_typerefs(con->type)->kind == (a_type_kind)tk_pointer) {
+      // A zero integer cast to a pointer type is a null pointer
+      // (make_zero_of_proper_type); any other value is an absolute
+      // address and keeps its integer value.
+      if (skip_typerefs(con->type)->kind == (a_type_kind)tk_pointer &&
+          int_const_text_value(con) == 0) {
         return "null";
       }
       return int_const_text(con);
@@ -654,6 +667,15 @@ std::string var_data_attrs(a_variable_ptr var, const std::string &name) {
 // Compiler builtins the back end models itself (never a symbol). The
 // clz/ctz family is prefix-matched: suffixes g/l/ll pick the generic
 // or long variants, all modeled the same way.
+// libstdc++'s <cmath> forwards std::isnan & co. to these builtins; they
+// are lowered to glibc's per-width classification entry points.
+bool fp_class_builtin(const std::string &name) {
+  return name == "__builtin_isnan" || name == "__builtin_isinf" ||
+         name == "__builtin_isinf_sign" || name == "__builtin_isfinite" ||
+         name == "__builtin_isnormal" || name == "__builtin_signbit" ||
+         name == "__builtin_fpclassify";
+}
+
 bool builtin_intercepted(const std::string &name) {
   if (name == "__builtin_is_constant_evaluated" ||
       name == "__builtin_expect" || name == "__builtin_unreachable" ||
@@ -699,6 +721,61 @@ std::string routine_symbol_name(a_routine_ptr rout) {
     }
   }
   return name;
+}
+
+
+// Number of named parameters of a routine (prototype list, no ellipsis).
+int routine_named_params(a_routine_ptr rout) {
+  a_type_ptr type = skip_typerefs(rout->type);
+  a_routine_type_supplement_ptr extra = type->variant.routine.extra_info;
+  int n = 0;
+  if (extra != NULL && extra->prototyped) {
+    for (a_param_type_ptr p = extra->param_type_list; p != NULL; p = p->next) {
+      ++n;
+    }
+  }
+  return n;
+}
+
+// The routine entry with `symbol`, if the TU has one.
+a_routine_ptr find_routine_symbol(const std::string &symbol) {
+  if (routines_by_symbol.empty() && primary_scope != NULL) {
+    for (a_routine_ptr r = primary_scope->routines; r != NULL; r = r->next) {
+      if (r->source_corresp.name == NULL) continue;
+      routines_by_symbol.emplace(routine_symbol_name(r), r);
+    }
+  }
+  auto it = routines_by_symbol.find(symbol);
+  return it == routines_by_symbol.end() ? NULL : it->second;
+}
+
+// A complete-object destruction that EDG lowered to the subobject
+// destructor (D2) with the hidden VTT parameter omitted. That entry
+// dereferences the VTT it is given, so a null/missing argument is not
+// valid; the complete destructor (D1) takes just `this`, fetches the
+// VTT from the class's VTT table, and destroys the same object (and its
+// virtual bases). Returns D1 for such a call, NULL to keep the callee.
+a_routine_ptr complete_destructor_for(a_routine_ptr rout, int nargs) {
+  if (rout->special_kind != (a_special_function_kind)sfk_destructor) {
+    return NULL;
+  }
+  if (routine_named_params(rout) <= nargs) {
+    return NULL;
+  }
+  std::string sym = routine_symbol_name(rout);
+  static const std::string subobject_suffix = "D2Ev";
+  if (sym.size() < subobject_suffix.size() ||
+      sym.compare(sym.size() - subobject_suffix.size(),
+                  subobject_suffix.size(), subobject_suffix) != 0) {
+    return NULL;
+  }
+  a_routine_ptr complete =
+      find_routine_symbol(sym.substr(0, sym.size() - subobject_suffix.size()) +
+                          "D1Ev");
+  if (complete == NULL || routine_named_params(complete) != nargs) {
+    return NULL;
+  }
+  return complete;
 }
 
 // Synthesized IL type for a string-literal constant:
@@ -825,6 +902,9 @@ struct FuncEmitter {
   std::map<std::pair<int, int>, std::pair<int, std::string>> block_params;
   std::map<a_dynamic_init_ptr, bool> inits_done_at_decl;
   std::map<a_statement_ptr, int> case_blocks; // stmk_switch_case -> block
+  // Block statements whose locals were already declared (a switch body
+  // declares its locals before the switch so they dominate the cases).
+  std::map<a_statement_ptr, bool> block_locals_declared;
   // Local static variable init entries reachable from the scopes
   // visited so far: a variable with init_kind initk_function_local
   // keeps its initializer in one of these (the variable itself lives
@@ -899,11 +979,18 @@ struct FuncEmitter {
   int eh_catchall_selector = 0;
   int canonical_lpad = -1;
   bool saw_try = false;
+  // Set when the body actually emitted an invoke: the personality
+  // attribute is decided after the body walk.
+  bool emitted_invoke = false;
   // Values for leck_caught_object_address / leck_thrown_object_address.
   Val caught_object;
   bool in_catch = false;
   Val thrown_object;
   bool in_throw = false;
+  // Head of the `__builtin_alloca` block list (a slot holding the last
+  // malloc'd block, whose first word links the previous one). Draining
+  // it at each return frees the temporaries `alloca` hands out.
+  Val alloca_head;
   // Calls emitted by the EH runtime itself (__cxa_throw, begin/end
   // catch) must not turn into invokes.
   int invoke_suppress = 0;
@@ -1077,13 +1164,15 @@ struct FuncEmitter {
   }
 
   long long int_const_value(a_constant_ptr con) {
-    unsigned bits = int_bits(con->type);
+    bool pointer =
+        skip_typerefs(con->type)->kind == (a_type_kind)tk_pointer;
+    unsigned bits = pointer ? 64 : int_bits(con->type);
     if (bits > 64) unsupported("integer constant wider than 64 bits");
     a_host_large_integer value;
     a_boolean err;
-    conv_integer_value_to_host_large_integer(&con->variant.integer_value,
-                                             il_int_signed(con->type),
-                                             &value, &err);
+    conv_integer_value_to_host_large_integer(
+        &con->variant.integer_value,
+        pointer ? (a_boolean)FALSE : il_int_signed(con->type), &value, &err);
     if (err) unsupported("integer constant conversion failed");
     return (long long)value;
   }
@@ -1478,6 +1567,30 @@ struct FuncEmitter {
   // Address of the storage backing an lvalue expression.
   Val place(an_expr_node_ptr expr);
 
+  // Whether an expression denotes a place (an address), including the
+  // lvalue-preserving operators EDG does not flag with is_lvalue.
+  static bool yields_place(an_expr_node_ptr expr) {
+    if (expr->is_lvalue || expr->is_xvalue) return true;
+    if (expr->kind == (an_expr_node_kind)enk_operation) {
+      an_expr_operator_kind op = expr->variant.operation.kind;
+      return op == (an_expr_operator_kind)eok_lvalue_adjust ||
+             op == (an_expr_operator_kind)eok_lvalue_cast;
+    }
+    return false;
+  }
+
+  // Evaluate in an rvalue context: a scalar lvalue operand yields the
+  // stored value, not its address (EDG leaves `?:` arms as glvalues).
+  Val eval_rvalue(an_expr_node_ptr expr) {
+    Val v = eval(expr);
+    a_type_ptr ty = skip_typerefs(expr->type);
+    if (yields_place(expr) && !type_is_aggregate(ty) &&
+        ty->kind != (a_type_kind)tk_array) {
+      return load(v, expr->type);
+    }
+    return v;
+  }
+
   // A va_list operand: an lvalue whose place is the list object, or an
   // rvalue already holding its address (array-typed va_list, SysV).
   Val va_list_place(an_expr_node_ptr expr) {
@@ -1502,6 +1615,10 @@ struct FuncEmitter {
 
   Val emit_count_zeros(const std::string &name, an_expr_node_ptr args,
                        a_type_ptr result_ty);
+  Val emit_fp_class(const std::string &name, an_expr_node_ptr args,
+                    a_type_ptr result_ty);
+  Val emit_alloca(Val size, a_type_ptr result_ty);
+  void emit_alloca_drain();
 
   Val call_addr(a_routine_ptr rout);
   Val increment(Val v, bool up);
@@ -1558,18 +1675,20 @@ Val FuncEmitter::convert_const(Val v, a_type_ptr from, a_type_ptr to) {
     unsupported("constant pointer used as an integer");
   }
   if (v.const_kind == Val::IntC) {
+    // The constant may be an absolute address (an integer constant with
+    // pointer type), which has no integer kind of its own.
+    bool from_integer = from->kind == (a_type_kind)tk_integer;
+    bool from_signed = from_integer && il_int_signed(from);
     if (to->kind == (a_type_kind)tk_integer) {
       // Bit pattern in the low bits of int_val is already correct for
       // truncation; zero/sign extension re-derives the mathematical
       // value of the result width.
-      unsigned fb = int_bits(from);
+      unsigned fb = from_integer ? int_bits(from) : 64;
       unsigned tb = int_bits(to);
       long long result = v.int_val;
-      if (tb > fb) {
-        if (!il_int_signed(from)) {
-          result = (long long)(unsigned long long)v.int_val &
-                   (fb >= 64 ? -1 : (long long)((1ULL << fb) - 1));
-        }
+      if (tb > fb && !from_signed) {
+        result = (long long)(unsigned long long)v.int_val &
+                 (fb >= 64 ? -1 : (long long)((1ULL << fb) - 1));
       }
       if (type_is_bool(to)) {
         result = result != 0;
@@ -1579,9 +1698,8 @@ Val FuncEmitter::convert_const(Val v, a_type_ptr from, a_type_ptr to) {
       return v;
     }
     if (to->kind == (a_type_kind)tk_float) {
-      double d = il_int_signed(from)
-                     ? (double)v.int_val
-                     : (double)(unsigned long long)v.int_val;
+      double d = from_signed ? (double)v.int_val
+                             : (double)(unsigned long long)v.int_val;
       return double_const_to(to, d);
     }
     unsupported_f("constant conversion %s -> %s", ty_name(from).c_str(),
@@ -1665,12 +1783,19 @@ Val FuncEmitter::double_const_to(a_type_ptr to, double d) {
 Val FuncEmitter::convert(Val v, a_type_ptr from_il, a_type_ptr to_il) {
   a_type_ptr from = skip_typerefs(from_il);
   a_type_ptr to = skip_typerefs(to_il);
-  if (ty_name(from) == ty_name(to)) return v;
-  if (to->kind == (a_type_kind)tk_void) return v;
+  // Rebind to the destination IL type on every identity path: `v.ty`
+  // may be a stack-synthesized type (pointer_arith's i64) that dies with
+  // the caller's frame, and the value outlives it.
+  auto retyped = [&](Val value) {
+    value.ty = to_il;
+    return value;
+  };
+  if (ty_name(from) == ty_name(to)) return retyped(v);
+  if (to->kind == (a_type_kind)tk_void) return retyped(v);
   if (from->kind == (a_type_kind)tk_array &&
       to->kind == (a_type_kind)tk_pointer) {
     // Array-to-pointer decay: the value already is the address.
-    return v;
+    return retyped(v);
   }
   if (type_is_aggregate(from) || type_is_aggregate(to)) {
     unsupported_f("cast involving aggregate type (%s -> %s)",
@@ -1723,7 +1848,7 @@ Val FuncEmitter::convert(Val v, a_type_ptr from_il, a_type_ptr to_il) {
       emit("%%%d:%s = %s %%%d", n, ty_name(to).c_str(), op, v.n);
       return val(n, to);
     }
-    return v;
+    return retyped(v);
   }
   if (from->kind == (a_type_kind)tk_integer &&
       to->kind == (a_type_kind)tk_float) {
@@ -1746,7 +1871,7 @@ Val FuncEmitter::convert(Val v, a_type_ptr from_il, a_type_ptr to_il) {
     unsigned fb = float_kind_bytes(from->variant.float_kind);
     unsigned tb = float_kind_bytes(to->variant.float_kind);
     const char *op = tb < fb ? "fptrunc" : "fpext";
-    if (fb == tb) return v;
+    if (fb == tb) return retyped(v);
     int n = new_value();
     ensure_open();
     emit("%%%d:%s = %s %%%d", n, ty_name(to).c_str(), op, v.n);
@@ -1754,6 +1879,56 @@ Val FuncEmitter::convert(Val v, a_type_ptr from_il, a_type_ptr to_il) {
   }
   unsupported_f("conversion %s -> %s", ty_name(from).c_str(),
                 ty_name(to).c_str());
+}
+
+// `__builtin_alloca`: a malloc'd block whose first word links the
+// previous one, so every return can drain the list (the C front end's
+// scheme). Sixteen bytes of header keep malloc's 16-byte alignment for
+// the caller's bytes.
+Val FuncEmitter::emit_alloca(Val size, a_type_ptr result_ty) {
+  a_type i64t = synth_int_type(64, TRUE);
+  a_type_ptr vp = void_ptr_il_type();
+  if (alloca_head.n < 0) {
+    alloca_head = alloca(vp);
+    store(alloca_head, const_misc_val(vp, "null"));
+  }
+  Val sz = convert(size, size.ty, &i64t);
+  Val header = int_const(16, &i64t);
+  ensure_open();
+  int t = new_value();
+  emit("%%%d:i64 = add %s, %s", t, opnd(sz).c_str(), opnd(header).c_str());
+  ensure_open();
+  int b = new_value();
+  emit("%%%d:ptr(void) = call.ext @malloc i64 %%%d", b, t);
+  Val block = val(b, vp);
+  Val prev = load(alloca_head, vp);
+  store(block, prev);
+  store(alloca_head, block);
+  return byte_offset_addr(block, 16, result_ty);
+}
+
+// Free every `alloca` block before a return. Unwind paths keep their
+// blocks until the frame is gone (same limitation as the C front end's
+// cleanup ordering for VLA storage).
+void FuncEmitter::emit_alloca_drain() {
+  if (alloca_head.n < 0) return;
+  a_type bty = synth_bool_type();
+  a_type_ptr vp = void_ptr_il_type();
+  int loop = new_block();
+  int body = new_block();
+  int done = new_block();
+  emit_br(loop);
+  start_block(loop);
+  Val head = load(alloca_head, vp);
+  Val is_null = icmp("eq", head, const_misc_val(vp, "null"), &bty);
+  emit_brif(is_null, done, -1, body, -1);
+  start_block(body);
+  Val next = load(head, vp);
+  ensure_open();
+  emit("call.ext @free ptr(void) %%%d", head.n);
+  store(alloca_head, next);
+  emit_br(loop);
+  start_block(done);
 }
 
 // Binary arithmetic/comparison op dispatch, with the signedness taken
@@ -2038,10 +2213,12 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       a_constant_ptr con = expr->variant.constant.ptr;
       switch (con->kind) {
         case ck_integer:
+          // A zero integer cast to a pointer type is a null pointer;
+          // any other value is an absolute address.
           if (skip_typerefs(con->type)->kind == (a_type_kind)tk_pointer) {
-            // Null pointer constant: a zero integer cast to a pointer
-            // type.
-            return const_misc_val(con->type, "null");
+            long long value = (long long)int_const_text_value(con);
+            if (value == 0) return const_misc_val(con->type, "null");
+            return const_int_val(value, con->type);
           }
           return const_int_val(int_const_value(con), con->type);
         case ck_float: {
@@ -2241,8 +2418,20 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       emit("%%%d:bool = icmp.eq %s, 0", n, opnd(b).c_str());
       return convert(val(n, &bty), &bty, result_ty);
     }
-    case eok_cast:
-      return convert(eval(op1), op1->type, result_ty);
+    case eok_cast: {
+      // `eok_cast` also spells the implicit lvalue-to-rvalue conversion
+      // EDG inserts for `?:` arms and similar spots: reading an lvalue
+      // operand yields the stored value, not its address, and the
+      // source and result types are identical so `convert` alone would
+      // pass the address through.
+      Val v = eval(op1);
+      a_type_ptr from = skip_typerefs(op1->type);
+      if (yields_place(op1) && !type_is_aggregate(from) &&
+          from->kind != (a_type_kind)tk_array) {
+        v = load(v, op1->type);
+      }
+      return convert(v, op1->type, result_ty);
+    }
     case eok_lvalue_cast:
     case eok_lvalue_adjust:
       // An lvalue-preserving conversion; the address is unchanged.
@@ -2465,14 +2654,14 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       start_block(b_then);
       // A void ?: still evaluates both arms: they carry side effects
       // (EDG lowers EH-protected statements into a setjmp ?:).
-      Val tv = eval(op2);
+      Val tv = eval_rvalue(op2);
       if (has_value) {
         tv = convert(tv, op2->type, result_ty);
         store_or_copy(slot, tv, result_ty);
       }
       emit_br(b_end);
       start_block(b_else);
-      Val ev = eval(op3);
+      Val ev = eval_rvalue(op3);
       if (has_value) {
         ev = convert(ev, op3->type, result_ty);
         store_or_copy(slot, ev, result_ty);
@@ -2480,7 +2669,20 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       emit_br(b_end);
       start_block(b_end);
       if (!has_value) return val(-1, result_ty);
+      // A glvalue `?:` is the selected arm's place.
+      if (expr->is_lvalue || expr->is_xvalue) return slot;
       return load(slot, result_ty);
+    }
+    case eok_bassign: {
+      // Block assignment (copy ctor/assignment lowering): memcpy the
+      // source's object bytes into the destination lvalue. The source
+      // is an lvalue or an array rvalue; either way its value is the
+      // address of the bytes.
+      Val dst = place(op1);
+      Val src = eval(op2);
+      a_type_ptr src_ty = skip_typerefs(op2->type);
+      memcpy_bytes(dst, src, (unsigned long long)src_ty->size);
+      return val(-1, result_ty);
     }
     case eok_comma:
       eval(op1);
@@ -2593,10 +2795,17 @@ Val FuncEmitter::pointer_arith(an_expr_operator_kind op, Val base, Val idx,
         pointee_index_step_illegal(elem)) {
       // Struct/array/void pointees: gep index steps cannot express the
       // stride; scale bytes explicitly. A typedef pointee (std::string)
-      // is a typeref whose own size is 0 by definition.
+      // is a typeref whose own size is 0 by definition. The helper takes
+      // the result's *pointee* and builds the pointer type from it; handing
+      // it the pointer type made the value one level too deep, so a later
+      // `p + n` stepped by a pointer size instead of the element size.
       a_type_ptr elem_ty = skip_typerefs(elem);
+      a_type_ptr result_pointee = skip_typerefs(result_ty);
+      if (result_pointee->kind == (a_type_kind)tk_pointer) {
+        result_pointee = result_pointee->variant.pointer.type;
+      }
       return scaled_byte_addr(base, idx, (unsigned long long)elem_ty->size,
-                              result_ty);
+                              result_pointee);
     }
     bool is_const;
     return gep(base, elem, gep_step(idx, &is_const));
@@ -2684,13 +2893,142 @@ Val FuncEmitter::emit_count_zeros(const std::string &name,
   return convert(load(slot, u64t), u64t, result_ty);
 }
 
+
+// __builtin_isnan / isinf / isfinite / isnormal / signbit / fpclassify.
+// glibc exports the classification per float width (__isnan, __isnanf,
+// __isnanl, __fpclassify, ...), which keeps these out of the MIR text
+// and matches <math.h>'s own implementation. The long-double entry is
+// f80 on x86 and f128 elsewhere, like the C front end's long double.
+Val FuncEmitter::emit_fp_class(const std::string &name, an_expr_node_ptr args,
+                               a_type_ptr result_ty) {
+  an_expr_node_ptr x_expr = args;
+  Val codes[5];
+  bool has_codes = name == "__builtin_fpclassify";
+  if (has_codes) {
+    an_expr_node_ptr c = args;
+    for (int i = 0; i < 5 && c != NULL; ++i, c = c->next) {
+      codes[i] = convert(eval(c), c->type, result_ty);
+    }
+    x_expr = c;
+  }
+  if (x_expr == NULL) {
+    unsupported_f("%s without an argument", name.c_str());
+  }
+  a_type_ptr x_ty = skip_typerefs(x_expr->type);
+  if (x_ty->kind != (a_type_kind)tk_float) {
+    unsupported_f("%s on a non-float argument", name.c_str());
+  }
+  const char *suffix = "";
+  switch (x_ty->variant.float_kind) {
+    case fk_float:
+    case fk_std_float32:
+      suffix = "f";
+      break;
+    case fk_long_double:
+    case fk_float80:
+    case fk_float128:
+    case fk_std_float128:
+      suffix = "l";
+      break;
+    default:
+      break;
+  }
+  Val x = eval(x_expr);
+  a_type i32 = synth_int_type(32, TRUE);
+  a_type bty = synth_bool_type();
+  auto call_helper = [&](const char *base) {
+    ensure_open();
+    int n = new_value();
+    emit("%%%d:i32 = call.ext @%s%s %s %s", n, base, suffix,
+         ty_name(x_ty).c_str(), opnd(x).c_str());
+    return val(n, &i32);
+  };
+  auto truth = [&](Val v) {
+    ensure_open();
+    int n = new_value();
+    emit("%%%d:bool = icmp.ne %%%d, 0", n, v.n);
+    return val(n, &bty);
+  };
+  if (name == "__builtin_isnan") {
+    return convert(call_helper("__isnan"), &i32, result_ty);
+  }
+  if (name == "__builtin_isinf") {
+    return convert(call_helper("__isinf"), &i32, result_ty);
+  }
+  if (name == "__builtin_isfinite") {
+    return convert(call_helper("__finite"), &i32, result_ty);
+  }
+  if (name == "__builtin_signbit") {
+    return convert(call_helper("__signbit"), &i32, result_ty);
+  }
+  if (name == "__builtin_isnormal") {
+    Val cls = call_helper("__fpclassify");
+    ensure_open();
+    int n = new_value();
+    // glibc's FP_NORMAL is 4 (FP_NAN 0, FP_INFINITE 1, FP_ZERO 2,
+    // FP_SUBNORMAL 3).
+    emit("%%%d:bool = icmp.eq %%%d, 4", n, cls.n);
+    return convert(val(n, &bty), &bty, result_ty);
+  }
+  if (name == "__builtin_isinf_sign") {
+    Val inf = truth(call_helper("__isinf"));
+    Val neg = truth(call_helper("__signbit"));
+    ensure_open();
+    int one = new_value();
+    emit("%%%d:i32 = select %%%d, i32(-1), i32(1)", one, neg.n);
+    int res = new_value();
+    emit("%%%d:i32 = select %%%d, %%%d, i32(0)", res, inf.n, one);
+    return convert(val(res, &i32), &i32, result_ty);
+  }
+  // fpclassify: classify once, then pick the caller's code per category.
+  // The codes are ordered nan, infinite, normal, subnormal, zero, while
+  // glibc's classifier returns nan=0, infinite=1, zero=2, subnormal=3,
+  // normal=4, so normal is the fallthrough case.
+  Val cls = call_helper("__fpclassify");
+  Val res = codes[2];
+  static const int classifier_class[4] = {3, 2, 1, 0};
+  static const int code_arg[4] = {3, 4, 1, 0};
+  for (int k = 0; k < 4; ++k) {
+    ensure_open();
+    int cmp = new_value();
+    emit("%%%d:bool = icmp.eq %%%d, %d", cmp, cls.n, classifier_class[k]);
+    int sel = new_value();
+    emit("%%%d:%s = select %%%d, %s, %s", sel, ty_name(result_ty).c_str(), cmp,
+         opnd(codes[code_arg[k]]).c_str(), opnd(res).c_str());
+    res = val(sel, result_ty);
+  }
+  return res;
+}
 Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
                            a_type_ptr result_ty) {
+  // A reference parameter takes the address of its argument; every other
+  // parameter takes the stored value, even when EDG leaves the argument as
+  // a bare glvalue (e.g. the synthesized inheriting-constructor base call).
+  a_type_ptr callee_ty =
+      selector->kind == (an_expr_node_kind)enk_routine
+          ? skip_typerefs(selector->variant.routine.ptr->type)
+          : skip_typerefs(selector->type);
+  if (callee_ty->kind == (a_type_kind)tk_pointer) {
+    callee_ty = skip_typerefs(callee_ty->variant.pointer.type);
+  }
+  a_param_type_ptr formal = NULL;
+  if (callee_ty->kind == (a_type_kind)tk_routine) {
+    a_routine_type_supplement_ptr extra =
+        callee_ty->variant.routine.extra_info;
+    if (extra != NULL && extra->prototyped) formal = extra->param_type_list;
+  }
   std::vector<Val> argv;
   std::string args_text;
   an_expr_node_ptr arg_node = args;
-  for (an_expr_node_ptr a = args; a != NULL; a = a->next) {
-    argv.push_back(eval(a));
+  for (an_expr_node_ptr a = args; a != NULL;
+       a = a->next, formal = formal != NULL ? formal->next : NULL) {
+    bool by_reference = false;
+    if (formal != NULL) {
+      a_type_ptr pty = skip_typerefs(formal->type);
+      by_reference = pty->kind == (a_type_kind)tk_pointer &&
+                     pty->variant.pointer.is_reference;
+    }
+    argv.push_back(by_reference ? eval(a) : eval_rvalue(a));
   }
   // Argument types come from the IL argument nodes: a decayed array
   // argument spells ptr(elem), an aggregate argument spells its
@@ -2718,6 +3056,7 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
   };
   auto finish_invoke = [&]() {
     if (!eh_active) return;
+    emitted_invoke = true;
     make_lpad();
     terminated = true;
     EhScope pad;
@@ -2730,7 +3069,20 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
   ensure_open();
   if (selector->kind == (an_expr_node_kind)enk_routine) {
     a_routine_ptr rout = selector->variant.routine.ptr;
+    // A complete-object destruction lowered to the subobject destructor
+    // without its VTT argument must go to the complete destructor.
+    int nargs = 0;
+    for (an_expr_node_ptr a = args; a != NULL; a = a->next) ++nargs;
+    if (a_routine_ptr complete = complete_destructor_for(rout, nargs)) {
+      rout = complete;
+    }
     std::string name = routine_symbol_name(rout);
+    if (fp_class_builtin(name)) {
+      return emit_fp_class(name, args, result_ty);
+    }
+    if (name == "__builtin_alloca" && args != NULL) {
+      return emit_alloca(eval(args), result_ty);
+    }
     // Compiler builtins the back end must model itself.
     if (builtin_intercepted(name)) {
       if (name == "__builtin_is_constant_evaluated") {
@@ -2865,10 +3217,15 @@ void FuncEmitter::store_const_into(Val addr, a_constant_ptr con,
   }
   switch (con->kind) {
     case ck_integer:
+      // A zero integer cast to a pointer type is a null pointer; any
+      // other value is an absolute address.
       if (skip_typerefs(con->type)->kind == (a_type_kind)tk_pointer) {
-        // Null pointer constant: a zero integer cast to a pointer
-        // type.
-        store(addr, const_misc_val(con->type, "null"));
+        long long value = (long long)int_const_text_value(con);
+        if (value == 0) {
+          store(addr, const_misc_val(con->type, "null"));
+        } else {
+          store(addr, const_int_val(value, con->type));
+        }
         return;
       }
       store(addr, const_int_val(int_const_value(con), con->type));
@@ -3033,6 +3390,8 @@ void FuncEmitter::do_dynamic_init(a_dynamic_init_ptr dip) {
 // Locals live on the associated scope's nonstatic_variables list, not
 // on stmk_decl statements -- mirrors c_gen_be's dump_block_declarations.
 void FuncEmitter::declare_block_locals(a_statement_ptr block) {
+  if (block_locals_declared.count(block)) return;
+  block_locals_declared.emplace(block, true);
   a_scope_ptr scope = NULL;
   if (func_scope != NULL && func_scope->assoc_block == block) {
     scope = func_scope;
@@ -3175,8 +3534,19 @@ static a_variable_ptr handler_typeinfo_var(a_handler_ptr handler) {
   return NULL;
 }
 
+static bool has_destruction_location(a_dynamic_init_ptr dip);
+
 void FuncEmitter::scan_eh_dynamic_init(a_dynamic_init_ptr dip) {
   if (dip == NULL) return;
+  // A constructible object that needs a destructor turns calls during
+  // its lifetime into invokes, even when the cleanup-state chain is
+  // only reachable through the lowering's own bookkeeping. The
+  // personality must then be on the .func line, which is printed
+  // before the body; over-approximating here is harmless (a function
+  // with no call sites still gets a plain FDE).
+  if (dip->destructor != NULL && has_destruction_location(dip)) {
+    saw_try = true;
+  }
   if (dip->kind == (a_dynamic_init_kind)dik_expression) {
     scan_eh_expr(dip->variant.expression);
   }
@@ -3476,9 +3846,15 @@ void FuncEmitter::emit_cleanup_to(size_t base) {
     }
     if (d->destructor == NULL || !has_destruction_location(d)) continue;
     Val addr = destruction_address(d);
+    a_routine_ptr dtor = d->destructor;
+    // The same complete-object case as in call_emit: never call the
+    // subobject destructor without its VTT argument.
+    if (a_routine_ptr complete = complete_destructor_for(dtor, 1)) {
+      dtor = complete;
+    }
     bool defined =
-        d->destructor->function_def_number != NULL_function_def_number;
-    std::string name = routine_symbol_name(d->destructor);
+        dtor->function_def_number != NULL_function_def_number;
+    std::string name = routine_symbol_name(dtor);
     ensure_open();
     ++invoke_suppress;
     int result = new_value();
@@ -3858,6 +4234,16 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
         }
       }
       bool has_explicit_default = default_block >= 0;
+      // The body is a block; its locals (the case bodies' temporaries)
+      // must be allocated in a block that dominates every case. Emit
+      // them here, before the switch terminator: declaring them when
+      // the block is walked would put them in a block no case branches
+      // to.
+      a_statement_ptr switch_body = stmt->variant.switch_stmt.body_statement;
+      if (switch_body != NULL &&
+          switch_body->kind == (a_statement_kind)stmk_block) {
+        declare_block_locals(switch_body);
+      }
       if (scrut_const) {
         // A constant scrutinee never reaches the text as a switch
         // (the parser requires a value operand): branch to the
@@ -3920,8 +4306,10 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
           if (!type_is_aggregate(skip_typerefs(ret_ty))) {
             v = convert(v, stmt->expr->type, ret_ty);
           }
+          emit_alloca_drain();
           emit("ret %s", opnd(v).c_str());
         } else {
+          emit_alloca_drain();
           emit("ret");
         }
       } else {
@@ -3931,8 +4319,10 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
           // A value-less return in a non-void function: unreachable
           // code after a [[noreturn]] call. Keep the terminator well
           // formed.
+          emit_alloca_drain();
           emit("ret undef");
         } else {
+          emit_alloca_drain();
           emit("ret");
         }
       }
@@ -4129,11 +4519,21 @@ void emit_routine_sig(a_routine_ptr rout, std::string *out) {
   bool variadic = extra != NULL && extra->has_ellipsis;
   std::string sig = "sig=(";
   bool first = TRUE;
+  // A by-value aggregate return whose class has a copy constructor is
+  // spelled as an explicit leading out-pointer parameter. Mark it so the
+  // ABI passes it in the struct-return location (x8 on AAPCS64, the
+  // first GP register elsewhere) like precompiled C++ code expects.
+  int sret_index = -1;
+  if (extra != NULL && extra->value_returned_as_parameter) {
+    sret_index = extra->return_value_parameter_follows_this ? 1 : 0;
+  }
   if (extra != NULL && extra->prototyped) {
+    int index = 0;
     for (a_param_type_ptr param = extra->param_type_list; param != NULL;
-         param = param->next) {
+         param = param->next, ++index) {
       if (!first) sig += ", ";
       first = FALSE;
+      if (index == sret_index) sig += "sret ";
       sig += ty_name(param->type);
     }
   }
@@ -4152,6 +4552,49 @@ void emit_extern_routine(a_routine_ptr rout) {
   std::string sig;
   emit_routine_sig(rout, &sig);
   std::fprintf(f_out, ".extern @%s %s\n", sym.c_str(), sig.c_str());
+}
+
+// Per-width floating-point classification entry points exported by
+// glibc (libm/libc), reached from libstdc++'s <cmath> builtins.
+void emit_fp_class_externs() {
+#if FP_LONG_DOUBLE_IS_BINARY128
+  const char *ld = "f128";
+#else
+  const char *ld = "f80";
+#endif
+  struct Entry {
+    const char *name;
+    const char *ty;
+  };
+  static const Entry entries[] = {
+      {"__isnan", "f64"},      {"__isnanf", "f32"},       {"__isnanl", ld},
+      {"__isinf", "f64"},      {"__isinff", "f32"},       {"__isinfl", ld},
+      {"__finite", "f64"},     {"__finitef", "f32"},      {"__finitel", ld},
+      {"__signbit", "f64"},    {"__signbitf", "f32"},     {"__signbitl", ld},
+      {"__fpclassify", "f64"}, {"__fpclassifyf", "f32"},  {"__fpclassifyl", ld},
+  };
+  for (const auto &entry : entries) {
+    if (emitted_extern_syms.count(entry.name)) continue;
+    emitted_extern_syms.emplace(entry.name, true);
+    std::fprintf(f_out, ".extern @%s sig=(%s) -> i32\n", entry.name, entry.ty);
+  }
+}
+
+// Runtime support for lowered builtins: `__builtin_alloca` is a
+// malloc'd block list drained at every return.
+void emit_builtin_support_externs() {
+  static const struct {
+    const char *name;
+    const char *sig;
+  } entries[] = {
+      {"malloc", "sig=(i64) -> ptr(void)"},
+      {"free", "sig=(ptr(void)) -> void"},
+  };
+  for (const auto &entry : entries) {
+    if (emitted_extern_syms.count(entry.name)) continue;
+    emitted_extern_syms.emplace(entry.name, true);
+    std::fprintf(f_out, ".extern @%s %s\n", entry.name, entry.sig);
+  }
 }
 
 // Itanium C++ EH entry points provided by libstdc++/libgcc. Declared
@@ -4222,10 +4665,18 @@ void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
   if (weak) attrs += " weak";
   std::string sig;
   emit_routine_sig(rout, &sig);
-  std::fprintf(f_out, ".func @%s%s %s%s\n",
-               entity_name(&rout->source_corresp, "routine").c_str(),
-               attrs.c_str(), sig.c_str(),
-               em.saw_try ? " personality=@__gxx_personality_v0" : "");
+  // The personality is a `.func` attribute, but whether an invoke is
+  // emitted is only known after the body walk (EDG's cleanup-state
+  // chain can hide try regions the statement scan never visits).
+  // Buffer the body, then print the header with the right attribute.
+  FILE *outer_out = f_out;
+  char *body = NULL;
+  size_t body_len = 0;
+  f_out = open_memstream(&body, &body_len);
+  if (f_out == NULL) {
+    f_out = outer_out;
+    unsupported("cannot buffer function body");
+  }
   if (!em.params.empty()) {
     std::fprintf(f_out, ".params ");
     for (size_t i = 0; i < em.params.size(); i++) {
@@ -4254,12 +4705,22 @@ void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
   em.walk_statement(scope->assoc_block);
   if (!em.terminated) {
     a_type_ptr ret_ty = skip_typerefs(rout->type)->variant.routine.return_type;
+    em.emit_alloca_drain();
     if (skip_typerefs(ret_ty)->kind == (a_type_kind)tk_void) {
       em.emit("ret");
     } else {
       em.emit("ret undef");
     }
   }
+  std::fclose(f_out);
+  f_out = outer_out;
+  bool eh = em.saw_try || em.emitted_invoke;
+  std::fprintf(f_out, ".func @%s%s %s%s\n",
+               entity_name(&rout->source_corresp, "routine").c_str(),
+               attrs.c_str(), sig.c_str(),
+               eh ? " personality=@__gxx_personality_v0" : "");
+  if (body_len != 0) std::fwrite(body, 1, body_len, f_out);
+  std::free(body);
 }
 
 void flush_pending_strings() {
@@ -4335,6 +4796,8 @@ void mir_gen_be() {
     std::exit(3);
   }
   a_scope_ptr scope = il_header.primary_scope;
+  primary_scope = scope;
+  routines_by_symbol.clear();
   // Interfaces to routines not defined in this TU.
   for (a_routine_ptr rout = scope->routines; rout != NULL; rout = rout->next) {
     if (ignore_routine_in_back_end(rout) || rout->superseded_external) continue;
@@ -4351,6 +4814,8 @@ void mir_gen_be() {
     }
   }
   emit_eh_runtime_externs();
+  emit_fp_class_externs();
+  emit_builtin_support_externs();
   // String literals referenced from function bodies, hoisted ahead of
   // the bodies so names resolve in one pass.
   for (a_routine_ptr rout = scope->routines; rout != NULL; rout = rout->next) {

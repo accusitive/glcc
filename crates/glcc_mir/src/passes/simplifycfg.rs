@@ -625,11 +625,10 @@ impl SoleUse {
     fn relocate(&mut self, value: Value, from: Block, to: Block, count: u32) {
         let index = value.index();
         debug_assert!(self.seen[index], "relocating a use that was never noted");
-        self.total[index] -= count;
         if self.block[index] == Some(from) {
-            // All uses were here, so the rest are now in `to` only when
-            // these were the last ones.
-            self.block[index] = if self.total[index] == 0 { Some(to) } else { None };
+            // All uses were here, so they all move to `to` only when this
+            // was every one of them; otherwise they are now spread.
+            self.block[index] = if count == self.total[index] { Some(to) } else { None };
         }
     }
 

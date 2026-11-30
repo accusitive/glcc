@@ -57,6 +57,7 @@ fn legalize_sig(sig: &Signature) -> Signature {
         params: sig.params.iter().map(legalize_ty).collect(),
         ret: legalize_ty(&sig.ret),
         variadic: sig.variadic,
+        sret: sig.sret,
     }
 }
 

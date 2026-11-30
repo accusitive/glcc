@@ -503,6 +503,8 @@ fn parse_sig(c: &mut Cursor) -> Result<Signature, MirParseError> {
     c.expect_punct('(')?;
     let mut params = Vec::new();
     let mut variadic = false;
+    // `sret T` marks the hidden out-pointer of an aggregate return.
+    let sret = c.eat_word("sret");
     loop {
         if c.eat_punct(')') {
             break;
@@ -518,9 +520,12 @@ fn parse_sig(c: &mut Cursor) -> Result<Signature, MirParseError> {
             break;
         }
     }
+    if sret && params.is_empty() {
+        return Err(c.err("sret parameter list is empty"));
+    }
     c.expect_word("->")?;
     let ret = parse_ty(c)?;
-    Ok(Signature { params, ret, variadic })
+    Ok(Signature { params, ret, variadic, sret })
 }
 
 // ---------------------------------------------------------------------------
@@ -1234,6 +1239,8 @@ fn materialize(module: &mut Module, ctx: &FnCtx, raw: RawOperand, expected: Opti
             let ty = expected.ok_or_else(|| err("integer constant has no type from context".into()))?;
             let bits = match ty {
                 Ty::Int { bits } | Ty::WideInt { bits } => *bits,
+                // An absolute address spelled as an integer constant.
+                Ty::Ptr { bits, .. } => *bits,
                 Ty::Bool => {
                     if value != 0 && value != 1 {
                         return Err(err("boolean constant must be 0 or 1".to_string()));

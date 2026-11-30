@@ -407,7 +407,15 @@ pub(crate) fn operand(&mut self, builder: &mut FunctionBuilder, mir_value: mir::
     }
     let data = &self.func.values[mir_value];
     let mir::Def::Const(c) = &data.def else {
-        panic!("MIR value used before definition: {:?} of type {:?} in {}", data.def, data.ty, self.func.name);
+        let def_block = match data.def {
+            mir::Def::Inst(inst) => Some(self.func.insts[inst].block),
+            mir::Def::Param(block, _) => Some(block),
+            _ => None,
+        };
+        panic!(
+            "MIR value used before definition: {:?} of type {:?} in {} (use in {:?}, def in {:?})",
+            data.def, data.ty, self.func.name, self.current, def_block
+        );
     };
     let c = c.clone();
     let ty = data.ty.clone();

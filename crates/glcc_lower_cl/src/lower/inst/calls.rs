@@ -106,7 +106,7 @@ impl<'m> Body<'m> {
         result_ty: &Option<mir::Ty>,
         result: Option<mir::Value>,
     ) -> Option<ClifValue> {
-        let layout = abi::layout_sig(self.target, &sig.params, &sig.ret, sig.variadic);
+        let layout = abi::layout_sig_sret(self.target, &sig.params, &sig.ret, sig.variadic, sig.sret);
         let addr = self.addr_operand(builder, callee);
         emit_call(
             self,

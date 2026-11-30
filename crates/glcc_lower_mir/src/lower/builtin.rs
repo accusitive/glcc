@@ -14,7 +14,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 return id;
             }
         }
-        module.module.push_extern(name, mir::Signature { params, ret, variadic: false })
+        module.module.push_extern(name, mir::Signature { params, ret, variadic: false, sret: false })
     }
 
     /// Which `va_*` builtin a call target names, if any.

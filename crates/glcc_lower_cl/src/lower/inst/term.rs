@@ -173,7 +173,7 @@ impl<'m> Body<'m> {
                     mir::InvokeCallee::Extern(e) => (CallTarget::External(e), extern_layouts[&e].clone()),
                     mir::InvokeCallee::Indirect(v) => {
                         let addr = self.addr_operand(builder, v);
-                        let layout = abi::layout_sig(self.target, &sig.params, &sig.ret, sig.variadic);
+                        let layout = abi::layout_sig_sret(self.target, &sig.params, &sig.ret, sig.variadic, sig.sret);
                         (CallTarget::Indirect { addr, variadic: sig.variadic }, layout)
                     }
                 };

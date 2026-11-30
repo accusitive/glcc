@@ -343,13 +343,32 @@ pub fn aggregate_pieces(target: Target, ty: &mir::Ty) -> Option<Vec<(u64, Type)>
 /// walk, so counting happens once and callers and callees agree
 /// without communicating.
 pub fn layout_sig(target: Target, params: &[mir::Ty], ret: &mir::Ty, variadic: bool) -> SigLayout {
+    layout_sig_sret(target, params, ret, variadic, false)
+}
+
+/// [`layout_sig`] for a signature whose first parameter is the explicit
+/// hidden out-pointer of an aggregate return (`Signature::sret`). It
+/// takes the ABI's struct-return location and does not shift the
+/// remaining parameters past a normal register on AAPCS64.
+pub fn layout_sig_sret(target: Target, params: &[mir::Ty], ret: &mir::Ty, variadic: bool, sret_first: bool) -> SigLayout {
     let ret_loc = classify_ret(target, ret);
     let mut counters = Counters::default();
     let mut slots = Vec::new();
     let mut returns = Vec::new();
     // x86-64 and RISC-V pass the hidden out-pointer in the first GP
     // register, shifting everything; AAPCS64 uses dedicated x8.
-    if matches!(ret_loc, RetLoc::Sret) {
+    if sret_first && !params.is_empty() {
+        // EDG-spelled hidden out-pointer: the first parameter itself
+        // travels in the struct-return location.
+        slots.push(Slot {
+            ty: types::I64,
+            purpose: ArgumentPurpose::StructReturn,
+            kind: SlotKind::Value { owner: 0, offset: 0 },
+        });
+        if target.arch != Arch::Aarch64 {
+            counters.gp += 1;
+        }
+    } else if matches!(ret_loc, RetLoc::Sret) {
         slots.push(Slot {
             ty: types::I64,
             purpose: ArgumentPurpose::StructReturn,
@@ -374,7 +393,11 @@ pub fn layout_sig(target: Target, params: &[mir::Ty], ret: &mir::Ty, variadic: b
         named_fp: 0,
         named_stack_bytes: 0,
     };
-    for (i, param) in params.iter().enumerate() {
+    if sret_first && !params.is_empty() {
+        layout.params.push(ParamLoc::Regs(vec![(0, types::I64)]));
+    }
+    let first_natural = usize::from(sret_first && !params.is_empty());
+    for (i, param) in params.iter().enumerate().skip(first_natural) {
         // 16-aligned small composites round the X/GP counter to even on
         // AAPCS64 and RISC-V, consuming the skipped register with a pad.
         if even_slot_skip(target, param) && counters.gp % 2 == 1 {

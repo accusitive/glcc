@@ -163,7 +163,7 @@ pub(crate) fn lower_module_impl<M: Module>(
     let mut wrappers = Wrappers::default();
     let mut layouts = HashMap::new();
     for (id, func) in mir_module.funcs.iter_enumerated() {
-        layouts.insert(id, abi::layout_sig(target, &func.sig.params, &func.sig.ret, func.sig.variadic));
+        layouts.insert(id, abi::layout_sig_sret(target, &func.sig.params, &func.sig.ret, func.sig.variadic, func.sig.sret));
     }
     let mut ids = HashMap::new();
     for (id, func) in mir_module.funcs.iter_enumerated() {
@@ -242,13 +242,13 @@ pub(crate) fn lower_module_impl<M: Module>(
         if !used_externs.contains(&id) {
             continue;
         }
-        let layout = abi::layout_sig(target, &ext.sig.params, &ext.sig.ret, false);
+        let layout = abi::layout_sig_sret(target, &ext.sig.params, &ext.sig.ret, false, ext.sig.sret);
         let sig = abi::clif_signature(&layout, target.call_conv());
         let clif_id = clif
             .declare_function(&ext.name, import_linkage(ext.weak), &sig)
             .unwrap_or_else(|e| panic!("cannot declare extern {}: {e}", ext.name));
         extern_ids.insert(id, clif_id);
-        extern_layouts.insert(id, abi::layout_sig(target, &ext.sig.params, &ext.sig.ret, ext.sig.variadic));
+        extern_layouts.insert(id, abi::layout_sig_sret(target, &ext.sig.params, &ext.sig.ret, ext.sig.variadic, ext.sig.sret));
     }
     let mut data_ids = HashMap::new();
     // Thread-local globals address through `tls_value`, not
