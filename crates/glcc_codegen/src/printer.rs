@@ -54,11 +54,17 @@ impl Printer {
                 };
                 let ops: Vec<String> = inst.ops.iter().map(|o| operand_text(o, reginfo)).collect();
                 let ops_text = if ops.is_empty() { String::new() } else { format!(" {}", ops.join(", ")) };
-                let branch_text = inst
+                let mut branch_text = inst
                     .branch
                     .as_ref()
                     .map(|br| format!("   ; -> {:?}", br.targets.iter().map(|t| format!(".L{t}")).collect::<Vec<_>>()))
                     .unwrap_or_default();
+                if let Some(table) = &inst.jump_table {
+                    branch_text.push_str(&format!(
+                        " table {:?}",
+                        table.entries.iter().map(|t| format!(".L{t}")).collect::<Vec<_>>()
+                    ));
+                }
                 self.out.push_str(&format!("    {name}{ops_text}{branch_text}\n"));
             }
         }

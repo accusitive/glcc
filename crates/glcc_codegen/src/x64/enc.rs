@@ -75,10 +75,14 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             crate::machine::OpId::RET => out.bytes.push(0xC3),
             crate::machine::OpId::UNREACHABLE => out.bytes.extend_from_slice(&[0x0F, 0x0B]),
             crate::machine::OpId::JMP => {
+                let target = inst.branch.as_ref().expect("JMP branch").targets[0];
+                if inst.fallthrough == Some(target) {
+                    return;
+                }
                 out.bytes.push(0xE9);
                 let at = out.bytes.len() as u32;
                 out.bytes.extend_from_slice(&[0, 0, 0, 0]);
-                out.block_refs.push((at, inst.branch.as_ref().expect("JMP branch").targets[0]));
+                out.block_refs.push((at, target));
             }
             crate::machine::OpId::ASM => {
                 // Render the template with the registers the allocator
@@ -122,6 +126,10 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         };
     }
 
+    if op_of(inst.op) == Op::JmpTable {
+        encode_jmp_table(inst, out);
+        return;
+    }
     let enc = &super::tables::ENCODINGS[op_of(inst.op) as usize];
     match *enc {
         Enc::Rm { opc, opc8, dir, reg_slot, rm_slot } => {
@@ -203,18 +211,24 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         Enc::Jcc => {
             // Jcc has no register operands, so no REX can precede the
             // two-byte opcode.
-            let cc = ops_imm(inst, 0) as u8;
+            let mut cc = ops_imm(inst, 0) as u8;
             let targets = &inst.branch.as_ref().expect("Jcc branch").targets;
+            let taken = if targets.len() == 2 && inst.fallthrough == Some(targets[1]) {
+                Some(targets[0])
+            } else if targets.len() == 2 && inst.fallthrough == Some(targets[0]) {
+                cc ^= 1;
+                Some(targets[1])
+            } else {
+                None
+            };
             out.bytes.push(0x0F);
             out.bytes.push(0x80 + cc);
             let at = out.bytes.len() as u32;
             out.bytes.extend_from_slice(&[0, 0, 0, 0]);
-            out.block_refs.push((at, targets[0]));
-            // The not-taken path falls through to whatever the layout
-            // places next, which is not necessarily the else block:
-            // jump to it explicitly. A branch-layout pass removes
-            // this when the else block already follows.
-            if targets.len() == 2 {
+            out.block_refs.push((at, taken.unwrap_or(targets[0])));
+            // Without a fallthrough, the not-taken path needs an
+            // explicit jump to the other successor.
+            if targets.len() == 2 && taken.is_none() {
                 out.bytes.push(0xE9);
                 let at = out.bytes.len() as u32;
                 out.bytes.extend_from_slice(&[0, 0, 0, 0]);
@@ -271,6 +285,45 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
 /// moves). The imm8 form of the 0x80 series sign-extends and is used
 /// whenever it fits; C7 has no such form. 8-bit operations always take
 /// their one-byte immediate forms.
+/// Indirect jump through an embedded table of 32-bit offsets relative
+/// to the table base:
+///
+/// ```text
+/// lea table(%rip), %r10
+/// mov %Idx, %r11              ; r11 is never an allocatable value
+/// movslq (%r10,%r11,4), %r11
+/// add %r11, %r10
+/// jmp *%r10
+/// table: .long target - table ...
+/// ```
+///
+/// R11's low bits (3) make it a valid SIB index regardless of the
+/// scrutinee's allocation; R10/R11 are both non-allocatable scratch, so
+/// no live value can be clobbered.
+fn encode_jmp_table(inst: &MInst, out: &mut EncOut) {
+    let idx = ops_reg(inst, 0);
+    let table = inst.jump_table.as_ref().expect("jmp.table without entries");
+    // Layout: 20 bytes of code, then 4-byte entries.
+    const CODE: u32 = 20;
+    out.bytes.extend_from_slice(&[0x4C, 0x8D, 0x15, 0, 0, 0, 0]); // lea table(%rip), %r10
+    out.bytes[3..7].copy_from_slice(&((CODE as i32 - 7) as i32).to_le_bytes());
+
+    let rex = 0x48 | 0x01 | ((idx >> 3) & 1) << 2; // W, B(r11), R(idx)
+    out.bytes.extend_from_slice(&[rex, 0x89, 0xC0 | ((idx & 7) << 3) | 3]); // mov %idx, %r11
+
+    out.bytes.extend_from_slice(&[0x4F, 0x63, 0x1C, 0x9A]); // movslq (%r10,%r11,4), %r11
+    out.bytes.extend_from_slice(&[0x4D, 0x01, 0xDA]); // add %r11, %r10
+    out.bytes.extend_from_slice(&[0x41, 0xFF, 0xE2]); // jmp *%r10
+
+    debug_assert_eq!(out.bytes.len(), CODE as usize);
+    out.table_base = Some(CODE);
+    for target in &table.entries {
+        let at = out.bytes.len() as u32;
+        out.bytes.extend_from_slice(&[0, 0, 0, 0]);
+        out.table_refs.push((at, *target));
+    }
+}
+
 fn encode_grp(f: &MFunction, inst: &MInst, out: &mut EncOut, opc: u8, opc8: u8, digit: u8, rm_slot: u8, imm_slot: u8) {
     let imm = ops_imm(inst, imm_slot);
     let (opcode, imm_size) = match inst.width {

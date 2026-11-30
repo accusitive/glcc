@@ -504,6 +504,7 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
         }
     }
 
+    preassign_aliases(&mut sel, mir);
     isa.select_custom(&mut sel, mir, crate::isa::SelItem::Entry);
     // Only after the entry hook has moved the ABI arguments out of
     // their incoming registers: the slot initialization below is
@@ -539,7 +540,54 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     sel.f.vreg_class = std::mem::take(&mut sel.vreg_class);
     split_critical_edges(&mut sel.f);
     prune_dead_blocks(&mut sel.f);
+    set_fallthrough(&mut sel.f);
     sel.f
+}
+
+/// Record which block physically follows each branch, so encoders can
+/// drop the explicit jump for an edge that is already the fallthrough.
+fn set_fallthrough(f: &mut MFunction) {
+    for bi in 0..f.blocks.len() {
+        let next = (bi + 1 < f.blocks.len()).then_some((bi + 1) as BlockId);
+        for inst in &mut f.blocks[bi].insts {
+            if inst.branch.is_some() {
+                inst.fallthrough = next;
+            }
+        }
+    }
+}
+
+/// Same-width integer/pointer casts (`bitcast`, `ptrtoint`, `inttoptr`)
+/// are identities on the machine level. Give the result the source
+/// value's virtual register up front, so uses selected before the cast
+/// still see one definition and selection can emit nothing for it.
+fn preassign_aliases(sel: &mut FuncSel, mir: &Function) {
+    for (v, _) in mir.values.iter_enumerated() {
+        let mut cur = v;
+        while let Some(src) = alias_source(mir, cur) {
+            cur = src;
+        }
+        if cur == v {
+            continue;
+        }
+        if let Some(ValLoc::Reg(vr)) = sel.locs.get(&cur) {
+            sel.locs.insert(v, ValLoc::Reg(*vr));
+        }
+    }
+}
+
+fn alias_source(mir: &Function, v: Value) -> Option<Value> {
+    let Def::Inst(inst) = mir.values[v].def else { return None };
+    let src = match mir.insts[inst].kind {
+        InstKind::Bitcast(src) | InstKind::PtrToInt(src) | InstKind::IntToPtr(src) => src,
+        _ => return None,
+    };
+    let dst_ty = &mir.values[v].ty;
+    let src_ty = &mir.values[src].ty;
+    if matches!(dst_ty, glcc_mir::Ty::Float(_)) || matches!(src_ty, glcc_mir::Ty::Float(_)) {
+        return None;
+    }
+    (scalar_bits(dst_ty) == scalar_bits(src_ty) && scalar_bits(dst_ty) > 0).then_some(src)
 }
 
 /// Drop blocks unreachable from the entry. The register allocator only
@@ -575,6 +623,11 @@ fn prune_dead_blocks(f: &mut MFunction) {
         for inst in b.insts.iter_mut() {
             if let Some(br) = &mut inst.branch {
                 for t in br.targets.iter_mut() {
+                    *t = remap[*t as usize];
+                }
+            }
+            if let Some(table) = &mut inst.jump_table {
+                for t in table.entries.iter_mut() {
                     *t = remap[*t as usize];
                 }
             }
@@ -712,6 +765,16 @@ pub fn is_const(mir: &Function, v: Value) -> bool {
     matches!(mir.values[v].def, Def::Const(_))
 }
 
+/// Integer value of a constant operand, for immediate forms. Pointers
+/// and integers both use `Const::Int`; `Null`/`Undef` read as zero.
+pub fn const_int(mir: &Function, v: Value) -> Option<i64> {
+    match &mir.values[v].def {
+        Def::Const(Const::Int { value, .. }) => i64::try_from(*value).ok(),
+        Def::Const(Const::Null | Const::Undef) => Some(0),
+        _ => None,
+    }
+}
+
 pub fn is_f64(mir: &Function, v: Value) -> bool {
     matches!(mir.values[v].ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F64))
 }
@@ -838,6 +901,16 @@ fn split_critical_edges(f: &mut MFunction) {
             // The forwarding block has no params: the original args
             // move to its jump.
             br.args[edge] = smallvec::smallvec![];
+            // A jump table entry is a real edge too: it must enter via
+            // the forwarding block so the allocator's edge moves (spill
+            // reloads) run on that path.
+            if let Some(table) = &mut last.jump_table {
+                for target in &mut table.entries {
+                    if *target == succ {
+                        *target = new;
+                    }
+                }
+            }
             f.blocks[bi].succs[edge] = new;
         }
     }

@@ -31,6 +31,9 @@ struct TextBuilder {
     block_offsets: Vec<u32>,
     /// (field offset, target block).
     block_refs: Vec<(u32, u32)>,
+    /// (table base, entry field offset, target block) for a jump table
+    /// embedded in the instruction bytes.
+    table_refs: Vec<(u32, u32, u32)>,
     /// (field offset, request) from instruction encoding.
     relocs: Vec<(u32, RelocReq)>,
     /// Relocations against real symbols, resolved during finalization.
@@ -48,6 +51,7 @@ impl TextBuilder {
             text: Vec::new(),
             block_offsets: Vec::new(),
             block_refs: Vec::new(),
+            table_refs: Vec::new(),
             relocs: Vec::new(),
             out_relocs: Vec::new(),
             sides: Vec::new(),
@@ -209,6 +213,7 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
             }
         }
     }
+    crate::peephole::fold_addresses(&mut mf, isa);
     if trace {
         eprintln!("TRACE: ra {}", f.name);
     }
@@ -257,6 +262,11 @@ fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuil
             for (at, target) in out.block_refs {
                 tb.block_refs.push((inst_start + at as u32, target));
             }
+            if let Some(base) = out.table_base {
+                for (at, target) in out.table_refs {
+                    tb.table_refs.push((inst_start + base, inst_start + at, target));
+                }
+            }
             for req in out.relocs {
                 tb.relocs.push((inst_start + req.at as u32, req));
             }
@@ -290,6 +300,11 @@ fn resolve_function_refs(
         let target_off = tb.block_offsets[*target as usize];
         let value = target_off as i64 - *field_off as i64 - 4;
         isa.patch_branch_field(&mut tb.text, *field_off, value);
+    }
+    for (base, field_off, target) in &tb.table_refs {
+        let target_off = tb.block_offsets[*target as usize] as i64;
+        let value = (target_off - *base as i64) as i32;
+        tb.text[*field_off as usize..*field_off as usize + 4].copy_from_slice(&value.to_le_bytes());
     }
     for (field_off, req) in &tb.relocs {
         let sym = match &req.sym.target {

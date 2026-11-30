@@ -114,6 +114,12 @@ pub struct EncOut {
     pub relocs: Vec<RelocReq>,
     /// (byte offset of the rel32 field, target block) for branches.
     pub block_refs: Vec<(u32, BlockId)>,
+    /// For an instruction that carries a jump table in its own bytes:
+    /// the table's byte offset and the (offset, target block) of each
+    /// 32-bit entry, which the object layer patches relative to the
+    /// table base.
+    pub table_base: Option<u32>,
+    pub table_refs: Vec<(u32, BlockId)>,
     /// Non-`.text` sections the instruction's inline-asm fragment
     /// wrote, relocations resolved against the module tables.
     pub sides: Vec<crate::machine::AsmSideSection>,
@@ -121,7 +127,7 @@ pub struct EncOut {
 
 impl EncOut {
     pub fn new() -> Self {
-        EncOut { bytes: Vec::new(), relocs: Vec::new(), block_refs: Vec::new(), sides: Vec::new() }
+        EncOut { bytes: Vec::new(), relocs: Vec::new(), block_refs: Vec::new(), table_base: None, table_refs: Vec::new(), sides: Vec::new() }
     }
 }
 
@@ -191,6 +197,13 @@ pub trait TargetIsa: Sync {
     /// Opcode that computes an address into a register from a memory
     /// operand (x86-64: `lea`).
     fn lea_op(&self) -> OpId;
+
+    /// The address expression an instruction computes, when it is a
+    /// pure `base + disp (+ scaled index)` form that a memory consumer
+    /// can absorb. `None` for everything else.
+    fn addr_expr(&self, _inst: &crate::machine::MInst) -> Option<crate::machine::AddrExpr> {
+        None
+    }
 
     /// Encode one post-RA instruction. `preds`/context come from the
     /// object layer: block label offsets are resolved there.

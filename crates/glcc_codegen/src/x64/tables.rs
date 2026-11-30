@@ -15,7 +15,7 @@ use super::enc::{Dir, Enc};
 use super::regs;
 
 #[repr(u32)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     MovRR,
     MovRI,
@@ -93,9 +93,12 @@ pub enum Op {
     MovqX2G,
     MulQU,
     MulQS,
+    /// Indirect jump through an embedded table of block-relative
+    /// 32-bit offsets. Operand: the zero-based index register.
+    JmpTable,
 }
 
-pub const OP_COUNT: u32 = Op::MulQS as u32 + 1;
+pub const OP_COUNT: u32 = Op::JmpTable as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -274,6 +277,7 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         // a live dividend from being allocated there across the mul.
         spec("mulh.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()), // MulQU
         spec("mulh.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()), // MulQS
+        branchy("jmp.table", vec![reg(false, Constraint::Reg)]),                                     // JmpTable
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -489,5 +493,6 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
         Enc::Sse { prefix: 0x66, opc: 0x7E, dir: Dir::ToRm, reg_slot: 1, rm_slot: 0 },       // MovqX2G
         Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 4, rm_slot: 2 },                           // MulQU
         Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 5, rm_slot: 2 },                           // MulQS
+        Enc::Fixed(&[]),                                                                     // JmpTable (custom)
     ]
 });

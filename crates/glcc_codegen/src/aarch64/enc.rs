@@ -42,8 +42,12 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             crate::machine::OpId::RET => word(out, 0xD65F0000 | (regs::X30 as u32) << 5), // ret x30
             crate::machine::OpId::UNREACHABLE => word(out, 0xD4200000),                   // brk #0
             crate::machine::OpId::JMP => {
+                let target = inst.branch.as_ref().expect("JMP branch").targets[0];
+                if inst.fallthrough == Some(target) {
+                    return;
+                }
                 word(out, 0x14000000); // b (imm26 patched via block_ref)
-                out.block_refs.push((0, inst.branch.as_ref().expect("JMP branch").targets[0]));
+                out.block_refs.push((0, target));
             }
             other => panic!("glcc native backend: cannot encode pseudo op {other:?}"),
         };
@@ -218,15 +222,26 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         Op::BCond => {
             // b.!cond skip; b targets[0]; b targets[1] — one imm26
-            // block_ref per edge, no imm19 patching.
+            // block_ref per edge, no imm19 patching. An edge that is
+            // already the fallthrough drops its explicit jump.
             let cond = ops_imm(inst, 0) as u8;
             let targets = &inst.branch.as_ref().expect("bcond branch").targets;
-            word(out, 0x54000000 | 2 << 5 | (cc::invert(cond) as u32)); // imm19 = +2 words
-            word(out, 0x14000000);
-            out.block_refs.push((4, targets[0]));
-            if targets.len() == 2 {
+            if targets.len() == 2 && inst.fallthrough == Some(targets[1]) {
+                word(out, 0x54000000 | 2 << 5 | (cc::invert(cond) as u32)); // skip `b targets[0]` into the fallthrough block
                 word(out, 0x14000000);
-                out.block_refs.push((8, targets[1]));
+                out.block_refs.push((4, targets[0]));
+            } else if targets.len() == 2 && inst.fallthrough == Some(targets[0]) {
+                word(out, 0x54000000 | 2 << 5 | cond as u32); // cond: skip `b targets[1]`
+                word(out, 0x14000000);
+                out.block_refs.push((4, targets[1]));
+            } else {
+                word(out, 0x54000000 | 2 << 5 | (cc::invert(cond) as u32)); // imm19 = +2 words
+                word(out, 0x14000000);
+                out.block_refs.push((4, targets[0]));
+                if targets.len() == 2 {
+                    word(out, 0x14000000);
+                    out.block_refs.push((8, targets[1]));
+                }
             }
         }
         Op::Bl => {
@@ -328,6 +343,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             let imm7 = (m.disp / 8) as u32;
             word(out, 0xA9000000 | imm7 << 15 | (b as u32) << 10 | (base as u32) << 5 | a as u32);
         }
+        Op::JmpTable => encode_jmp_table(inst, out),
         Op::LdpI | Op::LdpPost => {
             let (a, b) = (ops_reg(inst, 0), ops_reg(inst, 1));
             let Operand::Mem(m) = &inst.ops[2] else { panic!("glcc native backend: ldp without a memory operand") };
@@ -518,6 +534,40 @@ fn lea_disp(inst: &MInst, out: &mut EncOut, d: u8, base: u8, disp: i64) {
     }
     const_into(Width::W64, regs::IP0, disp, out);
     word(out, 0x8B000000 | (regs::IP0 as u32) << 16 | (base as u32) << 5 | d as u32); // add 64-bit reg form
+}
+
+/// Indirect jump through an embedded table of 32-bit offsets relative
+/// to the table base:
+///
+/// ```text
+/// adr x16, table
+/// ldrsw x17, [x16, xIdx, lsl #2]
+/// add x16, x16, x17
+/// br x16
+/// table: .word target - table ...
+/// ```
+///
+/// x16/x17 are the reserved IP0/IP1 scratch registers; no allocated
+/// value can live there across the terminator.
+fn encode_jmp_table(inst: &MInst, out: &mut EncOut) {
+    let idx = ops_reg(inst, 0);
+    let table = inst.jump_table.as_ref().expect("jmp.table without entries");
+    const CODE: i64 = 16;
+    let immlo = (CODE as u32) & 3;
+    let immhi = ((CODE as u32) >> 2) & 0x7FFFF;
+    word(out, 0x10000000 | immlo << 29 | immhi << 5 | regs::IP0 as u32); // adr x16, table
+    // ldrsw x17, [x16, xIdx, lsl #2]
+    word(out, 0xB8A01800 | (idx as u32) << 16 | 3 << 13 | (regs::IP0 as u32) << 5 | regs::IP1 as u32);
+    word(out, 0x8B000000 | (regs::IP1 as u32) << 16 | (regs::IP0 as u32) << 5 | regs::IP0 as u32); // add x16, x16, x17
+    word(out, 0xD61F0000 | (regs::IP0 as u32) << 5); // br x16
+
+    debug_assert_eq!(out.bytes.len(), CODE as usize);
+    out.table_base = Some(CODE as u32);
+    for target in &table.entries {
+        let at = out.bytes.len() as u32;
+        out.bytes.extend_from_slice(&[0, 0, 0, 0]);
+        out.table_refs.push((at, *target));
+    }
 }
 
 /// One load/store of a register against base+disp (no index). Size and

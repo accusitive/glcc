@@ -56,7 +56,7 @@ pub enum RegClass {
     Vec,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct VReg(pub u32);
 
 /// A physical register. `hw` is the target's hardware encoding number
@@ -189,6 +189,19 @@ pub struct MemOperand {
     pub sym: Option<SymOperand>,
 }
 
+/// A value produced by a pure address computation (`base + disp`,
+/// optionally with a scaled index). The peephole pass folds these into
+/// their memory consumers so `p->field` loads and stores address the
+/// field directly.
+#[derive(Clone, Copy, Debug)]
+pub struct AddrExpr {
+    pub dst: VReg,
+    pub base: Reg,
+    pub index: Option<Reg>,
+    pub scale: u8,
+    pub disp: i64,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum Operand {
     Reg(Reg),
@@ -247,6 +260,13 @@ pub struct MInst {
     pub call_args: Option<SmallVec<[PReg; 8]>>,
     /// For [`OpId::ASM`]: the template and its operand protocol.
     pub asm: Option<Box<AsmBlob>>,
+    /// For a target's indirect jump-table terminator: the block each
+    /// table entry selects. Byte offsets are relative to the table
+    /// base, which sits in the instruction's own encoding.
+    pub jump_table: Option<Box<JumpTable>>,
+    /// The block that physically follows this one, when the branch may
+    /// fall through to it. Encoders drop the edge's explicit jump.
+    pub fallthrough: Option<BlockId>,
     pub branch: Option<BranchInfo>,
     /// Source position of the MIR instruction this came from. Clone and
     /// ordinary register moves carry it along; prologue/epilogue and
@@ -386,9 +406,14 @@ impl AsmBlob {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct JumpTable {
+    pub entries: Vec<BlockId>,
+}
+
 impl MInst {
     pub fn new(op: OpId, width: Width, ops: impl Into<SmallVec<[Operand; 4]>>) -> Self {
-        MInst { op, width, ops: ops.into(), branch: None, call_args: None, asm: None, loc: None }
+        MInst { op, width, ops: ops.into(), branch: None, call_args: None, asm: None, jump_table: None, fallthrough: None, loc: None }
     }
 }
 

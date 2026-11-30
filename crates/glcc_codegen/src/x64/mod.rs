@@ -21,10 +21,10 @@ mod vaarg;
 use glcc_mir::Function;
 
 use crate::isa::{EncOut, SelItem, TargetIsa};
-use crate::machine::{MFunction, OpId};
+use crate::machine::{AddrExpr, MFunction, MInst, OpId, Operand, Reg, Width};
 use crate::sel::FuncSel;
 
-use tables::{Op, op_id};
+use tables::{Op, op_id, op_of};
 
 pub use asm::FRAG_LOCAL;
 
@@ -78,6 +78,27 @@ impl TargetIsa for X64 {
             SelItem::Entry => entry::entry(sel, mir),
             SelItem::Inst(inst) => select::inst_hook(sel, mir, inst),
             SelItem::Term(block) => term::term_hook(sel, mir, block),
+        }
+    }
+
+    fn addr_expr(&self, inst: &MInst) -> Option<AddrExpr> {
+        if inst.op.is_pseudo() {
+            return None;
+        }
+        match op_of(inst.op) {
+            Op::Lea => {
+                let [Operand::Reg(Reg::V(dst)), Operand::Mem(m)] = &inst.ops[..] else { return None };
+                let base = m.base.filter(|_| m.sym.is_none())?;
+                Some(AddrExpr { dst: *dst, base, index: m.index, scale: m.scale, disp: m.disp })
+            }
+            Op::AddI | Op::SubI if inst.width == Width::W64 => {
+                let [Operand::Reg(Reg::V(dst)), Operand::Reg(base), Operand::Imm(imm)] = &inst.ops[..] else {
+                    return None;
+                };
+                let disp = if op_of(inst.op) == Op::AddI { *imm } else { -*imm };
+                Some(AddrExpr { dst: *dst, base: *base, index: None, scale: 0, disp })
+            }
+            _ => None,
         }
     }
 
