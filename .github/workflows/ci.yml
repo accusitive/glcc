@@ -63,8 +63,8 @@ jobs:
       - name: glccmake example build
         if: matrix.name == 'linux-x86_64'
         run: |
-          cargo build -p glcc_make --locked
-          ./target/debug/glccmake -C examples/hello all
+          cargo build -p glcc -p glcc_make --locked
+          ./target/debug/glccmake -C examples/hello "GLCC=$GITHUB_WORKSPACE/target/debug/glcc" all
           ./examples/hello/build/hello
           ./target/debug/glccmake -C examples/hello clean
       - name: glccmake example parse (Windows)
