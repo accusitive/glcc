@@ -614,6 +614,16 @@ fn iret_and_far_return_keep_their_operand_size() {
 }
 
 #[test]
+fn sysretq_encodes_rex_w() {
+    // `sysretl` returns to 32-bit compatibility mode; the kernel's
+    // 64-bit fast path needs `48 0f 07`, not plain `0f 07`.
+    let bytes = glasm::gas::assemble_to_elf("sysretq\nsysretl\nsysret\n", glasm::Arch::X86_64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let text = obj.section_by_name(".text").expect(".text");
+    assert_eq!(text.data().expect("text"), &[0x48, 0x0f, 0x07, 0x0f, 0x07, 0x0f, 0x07]);
+}
+
+#[test]
 fn gas_comparisons_are_minus_one_for_skip_padding() {
     // The kernel's ALTERNATIVE padding guard is `.skip -((rlen - slen) >
     // 0) * (rlen - slen)`; GNU as yields -1 for true so the product is

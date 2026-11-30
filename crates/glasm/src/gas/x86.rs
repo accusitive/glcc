@@ -221,6 +221,19 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         return Err(format!("expected instruction, got {:?}", g.get(idx)));
     };
     let mn = mn.to_ascii_lowercase();
+    // `sysretq` differs from `sysretl` only by REX.W, which the NASM
+    // table does not model for a no-operand instruction. Emit it
+    // directly so a 64-bit syscall returns to 64-bit user mode.
+    if mn == "sysretq" {
+        if !prefixes.is_empty() || g.len() != idx + 1 {
+            return Err("`sysretq' takes no operands or prefixes".into());
+        }
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(vec![0x48, 0x0f, 0x07])],
+            line: line_no,
+        });
+    }
     let Some(gas_insn) = translate_mnemonic(&mn) else {
         return Err(format!("unknown or unsupported instruction `{mn}'"));
     };
