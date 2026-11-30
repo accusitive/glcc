@@ -7,7 +7,9 @@ boundaries are where they are.
 
 ## Triggers and caching
 
-- Push to `master`/`main`, pull requests, and manual dispatch.
+- Push to `master`/`main`, pull requests, and manual dispatch. The
+  `kernel-bringup` branch is also included while it is active so its kernel
+  gate runs on every push.
 - `concurrency` cancels an in-progress run for the same ref.
 - `CARGO_INCREMENTAL=0`, and `Swatinem/rust-cache` restores on PRs but only
   writes on `master`/`main` to keep the repository cache budget bounded.

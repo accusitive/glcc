@@ -2,7 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master, main]
+    # kernel-bringup stays on the push trigger while the bring-up branch is
+    # active; it is the only branch that exercises the kernel gate below.
+    branches: [master, main, kernel-bringup]
   pull_request:
   workflow_dispatch:
 
