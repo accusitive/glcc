@@ -134,10 +134,12 @@ pub struct FuncSel<'a> {
     /// Source position of the MIR instruction currently being selected;
     /// appended instructions inherit it.
     cur_loc: Option<glcc_mir::Location>,
+    /// `-mcmodel=kernel`: use 32-bit absolute symbol addresses.
+    pub kernel_code_model: bool,
 }
 
 impl<'a> FuncSel<'a> {
-    fn new(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function) -> Self {
+    fn new(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool) -> Self {
         let mut f = MFunction {
             name: mir.name.clone(),
             local: mir.local,
@@ -173,6 +175,7 @@ impl<'a> FuncSel<'a> {
             sret_loc: None,
             fused: std::collections::HashSet::new(),
             cur_loc: None,
+            kernel_code_model,
         }
     }
 
@@ -487,8 +490,8 @@ impl<'a> FuncSel<'a> {
 }
 
 /// Select a whole MIR function into machine IR.
-pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function) -> MFunction {
-    let mut sel = FuncSel::new(isa, module, func_id, mir);
+pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool) -> MFunction {
+    let mut sel = FuncSel::new(isa, module, func_id, mir, kernel_code_model);
 
     // Block parameters: every MIR block param gets a vreg up front, so
     // uses never depend on block walk order. Entry params are excluded:

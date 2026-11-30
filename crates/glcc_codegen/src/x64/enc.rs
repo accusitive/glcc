@@ -45,6 +45,8 @@ pub enum Enc {
     PlusR2 { opc: u8, reg_slot: u8 },
     /// `opcode +r` followed by an immediate (mov reg, imm64).
     PlusRI { opc: u8, reg_slot: u8, imm_slot: u8 },
+    /// Group opcode with a 32-bit absolute symbol immediate (C7 /0).
+    GrpSym32S { opc: u8, digit: u8, rm_slot: u8, sym_slot: u8 },
     /// Conditional branch: 0F 80+cc rel32, cc from the imm slot,
     /// target from the branch info.
     Jcc,
@@ -243,6 +245,22 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             emit_rex_f(out, inst.width == Width::W64, false, false, rex_bit(hw), false);
             out.bytes.push(0x0F);
             out.bytes.push(opc + (hw & 7));
+        }
+        Enc::GrpSym32S { opc, digit, rm_slot, sym_slot } => {
+            let hw = ops_reg(inst, rm_slot);
+            if inst.width == Width::W16 {
+                out.bytes.push(0x66);
+            }
+            emit_rex_f(out, inst.width == Width::W64, false, false, rex_bit(hw), false);
+            out.bytes.push(opc);
+            out.bytes.push(modrm(digit, 0b11, hw & 7));
+            let at = out.bytes.len() as u32;
+            out.bytes.extend_from_slice(&[0, 0, 0, 0]);
+            let sym = match &inst.ops[sym_slot as usize] {
+                Operand::Sym(s) => s.clone(),
+                other => panic!("glcc native backend: symbol immediate slot has {other:?} at encode time"),
+            };
+            out.relocs.push(RelocReq { at, size: 4, pcrel: false, addend: 0, local: None, sym });
         }
         Enc::PlusRI { opc, reg_slot, imm_slot } => {
             let hw = ops_reg(inst, reg_slot);

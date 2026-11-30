@@ -317,6 +317,44 @@ fn native_asm_goto_side_section_relocation_targets_the_jump_field() {
 
 #[cfg(feature = "native")]
 #[test]
+fn kernel_code_model_uses_absolute_address_constants() {
+    // Early boot runs before the kernel virtual mapping exists, so an
+    // address that becomes an integer must be the link-time absolute,
+    // not a relocated RIP-relative value. Direct memory accesses stay
+    // RIP-relative.
+    let src = r#"
+        extern char _text[];
+        int g;
+        unsigned long text_addr(void) { return (unsigned long)_text; }
+        int read_g(void) { return g; }
+    "#;
+    let bytes = compile_source_with_model(src, Flavor::C, Target::LP64, false, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles")
+        .0;
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let mut text_reloc = None;
+    let mut g_reloc = None;
+    for section in obj.sections() {
+        for (_, reloc) in section.relocations() {
+            let object::RelocationTarget::Symbol(idx) = reloc.target() else { continue };
+            let name = obj.symbol_by_index(idx).ok().and_then(|s| s.name().ok()).map(|n| n.to_string());
+            match name.as_deref() {
+                Some("_text") => text_reloc = Some(reloc),
+                Some("g") => g_reloc = Some(reloc),
+                _ => {}
+            }
+        }
+    }
+    let text_reloc = text_reloc.expect("_text address relocation");
+    assert_eq!(text_reloc.kind(), object::RelocationKind::Absolute, "_text must be a 32-bit absolute");
+    assert_eq!(text_reloc.size(), 32);
+    let g_reloc = g_reloc.expect("g load relocation");
+    assert_eq!(g_reloc.kind(), object::RelocationKind::Relative, "ordinary data access stays RIP-relative");
+}
+
+#[cfg(feature = "native")]
+#[test]
 fn native_debug_info_records_vars_and_original_lines() {
     use gimli::constants::*;
     let src = "# 100 \"orig.c\"\n\

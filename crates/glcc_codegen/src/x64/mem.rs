@@ -7,6 +7,26 @@ use super::tables::{Op, op_id};
 
 pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTarget) {
     let dst = result_vreg(sel, mir, inst);
+    // An address that becomes an integer is a link-time constant under
+    // the kernel code model, so use a 32-bit sign-extended absolute.
+    // Early boot runs relocated before the kernel virtual mapping
+    // exists; a RIP-relative value there is the physical load address,
+    // not the virtual one __startup_64 subtracts from. Direct memory
+    // accesses stay RIP-relative like GCC.
+    if sel.kernel_code_model
+        && matches!(target, SymTarget::Global(_) | SymTarget::Named(_))
+        && addr_becomes_integer(mir, mir.insts[inst].result.expect("global address has a result"))
+    {
+        sel.emit(MInst::new(
+            op_id(Op::MovSym32S),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Sym(SymOperand { target, reloc: crate::machine::RelocKind::Abs32S, addend: 0 })
+            ],
+        ));
+        return;
+    }
     // Function addresses use PLT32 like direct calls do: under PIE a
     // plain PC32 against an undefined function symbol (the linker does
     // not create a PLT entry for it) fails to link. The linker resolves
@@ -144,4 +164,27 @@ pub(super) fn copy_bytes(sel: &mut FuncSel, dst: &crate::machine::MemOperand, sr
         ));
         off += unit as i64;
     }
+}
+
+/// Whether `value` (or a bitcast of it) feeds a `ptrtoint`. That is the
+/// address-arithmetic case where the kernel code model needs the
+/// link-time virtual address rather than a relocated RIP-relative one.
+fn addr_becomes_integer(mir: &Function, value: Value) -> bool {
+    for block in &mir.blocks {
+        for &i in &block.insts {
+            let inst = &mir.insts[i];
+            match &inst.kind {
+                InstKind::PtrToInt(a) if *a == value => return true,
+                InstKind::Bitcast(a) if *a == value => {
+                    if let Some(result) = inst.result
+                        && addr_becomes_integer(mir, result)
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }

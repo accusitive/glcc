@@ -64,7 +64,7 @@ impl TextBuilder {
     }
 }
 
-pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool) -> Result<Emitted, String> {
+pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, kernel_code_model: bool) -> Result<Emitted, String> {
     let mut asm = AsmModule {
         sections: vec![Section { name: ".text".into(), flags: SectionFlags::Text, align: 16, data: Vec::new() }],
         symbols: Vec::new(),
@@ -113,7 +113,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool) ->
         let lowered = if census {
             let prev = std::panic::take_hook();
             std::panic::set_hook(Box::new(|_| {}));
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lower_function(isa, mir, fi, f)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lower_function(isa, mir, fi, f, kernel_code_model)));
             std::panic::set_hook(prev);
             match r {
                 Ok(mf) => Some(mf),
@@ -132,7 +132,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool) ->
                 }
             }
         } else {
-            Some(lower_function(isa, mir, fi, f))
+            Some(lower_function(isa, mir, fi, f, kernel_code_model))
         };
         let Some(mf) = lowered else {
             let sym = func_syms[fi.index()].expect("function symbol");
@@ -204,12 +204,12 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool) ->
     Ok(Emitted { object, asm: printer.finish() })
 }
 
-fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_mir::Func, f: &glcc_mir::Function) -> MFunction {
+fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_mir::Func, f: &glcc_mir::Function, kernel_code_model: bool) -> MFunction {
     let trace = std::env::var_os("GLCC_NATIVE_TRACE").is_some();
     if trace {
         eprintln!("TRACE: select {}", f.name);
     }
-    let mut mf = sel::select_function(isa, mir, Some(fi), f);
+    let mut mf = sel::select_function(isa, mir, Some(fi), f, kernel_code_model);
     if trace {
         eprintln!("TRACE: ra {}", f.name);
     }

@@ -60,7 +60,7 @@ impl MirBackend for NativeBackend {
         if support::has_personality(module) {
             return Err(support::unsupported("exception handling"));
         }
-        let output = glcc_codegen::emit_module_with_debug(module, arch, options.debug).map_err(|error| format!("code generation failed: {error}"))?;
+        let output = glcc_codegen::emit_module_with_options(module, arch, options.debug, options.kernel_code_model).map_err(|error| format!("code generation failed: {error}"))?;
         // `CodegenOutput::asm` is the printer's disassembly listing for
         // humans, not GAS text: it is not assembled or appended to the
         // translation unit. `GLCC_NATIVE_DUMP` asks to see it on stderr.

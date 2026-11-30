@@ -127,6 +127,7 @@ pub(crate) fn lower_source_to_mir(
 /// diagnostics are reported by `lower_source_to_mir`; any panic here
 /// (codegen or MIR verification) is `Quiet`: the panic hook or the
 /// rendered diagnostic already spoke.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn compile_source(
     src: &str,
     flavor: Flavor,
@@ -139,9 +140,26 @@ pub(crate) fn compile_source(
     error_format: ErrorFormat,
     backend: Backend,
 ) -> std::result::Result<(Vec<u8>, String), ()> {
+    compile_source_with_model(src, flavor, target, debug, pic, false, opt_level, async_enabled, lang, error_format, backend)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_source_with_model(
+    src: &str,
+    flavor: Flavor,
+    target: Target,
+    debug: bool,
+    pic: bool,
+    kernel_code_model: bool,
+    opt_level: OptLevel,
+    async_enabled: bool,
+    lang: LangOpts,
+    error_format: ErrorFormat,
+    backend: Backend,
+) -> std::result::Result<(Vec<u8>, String), ()> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let (mir_module, asm_text) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend)?;
-        emit_object(mir_module, asm_text, target, debug, pic, opt_level, backend)
+        emit_object(mir_module, asm_text, target, debug, pic, kernel_code_model, opt_level, backend)
     }));
     match outcome {
         Ok(Ok(compiled)) => Ok(compiled),
@@ -346,12 +364,13 @@ fn compile_edg_input(ctx: &Ctx, job: &Job, input: &Input, idx: usize, out: &Path
         }
         save_temp_file(&dir, &format!("{stem}.i"), &bytes);
     }
-    let (bytes, asm_text) = compile_source(
+    let (bytes, asm_text) = compile_source_with_model(
         &c,
         job.flavor,
         job.target,
         job.debug,
         job.pic,
+        job.kernel_code_model,
         job.opt_level,
         job.async_enabled,
         language(job),
@@ -407,7 +426,7 @@ fn compile_mir_source(mir_text: &str, job: &Job) -> std::result::Result<(Vec<u8>
             }
             panic!("mir verification failed");
         }
-        emit_object(mir_module, String::new(), job.target, job.debug, job.pic, job.opt_level, job.backend)
+        emit_object(mir_module, String::new(), job.target, job.debug, job.pic, job.kernel_code_model, job.opt_level, job.backend)
     }));
     match outcome {
         Ok(Ok(compiled)) => Ok(compiled),
@@ -437,12 +456,13 @@ fn compile_input_to_bytes(ctx: &Ctx, job: &Job, input: &Input, obj_out: Option<&
         Lang::Assembler => unreachable!("assembler inputs are assembled, not compiled"),
         Lang::Cpp | Lang::EdgC => unreachable!("EDG inputs are handled by compile_edg_input"),
     };
-    compile_source(
+    compile_source_with_model(
         &text,
         job.flavor,
         job.target,
         job.debug,
         job.pic,
+        job.kernel_code_model,
         job.opt_level,
         job.async_enabled,
         language(job),

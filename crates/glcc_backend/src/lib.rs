@@ -187,6 +187,11 @@ pub struct EmitOptions {
     /// Emit position-independent code. Backends without a PIC mode may
     /// ignore this, but must document that they do.
     pub pic: bool,
+    /// `-mcmodel=kernel`: address globals with 32-bit sign-extended
+    /// absolute relocations, as GCC does for the Linux kernel. Early
+    /// boot code runs relocated before the kernel virtual mapping is
+    /// installed, so RIP-relative addresses would be physical there.
+    pub kernel_code_model: bool,
     /// Optimization level. MIR passed to the backend is already
     /// optimized by the driver's pipeline; this selects the backend's
     /// own machine-level tuning where it has any.
@@ -201,6 +206,7 @@ impl EmitOptions {
             target,
             debug: false,
             pic: false,
+            kernel_code_model: false,
             opt_level: OptLevel::None,
         }
     }

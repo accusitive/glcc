@@ -354,6 +354,10 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     // The preprocessor still sees the flag itself
                     // (`__STDC_VERSION__`, its include search).
                     job.cpp.push(arg.clone());
+                } else if s == "-mcmodel=kernel" {
+                    job.kernel_code_model = true;
+                } else if s.starts_with("-mcmodel=") {
+                    job.kernel_code_model = false;
                 } else if s == "-O0" {
                     job.opt_level = OptLevel::None;
                 } else if s == "-Os" || s == "-Oz" {
