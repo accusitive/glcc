@@ -125,6 +125,24 @@ fn cpp_feature_flags_select_the_edg_dialect() {
     assert_eq!(job.unsigned_bitfields, Some(false));
     assert_eq!(words(&job), ["--signed_bit_fields"]);
 
+    let job = parse_cpp(&["-c", "-fchar8_t", "a.cpp"]);
+    assert_eq!(job.char8_t, Some(true));
+    assert_eq!(words(&job), ["--char8_t"]);
+
+    let job = parse_cpp(&["-c", "-fno-char8_t", "a.cpp"]);
+    assert_eq!(job.char8_t, Some(false));
+    assert_eq!(words(&job), ["--no_char8_t"]);
+
+    // EDG has no sized-deallocation switch; the driver only adjusts the
+    // feature-test macro, so the flag must not reach cpfe.
+    let job = parse_cpp(&["-c", "-fsized-deallocation", "a.cpp"]);
+    assert_eq!(job.sized_deallocation, Some(true));
+    assert!(words(&job).is_empty());
+
+    let job = parse_cpp(&["-c", "-fno-sized-deallocation", "a.cpp"]);
+    assert_eq!(job.sized_deallocation, Some(false));
+    assert!(words(&job).is_empty());
+
     let job = parse_cpp(&["-c", "-fconcepts", "-fcoroutines", "a.cpp"]);
     assert_eq!(words(&job), ["--concepts", "--set_flag=coroutines", "-D__cpp_impl_coroutine=201902L"]);
 

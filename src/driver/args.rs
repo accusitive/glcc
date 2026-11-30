@@ -433,6 +433,10 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     job.unsigned_bitfields = Some(false);
                 } else if flavor == Flavor::Cpp && (s == "-faligned-new" || s == "-fno-aligned-new") {
                     job.aligned_new = Some(s == "-faligned-new");
+                } else if flavor == Flavor::Cpp && (s == "-fchar8_t" || s == "-fno-char8_t") {
+                    job.char8_t = Some(s == "-fchar8_t");
+                } else if flavor == Flavor::Cpp && (s == "-fsized-deallocation" || s == "-fno-sized-deallocation") {
+                    job.sized_deallocation = Some(s == "-fsized-deallocation");
                 } else if flavor == Flavor::Cpp && (s == "-fcontracts" || s == "-fno-contracts" || s.starts_with("-fcontract-")) {
                     // Accepted so GCC test options do not become hard
                     // errors, but this EDG release has no contract support

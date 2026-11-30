@@ -30,7 +30,13 @@ pub(crate) fn edg_mode(lang: Lang) -> EdgMode {
 
 /// Shared cpfe invocation: language mode, host version scrapes, and the
 /// user's `-I`/`-D`/`-U` flags, plus caller `extra` options.
-fn cpfe_argv(job: &Job, input_path: &OsStr, mode: EdgMode, extra: &[OsString]) -> Outcome<Vec<OsString>> {
+fn cpfe_argv(
+    job: &Job,
+    input_path: &OsStr,
+    mode: EdgMode,
+    scratch: &Path,
+    extra: &[OsString],
+) -> Outcome<Vec<OsString>> {
     let root = job.edg_root.as_ref().ok_or_else(|| fail("edg root not configured (set GLCPP_EDG)"))?;
     let scrape = edg_scrape(root).ok_or_else(|| fail(format!("cannot scrape gcc for EDG at {}", root.display())))?;
     let mut fe: Vec<OsString> = vec![OsString::from("cpfe")];
@@ -41,6 +47,8 @@ fn cpfe_argv(job: &Job, input_path: &OsStr, mode: EdgMode, extra: &[OsString]) -
                 fe.push(std.clone());
             }
             fe.extend(cxx_feature_args(job));
+            let predefs = write_cxx_predef_fixups(scratch, job)?;
+            fe.push(OsString::from(format!("--preinclude_macros={}", predefs.display())));
             &scrape.cxx_includes
         }
         // `-tused` is C++-only (template instantiation); C mode
@@ -88,6 +96,76 @@ fn cpfe_argv(job: &Job, input_path: &OsStr, mode: EdgMode, extra: &[OsString]) -
     Ok(fe)
 }
 
+const PREDEFS_FILE: &str = "glcc-cxx-predefs.h";
+
+/// Feature-test macros that g++ defines but EDG's predefined-macro set
+/// omits (or reports differently). They are applied through cpfe's
+/// `--preinclude_macros`, which runs after the built-in predefines, so
+/// user code sees the same macros it would with g++ without an extra
+/// include. (Only the fixup file's own line marker reaches `-E` output;
+/// `strip_predef_fixups` removes it.)
+const CXX_PREDEF_FIXUPS: &str = "\
+#ifndef __cpp_binary_literals
+#define __cpp_binary_literals 201304L
+#endif
+#ifndef __cpp_hex_float
+#define __cpp_hex_float 201603L
+#endif
+#ifndef __cpp_runtime_arrays
+#define __cpp_runtime_arrays 198712L
+#endif
+#ifndef __cpp_threadsafe_static_init
+#define __cpp_threadsafe_static_init 200806L
+#endif
+#if __cplusplus >= 201703L
+#undef __cpp_unicode_characters
+#define __cpp_unicode_characters 201411L
+#ifndef __cpp_template_auto
+#define __cpp_template_auto 201606L
+#endif
+#endif
+/* EDG announces std::float16_t/std::float32_t support, but its bfloat16
+   type is not the `__BFLT16_DIG__` builtin libstdc++ expects, which makes
+   <type_traits> reference a missing __gnu_cxx::__bfloat16_t. */
+#undef __STDCPP_BFLOAT16_T__
+";
+
+/// Write the per-TU macro fixups and return the file cpfe should preinclude.
+fn write_cxx_predef_fixups(dir: &Path, job: &Job) -> Outcome<PathBuf> {
+    let mut text = String::from(CXX_PREDEF_FIXUPS);
+    match job.sized_deallocation {
+        Some(true) => text.push_str("#ifndef __cpp_sized_deallocation\n#define __cpp_sized_deallocation 201309L\n#endif\n"),
+        Some(false) => text.push_str("#undef __cpp_sized_deallocation\n"),
+        None => {}
+    }
+    if job.char8_t == Some(true) {
+        text.push_str("#ifndef __cpp_char8_t\n#define __cpp_char8_t 202207L\n#endif\n");
+    }
+    let path = dir.join(PREDEFS_FILE);
+    std::fs::write(&path, text).map_err(|e| fail(format!("cannot write {}: {e}", path.display())))?;
+    Ok(path)
+}
+
+/// `--preinclude_macros` emits a line marker for its own file before the
+/// preprocessor starts suppressing output. Hide that implementation detail
+/// from `-E` consumers.
+fn strip_predef_fixups(text: &str, path: &Path) -> String {
+    let needle = path.to_string_lossy();
+    let mut out: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        if line.contains(needle.as_ref()) {
+            continue;
+        }
+        if line.starts_with("# ") && out.last() == Some(&line) {
+            continue;
+        }
+        out.push(line);
+    }
+    let mut stripped = out.join("\n");
+    stripped.push('\n');
+    stripped
+}
+
 /// The cpfe dialect switches for C++ language features selected by the
 /// driver's `-f` flags. Concepts are a first-class EDG option; coroutines
 /// live in EDG's generic flag table, so they use `--set_flag`/`--clear_flag`.
@@ -98,6 +176,9 @@ pub(crate) fn cxx_feature_args(job: &Job) -> Vec<OsString> {
     }
     if let Some(enable) = job.aligned_new {
         args.push(OsString::from(if enable { "--aligned_new" } else { "--no_aligned_new" }));
+    }
+    if let Some(enable) = job.char8_t {
+        args.push(OsString::from(if enable { "--char8_t" } else { "--no_char8_t" }));
     }
     if let Some(enable) = job.unsigned_bitfields {
         args.push(OsString::from(if enable { "--unsigned_bit_fields" } else { "--signed_bit_fields" }));
@@ -183,7 +264,7 @@ pub(crate) fn fe_translate(ctx: &Ctx, job: &Job, input: &Input, idx: usize, scra
     if gen_c_out.is_some() || job.action != Action::SyntaxOnly {
         extra.push(OsString::from(format!("--gen_c_file_name={}", gen_c.display())));
     }
-    let fe = cpfe_argv(job, &input.path, mode, &extra)?;
+    let fe = cpfe_argv(job, &input.path, mode, &tu_dir, &extra)?;
 
     if ctx.verbose || ctx.dry_run {
         eprintln!("+ cpfe {}", fe.iter().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "));
@@ -326,11 +407,18 @@ fn set_edg_env(root: &Path, scrape: &EdpScrape) {
 
 /// `glcpp -E`: route EDG inputs through the EDG front end, not clang.
 pub(crate) fn cpp_preprocess_text(job: &Job, input: &Input) -> Outcome<String> {
-    let fe = cpfe_argv(job, &input.path, edg_mode(input.lang), &[OsString::from("--preprocess")])?;
+    let scratch = TempDir::create().map_err(|e| fail(format!("cannot create temporary directory: {e}")))?;
+    let predefs = scratch.path().join(PREDEFS_FILE);
+    let fe = cpfe_argv(job, &input.path, edg_mode(input.lang), scratch.path(), &[OsString::from("--preprocess")])?;
     let (rc, bytes) = edg_frontend_capture(&fe)?;
     if rc != 0 {
         return Err(fail(format!("EDG front end failed for '{}'", Path::new(&input.path).display())));
     }
-    Ok(decode_source(&bytes))
+    let text = decode_source(&bytes);
+    Ok(if edg_mode(input.lang) == EdgMode::Cxx {
+        strip_predef_fixups(&text, &predefs)
+    } else {
+        text
+    })
 }
 

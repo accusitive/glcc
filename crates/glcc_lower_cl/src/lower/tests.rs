@@ -95,6 +95,13 @@ fn run_i32_0(jit: &JITModule, ids: &std::collections::HashMap<mir::Func, craneli
     }
 }
 
+fn run_i64_0(jit: &JITModule, ids: &std::collections::HashMap<mir::Func, cranelift_module::FuncId>, index: usize) -> i64 {
+    unsafe {
+        let func: extern "C" fn() -> i64 = std::mem::transmute(func_addr(jit, ids, index));
+        func()
+    }
+}
+
 fn run_i32_2(jit: &JITModule, ids: &std::collections::HashMap<mir::Func, cranelift_module::FuncId>, index: usize, a: i32, b: i32) -> i32 {
     unsafe {
         let func: extern "C" fn(i32, i32) -> i32 = std::mem::transmute(func_addr(jit, ids, index));
@@ -2893,6 +2900,36 @@ fn indirect_call_honours_sret_parameter() {
     let module = glcc_mir::parse_module(SRET_INDIRECT_MIR).expect("sret indirect module parses");
     let (jit, ids) = jit_module(&module);
     assert_eq!(run_i32_0(&jit, &ids, 1), 42, "sret argument must reach the callee");
+}
+
+// The bridge sometimes types an aggregate argument as `ptr(T)` while the
+// callee formal is the aggregate itself (passed in two registers). The
+// call site must load the register pieces from that address rather than
+// trying to split the one-word pointer as a 128-bit scalar.
+const AGGREGATE_ADDRESS_ARG_MIR: &str = r#"
+.func @take sig=(struct<16>{0:i64,8:i64,}) -> i64
+.params %0:struct<16>{0:i64,8:i64,}
+b0:
+  %1:i64 = extract %0, 1
+  ret %1
+
+.func @caller sig=() -> i64
+b0:
+  %0:ptr(struct<16>{0:i64,8:i64,}) = alloca struct<16>{0:i64,8:i64,}
+  %1:ptr(i64) = bitcast %0
+  store %1, 7
+  %2:ptr(i64) = gep %0 field 1
+  store %2, 9
+  %3:ptr(void) = bitcast %0
+  %4:i64 = call @take struct<16>{0:i64,8:i64,} %3
+  ret %4
+"#;
+
+#[test]
+fn aggregate_argument_passed_by_address_loads_pieces() {
+    let module = glcc_mir::parse_module(AGGREGATE_ADDRESS_ARG_MIR).expect("aggregate-address module parses");
+    let (jit, ids) = jit_module(&module);
+    assert_eq!(run_i64_0(&jit, &ids, 1), 9, "second register piece comes from the address");
 }
 
 #[test]

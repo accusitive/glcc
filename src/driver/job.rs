@@ -156,6 +156,14 @@ pub struct Job {
     /// C++17 aligned allocation operators, also available before C++17
     /// when g++ accepts the flag.
     pub aligned_new: Option<bool>,
+    /// `-f[no-]char8_t` (C++ flavor): EDG's own switch for the C++20
+    /// `char8_t` type, also available before C++20 when g++ accepts it.
+    pub char8_t: Option<bool>,
+    /// `-f[no-]sized-deallocation` (C++ flavor): g++ enables sized
+    /// `operator delete` from C++14 on and allows opting in (or out)
+    /// earlier. EDG has no switch for this, so only the feature-test
+    /// macro is adjusted to match g++.
+    pub sized_deallocation: Option<bool>,
     /// `-f[no-]unsigned-bitfields`: signedness of plain `int` bit
     /// fields. EDG spells these `--unsigned_bit_fields` and
     /// `--signed_bit_fields`.
@@ -284,6 +292,8 @@ impl Default for Job {
             concepts: None,
             coroutines: None,
             aligned_new: None,
+            char8_t: None,
+            sized_deallocation: None,
             unsigned_bitfields: None,
             contracts: None,
             ext_gnu: None,

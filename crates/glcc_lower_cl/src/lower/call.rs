@@ -129,22 +129,30 @@ pub(crate) fn emit_call<M: Module>(
                     target
                 );
                 let arg = args[owner];
-                let arg_ty = body.func.values[arg].ty.clone();
-                let multi = !arg_ty.is_aggregate()
-                    && callee_layout
-                        .slots
-                        .iter()
-                        .filter(|s| matches!(s.kind, abi::SlotKind::Value { owner: o, .. } if o == owner))
-                        .count()
-                        > 1;
-                if multi {
-                    if let std::collections::hash_map::Entry::Vacant(e) = splits.entry(owner) {
-                        let v = body.operand(builder, arg);
-                        let from = builder.func.dfg.value_type(v);
-                        e.insert(split_value(builder, v, from, 2));
+                let piece_count = callee_layout
+                    .slots
+                    .iter()
+                    .filter(|s| matches!(s.kind, abi::SlotKind::Value { owner: o, .. } if o == owner))
+                    .count();
+                if piece_count > 1 {
+                    let v = body.operand(builder, arg);
+                    let from = builder.func.dfg.value_type(v);
+                    if from.bytes() == 16 {
+                        // A 128-bit scalar/vector splits across its two
+                        // register pieces.
+                        if let std::collections::hash_map::Entry::Vacant(e) = splits.entry(owner) {
+                            e.insert(split_value(builder, v, from, 2));
+                        }
+                        let idx = (offset / 8) as usize;
+                        clif_args.push(splits[&owner][idx]);
+                    } else {
+                        // Multi-slot formal but a one-word actual: the
+                        // bridge spells an aggregate prvalue as the
+                        // address of its storage at some call sites, so
+                        // load the piece from that address.
+                        let piece = builder.ins().load(slot.ty, memflags::notrap(), v, Offset32::new(offset as i32));
+                        clif_args.push(piece);
                     }
-                    let idx = (offset / 8) as usize;
-                    clif_args.push(splits[&owner][idx]);
                 } else {
                     let v = body.call_piece(builder, arg, offset, slot.ty);
                     clif_args.push(v);

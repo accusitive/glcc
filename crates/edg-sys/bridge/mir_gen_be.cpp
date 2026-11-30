@@ -67,6 +67,7 @@ std::map<std::string, a_routine_ptr> routines_by_symbol;
 
 bool type_is_aggregate(a_type_ptr type) {
   a_type_kind kind = type->kind;
+  if (kind == (a_type_kind)tk_vector) return type->size > 16;
   return kind == (a_type_kind)tk_struct || kind == (a_type_kind)tk_class ||
          kind == (a_type_kind)tk_union || kind == (a_type_kind)tk_array;
 }
@@ -280,6 +281,23 @@ unsigned bit_field_pos(a_type_ptr cls, a_field_ptr field, BitFieldUnit *unit) {
       f = f->next;
     }
   }
+  // Inherited/rewritten bit-field entry: locate by offset, or fall back
+  // to the field's own run.
+  for (a_field_ptr g = cls->variant.class_struct_union.field_list; g != NULL;
+       g = g->next) {
+    if (g->is_bit_field && g->offset == field->offset &&
+        g->bit_size == field->bit_size) {
+      a_field_ptr h = g;
+      bit_field_unit(&h, unit);
+      return (unsigned)((g->offset - unit->off) * 8 +
+                        g->offset_bit_remainder);
+    }
+  }
+  if (field->is_bit_field) {
+    a_field_ptr h = field;
+    bit_field_unit(&h, unit);
+    return field->offset_bit_remainder;
+  }
   unsupported("bit-field member not found in class layout");
 }
 
@@ -371,6 +389,9 @@ std::string ty_name(a_type_ptr type) {
       if (type->size == 1 || type->size == 2 || type->size == 4 ||
           type->size == 8) {
         return "i" + std::to_string((unsigned long long)type->size * 8);
+      }
+      if (type->size > 16) {
+        return "[" + std::to_string(lanes) + " x " + lane + "]";
       }
       unsupported_f("vector shape %llu x %s (only up to 128 bits are modeled)",
                     lanes, lane.c_str());
@@ -865,6 +886,22 @@ std::string const_init_for_type(a_constant_ptr con, a_type_ptr type) {
   if (type == NULL) type = con->type;
   if (type == NULL) unsupported("constant initializer without a type");
   type = skip_typerefs(type);
+  if (con->kind == (a_constant_repr_kind)ck_string &&
+      type->kind == (a_type_kind)tk_array) {
+    unsigned long long size = (unsigned long long)type->size;
+    std::vector<unsigned char> image((size_t)size, 0);
+    unsigned long long n = (unsigned long long)con->variant.string.length;
+    if (n > size) n = size;
+    std::memcpy(image.data(), con->variant.string.value, (size_t)n);
+    static const char hex[] = "0123456789abcdef";
+    std::string out = "bytes<";
+    for (unsigned char byte : image) {
+      out.push_back(hex[byte >> 4]);
+      out.push_back(hex[byte & 0xf]);
+    }
+    out += ">";
+    return out;
+  }
   if (type->kind == (a_type_kind)tk_vector) {
     if (con->kind == (a_constant_repr_kind)ck_aggregate ||
         con->kind == (a_constant_repr_kind)ck_integer ||
@@ -2227,6 +2264,12 @@ struct FuncEmitter {
                      a_type_ptr result_ty);
   Val vector_logical(an_expr_operator_kind op, Val a, Val b,
                      a_type_ptr result_ty);
+  Val vector_address(Val v);
+  Val vector_storage(Val v, a_type_ptr vec_ty);
+  Val vector_lane_load(Val v, a_type_ptr vec_ty, unsigned long long lane);
+  void vector_lane_store(Val slot, a_type_ptr vec_ty, unsigned long long lane,
+                         Val value);
+  Val vector_result(Val slot, a_type_ptr vec_ty);
 
   Val call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
                 a_type_ptr result_ty);
@@ -2415,6 +2458,18 @@ Val FuncEmitter::convert(Val v, a_type_ptr from_il, a_type_ptr to_il) {
   if (ty_name(from) == ty_name(to)) return retyped(v);
   if (to->kind == (a_type_kind)tk_void) return retyped(v);
   if (to->kind == (a_type_kind)tk_vector) {
+    if (to->size > 16) {
+      Val slot = alloca(to_il);
+      if (from->kind == (a_type_kind)tk_vector) {
+        if (from->size != to->size) {
+          unsupported_f("cast from vector %s to %s", ty_name(from).c_str(),
+                        ty_name(to).c_str());
+        }
+        memcpy_bytes(slot, vector_address(v), (unsigned long long)to->size);
+        return val(slot.n, to_il);
+      }
+      return splat_val(v, to_il);
+    }
     if (from->kind == (a_type_kind)tk_vector) {
       int n = new_value();
       ensure_open();
@@ -2424,6 +2479,15 @@ Val FuncEmitter::convert(Val v, a_type_ptr from_il, a_type_ptr to_il) {
     return splat_val(v, to_il);
   }
   if (from->kind == (a_type_kind)tk_vector) {
+    if (from->size > 16) {
+      if (from->size == to->size) {
+        Val slot = alloca(to_il);
+        memcpy_bytes(slot, vector_address(v), (unsigned long long)to->size);
+        return vector_result(slot, to_il);
+      }
+      unsupported_f("cast from vector %s to %s", ty_name(from).c_str(),
+                    ty_name(to).c_str());
+    }
     if (from->size == to->size) {
       int n = new_value();
       ensure_open();
@@ -2572,6 +2636,52 @@ void FuncEmitter::emit_alloca_drain() {
   start_block(done);
 }
 
+Val FuncEmitter::vector_address(Val v) {
+  if (v.ty != NULL) {
+    a_type_ptr ty = skip_typerefs(v.ty);
+    if (ty->kind == (a_type_kind)tk_vector && ty->size > 16) {
+      return val(v.n, synth_ptr_il_type(ty));
+    }
+  }
+  return v;
+}
+
+Val FuncEmitter::vector_storage(Val v, a_type_ptr vec_ty) {
+  a_type_ptr vt = skip_typerefs(vec_ty);
+  if (vt->size > 16) return vector_address(v);
+  Val slot = alloca(vec_ty);
+  store(slot, v);
+  return slot;
+}
+
+Val FuncEmitter::vector_lane_load(Val v, a_type_ptr vec_ty,
+                                  unsigned long long lane) {
+  a_type_ptr vt = skip_typerefs(vec_ty);
+  a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
+  unsigned long long elem_size = (unsigned long long)elem->size;
+  if (vt->size > 16) {
+    Val base = vector_address(v);
+    return load(byte_offset_addr(base, lane * elem_size, elem), elem);
+  }
+  Val slot = alloca(vt);
+  store(slot, v);
+  return load(byte_offset_addr(slot, lane * elem_size, elem), elem);
+}
+
+void FuncEmitter::vector_lane_store(Val slot, a_type_ptr vec_ty,
+                                    unsigned long long lane, Val value) {
+  a_type_ptr vt = skip_typerefs(vec_ty);
+  a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
+  unsigned long long elem_size = (unsigned long long)elem->size;
+  store(byte_offset_addr(slot, lane * elem_size, elem), value);
+}
+
+Val FuncEmitter::vector_result(Val slot, a_type_ptr vec_ty) {
+  a_type_ptr vt = skip_typerefs(vec_ty);
+  if (vt->size > 16) return val(slot.n, vt);
+  return load(slot, vt);
+}
+
 Val FuncEmitter::splat_val(Val scalar, a_type_ptr vec_ty) {
   a_type_ptr vt = skip_typerefs(vec_ty);
   a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
@@ -2587,7 +2697,7 @@ Val FuncEmitter::splat_val(Val scalar, a_type_ptr vec_ty) {
       Val dst = byte_offset_addr(slot, i * elem_size, elem);
       store(dst, scalar);
     }
-    return load(slot, vt);
+    return vector_result(slot, vt);
   }
   ensure_open();
   int n = new_value();
@@ -2602,11 +2712,24 @@ Val FuncEmitter::vector_binop(an_expr_operator_kind op, Val a, Val b,
   if (vt->kind != (a_type_kind)tk_vector) vt = skip_typerefs(b.ty);
   a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
   bool is_float = elem->kind == (a_type_kind)tk_float;
-  if (skip_typerefs(a.ty)->kind != (a_type_kind)tk_vector) {
-    a = splat_val(a, vt);
-  }
-  if (skip_typerefs(b.ty)->kind != (a_type_kind)tk_vector) {
-    b = splat_val(b, vt);
+  auto is_vector_val = [&](Val v) {
+    a_type_ptr t = skip_typerefs(v.ty);
+    if (t->kind == (a_type_kind)tk_vector) return true;
+    return t->kind == (a_type_kind)tk_pointer &&
+           ty_name(skip_typerefs(t->variant.pointer.type)) == ty_name(vt);
+  };
+  if (!is_vector_val(a)) a = splat_val(a, vt);
+  if (!is_vector_val(b)) b = splat_val(b, vt);
+  if (vt->size > 16) {
+    unsigned long long lanes = (unsigned long long)vt->size / elem->size;
+    Val out = alloca(vt);
+    for (unsigned long long i = 0; i < lanes; i++) {
+      Val ae = vector_lane_load(a, vt, i);
+      Val be = vector_lane_load(b, vt, i);
+      Val r = binop(op, ae, be, elem, elem);
+      vector_lane_store(out, vt, i, r);
+    }
+    return vector_result(out, vt);
   }
   if (vt->size != 16) {
     unsigned long long elem_size = (unsigned long long)elem->size;
@@ -2622,7 +2745,7 @@ Val FuncEmitter::vector_binop(an_expr_operator_kind op, Val a, Val b,
       Val r = binop(op, ae, be, elem, elem);
       store(byte_offset_addr(out, i * elem_size, elem), r);
     }
-    return load(out, vt);
+    return vector_result(out, vt);
   }
   if (!is_float && (op == eok_divide || op == eok_remainder)) {
     unsigned long long lanes =
@@ -2672,18 +2795,65 @@ Val FuncEmitter::vector_binop(an_expr_operator_kind op, Val a, Val b,
 
 Val FuncEmitter::vector_compare(an_expr_operator_kind op, Val a, Val b,
                                 a_type_ptr result_ty) {
-  a_type_ptr src = skip_typerefs(a.ty);
-  if (src->kind != (a_type_kind)tk_vector) src = skip_typerefs(b.ty);
-  if (src->kind != (a_type_kind)tk_vector) {
+  auto vector_type_of = [](Val v) -> a_type_ptr {
+    a_type_ptr t = skip_typerefs(v.ty);
+    if (t->kind == (a_type_kind)tk_vector) return t;
+    if (t->kind == (a_type_kind)tk_pointer) {
+      a_type_ptr p = skip_typerefs(t->variant.pointer.type);
+      if (p->kind == (a_type_kind)tk_vector) return p;
+    }
+    return NULL;
+  };
+  a_type_ptr src = vector_type_of(a);
+  if (src == NULL) src = vector_type_of(b);
+  if (src == NULL) {
     unsupported("vector comparison without a vector operand");
   }
   a_type_ptr elem = skip_typerefs(src->variant.vector.element_type);
   bool is_float = elem->kind == (a_type_kind)tk_float;
-  if (skip_typerefs(a.ty)->kind != (a_type_kind)tk_vector) {
-    a = splat_val(a, src);
-  }
-  if (skip_typerefs(b.ty)->kind != (a_type_kind)tk_vector) {
-    b = splat_val(b, src);
+  auto is_vector_val = [&](Val v) {
+    a_type_ptr t = skip_typerefs(v.ty);
+    if (t->kind == (a_type_kind)tk_vector) return true;
+    return t->kind == (a_type_kind)tk_pointer &&
+           ty_name(skip_typerefs(t->variant.pointer.type)) == ty_name(src);
+  };
+  if (!is_vector_val(a)) a = splat_val(a, src);
+  if (!is_vector_val(b)) b = splat_val(b, src);
+  if (src->size > 16 || skip_typerefs(result_ty)->size > 16) {
+    a_type_ptr rt = skip_typerefs(result_ty);
+    a_type_ptr mask_elem = skip_typerefs(rt->variant.vector.element_type);
+    unsigned long long lanes = (unsigned long long)src->size / elem->size;
+    Val out = alloca(rt);
+    a_type bty = synth_bool_type();
+    for (unsigned long long i = 0; i < lanes; i++) {
+      Val ae = vector_lane_load(a, src, i);
+      Val be = vector_lane_load(b, src, i);
+      const char *p = "eq";
+      switch (op) {
+        case eok_vector_eq: p = "eq"; break;
+        case eok_vector_ne: p = "ne"; break;
+        case eok_vector_lt:
+          p = is_float ? "lt" : (il_int_signed(elem) ? "slt" : "ult");
+          break;
+        case eok_vector_le:
+          p = is_float ? "le" : (il_int_signed(elem) ? "sle" : "ule");
+          break;
+        case eok_vector_gt:
+          p = is_float ? "gt" : (il_int_signed(elem) ? "sgt" : "ugt");
+          break;
+        case eok_vector_ge:
+          p = is_float ? "ge" : (il_int_signed(elem) ? "sge" : "uge");
+          break;
+        default: unsupported_f("vector comparison %d", (int)op);
+      }
+      ensure_open();
+      int cn = new_value();
+      emit("%%%d:bool = %s.%s %s, %s", cn, is_float ? "fcmp" : "icmp", p,
+           opnd(ae).c_str(), opnd(be).c_str());
+      Val mask = convert(val(cn, &bty), &bty, mask_elem);
+      vector_lane_store(out, rt, i, mask);
+    }
+    return vector_result(out, rt);
   }
   if (src->size != 16 || skip_typerefs(result_ty)->size != 16) {
     a_type_ptr rt = skip_typerefs(result_ty);
@@ -2724,7 +2894,7 @@ Val FuncEmitter::vector_compare(an_expr_operator_kind op, Val a, Val b,
       Val mask = convert(val(cn, &bty), &bty, mask_elem);
       store(byte_offset_addr(out, i * elem_size, mask_elem), mask);
     }
-    return load(out, rt);
+    return vector_result(out, rt);
   }
   const char *pred = "eq";
   switch (op) {
@@ -2758,6 +2928,52 @@ Val FuncEmitter::vector_logical(an_expr_operator_kind op, Val a, Val b,
     unsupported("vector logical operation without a vector result");
   }
   a_type_ptr mask_elem = skip_typerefs(vt->variant.vector.element_type);
+  if (vt->size > 16) {
+    a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
+    unsigned long long lanes = (unsigned long long)vt->size / elem->size;
+    a_type bty = synth_bool_type();
+    auto is_vector_val = [&](Val v) {
+      if (v.ty == NULL) return false;
+      a_type_ptr t = skip_typerefs(v.ty);
+      if (ty_name(t) == ty_name(vt)) return true;
+      return t->kind == (a_type_kind)tk_pointer &&
+             ty_name(skip_typerefs(t->variant.pointer.type)) == ty_name(vt);
+    };
+    auto lane = [&](Val v, unsigned long long i) -> Val {
+      if (is_vector_val(v)) return vector_lane_load(v, vt, i);
+      return convert(v, v.ty, elem);
+    };
+    auto mask_of = [&](Val v, unsigned long long i) -> Val {
+      Val lv = lane(v, i);
+      Val z = elem->kind == (a_type_kind)tk_float
+                  ? float_const_bits(elem->variant.float_kind, 0)
+                  : int_const(0, elem);
+      ensure_open();
+      int cn = new_value();
+      emit("%%%d:bool = %s.ne %s, %s", cn,
+           elem->kind == (a_type_kind)tk_float ? "fcmp" : "icmp",
+           opnd(lv).c_str(), opnd(z).c_str());
+      return convert(val(cn, &bty), &bty, mask_elem);
+    };
+    Val out = alloca(vt);
+    for (unsigned long long i = 0; i < lanes; i++) {
+      Val m;
+      if (op == eok_vector_not) {
+        m = mask_of(a, i);
+      } else {
+        Val ma = mask_of(a, i);
+        Val mb = mask_of(b, i);
+        ensure_open();
+        int mn = new_value();
+        emit("%%%d:%s = %s %s, %s", mn, ty_name(mask_elem).c_str(),
+             op == eok_vector_land ? "and" : "or", opnd(ma).c_str(),
+             opnd(mb).c_str());
+        m = val(mn, mask_elem);
+      }
+      vector_lane_store(out, vt, i, m);
+    }
+    return vector_result(out, vt);
+  }
   if (vt->size != 16) {
     a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
     unsigned long long elem_size = (unsigned long long)elem->size;
@@ -2797,7 +3013,7 @@ Val FuncEmitter::vector_logical(an_expr_operator_kind op, Val a, Val b,
       }
       store(byte_offset_addr(out, i * elem_size, mask_elem), m);
     }
-    return load(out, vt);
+    return vector_result(out, vt);
   }
   auto truth = [&](Val v) -> Val {
     a_type_ptr vty = skip_typerefs(v.ty);
@@ -3087,6 +3303,8 @@ Val FuncEmitter::place(an_expr_node_ptr expr) {
           Val base;
           if (op1->is_lvalue || op1->is_xvalue) {
             base = place(op1);
+          } else if (vt->size > 16) {
+            base = eval(op1);
           } else {
             Val value = eval(op1);
             base = alloca(vt);
@@ -3094,6 +3312,7 @@ Val FuncEmitter::place(an_expr_node_ptr expr) {
           }
           a_type_ptr elem = skip_typerefs(expr->type);
           unsigned long long elem_size = (unsigned long long)elem->size;
+          base = vector_address(base);
           Val idx = eval(op1->next);
           if (idx.const_kind == Val::IntC) {
             if (idx.int_val < 0) unsupported("negative vector lane index");
@@ -3235,8 +3454,10 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       a_variable_ptr var = expr->variant.variable.ptr;
       bool glvalue = expr->is_lvalue || expr->is_xvalue;
       if (glvalue) return var_storage(var);
-      // Scalar prvalue: load. Aggregate prvalue: the loaded
-      // aggregate-typed value is the address of a copy.
+      if (skip_typerefs(expr->type)->kind == (a_type_kind)tk_vector &&
+          type_is_aggregate(skip_typerefs(expr->type))) {
+        return var_storage(var);
+      }
       return load(var_storage(var), expr->type);
     }
     case enk_param_ref: {
@@ -3247,6 +3468,10 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       a_variable_ptr var = params[num - 1];
       bool glvalue = expr->is_lvalue || expr->is_xvalue;
       if (glvalue) return var_storage(var);
+      if (skip_typerefs(expr->type)->kind == (a_type_kind)tk_vector &&
+          type_is_aggregate(skip_typerefs(expr->type))) {
+        return var_storage(var);
+      }
       return load(var_storage(var), expr->type);
     }
     case enk_routine:
@@ -3367,17 +3592,36 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
         }
         Val lhs = eval(lhs_expr);
         Val rhs = eval(rhs_expr);
+        a_type_ptr lhs_ty = skip_typerefs(lhs_expr->type);
+        a_type_ptr rhs_ty = skip_typerefs(rhs_expr->type);
+        if (lhs_ty->kind != (a_type_kind)tk_vector ||
+            rhs_ty->kind != (a_type_kind)tk_vector) {
+          unsupported("__builtin_shufflevector on a non-vector operand");
+        }
+        a_type_ptr lhs_elem =
+            skip_typerefs(lhs_ty->variant.vector.element_type);
+        a_type_ptr rhs_elem =
+            skip_typerefs(rhs_ty->variant.vector.element_type);
+        unsigned long long lhs_lanes =
+            (unsigned long long)lhs_ty->size / lhs_elem->size;
+        unsigned long long rhs_lanes =
+            (unsigned long long)rhs_ty->size / rhs_elem->size;
+        unsigned long long total_lanes = lhs_lanes + rhs_lanes;
         a_type arr_obj;
         std::memset(&arr_obj, 0, sizeof(arr_obj));
         arr_obj.kind = (a_type_kind)tk_array;
-        arr_obj.size = (a_targ_size_t)(2 * n * elem_size);
+        arr_obj.size = (a_targ_size_t)(total_lanes * elem_size);
         arr_obj.alignment = elem->alignment;
         arr_obj.variant.array.element_type = elem;
         arr_obj.variant.array.variant.number_of_elements =
-            (a_targ_size_t)(2 * n);
+            (a_targ_size_t)total_lanes;
         Val data = alloca(&arr_obj);
-        store(byte_offset_addr(data, 0, vt), lhs);
-        store(byte_offset_addr(data, n * elem_size, vt), rhs);
+        memcpy_bytes(byte_offset_addr(data, 0, vt),
+                     vector_storage(lhs, lhs_expr->type),
+                     (unsigned long long)lhs_ty->size);
+        memcpy_bytes(byte_offset_addr(data, lhs_lanes * elem_size, vt),
+                     vector_storage(rhs, rhs_expr->type),
+                     (unsigned long long)rhs_ty->size);
         unsigned long long k = 0;
         for (an_expr_node_ptr idx = rhs_expr->next; idx != NULL && k < n;
              idx = idx->next, k++) {
@@ -3389,13 +3633,13 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
             unsupported("__builtin_shufflevector with a noninteger index");
           }
           unsigned long long at = int_const_text_value(c);
-          if (at >= 2 * n) {
+          if (at >= total_lanes) {
             unsupported("__builtin_shufflevector lane out of range");
           }
           Val lane = load(byte_offset_addr(data, at * elem_size, elem), elem);
-          store(byte_offset_addr(out, k * elem_size, elem), lane);
+          vector_lane_store(out, vt, k, lane);
         }
-        return load(out, vt);
+        return vector_result(out, vt);
       }
       if (bo.kind == (a_builtin_operation_kind)bok_builtin_shuffle) {
         an_expr_node_ptr a_expr = bo.operands;
@@ -3425,23 +3669,21 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
         arr_obj.variant.array.variant.number_of_elements =
             (a_targ_size_t)total;
         Val data = alloca(&arr_obj);
-        store(byte_offset_addr(data, 0, vt), data1);
+        memcpy_bytes(byte_offset_addr(data, 0, vt),
+                     vector_storage(data1, a_expr->type),
+                     (unsigned long long)vt->size);
         if (c_expr != NULL) {
-          store(byte_offset_addr(data, n * elem_size, vt), data2);
+          memcpy_bytes(byte_offset_addr(data, n * elem_size, vt),
+                       vector_storage(data2, b_expr->type),
+                       (unsigned long long)vt->size);
         }
         a_type i64 = synth_int_type(64, TRUE);
+        a_type_ptr mask_ty =
+            skip_typerefs((c_expr != NULL ? c_expr : b_expr)->type);
         a_type_ptr mask_elem =
-            skip_typerefs(skip_typerefs(mask.ty)->variant.vector
-                              .element_type);
-        unsigned long long mask_elem_size =
-            (unsigned long long)mask_elem->size;
-        Val mask_slot = alloca(mask.ty);
-        store(mask_slot, mask);
+            skip_typerefs(mask_ty->variant.vector.element_type);
         for (unsigned long long k = 0; k < n; k++) {
-          Val mask_lane =
-              load(byte_offset_addr(mask_slot, k * mask_elem_size,
-                                    mask_elem),
-                   mask_elem);
+          Val mask_lane = vector_lane_load(mask, mask_ty, k);
           Val idx = convert(mask_lane, mask_elem, &i64);
           Val total_v = int_const((long long)total, &i64);
           ensure_open();
@@ -3450,10 +3692,42 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
                opnd(total_v).c_str());
           Val src = scaled_byte_addr(data, val(rn, &i64), elem_size, elem);
           Val lane = load(src, elem);
-          Val dst = byte_offset_addr(out, k * elem_size, elem);
-          store(dst, lane);
+          vector_lane_store(out, vt, k, lane);
         }
-        return load(out, vt);
+        return vector_result(out, vt);
+      }
+      if (bo.kind == (a_builtin_operation_kind)bok_builtin_convertvector) {
+        an_expr_node_ptr src_expr = bo.operands;
+        if (src_expr == NULL || src_expr->next == NULL ||
+            src_expr->next->kind != (an_expr_node_kind)enk_type_operand) {
+          unsupported("__builtin_convertvector without a target type");
+        }
+        a_type_ptr src_ty = skip_typerefs(src_expr->type);
+        a_type_ptr dst_ty = skip_typerefs(
+            src_expr->next->variant.type_operand.type);
+        if (src_ty->kind != (a_type_kind)tk_vector ||
+            dst_ty->kind != (a_type_kind)tk_vector) {
+          unsupported("__builtin_convertvector on a non-vector type");
+        }
+        a_type_ptr src_elem =
+            skip_typerefs(src_ty->variant.vector.element_type);
+        a_type_ptr dst_elem =
+            skip_typerefs(dst_ty->variant.vector.element_type);
+        unsigned long long src_lanes =
+            (unsigned long long)src_ty->size / src_elem->size;
+        unsigned long long dst_lanes =
+            (unsigned long long)dst_ty->size / dst_elem->size;
+        if (dst_lanes > src_lanes) {
+          unsupported("__builtin_convertvector widening lane count");
+        }
+        Val src = eval(src_expr);
+        Val res_slot = alloca(dst_ty);
+        for (unsigned long long i = 0; i < dst_lanes; i++) {
+          Val lane = vector_lane_load(src, src_ty, i);
+          Val converted = convert(lane, src_elem, dst_elem);
+          vector_lane_store(res_slot, dst_ty, i, converted);
+        }
+        return vector_result(res_slot, dst_ty);
       }
       unsupported_f("builtin operation %d", (int)bo.kind);
     }
@@ -3599,6 +3873,10 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       // copy of it is a no-op even when the pointer is null.
       if (type_is_empty_class(result_ty)) return undef_val(result_ty);
       Val ptr = eval(op1);
+      if (skip_typerefs(result_ty)->kind == (a_type_kind)tk_vector &&
+          type_is_aggregate(skip_typerefs(result_ty))) {
+        return ptr;
+      }
       a_type_ptr opty = skip_typerefs(op1->type);
       if (opty->kind == (a_type_kind)tk_pointer &&
           opty->variant.pointer.is_reference &&
@@ -4027,7 +4305,9 @@ Val FuncEmitter::increment(Val v, bool up) {
     Val sum = val(n, &i64);
     return convert(sum, &i64, ty);
   }
-  Val one = int_const(up ? 1 : -1, ty);
+  Val one = ty->kind == (a_type_kind)tk_float
+                 ? double_const_to(ty, up ? 1.0 : -1.0)
+                 : int_const(up ? 1 : -1, ty);
   return binop(eok_add, v, one, ty, ty);
 }
 
@@ -4628,6 +4908,9 @@ void FuncEmitter::store_const_into(Val addr, a_constant_ptr con,
       a_type_ptr arr_ty = string_array_il_type(con);
       a_type_ptr elem_ty =
           skip_typerefs(arr_ty)->variant.array.element_type;
+      ensure_open();
+      emit("memset %%%d, byte=0, len=%llu", addr.n,
+           (unsigned long long)ty->size);
       unsigned long long elem_size =
           (unsigned long long)skip_typerefs(elem_ty)->size;
       if (elem_size == 0) unsupported("zero-sized string element");
@@ -5775,10 +6058,21 @@ void FuncEmitter::emit_throw(an_expr_node_ptr expr) {
   }
   a_type_ptr ty = skip_typerefs(tsp->type);
   a_variable_ptr ti = ty->typeinfo_var;
+  std::string fallback_typeinfo;
   if (ti == NULL) {
-    unsupported_f("throw type %s has no typeinfo", ty_name(tsp->type).c_str());
+    // EDG leaves the RTTI variable out for some pointer/nullptr types.
+    if (ty_name(tsp->type) == "ptr(void)") {
+      fallback_typeinfo = "_ZTIDn";
+      if (!declared_globals.count(fallback_typeinfo)) {
+        declared_globals.emplace(fallback_typeinfo, true);
+        pending_module_lines.push_back(".dataextern @_ZTIDn ty=ptr(void)");
+      }
+    } else {
+      unsupported_f("throw type %s has no typeinfo", ty_name(tsp->type).c_str());
+    }
+  } else {
+    ensure_typeinfo_decl(ti);
   }
-  ensure_typeinfo_decl(ti);
   ensure_open();
   int obj = new_value();
   emit("%%%d:ptr(void) = call.ext @__cxa_allocate_exception i64 %llu", obj,
@@ -5794,7 +6088,7 @@ void FuncEmitter::emit_throw(an_expr_node_ptr expr) {
   ensure_open();
   int tinfo = new_value();
   emit("%%%d:ptr(void) = globaladdr @%s", tinfo,
-       typeinfo_symbol(ti).c_str());
+       ti != NULL ? typeinfo_symbol(ti).c_str() : fallback_typeinfo.c_str());
   std::string dtor = "null";
   if (tsp->destructor != NULL) {
     ensure_open();
@@ -6089,6 +6383,16 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
     case stmk_init:
       do_dynamic_init(stmt->variant.dynamic_init);
       break;
+    case stmk_if_consteval:
+      // Runtime execution is never constant-evaluated: take the else
+      // branch (if any).
+      if (stmt->variant.if_stmt.else_statement != NULL) {
+        walk_statement(stmt->variant.if_stmt.else_statement);
+      }
+      break;
+    case stmk_if_not_consteval:
+      walk_statement(stmt->variant.if_stmt.then_statement);
+      break;
     case stmk_if: {
       Val cond = to_bool(eval(stmt->expr));
       a_statement_ptr then_stmt = stmt->variant.if_stmt.then_statement;
@@ -6186,6 +6490,12 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
       long long scrut_val = scrut_const ? v.int_val : 0;
       // Collect the case labels in source order.
       std::vector<std::pair<long long, int>> cases;
+      struct RangeCase {
+        long long lo;
+        long long hi;
+        int block;
+      };
+      std::vector<RangeCase> ranges;
       int default_block = -1;
       std::vector<a_statement_ptr> stack;
       stack.push_back(stmt->variant.switch_stmt.body_statement);
@@ -6195,18 +6505,25 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
         for (; s != NULL; s = s->next) {
           if (s->kind == (a_statement_kind)stmk_switch_case) {
             a_switch_case_entry_ptr scep = s->variant.switch_case.extra_info;
-            if (scep->range_end != NULL) {
-              unsupported("GNU case range in switch");
-            }
             int b = new_block();
             case_blocks.emplace(s, b);
             if (scep->case_value == NULL) {
               default_block = b;
             } else {
-              cases.emplace_back(
+              long long first =
                   std::strtoll(int_const_text(scep->case_value).c_str(),
-                               NULL, 10),
-                  b);
+                               NULL, 10);
+              if (scep->range_end != NULL) {
+                long long last =
+                    std::strtoll(int_const_text(scep->range_end).c_str(),
+                                 NULL, 10);
+                if (last < first) {
+                  unsupported("reversed GNU case range in switch");
+                }
+                ranges.push_back(RangeCase{first, last, b});
+              } else {
+                cases.emplace_back(first, b);
+              }
             }
           } else if (s->kind == (a_statement_kind)stmk_block) {
             stack.push_back(s->variant.block.statements);
@@ -6223,6 +6540,45 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
       if (switch_body != NULL &&
           switch_body->kind == (a_statement_kind)stmk_block) {
         declare_block_locals(switch_body);
+      }
+      if (!ranges.empty()) {
+        // GNU case ranges cannot be spelled as MIR switch labels; use an
+        // equality/range comparison chain instead.
+        int after = new_block();
+        int fallthrough = default_block >= 0 ? default_block : after;
+        for (auto &c : cases) {
+          int next = new_block();
+          Val cv = int_const(c.first, v.ty);
+          a_type bty = synth_bool_type();
+          Val eq = icmp("eq", v, cv, &bty);
+          emit_brif(eq, c.second, -1, next, -1);
+          start_block(next);
+        }
+        a_type i64 = synth_int_type(64, TRUE);
+        for (auto &r : ranges) {
+          int next = new_block();
+          Val wide = convert(v, v.ty, &i64);
+          Val lo = int_const(r.lo, &i64);
+          Val hi = int_const(r.hi, &i64);
+          ensure_open();
+          int ge = new_value();
+          emit("%%%d:bool = icmp.sge %s, %s", ge, opnd(wide).c_str(),
+               opnd(lo).c_str());
+          ensure_open();
+          int le = new_value();
+          emit("%%%d:bool = icmp.sle %s, %s", le, opnd(wide).c_str(),
+               opnd(hi).c_str());
+          a_type bty = synth_bool_type();
+          ensure_open();
+          int both = new_value();
+          emit("%%%d:bool = and %%%d, %%%d", both, ge, le);
+          emit_brif(val(both, &bty), r.block, -1, next, -1);
+          start_block(next);
+        }
+        emit_br(fallthrough);
+        walk_statement(switch_body);
+        start_block(after);
+        break;
       }
       if (scrut_const) {
         // A constant scrutinee never reaches the text as a switch

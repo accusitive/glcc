@@ -611,6 +611,9 @@ run_one() {
     rt=$((RTIMEOUT * factor))
 
     local -a optarr=() srcarr=() filearr=() extra=()
+    # dg-options may spell the testsuite root as ${srcdir} (a DejaGNU
+    # variable), which must be expanded before the compiler sees it.
+    opts="${opts//\$\{srcdir\}/$SUITE}"
     [[ -n "$opts" ]] && read -r -a optarr <<< "$opts"
     [[ -n "$sources" ]] && read -r -a srcarr <<< "$sources"
     [[ -n "$files" ]] && read -r -a filearr <<< "$files"
@@ -723,7 +726,7 @@ run_one() {
 }
 
 export -f run_one
-export META BIN LOG RES RUN GLCPP CTIMEOUT RTIMEOUT VERBOSE GLCPP_TEST_FLAGS="${GLCPP_TEST_FLAGS:-}"
+export META BIN LOG RES RUN GLCPP CTIMEOUT RTIMEOUT VERBOSE SUITE GLCPP_TEST_FLAGS="${GLCPP_TEST_FLAGS:-}"
 
 xargs -r -P "$JOBS" -n 1 bash -c 'run_one "$@"' _ < "$JOBS_FILE"
 

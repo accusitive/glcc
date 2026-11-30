@@ -43,7 +43,11 @@ impl<'m> Body<'m> {
             }
         };
         match abi::emit_va_arg(self.target, builder, ap_addr, &ctx, &layout, &mir_ty) {
-            abi::VaArgValue::Scalar(v) => Some(v),
+            // Sub-word varargs are promoted by the caller and read back
+            // through a register-width cover type (`int_cover`); narrow
+            // the carrier to the MIR value type so later operations
+            // (comparisons against narrow constants, stores) agree.
+            abi::VaArgValue::Scalar(v) => Some(narrow_to_declared(builder, v, &mir_ty)),
             abi::VaArgValue::Addr(a) => Some(a),
         }
     }

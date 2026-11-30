@@ -243,6 +243,23 @@ fn argv_target(argv: &[OsString]) -> Target {
 /// Driver entry point: argument vector without `argv[0]`; returns the
 /// process exit code.
 pub fn run(argv: Vec<OsString>, flavor: Flavor) -> i32 {
+    if flavor != Flavor::Cpp {
+        return run_inner(argv, flavor);
+    }
+    // EDG recurses once per nested template argument, initializer, and
+    // expression level; pathological inputs (g++.dg/parse/stack1.C)
+    // exceed the default 8 MiB main-thread stack. A roomier thread leaves
+    // the per-frame stack cost of ordinary compilations unchanged.
+    const STACK_SIZE: usize = 64 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(STACK_SIZE)
+        .spawn(move || run_inner(argv, flavor))
+        .expect("spawn compiler thread")
+        .join()
+        .unwrap_or(101)
+}
+
+fn run_inner(argv: Vec<OsString>, flavor: Flavor) -> i32 {
     if let Some(code) = prescan(&argv, flavor) {
         return code;
     }
