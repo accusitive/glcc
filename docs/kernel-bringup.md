@@ -2,8 +2,41 @@
 
 `tools/kernel.bash` builds linux-6.12.30 (tinyconfig, ARCH=x86_64, LP64) with
 `CC=glcc -fbackend=native -fintegrated-as`, cross-compiling from an aarch64
-host. Failure is expected; this note tracks what works, what breaks, and the
-workarounds the shim applies (each one is a real glcc gap).
+host. It currently boots to userspace with every C translation unit compiled
+by glcc; `/init` prints `GLCC-INIT-OK`. This note tracks what works, what
+breaks, and the remaining workarounds.
+
+## Current status (2026-11-30)
+
+The kernel builds and boots through `start_kernel`, SMP setup, VFS init, and
+`execve("/init")`. The initramfs init runs and prints `GLCC-INIT-OK`.
+
+Only assembly/tooling paths are still delegated:
+
+- `arch/x86/realmode/` and `arch/x86/boot/`: `.code16`/`.code32` real-mode
+  and setup code. glasm encodes 64-bit only.
+- `arch/x86/entry/vdso/`: the freestanding PIC/shared vDSO with its own
+  linker layout.
+- `-S`: kbuild uses it for asm-offsets generation; glcc does not emit GAS
+  text.
+
+Recent fixes that removed the C-side shims:
+
+- glasm GAS booleans are `-1`/`0`, so `ALTERNATIVE` padding guards and
+  `apply_relocation` work (the 16 MiB-low indirect-call crash).
+- Cross-section `label - .` relocates against the section with the label
+  offset as addend, not against the label twice (the one-byte-off
+  `ALTERNATIVE` patch sites).
+- `-mcmodel=kernel` materializes address constants that feed integer
+  arithmetic as `R_X86_64_32S` (early `__startup_64` load-delta/page tables).
+- `__builtin_object_size` returns `-1` for unknown types 0/1 (was `0`,
+  making every `copy_to_user()` fail with `-EFAULT`).
+- `sysretq` carries its REX.W prefix (`sysretl` returned to 32-bit mode).
+- `"Ir"` constants outside GCC's `I` range (0..31) use the register form
+  (`set_bit(117, ...)` must select word 1, not set bit 53 of word 0).
+- Local register variables such as `__val_pu asm("%ax")` are pinned in
+  inline asm, so the kernel's uaccess wrappers write the intended ABI
+  register and user `argv`/`envp` survive exec.
 
 ## Driver-side support added for this
 
@@ -109,8 +142,9 @@ frontend:
 The driver test `pp_selection_flag_and_env` was updated: `-dM` is native now,
 so it no longer forces the external pp.
 
-## Known remaining gaps (census after the 2026-11-14 session, tinyconfig,
-## 333 TUs per pass, 7 error lines)
+## Known remaining gaps (C side is clean; assembly remains)
+
+The C-side census is clean. What still fails is assembly/tooling:
 
 The whole C-side list below the old census (non-constant global
 initializers, Int128 cmpxchg, "i"/"n" constraints, inline-asm shift counts,
@@ -128,7 +162,7 @@ still fails:
   a runaway dies in its own log.
 
 
-## Shim workarounds (all fixable in glcc itself)
+## Shim workarounds
 
 - `--target=x86_64 -fbackend=native -fintegrated-as` forced (kbuild CC=
   takes one word).
