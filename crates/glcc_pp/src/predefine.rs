@@ -134,8 +134,13 @@ fn integer_model(d: &mut Vec<(String, String)>, t: &Target) {
     def(d, "__ORDER_LITTLE_ENDIAN__", "1234");
     def(d, "__ORDER_BIG_ENDIAN__", "4321");
     def(d, "__ORDER_PDP_ENDIAN__", "3412");
-    def(d, "__BYTE_ORDER__", "__ORDER_LITTLE_ENDIAN__");
-    def(d, "__LITTLE_ENDIAN__", "1234");
+    if t.little_endian {
+        def(d, "__BYTE_ORDER__", "__ORDER_LITTLE_ENDIAN__");
+        def(d, "__LITTLE_ENDIAN__", "1234");
+    } else {
+        def(d, "__BYTE_ORDER__", "__ORDER_BIG_ENDIAN__");
+        def(d, "__BIG_ENDIAN__", "4321");
+    }
 
     def(d, "__SIZE_TYPE__", ulong_t);
     def(d, "__PTRDIFF_TYPE__", long_t);
@@ -423,6 +428,24 @@ fn arch(d: &mut Vec<(String, String)>, t: &Target) {
             def(d, "__riscv_xlen", "64");
             def(d, "__riscv_flen", "64");
             def(d, "__riscv_fdiv", "1");
+        }
+        Arch::Ppc64 => {
+            // Verified against `clang --target=powerpc64-linux-gnu -dM`.
+            def(d, "__powerpc", "1");
+            def(d, "__powerpc__", "1");
+            def(d, "__powerpc64", "1");
+            def(d, "__powerpc64__", "1");
+            def(d, "__ppc", "1");
+            def(d, "__ppc__", "1");
+            def(d, "__ppc64", "1");
+            def(d, "__ppc64__", "1");
+            def(d, "__PPC__", "1");
+            def(d, "__PPC64__", "1");
+            // The PS3-era core is PowerPC 2.02 with AltiVec/VMX.
+            def(d, "__ALTIVEC__", "1");
+            def(d, "__VEC__", "10206");
+            def(d, "__VEC_ELEMENT_REG_ORDER__", "order_big_endian");
+            def(d, "_CALL_ELF", "1");
         }
     }
 }

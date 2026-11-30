@@ -680,7 +680,14 @@ impl<'a> Adapter<'a> {
                     match op {
                         Operand::Reg(Reg::V(v)) => {
                             let class = self.vclass(*v);
-                            let ret = if class == RaRegClass::Vector { self.vec_ret_preg } else { self.ret_preg };
+                            // Scalar floats use regalloc2's Float class,
+                            // vector values its Vector class; both return
+                            // in the target's vector return register.
+                            let ret = if matches!(class, RaRegClass::Float | RaRegClass::Vector) {
+                                self.vec_ret_preg
+                            } else {
+                                self.ret_preg
+                            };
                             self.operands.push(RaOperand::new(
                                 RaVReg::new(v.0 as usize, class),
                                 OperandConstraint::FixedReg(RaPReg::new(ret.hw as usize, class)),

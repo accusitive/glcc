@@ -11,11 +11,13 @@ use isa::TargetIsa;
 pub mod aarch64;
 pub mod asm;
 mod debug;
+mod endian;
 pub mod frame;
 pub mod isa;
 pub mod machine;
 pub mod object;
 pub mod peephole;
+pub mod ppc64;
 pub mod printer;
 pub mod ra;
 pub mod sched;
@@ -28,6 +30,8 @@ pub use x64::FRAG_LOCAL;
 pub enum Arch {
     X86_64,
     Aarch64,
+    /// 64-bit big-endian PowerPC (ELFv1, PS3-era PowerPC 2.02).
+    Ppc64,
 }
 
 impl Arch {
@@ -35,6 +39,7 @@ impl Arch {
         match self {
             Arch::X86_64 => &x64::X64_ISA,
             Arch::Aarch64 => &aarch64::A64_ISA,
+            Arch::Ppc64 => &ppc64::PPC64_ISA,
         }
     }
 }
@@ -54,5 +59,8 @@ pub fn emit_module(mir: &glcc_mir::Module, arch: Arch) -> Result<CodegenOutput, 
 pub fn emit_module_with_debug(mir: &glcc_mir::Module, arch: Arch, debug: bool) -> Result<CodegenOutput, String> {
     let isa = arch.isa();
     let emitted = object::emit(mir, isa, debug)?;
-    Ok(CodegenOutput { object: emitted.object, asm: emitted.asm })
+    Ok(CodegenOutput {
+        object: emitted.object,
+        asm: emitted.asm,
+    })
 }

@@ -17,7 +17,7 @@ use glcc_mir::Module;
 use object::write::{Relocation, SymbolId, SymbolSection};
 use object::{RelocationEncoding, RelocationFlags, RelocationKind};
 
-use crate::{support, BackendError, EmitOptions, Emitted, MirBackend, Target};
+use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target, support};
 
 use super::winunwind;
 
@@ -43,8 +43,9 @@ impl MirBackend for CraneliftBackend {
         "cranelift"
     }
 
-    fn supports(&self, _target: &Target) -> bool {
-        true
+    fn supports(&self, target: &Target) -> bool {
+        // Cranelift has no big-endian PowerPC64 backend.
+        !matches!(target.arch, Arch::Ppc64)
     }
 
     fn takes_asm_prefix(&self) -> bool {
@@ -58,6 +59,7 @@ impl MirBackend for CraneliftBackend {
                 Arch::X86_64 => glcc_lower_cl::Arch::X86_64,
                 Arch::Aarch64 => glcc_lower_cl::Arch::Aarch64,
                 Arch::Riscv64 => glcc_lower_cl::Arch::Riscv64,
+                Arch::Ppc64 => return Err("cranelift does not support big-endian PowerPC64".into()),
             },
             os: match target.os {
                 Os::Linux => glcc_lower_cl::Os::Linux,

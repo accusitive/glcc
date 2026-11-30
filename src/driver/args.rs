@@ -9,8 +9,8 @@ use glcc_frontend::lang::Std;
 use glcc_frontend::target::Target;
 use glcc_mir::OptLevel;
 
-use super::backend::{default_backend, Backend};
-use super::job::{default_link_libs, Action, ErrorFormat, Flavor, Job, Lang, OrderItem, SaveTemps};
+use super::backend::{Backend, default_backend};
+use super::job::{Action, ErrorFormat, Flavor, Job, Lang, OrderItem, SaveTemps, default_link_libs};
 
 /// Split `arg` after an ASCII `prefix`: the attached remainder, or
 /// the next argv element. Errors when neither exists.
@@ -312,14 +312,14 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                 } else if let Some(rest) = s.strip_prefix("--target=") {
                     match Target::from_name(rest) {
                         Some(t) => job.target = t,
-                        None => return Err(format!("unsupported target '{rest}' (expected e.g. x86_64, aarch64, riscv64, or x86_64-windows)")),
+                        None => return Err(format!("unsupported target '{rest}' (expected e.g. x86_64, aarch64, riscv64, ppc64, or x86_64-windows)")),
                     }
                 } else if s == "--target" {
                     let val = attached_or_next(args, &mut pos, s.len(), "--target")?;
                     let text = val.to_string_lossy().into_owned();
                     match Target::from_name(&text) {
                         Some(t) => job.target = t,
-                        None => return Err(format!("unsupported target '{text}' (expected e.g. x86_64, aarch64, riscv64, or x86_64-windows)")),
+                        None => return Err(format!("unsupported target '{text}' (expected e.g. x86_64, aarch64, riscv64, ppc64, or x86_64-windows)")),
                     }
                 } else if s == "--pp" {
                     let val = attached_or_next(args, &mut pos, s.len(), "--pp")?;
@@ -430,10 +430,7 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                 } else if matches!(s.as_ref(), "-fno-pic" | "-fno-PIC" | "-fno-pie" | "-fno-PIE") {
                     job.pic = false;
                     job.cpp.push(arg.clone());
-                } else if matches!(
-                    s.as_ref(),
-                    "-fintegrated-as" | "-integrated-as" | "-fasm"
-                ) {
+                } else if matches!(s.as_ref(), "-fintegrated-as" | "-integrated-as" | "-fasm") {
                     job.integrated_as = true;
                 } else if matches!(s.as_ref(), "-fno-integrated-as" | "-fno-asm") {
                     job.integrated_as = false;
@@ -537,4 +534,3 @@ pub fn expand_response_files(args: Vec<OsString>, read: &dyn Fn(&Path) -> std::i
     expand(args, read, 0, &mut out)?;
     Ok(out)
 }
-

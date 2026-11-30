@@ -266,19 +266,26 @@ impl<'a> FuncSel<'a> {
 
     fn materialize_const(&mut self, mir: &Function, v: Value, dst: VReg) {
         let ty = &mir.values[v].ty;
-        // Float constants ride a 64-bit integer immediate into a GPR,
-        // then a GPR→XMM bitcast move; there is no SSE immediate form.
+        // Float constants ride an integer immediate into a GPR, then a
+        // GPR→vector-register bitcast move; there is no SSE immediate
+        // form. The width follows the value's precision: on PowerPC the
+        // FPR holds double-format values, so F32 needs the single
+        // conversion (`lfs`) rather than a raw double load.
         if let Def::Const(Const::Float { bits, .. }) = &mir.values[v].def {
             let bits = *bits as i64;
+            let width = match ty {
+                glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) => crate::machine::Width::W32,
+                _ => crate::machine::Width::W64,
+            };
             let gpr = self.alloc_vreg();
             self.emit(MInst::new(
                 self.isa.const_move_op(bits),
-                crate::machine::Width::W64,
+                width,
                 smallvec![Operand::Reg(Reg::V(gpr)), Operand::Imm(bits)],
             ));
             self.emit(MInst::new(
                 self.isa.gpr_to_vec_op(),
-                crate::machine::Width::W64,
+                width,
                 smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(gpr))],
             ));
             return;
@@ -406,15 +413,24 @@ impl<'a> FuncSel<'a> {
                 Const::Bytes(bytes) => {
                     let n = bytes.len().min(size);
                     image[..n].copy_from_slice(&bytes[..n]);
+                    if self.isa.big_endian() {
+                        crate::endian::image_to_big(&data.ty, &mut image);
+                    }
                 }
                 // A wide integer constant is a sign-extended scalar
                 // pattern in a byte image at the type's own width.
-                Const::Int { value, .. } => {
+                Const::Int { bits, value } => {
+                    let width = ((*bits as usize).div_ceil(8)).min(size);
                     let raw = value.to_le_bytes();
-                    let n = raw.len().min(size);
-                    image[..n].copy_from_slice(&raw[..n]);
-                    if *value < 0 {
-                        image[n..].fill(0xff);
+                    if self.isa.big_endian() {
+                        for i in 0..width {
+                            image[i] = raw[width - 1 - i];
+                        }
+                    } else {
+                        image[..width].copy_from_slice(&raw[..width]);
+                    }
+                    if *value < 0 && width < size {
+                        image[width..].fill(0xff);
                     }
                 }
                 Const::Zero | Const::Null | Const::Undef => {}
@@ -433,7 +449,15 @@ impl<'a> FuncSel<'a> {
                 }
                 let mut chunk = [0u8; 8];
                 chunk[..span].copy_from_slice(&image[off..off + span]);
-                let value = i64::from_le_bytes(chunk);
+                let value = if self.isa.big_endian() {
+                    // Right-align the span bytes so the big-endian
+                    // integer has the same value as the memory image.
+                    let mut be = [0u8; 8];
+                    be[8 - span..].copy_from_slice(&chunk[..span]);
+                    i64::from_be_bytes(be)
+                } else {
+                    i64::from_le_bytes(chunk)
+                };
                 let width = match span {
                     8 => Width::W64,
                     4 => Width::W32,

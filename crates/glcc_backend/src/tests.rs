@@ -220,10 +220,11 @@ mod native_adapter {
     }
 
     #[test]
-    fn supports_linux_x86_64_and_aarch64_only() {
+    fn supports_linux_x86_64_aarch64_and_ppc64() {
         let backend = NativeBackend;
         assert!(backend.supports(&Target::X86_64));
         assert!(backend.supports(&Target::AARCH64));
+        assert!(backend.supports(&Target::PPC64));
         assert!(!backend.supports(&Target::RISCV64));
         assert!(!backend.supports(&Target::WINDOWS_X86_64));
     }
@@ -272,6 +273,7 @@ mod cranelift_adapter {
         for target in [Target::X86_64, Target::AARCH64, Target::RISCV64, Target::WINDOWS_X86_64, Target::WINDOWS_X86_64_GNU] {
             assert!(backend.supports(&target), "{target:?} should be supported");
         }
+        assert!(!backend.supports(&Target::PPC64));
     }
 
     #[test]

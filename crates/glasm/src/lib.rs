@@ -15,6 +15,7 @@ pub mod gas;
 pub use glasm_data::insns_gen;
 pub mod insn;
 pub mod parse;
+pub mod ppc64;
 pub mod regs;
 pub mod riscv;
 pub mod table;

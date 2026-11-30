@@ -14,6 +14,9 @@ pub enum Arch {
     Riscv32,
     Riscv64,
     Aarch64,
+    /// 64-bit big-endian PowerPC (object identity only for now; the
+    /// GAS frontend is not implemented).
+    Ppc64,
 }
 
 impl Arch {
@@ -23,6 +26,7 @@ impl Arch {
             "riscv32" | "riscv" => Some(Arch::Riscv32),
             "riscv64" => Some(Arch::Riscv64),
             "aarch64" | "arm64" => Some(Arch::Aarch64),
+            "ppc64" | "powerpc64" => Some(Arch::Ppc64),
             _ => None,
         }
     }
@@ -33,6 +37,7 @@ impl Arch {
             Arch::Riscv32 => "riscv32",
             Arch::Riscv64 => "riscv64",
             Arch::Aarch64 => "aarch64",
+            Arch::Ppc64 => "ppc64",
         }
     }
 
@@ -41,6 +46,7 @@ impl Arch {
             Arch::X86_64 => Box::new(crate::x86::X86Backend),
             Arch::Riscv32 | Arch::Riscv64 => Box::new(crate::riscv::RiscvBackend { arch: *self }),
             Arch::Aarch64 => Box::new(crate::aarch64::A64Backend),
+            Arch::Ppc64 => Box::new(crate::ppc64::Ppc64Backend),
         }
     }
 }
@@ -89,16 +95,29 @@ pub(crate) trait Backend {
 
     fn object_arch(&self) -> Architecture;
     fn endianness(&self) -> Endianness;
+    /// ELF `e_flags` value, when the architecture needs a non-default
+    /// one (PowerPC64 uses bit 0 to declare the ELFv1 ABI).
+    fn e_flags(&self) -> Option<u32> {
+        None
+    }
     /// Fill pattern for padding in executable sections (a NOP).
     fn text_fill(&self) -> &'static [u8];
 }
 
 /// Parse a GAS-syntax instruction line for this arch; x86 goes through
 /// the AT&T translator, the other arches have native operand syntaxes.
-pub fn parse_gas_insn(arch: Arch, g: &[crate::gas::GTok], line_no: u32, lineno: usize, numlabels: &crate::gas::NumLabels, aliases: &crate::gas::RegAliases) -> Result<crate::insn::Stmt, String> {
+pub fn parse_gas_insn(
+    arch: Arch,
+    g: &[crate::gas::GTok],
+    line_no: u32,
+    lineno: usize,
+    numlabels: &crate::gas::NumLabels,
+    aliases: &crate::gas::RegAliases,
+) -> Result<crate::insn::Stmt, String> {
     match arch {
         Arch::X86_64 => crate::gas::parse_x86_insn(g, line_no, lineno, numlabels, aliases),
         Arch::Riscv32 | Arch::Riscv64 => crate::riscv::parse_insn(g, line_no, lineno, numlabels),
         Arch::Aarch64 => crate::aarch64::parse_insn(g, line_no, lineno, numlabels),
+        Arch::Ppc64 => Err("glasm: PowerPC64 assembly input is not supported".into()),
     }
 }

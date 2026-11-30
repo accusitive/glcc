@@ -427,6 +427,15 @@ fn predefines_track_the_target_architecture() {
     let riscv = predefines(&Target::RISCV64, None);
     assert!(riscv.iter().any(|(k, v)| k == "__riscv_xlen" && v == "64"));
     assert!(riscv.iter().any(|(k, v)| k == "__CHAR_UNSIGNED__"));
+    let ppc = predefines(&Target::PPC64, None);
+    let get = |n: &str| ppc.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+    assert_eq!(get("__powerpc64__").as_deref(), Some("1"));
+    assert_eq!(get("__CHAR_UNSIGNED__").as_deref(), Some("1"));
+    assert_eq!(get("__BYTE_ORDER__").as_deref(), Some("__ORDER_BIG_ENDIAN__"));
+    assert_eq!(get("__BIG_ENDIAN__").as_deref(), Some("4321"));
+    assert_eq!(get("_CALL_ELF").as_deref(), Some("1"));
+    assert_eq!(get("__ALTIVEC__").as_deref(), Some("1"));
+    assert!(get("__LITTLE_ENDIAN__").is_none());
 }
 
 #[test]

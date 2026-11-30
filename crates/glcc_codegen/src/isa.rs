@@ -127,7 +127,14 @@ pub struct EncOut {
 
 impl EncOut {
     pub fn new() -> Self {
-        EncOut { bytes: Vec::new(), relocs: Vec::new(), block_refs: Vec::new(), table_base: None, table_refs: Vec::new(), sides: Vec::new() }
+        EncOut {
+            bytes: Vec::new(),
+            relocs: Vec::new(),
+            block_refs: Vec::new(),
+            table_base: None,
+            table_refs: Vec::new(),
+            sides: Vec::new(),
+        }
     }
 }
 
@@ -229,6 +236,23 @@ pub trait TargetIsa: Sync {
 
     /// The glasm backend that writes this target's ELF.
     fn asm_arch(&self) -> glasm::Arch;
+
+    /// Byte order for instruction words and data images.
+    fn big_endian(&self) -> bool {
+        false
+    }
+
+    /// Whether callable symbols are ELFv1 function descriptors (big-
+    /// endian PowerPC64) rather than code addresses.
+    fn function_descriptors(&self) -> bool {
+        false
+    }
+
+    /// Extra bytes the frame layout must reserve above the ordinary
+    /// slots, for target-private scratch storage (not callee saves).
+    fn extra_frame_bytes(&self) -> u32 {
+        0
+    }
 
     /// Whether this ISA runs register allocation. Stack machines and
     /// VMs return false: their ISel output is already final.

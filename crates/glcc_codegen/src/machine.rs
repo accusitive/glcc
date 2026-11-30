@@ -167,6 +167,12 @@ pub enum RelocKind {
     /// AArch64 GOT-indirect pair: low 12 bits of the GOT entry address
     /// in the load's offset field.
     GotLo12,
+    /// PowerPC64 `lis sym@ha`: the high-adjusted half of a 32-bit
+    /// absolute address, in the instruction's low halfword.
+    PpcAddrHi,
+    /// PowerPC64 `addi sym@l`: the low half of a 32-bit absolute
+    /// address, in the instruction's low halfword.
+    PpcAddrLo,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -413,7 +419,17 @@ pub struct JumpTable {
 
 impl MInst {
     pub fn new(op: OpId, width: Width, ops: impl Into<SmallVec<[Operand; 4]>>) -> Self {
-        MInst { op, width, ops: ops.into(), branch: None, call_args: None, asm: None, jump_table: None, fallthrough: None, loc: None }
+        MInst {
+            op,
+            width,
+            ops: ops.into(),
+            branch: None,
+            call_args: None,
+            asm: None,
+            jump_table: None,
+            fallthrough: None,
+            loc: None,
+        }
     }
 }
 

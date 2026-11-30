@@ -12,10 +12,10 @@ use crate::machine::{MFunction, Reg};
 /// spans `[rbp - offset, rbp - offset + size)`, so successive slots
 /// stack downward and never overlap. The target's encoder turns
 /// offsets into `-offset` displacements.
-pub fn layout(f: &mut MFunction) {
+pub fn layout(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     // Slots start below the callee-saved registers the prologue pushes
     // directly under the frame pointer.
-    let mut cursor: u32 = 8 + 8 * f.frame.saved_callee;
+    let mut cursor: u32 = 8 + 8 * f.frame.saved_callee + isa.extra_frame_bytes();
     for slot in &mut f.frame.slots {
         let base = align_up(cursor, slot.align.max(1));
         slot.offset = base + slot.size;
@@ -46,7 +46,7 @@ fn resolve_frame_refs(f: &mut MFunction, isa: &'static dyn TargetIsa) {
 /// Insert the target's prologue and epilogues.
 pub fn expand(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     f.frame.saved_callee = used_callee_saved(f, isa);
-    layout(f);
+    layout(f, isa);
     resolve_frame_refs(f, isa);
     isa.abi().emit_prologue(f);
     isa.abi().insert_epilogues(f);

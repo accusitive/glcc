@@ -8,6 +8,9 @@ fn short_names_and_triples_parse() {
     assert_eq!(Target::from_name("x86_64-linux-gnu"), Some(Target::X86_64));
     assert_eq!(Target::from_name("aarch64-linux-gnu"), Some(Target::AARCH64));
     assert_eq!(Target::from_name("riscv64-linux-gnu"), Some(Target::RISCV64));
+    assert_eq!(Target::from_name("ppc64"), Some(Target::PPC64));
+    assert_eq!(Target::from_name("powerpc64-linux-gnu"), Some(Target::PPC64));
+    assert_eq!(Target::from_name("ppc64le"), None);
     assert_eq!(Target::from_name("arm64"), Some(Target::AARCH64));
     assert_eq!(Target::from_name("amd64"), Some(Target::X86_64));
     assert_eq!(Target::from_name("mips"), None);
@@ -28,12 +31,29 @@ fn lp64_sizes_agree_across_targets() {
 }
 
 #[test]
+fn ppc64_is_big_endian_elfv1_shape() {
+    let t = Target::PPC64;
+    assert_eq!((t.int_size, t.int_align), (4, 4));
+    assert_eq!((t.long_size, t.long_align), (8, 8));
+    assert_eq!((t.pointer_size, t.pointer_align), (8, 8));
+    assert_eq!((t.long_double_size, t.long_double_align), (16, 16));
+    assert!(!t.little_endian);
+    // Old-style variadic list: one pointer.
+    assert_eq!((t.va_list_size, t.va_list_align), (8, 8));
+    assert_eq!((t.wchar_size, t.wchar_signed), (4, true));
+    assert!(!t.char_signed);
+    assert_eq!(t.name(), "ppc64");
+    assert_eq!(t.triple(), "powerpc64-linux-gnu");
+}
+
+#[test]
 fn char_signedness_matches_clang() {
-    // `(char)-1 < 0` holds only on x86-64; both other targets
+    // `(char)-1 < 0` holds only on x86-64; the other targets
     // define `__CHAR_UNSIGNED__`.
     assert!(Target::X86_64.char_signed);
     assert!(!Target::AARCH64.char_signed);
     assert!(!Target::RISCV64.char_signed);
+    assert!(!Target::PPC64.char_signed);
 }
 
 #[test]
@@ -43,6 +63,9 @@ fn long_double_kinds_match_clang() {
     assert_eq!(Target::X86_64.long_double, LongDoubleKind::F80);
     assert_eq!(Target::AARCH64.long_double, LongDoubleKind::F128);
     assert_eq!(Target::RISCV64.long_double, LongDoubleKind::F128);
+    // PPC64's IBM double-double has the same 16-byte footprint; the
+    // frontend models it as F128 and the backend rejects its arithmetic.
+    assert_eq!(Target::PPC64.long_double, LongDoubleKind::F128);
 }
 
 #[test]
@@ -51,6 +74,8 @@ fn va_list_shapes_match_clang() {
     assert_eq!(Target::X86_64.va_list_size, 24);
     assert_eq!(Target::AARCH64.va_list_size, 32);
     assert_eq!(Target::RISCV64.va_list_size, 8);
+    // ELFv1 big-endian: `va_list` is a single `char *`.
+    assert_eq!(Target::PPC64.va_list_size, 8);
 }
 
 #[test]
@@ -58,6 +83,7 @@ fn triples_are_linux_gnu() {
     assert_eq!(Target::X86_64.triple(), "x86_64-linux-gnu");
     assert_eq!(Target::AARCH64.triple(), "aarch64-linux-gnu");
     assert_eq!(Target::RISCV64.triple(), "riscv64-linux-gnu");
+    assert_eq!(Target::PPC64.triple(), "powerpc64-linux-gnu");
 }
 
 #[test]
