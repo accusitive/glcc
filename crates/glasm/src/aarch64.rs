@@ -1632,10 +1632,7 @@ fn push_reloc(relocs: &mut Vec<Reloc>, f: &Fixup, val: &RValue, r_type: u32) {
         RValue::ExternRef { sym, off } => (Target::Symbol(*sym), *off),
         // Local symbols relocate against the section, like GNU as.
         RValue::SectVal { sect, off, .. } => (Target::Section(*sect), *off),
-        RValue::RelDiff { sect, off, sym } => (match sym {
-            Some(i) => Target::Symbol(*i),
-            None => Target::Section(*sect),
-        }, *off),
+        RValue::RelDiff { sect, off, .. } => (Target::Section(*sect), *off),
         RValue::RelDiffExtern { sym, off } => (Target::Symbol(*sym), *off),
         RValue::Const(_) => return,
     };

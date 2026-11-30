@@ -174,6 +174,71 @@ caller:
 }
 
 #[test]
+fn alternative_entry_uses_section_relative_target() {
+    // A cross-section `label - .` is a PC-relative relocation against
+    // the target's section, with the label offset in the addend. Naming
+    // the label as the relocation target counts its value twice and
+    // makes ALTERNATIVE patch one byte past the old instruction.
+    let src = r#"
+.text
+.globl foo
+foo:
+	jmp .Lentry
+.Lyes:
+	nop
+	jmp .Ldone
+.Lno:
+	nop
+	jmp .Ldone
+.Lentry:
+771:
+	# nested ALTERNATIVE_2 oldinstr
+771:
+	jmp 6f
+772:
+	.skip -(((775f-774f)-(772b-771b)) > 0) * ((775f-774f)-(772b-771b)),0x90
+773:
+.pushsection .altinstructions,"a"
+	.long 771b - .
+	.long 774f - .
+	.4byte 0x75
+	.byte 773b-771b
+	.byte 775f-774f
+.popsection
+.pushsection .altinstr_replacement,"ax"
+774:
+	jmp .Lyes
+775:
+.popsection
+.pushsection .altinstr_aux,"ax"
+6:
+	jmp .Lno
+.popsection
+.Ldone:
+	ret
+"#;
+    let bytes = glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let alt = obj.section_by_name(".altinstructions").expect(".altinstructions");
+    let (_, rel) = alt.relocations().next().expect("instr relocation");
+    assert_eq!(rel.addend(), 8, "label offset must not be counted twice");
+    let target = match rel.target() {
+        object::RelocationTarget::Section(i) => obj.section_by_index(i).unwrap().name().unwrap().to_string(),
+        object::RelocationTarget::Symbol(i) => {
+            let sym = obj.symbol_by_index(i).unwrap();
+            if sym.kind() == object::SymbolKind::Section {
+                let si = sym.section_index().expect("section symbol");
+                obj.section_by_index(si).unwrap().name().unwrap_or("").to_string()
+            } else {
+                sym.name().unwrap_or("").to_string()
+            }
+        }
+        _ => String::new(),
+    };
+    assert_eq!(target, ".text", "the offset belongs in the addend, not a named label");
+}
+
+#[test]
 fn multi_digit_numeric_labels() {
     // GNU as allows numeric local labels of any digit count.
     let bytes = glasm::gas::assemble_to_elf("jmp 42f\n nop\n42: nop", glasm::Arch::X86_64).unwrap();
