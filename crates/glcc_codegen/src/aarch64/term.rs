@@ -1,7 +1,7 @@
 use glcc_mir::{Block, Function, Terminator};
 
 use crate::isa::RetLoc;
-use crate::machine::{BlockId, MInst, OpId, Operand, PReg, Reg, Width};
+use crate::machine::{BlockId, JumpTable, MInst, OpId, Operand, PReg, Reg, VReg, Width};
 use crate::sel::{FuncSel, case_bits, value_width};
 
 use super::cond::{cond_cc, icc};
@@ -31,6 +31,71 @@ fn cmp_case(sel: &mut FuncSel, scrut: crate::machine::VReg, width: Width, bits: 
             smallvec::smallvec![Operand::Reg(Reg::V(scrut)), Operand::Reg(Reg::V(c))],
         ));
     }
+}
+
+/// A jump table pays off when the case values are dense: at most two
+/// spare entries per case. The low immediate fields (`sub`/`cmp`) keep
+/// the base and span inside 0..=4095.
+fn dense_range(sorted: &[(u64, Block)]) -> Option<(u64, u64)> {
+    if sorted.len() < 8 {
+        return None;
+    }
+    let (min, max) = (sorted[0].0, sorted[sorted.len() - 1].0);
+    let span = max.checked_sub(min)? + 1;
+    (min <= 4095 && span <= 4096 && span <= 2 * sorted.len() as u64 + 16).then_some((min, max))
+}
+
+fn jump_table(sel: &mut FuncSel, scrut: VReg, width: Width, min: u64, max: u64, cases: &[(u64, Block)], default: BlockId) {
+    let mut entries = vec![default; (max - min + 1) as usize];
+    for &(bits, block) in cases {
+        entries[(bits - min) as usize] = block.index() as BlockId;
+    }
+    // The ABI leaves a 32-bit argument's upper half unspecified; the
+    // table index is a 64-bit register offset, so clear it first.
+    let wide = if width == Width::W64 {
+        scrut
+    } else {
+        let tmp = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::MovRR),
+            Width::W32,
+            smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Reg(Reg::V(scrut))],
+        ));
+        tmp
+    };
+    let index = if min == 0 {
+        wide
+    } else {
+        let tmp = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::SubI),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Reg(Reg::V(wide)), Operand::Imm(min as i64)],
+        ));
+        tmp
+    };
+    let body = sel.new_block();
+    sel.emit(MInst::new(
+        op_id(Op::CmpI),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(index)), Operand::Imm((max - min) as i64)],
+    ));
+    sel.emit_branch(
+        MInst::new(op_id(Op::BCond), Width::W64, smallvec::smallvec![Operand::Imm(icc(glcc_mir::IcmpPred::Ugt) as i64)]),
+        &[default, body],
+        &[&[], &[]],
+    );
+    sel.set_cur(body);
+    let mut targets: Vec<BlockId> = Vec::new();
+    for &target in &entries {
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    let mut inst = MInst::new(op_id(Op::JmpTable), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(index))]);
+    inst.jump_table = Some(Box::new(JumpTable { entries }));
+    let args: Vec<&[VReg]> = vec![&[]; targets.len()];
+    sel.emit_branch(inst, &targets, &args);
 }
 
 /// Lower a `switch` as a balanced search over the cases sorted by their
@@ -157,7 +222,12 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
             let width = value_width(&mir.values[scrutinee].ty);
             let mut sorted: Vec<(u64, Block)> = cases.iter().map(|&(v, b)| (case_bits(v, width), b)).collect();
             sorted.sort_by_key(|&(bits, _)| bits);
-            switch_tree(sel, scrut, width, &sorted, default.index() as BlockId);
+            match dense_range(&sorted) {
+                Some((min, max)) if matches!(width, Width::W32 | Width::W64) => {
+                    jump_table(sel, scrut, width, min, max, &sorted, default.index() as BlockId)
+                }
+                _ => switch_tree(sel, scrut, width, &sorted, default.index() as BlockId),
+            }
             true
         }
         Terminator::Unreachable => {

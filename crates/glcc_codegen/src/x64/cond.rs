@@ -1,7 +1,7 @@
 use glcc_mir::{Def, Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, Operand, Reg, VReg, Width};
-use crate::sel::{FuncSel, cmp_operands as neutral_cmp_operands, value_width};
+use crate::sel::{FuncSel, cmp_operands as neutral_cmp_operands, const_int, value_width};
 
 use super::tables::{Op, op_id};
 
@@ -22,18 +22,70 @@ pub(super) fn icc(pred: glcc_mir::IcmpPred) -> u8 {
     }
 }
 
-/// Lower a compare feeding a terminator (or standalone): returns
-/// `Some((pred, a, b))` and marks the compare fused when the condition
-/// is a single-use compare; `None` means test-a-boolean.
-pub(super) fn cond_icc(sel: &mut FuncSel, mir: &Function, cond: Value) -> Option<(glcc_mir::IcmpPred, VReg, VReg, Width)> {
-    let Def::Inst(cmp_inst) = mir.values[cond].def else { return None };
-    let InstKind::Icmp { pred, .. } = mir.insts[cmp_inst].kind else { return None };
-    if mir.use_count(cond) != 1 {
-        return None;
+/// The right-hand side of a compare: either a register or an immediate
+/// that the `cmp r, imm32` form encodes directly.
+enum Rhs {
+    Reg(VReg),
+    Imm(i64),
+}
+
+fn cmp_rhs(sel: &mut FuncSel, mir: &Function, v: Value) -> Rhs {
+    match const_int(mir, v) {
+        Some(imm) if (i32::MIN as i64..=i32::MAX as i64).contains(&imm) => Rhs::Imm(imm),
+        _ => Rhs::Reg(sel.value_vreg(mir, v)),
     }
-    sel.mark_fused(cond);
-    let (pred, a, b) = cmp_operands(sel, mir, cmp_inst, pred);
-    Some((pred, a, b, icmp_width(mir, cmp_inst)))
+}
+
+/// Emit the flags-setting compare for an `Icmp` and return the
+/// condition code. A constant right operand uses the immediate form;
+/// comparing against zero uses `test` for equality/inequality.
+pub(super) fn emit_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::IcmpPred) -> u8 {
+    let (pred, lhs, rhs) = neutral_cmp_operands(mir, inst, pred);
+    let width = icmp_width(mir, inst);
+    let a = sel.value_vreg(mir, lhs);
+    match cmp_rhs(sel, mir, rhs) {
+        Rhs::Imm(0) if matches!(pred, glcc_mir::IcmpPred::Eq | glcc_mir::IcmpPred::Ne) => {
+            sel.emit(MInst::new(
+                op_id(Op::TestRR),
+                width,
+                smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(a))],
+            ));
+        }
+        Rhs::Imm(imm) => {
+            sel.emit(MInst::new(
+                op_id(Op::CmpI),
+                width,
+                smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Imm(imm)],
+            ));
+        }
+        Rhs::Reg(b) => {
+            sel.emit(MInst::new(
+                op_id(Op::CmpRR),
+                width,
+                smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))],
+            ));
+        }
+    }
+    icc(pred)
+}
+
+/// Condition code for a branch/select: fuse a single-use compare
+/// feeding the condition, else test the boolean itself.
+pub(super) fn select_cc(sel: &mut FuncSel, mir: &Function, cond: Value) -> u8 {
+    if let Def::Inst(cmp_inst) = mir.values[cond].def
+        && let InstKind::Icmp { pred, .. } = mir.insts[cmp_inst].kind
+        && mir.use_count(cond) == 1
+    {
+        sel.mark_fused(cond);
+        return emit_icmp(sel, mir, cmp_inst, pred);
+    }
+    let vr = sel.value_vreg(mir, cond);
+    sel.emit(MInst::new(
+        op_id(Op::TestRR),
+        value_width(&mir.values[cond].ty),
+        smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::V(vr))],
+    ));
+    0xF
 }
 
 /// The compare width of an `Icmp`: its operands' scalar width. A W32
@@ -43,33 +95,4 @@ pub(super) fn cond_icc(sel: &mut FuncSel, mir: &Function, cond: Value) -> Option
 pub(super) fn icmp_width(mir: &Function, inst: Inst) -> Width {
     let InstKind::Icmp { lhs, .. } = mir.insts[inst].kind else { unreachable!() };
     value_width(&mir.values[lhs].ty)
-}
-
-/// Condition code for a select-style branch: fuse a compare feeding
-/// the condition, else test the boolean itself.
-pub(super) fn select_cc(sel: &mut FuncSel, mir: &Function, cond: Value) -> u8 {
-    match cond_icc(sel, mir, cond) {
-        Some((pred, a, b, width)) => {
-            sel.emit(MInst::new(op_id(Op::CmpRR), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
-            icc(pred)
-        }
-        None => {
-            let vr = sel.value_vreg(mir, cond);
-            sel.emit(MInst::new(
-                op_id(Op::TestRR),
-                value_width(&mir.values[cond].ty),
-                smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::V(vr))],
-            ));
-            0xF
-        }
-    }
-}
-
-/// Compare operands for `cmp a, b` (flags describe a - b). A constant
-/// on the left swaps sides and mirrors the predicate.
-pub(super) fn cmp_operands(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::IcmpPred) -> (glcc_mir::IcmpPred, VReg, VReg) {
-    let (pred, lhs, rhs) = neutral_cmp_operands(mir, inst, pred);
-    let a = sel.value_vreg(mir, lhs);
-    let b = sel.value_vreg(mir, rhs);
-    (pred, a, b)
 }

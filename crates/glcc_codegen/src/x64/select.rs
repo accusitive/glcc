@@ -9,7 +9,7 @@ use crate::sel::{
 use super::arith::{divide, mulh};
 use super::asm::select_asm;
 use super::call::call;
-use super::cond::{cmp_operands, icc, icmp_width, select_cc};
+use super::cond::{emit_icmp, select_cc};
 use super::float::{fcmp, fneg, load_float, store_float, widen_sse};
 use super::mem::{addr, copy_bytes, gep, mem_intrinsic};
 use super::regs;
@@ -74,10 +74,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             if sel.is_fused(mir.insts[inst].result.expect("icmp has a result")) {
                 return true;
             }
-            let (pred, a, b) = cmp_operands(sel, mir, inst, *pred);
-            sel.emit(MInst::new(op_id(Op::CmpRR), icmp_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
+            let cc = emit_icmp(sel, mir, inst, *pred);
             let dst = sel.value_vreg(mir, mir.insts[inst].result.expect("icmp has a result"));
-            sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(icc(pred) as i64)]));
+            sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc as i64)]));
             true
         }
         InstKind::Select { .. } => {
@@ -142,6 +141,11 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let dst = result_vreg(sel, mir, inst);
             let src_v = single_value(mir, inst);
             let src = single_operand(sel, mir, inst);
+            // Same-width integer/pointer casts were preassigned to the
+            // source register: the identity needs no instruction.
+            if dst == src && !matches!(mir.values[src_v].ty, glcc_mir::Ty::Float(_)) {
+                return true;
+            }
             // Float<->integer bitcasts ride the GPR/XMM bit moves.
             let src_float = matches!(mir.values[src_v].ty, glcc_mir::Ty::Float(_));
             let dst_float = matches!(mir.values[mir.insts[inst].result.expect("cast has a result")].ty, glcc_mir::Ty::Float(_));

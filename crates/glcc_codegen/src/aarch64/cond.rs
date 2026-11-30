@@ -1,7 +1,7 @@
 use glcc_mir::{Def, Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, Operand, Reg, Width};
-use crate::sel::{FuncSel, cmp_operands as neutral_cmp_operands, value_width};
+use crate::sel::{FuncSel, cmp_operands as neutral_cmp_operands, const_int, value_width};
 
 use super::enc;
 use super::helpers::canonicalize;
@@ -36,6 +36,20 @@ pub(super) fn emit_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glc
     let width = value_width(&mir.values[a_val].ty);
     let signed = is_signed_pred(pred);
     let a2 = canonicalize(sel, mir, a_val, signed);
+    // `cmp` immediates are unsigned 12-bit fields. Narrow operands stay
+    // register compares: their canonicalized W32 value may not equal the
+    // constant's raw low bits.
+    if matches!(width, Width::W32 | Width::W64)
+        && let Some(imm) = const_int(mir, b_val)
+        && (0..=4095).contains(&imm)
+    {
+        sel.emit(MInst::new(
+            op_id(Op::CmpI),
+            width,
+            smallvec::smallvec![Operand::Reg(Reg::V(a2)), Operand::Imm(imm)],
+        ));
+        return icc(pred);
+    }
     let b2 = canonicalize(sel, mir, b_val, signed);
     sel.emit(MInst::new(
         op_id(Op::CmpRR),

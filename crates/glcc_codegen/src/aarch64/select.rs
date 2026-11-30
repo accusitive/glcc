@@ -138,6 +138,11 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let dst = result_vreg(sel, mir, inst);
             let src_v = single_value(mir, inst);
             let src = single_operand(sel, mir, inst);
+            // Same-width integer/pointer casts were preassigned to the
+            // source register: the identity needs no instruction.
+            if dst == src && !matches!(mir.values[src_v].ty, glcc_mir::Ty::Float(_)) {
+                return true;
+            }
             let src_float = matches!(mir.values[src_v].ty, Ty::Float(_));
             let dst_float = matches!(mir.values[mir.insts[inst].result.expect("cast has a result")].ty, Ty::Float(_));
             let op = match (src_float, dst_float) {

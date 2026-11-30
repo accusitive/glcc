@@ -15,6 +15,7 @@ pub mod frame;
 pub mod isa;
 pub mod machine;
 pub mod object;
+pub mod peephole;
 pub mod printer;
 pub mod ra;
 pub mod sched;
