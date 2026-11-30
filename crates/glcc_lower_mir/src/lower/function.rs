@@ -219,6 +219,25 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         }
     }
 
+    /// The x86 register constraint letter for a local register
+    /// variable used by an inline-asm operand.
+    fn asm_register_pin(&self, expr: &fe::check::CheckedExpr) -> Option<&'static str> {
+        let fe::check::CheckedExprKind::Ident(id) = expr.kind else {
+            return None;
+        };
+        let binding = &self.sema.decls[id.0 as usize];
+        let name = self.interner.resolve(binding.asm_label?)?.trim_start_matches('%');
+        Some(match name {
+            "rax" | "eax" | "ax" | "al" => "a",
+            "rbx" | "ebx" | "bx" | "bl" => "b",
+            "rcx" | "ecx" | "cx" | "cl" => "c",
+            "rdx" | "edx" | "dx" | "dl" => "d",
+            "rsi" | "esi" | "si" | "sil" => "S",
+            "rdi" | "edi" | "di" | "dil" => "D",
+            _ => return None,
+        })
+    }
+
     /// Lower one `asm` statement into a [`mir::InstKind::InlineAsm`]
     /// block: inputs evaluate in order, then output addresses. The
     /// backend turns the block into a call to a generated wrapper that
@@ -357,9 +376,19 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             // An aggregate in a register constraint crosses as its
             // address, like an array operand in GCC.
             let ty = if aggregate && !memory { mir::Ty::ptr(mir::Ty::Void) } else { mir_ty };
+            // A local `register ... asm("reg")` variable used in a
+            // register operand must be pinned to that register. The
+            // kernel's uaccess wrapper picks its ABI registers this
+            // way (`__val_pu` is rax); without the pin the value lands
+            // in an allocator-chosen register and the wrapper writes
+            // the wrong word.
+            let constraint = match self.asm_register_pin(&input.expr) {
+                Some(pin) if input.tie().is_none() && !memory && !fe::check::has_immediate_constraint(&input.constraint, self.sema.target.arch) => pin.to_string(),
+                _ => input.constraint.clone(),
+            };
             operands.push(mir::AsmOperand {
                 value,
-                constraint: input.constraint.clone(),
+                constraint,
                 ty,
                 tie: input.tie().map(|n| n as u32),
                 name,

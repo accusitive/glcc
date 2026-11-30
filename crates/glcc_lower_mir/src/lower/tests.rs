@@ -3685,6 +3685,23 @@ fn asm_empty_templates() {
 }
 
 #[test]
+fn local_register_variable_pins_asm_operand() {
+    // `register long v asm("rax")` used in a register operand must
+    // reach the wrapper in rax; glibc/kernel ABI wrappers depend on it.
+    let (module, _) = lower_with_asm("int main(){register long v asm(\"%ax\") = 7; asm(\"\" : : \"r\"(v)); return 0;}");
+    let main = module.funcs.iter().find(|f| f.name == "main").expect("main");
+    let block = main
+        .insts
+        .iter()
+        .find_map(|inst| match &inst.kind {
+            mir::InstKind::InlineAsm { block } => Some(block.clone()),
+            _ => None,
+        })
+        .expect("inline asm instruction");
+    assert_eq!(block.operands[0].constraint, "a");
+}
+
+#[test]
 fn asm_immediate_operands_fold_constants() {
     // `"i"` takes any integer constant expression, not just a
     // literal: `-5` must reach the wrapper as a constant.
