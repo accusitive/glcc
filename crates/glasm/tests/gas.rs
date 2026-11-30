@@ -549,6 +549,23 @@ fn iret_and_far_return_keep_their_operand_size() {
 }
 
 #[test]
+fn gas_comparisons_are_minus_one_for_skip_padding() {
+    // The kernel's ALTERNATIVE padding guard is `.skip -((rlen - slen) >
+    // 0) * (rlen - slen)`; GNU as yields -1 for true so the product is
+    // positive.
+    let dir = std::env::temp_dir();
+    let path = dir.join("glasm-gas-skip-padding.o");
+    assemble(".text\na:\n.skip -(((8)-(0)) > 0) * ((8)-(0)),0x90\nb:\n.byte b-a\n", &path).expect("assemble");
+    let bytes = std::fs::read(&path).expect("read object");
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let text = obj.section_by_name(".text").expect(".text");
+    let mut want = vec![0x90; 8];
+    want.push(8);
+    assert_eq!(text.data().expect("text data"), want.as_slice());
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
 fn gas_assembles_feature_gated_instructions() {
     // The kernel's ALTERNATIVE alternatives are assembled even when
     // the feature bit is off, so feature-gated encodings must work.
