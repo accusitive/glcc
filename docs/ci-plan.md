@@ -62,6 +62,17 @@ without depending on the example's POSIX recipes creating an executable.
 The Windows link+run smoke test remains commented out until it is proven
 green; it would exercise `link.exe` and the CRT directly.
 
+## Kernel end-to-end job
+
+- **`kernel-build`** — on `ubuntu-24.04`, builds glcc with the native
+  backend, downloads and configures `linux-6.12.30` (tinyconfig, `ARCH=x86_64`),
+  and builds it through `tools/kernel.bash`. This is the gate for the
+  native backend's real-world codegen: early page tables, `ALTERNATIVE`
+  patching, syscall return, and `copy_to_user`/`execve` all run on this path.
+  `tools/kernel-glcc.patch` carries the remaining kernel-tree workarounds
+  (config-gated helper stubs, `ALTERNATIVE` linker symbols, and bypassing
+  `sorttable` on the native ELF); the script applies it to a fresh tree.
+
 ## SQLite end-to-end jobs
 
 - **`sqlite`** — builds SQLite from source with glcc's Cranelift backend and

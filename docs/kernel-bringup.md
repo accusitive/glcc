@@ -20,6 +20,12 @@ Only assembly/tooling paths are still delegated:
 - `-S`: kbuild uses it for asm-offsets generation; glcc does not emit GAS
   text.
 
+`tools/kernel.bash` applies `tools/kernel-glcc.patch` to a fresh tree for
+three remaining codegen gaps: config-gated helpers whose call sites survive
+constant-false feature checks, `ALTERNATIVE` range symbols that glcc keeps
+referenced when mitigations are off, and `sorttable`'s parser crashing on the
+native backend's ELF layout.
+
 Recent fixes that removed the C-side shims:
 
 - glasm GAS booleans are `-1`/`0`, so `ALTERNATIVE` padding guards and

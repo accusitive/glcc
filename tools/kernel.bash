@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # kernel.bash — compile the Linux kernel with glcc's native backend.
 #
-# An experiment, not a supported workflow: a minimal (tinyconfig) kernel
-# is configured and built with CC=glcc to see how far the compiler gets.
-# Failure is expected; the point is collecting the first real blockers.
+# Builds a minimal (tinyconfig) x86-64 kernel with the native backend. The
+# kernel boots to userspace on the reference aarch64 host; CI uses this on an
+# x86-64 Linux runner as the end-to-end native-backend gate.
 #
 # Usage:
 #   ./tools/kernel.bash download [--version=X.Y.Z] [--dir=DIR]
@@ -31,6 +31,9 @@ dir=
 # OOMs a 27GB box, so the default stays memory-bounded (-j overrides).
 jobs=$(( $(nproc) > 8 ? 8 : $(nproc) ))
 v=
+# Cross prefix for the kernel build. Empty is valid on a native x86-64 host;
+# the reference aarch64 host uses the x86_64-linux-gnu- cross toolchain.
+cross=${CROSS_COMPILE-x86_64-linux-gnu-}
 
 glcc=${GLCC:-$repo/target/release/glcc}
 glcc=$(readlink -f "$glcc")
@@ -58,10 +61,24 @@ fetch() {
 	mkdir -p "$dir"
 	url=$baseurl/linux-$version.tar.xz
 	echo "downloading $url"
-	curl -fL --retry 3 -o "$dir/linux-$version.tar.xz" "$url"
-	tar -C "$dir" -xf "$dir/linux-$version.tar.xz"
+	curl -fL --retry 3 -o "$dir/linux-$version.tar.xz" "$url" || exit 1
+	tar -C "$dir" -xf "$dir/linux-$version.tar.xz" || exit 1
 	rm "$dir/linux-$version.tar.xz"
 	echo "extracted to $tree"
+}
+
+# The remaining non-compiler gaps are config-gated helpers that glcc keeps
+# referenced after dead-code folding, and sorttable's parser choking on the
+# native backend's ELF layout. Keep the exact workarounds in one patch so a
+# fresh CI tree behaves like the reference tree.
+apply_workarounds() {
+	[[ -d $tree ]] || { echo "no tree at $tree; run download first" >&2; exit 1; }
+	if ! grep -q 'glcc_stubs.o' "$tree/lib/Makefile"; then
+		patch -d "$tree" -p1 --forward <"$repo/tools/kernel-glcc.patch" || {
+			echo "failed to apply $repo/tools/kernel-glcc.patch to $tree" >&2
+			exit 1
+		}
+	fi
 }
 
 write_shim() {
@@ -131,11 +148,15 @@ EOF
 
 configure() {
 	[[ -d $tree ]] || { echo "no tree at $tree; run download first" >&2; exit 1; }
+	apply_workarounds
 	# ARCH=x86_64 pins the kernel architecture (kbuild would otherwise
 	# derive it from the host; glcc cross-compiles, so the host arch
 	# is irrelevant). 64BIT is implied by x86_64; olddefconfig answers
 	# any new symbols non-interactively.
-	(cd "$tree" && make ARCH=x86_64 tinyconfig && ./scripts/config -e 64BIT && make ARCH=x86_64 olddefconfig)
+	(cd "$tree" && make ARCH=x86_64 tinyconfig && ./scripts/config -e 64BIT && make ARCH=x86_64 olddefconfig) || {
+		echo "kernel configuration failed" >&2
+		exit 1
+	}
 	# tinyconfig alone is enough of a stress test; record the CC in
 	# the log so the config provenance is visible.
 	write_shim
@@ -145,6 +166,7 @@ configure() {
 build() {
 	[[ -d $tree ]] || { echo "no tree at $tree; run download first" >&2; exit 1; }
 	[[ -f $tree/.config ]] || { echo "not configured; run config first" >&2; exit 1; }
+	apply_workarounds
 	write_shim
 	log=$tree/build.log
 	# -k keeps going past the first failed file so one run maps out
@@ -154,11 +176,12 @@ build() {
 	# integrated assembler (glasm), so the "integrated" probe path
 	# is the truthful one to take.
 	if ! (cd "$tree" && make ARCH=x86_64 -j "$jobs" -k V=$v CC="$shim" HOSTCC=gcc \
-			CROSS_COMPILE=x86_64-linux-gnu- CLANG_FLAGS=-fintegrated-as >"$log" 2>&1); then
+			CROSS_COMPILE="$cross" CLANG_FLAGS=-fintegrated-as >"$log" 2>&1); then
 		echo "BUILD FAILED (log: $log)"
 		echo
 		echo "first error context:"
 		grep -n -m1 -B3 -A15 'error:' "$log" || tail -40 "$log"
+		exit 1
 	else
 		echo "BUILD SUCCEEDED (surprisingly)"
 	fi

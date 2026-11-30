@@ -107,6 +107,40 @@ jobs:
       #     cargo run -q --locked -- $env:RUNNER_TEMP\smoke.c -o $env:RUNNER_TEMP\smoke.exe
       #     & $env:RUNNER_TEMP\smoke.exe; if ($LASTEXITCODE -ne 0) { exit 1 }
 
+  # End-to-end compiler check: build a real Linux kernel (tinyconfig,
+  # x86-64) entirely with the native backend. This is the gate that caught
+  # the early page-table, ALTERNATIVE, syscall-return, and uaccess bugs.
+  kernel-build:
+    name: linux kernel (x86_64, native backend)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # The shim delegates only the 16/32-bit boot assembly and -S offsets;
+      # on an x86-64 runner the host compiler is the target compiler.
+      GLCC_HOSTCC: gcc
+      GLCC_CC: gcc
+      CROSS_COMPILE: ""
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: kernel-x86_64
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+      - name: Install kernel build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential flex libelf-dev libssl-dev patch xz-utils
+      - name: Build glcc (native backend)
+        run: cargo build --release --locked
+      - name: Build Linux 6.12.30
+        run: |
+          ./tools/kernel.bash all --dir="$RUNNER_TEMP/glcc-kernel" -j"$(nproc)"
+          test -s "$RUNNER_TEMP/glcc-kernel/linux-6.12.30/arch/x86/boot/bzImage"
+
   # End-to-end C compiler check: build SQLite from source with glcc and run
   # its in-house veryquick suite (333k tests, ~10 minutes).
   sqlite:
