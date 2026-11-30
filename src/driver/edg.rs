@@ -96,6 +96,12 @@ pub(crate) fn cxx_feature_args(job: &Job) -> Vec<OsString> {
     if let Some(enable) = job.concepts {
         args.push(OsString::from(if enable { "--concepts" } else { "--no_concepts" }));
     }
+    if let Some(enable) = job.aligned_new {
+        args.push(OsString::from(if enable { "--aligned_new" } else { "--no_aligned_new" }));
+    }
+    if let Some(enable) = job.unsigned_bitfields {
+        args.push(OsString::from(if enable { "--unsigned_bit_fields" } else { "--signed_bit_fields" }));
+    }
     if let Some(enable) = job.coroutines {
         args.push(OsString::from(if enable {
             "--set_flag=coroutines"

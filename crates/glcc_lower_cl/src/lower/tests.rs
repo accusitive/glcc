@@ -2867,6 +2867,34 @@ fn eh_typeid_lowers_to_type_table_selector() {
     // One catch clause: `int` is type table slot 1 (0 is the cleanup selector).
     assert_eq!(run_i32_0(&jit, &ids, 1), 1);
 }
+
+// A by-value aggregate return is spelled as an explicit leading out-pointer
+// with `sret` on the signature. On AAPCS64 that pointer travels in x8, not
+// x0, so an indirect call must honour the marker exactly like a direct one.
+const SRET_INDIRECT_MIR: &str = r#"
+.func @target sig=(sret ptr(void)) -> void
+.params %0:ptr(void)
+b0:
+  %1:ptr(i32) = bitcast %0
+  store %1, 42
+  ret
+
+.func @caller sig=() -> i32
+b0:
+  %0:ptr(i32) = alloca i32
+  %1:ptr(void) = funcaddr @target
+  call.ind sig=(sret ptr(void)) -> void %1, ptr(void) %0
+  %2:i32 = load %0
+  ret %2
+"#;
+
+#[test]
+fn indirect_call_honours_sret_parameter() {
+    let module = glcc_mir::parse_module(SRET_INDIRECT_MIR).expect("sret indirect module parses");
+    let (jit, ids) = jit_module(&module);
+    assert_eq!(run_i32_0(&jit, &ids, 1), 42, "sret argument must reach the callee");
+}
+
 #[test]
 fn division_by_constants_uses_magic_multipliers() {
     use glcc_mir::FunctionPass;

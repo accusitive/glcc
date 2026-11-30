@@ -1593,7 +1593,9 @@ fn parse_term(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
         }
         "ret" => {
             let ret = module.funcs[ctx.func].sig.ret.clone();
-            if c.done() {
+            // `display` spells the empty return `ret void`; accept both
+            // that and the bare `ret` the bridge emits.
+            if c.done() || (ret.is_void() && c.eat_word("void")) {
                 if !ret.is_void() {
                     return Err(c.err("missing return value"));
                 }

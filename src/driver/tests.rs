@@ -110,6 +110,21 @@ fn cpp_feature_flags_select_the_edg_dialect() {
     let job = parse_cpp(&["-c", "-fno-coroutines", "a.cpp"]);
     assert_eq!(words(&job), ["--clear_flag=coroutines"]);
 
+    let job = parse_cpp(&["-c", "-std=c++14", "-faligned-new", "a.cpp"]);
+    assert_eq!(job.aligned_new, Some(true));
+    assert_eq!(words(&job), ["--aligned_new"]);
+
+    let job = parse_cpp(&["-c", "-fno-aligned-new", "a.cpp"]);
+    assert_eq!(words(&job), ["--no_aligned_new"]);
+
+    let job = parse_cpp(&["-c", "-funsigned-bitfields", "a.cpp"]);
+    assert_eq!(job.unsigned_bitfields, Some(true));
+    assert_eq!(words(&job), ["--unsigned_bit_fields"]);
+
+    let job = parse_cpp(&["-c", "-fsigned-bitfields", "a.cpp"]);
+    assert_eq!(job.unsigned_bitfields, Some(false));
+    assert_eq!(words(&job), ["--signed_bit_fields"]);
+
     let job = parse_cpp(&["-c", "-fconcepts", "-fcoroutines", "a.cpp"]);
     assert_eq!(words(&job), ["--concepts", "--set_flag=coroutines", "-D__cpp_impl_coroutine=201902L"]);
 

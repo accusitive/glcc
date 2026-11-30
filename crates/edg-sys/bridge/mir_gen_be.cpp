@@ -1284,16 +1284,7 @@ struct Val {
 };
 
 bool bitfield_is_signed(a_field_ptr field) {
-  a_type_ptr ty = skip_typerefs(field->type);
-  if (ty->kind == (a_type_kind)tk_integer &&
-      ty->variant.integer.enum_type &&
-      !ty->variant.integer.has_explicit_enum_base &&
-      !ty->variant.integer.is_scoped_enum) {
-    // Unscoped enum with no fixed underlying type: EDG's chosen kind is
-    // treated as unsigned for bit-field reads (GCC zero-extends).
-    return false;
-  }
-  return il_int_signed(field->type);
+  return field->bit_field_is_signed != 0;
 }
 
 std::string asm_quote(const std::string &text) {
@@ -3608,6 +3599,19 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       // copy of it is a no-op even when the pointer is null.
       if (type_is_empty_class(result_ty)) return undef_val(result_ty);
       Val ptr = eval(op1);
+      a_type_ptr opty = skip_typerefs(op1->type);
+      if (opty->kind == (a_type_kind)tk_pointer &&
+          opty->variant.pointer.is_reference &&
+          skip_typerefs(result_ty)->kind == (a_type_kind)tk_routine) {
+        return convert(ptr, ptr.ty, result_ty);
+      }
+      if (op1->kind == (an_expr_node_kind)enk_constant &&
+          op1->variant.constant.ptr != NULL &&
+          op1->variant.constant.ptr->kind == (a_constant_repr_kind)ck_address &&
+          op1->variant.constant.ptr->variant.address.kind ==
+              (an_address_base_kind)abk_routine) {
+        return ptr;
+      }
       return load(ptr, result_ty);
     }
     case eok_dot_field:
@@ -3712,6 +3716,10 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       Val newv = incr ? increment(old, TRUE) : increment(old, FALSE);
       if (bitfield) {
         bitfield_store(bf, newv, op1->type);
+        if (op == (an_expr_operator_kind)eok_pre_incr ||
+            op == (an_expr_operator_kind)eok_pre_decr) {
+          newv = bitfield_load(bf, op1->type);
+        }
       } else {
         store(dst, newv);
       }
@@ -3851,6 +3859,42 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       return is_float ? convert(res, img, result_ty) : res;
     }
     case eok_question: {
+      a_type_ptr qty = skip_typerefs(result_ty);
+      if (func_rout != NULL &&
+          !(qty->kind == (a_type_kind)tk_pointer &&
+            qty->variant.pointer.is_reference)) {
+        a_type_ptr ret = skip_typerefs(skip_typerefs(func_rout->type)
+                                          ->variant.routine.return_type);
+        if (ret->kind == (a_type_kind)tk_pointer &&
+            ret->variant.pointer.is_reference) {
+          qty = ret;
+        }
+      }
+      if (qty->kind == (a_type_kind)tk_pointer &&
+          qty->variant.pointer.is_reference) {
+        auto is_null_arm = [](an_expr_node_ptr e) -> bool {
+          while (e != NULL &&
+                 (e->kind == (an_expr_node_kind)enk_operation) &&
+                 (e->variant.operation.kind == (an_expr_operator_kind)eok_cast ||
+                  e->variant.operation.kind ==
+                      (an_expr_operator_kind)eok_lvalue_cast)) {
+            e = e->variant.operation.operands;
+          }
+          return e != NULL && e->kind == (an_expr_node_kind)enk_constant &&
+                 e->variant.constant.ptr != NULL &&
+                 e->variant.constant.ptr->kind ==
+                     (a_constant_repr_kind)ck_integer &&
+                 skip_typerefs(e->variant.constant.ptr->type)->kind ==
+                     (a_type_kind)tk_pointer &&
+                 int_const_text_value(e->variant.constant.ptr) == 0;
+        };
+        bool then_null = is_null_arm(op2);
+        bool else_null = is_null_arm(op3);
+        if (then_null != else_null) {
+          an_expr_node_ptr chosen = then_null ? op3 : op2;
+          return convert(eval_rvalue(chosen), chosen->type, result_ty);
+        }
+      }
       Val cond = to_bool(eval(op1));
       bool has_value = skip_typerefs(result_ty)->kind != (a_type_kind)tk_void;
       Val slot;
@@ -4243,7 +4287,18 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
       by_reference = pty->kind == (a_type_kind)tk_pointer &&
                      pty->variant.pointer.is_reference;
     }
-    argv.push_back(by_reference ? eval(a) : eval_rvalue(a));
+    bool referent_is_routine =
+        by_reference && formal != NULL &&
+        skip_typerefs(skip_typerefs(formal->type)->variant.pointer.type)
+                ->kind == (a_type_kind)tk_routine;
+    if (referent_is_routine) {
+      Val fp = eval(a);
+      Val slot = alloca(void_ptr_il_type());
+      store(slot, fp);
+      argv.push_back(slot);
+    } else {
+      argv.push_back(by_reference ? eval(a) : eval_rvalue(a));
+    }
   }
   // Argument types come from the IL argument nodes: a decayed array
   // argument spells ptr(elem), an aggregate argument spells its
@@ -4405,10 +4460,16 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
   }
   std::string sig = "sig=(";
   bool first = TRUE;
+  int sret_index = -1;
+  if (extra->value_returned_as_parameter) {
+    sret_index = extra->return_value_parameter_follows_this ? 1 : 0;
+  }
+  int param_index = 0;
   for (a_param_type_ptr param = extra->param_type_list; param != NULL;
-       param = param->next) {
+       param = param->next, ++param_index) {
     if (!first) sig += ", ";
     first = FALSE;
+    if (param_index == sret_index) sig += "sret ";
     sig += ty_name(param->type);
   }
   sig += ") -> " + ty_name(pty->variant.routine.return_type);
@@ -5434,6 +5495,7 @@ void FuncEmitter::emit_cleanup_attrs_from(size_t base) {
   }
 }
 
+
 void FuncEmitter::emit_destruction_call(Val addr, a_routine_ptr dtor) {
   // The same complete-object case as in call_emit: never call the
   // subobject destructor without its VTT argument.
@@ -5454,19 +5516,84 @@ void FuncEmitter::emit_destruction_region(Val base, a_type_ptr type,
                                           a_routine_ptr dtor,
                                           unsigned long long offset) {
   type = skip_typerefs(type);
-  if (type->kind == (a_type_kind)tk_array) {
-    a_type_ptr elem_ty = type->variant.array.element_type;
-    unsigned long long n =
-        (unsigned long long)type->variant.array.variant.number_of_elements;
-    unsigned long long stride = (unsigned long long)skip_typerefs(elem_ty)->size;
-    for (unsigned long long i = n; i > 0; i--) {
-      emit_destruction_region(base, elem_ty, dtor, offset + (i - 1) * stride);
-    }
+  if (type->kind != (a_type_kind)tk_array) {
+    Val addr = offset == 0 ? base : byte_offset_addr(base, offset, type);
+    emit_destruction_call(addr, dtor);
     return;
   }
-  Val addr = offset == 0 ? base : byte_offset_addr(base, offset, type);
-  emit_destruction_call(addr, dtor);
+  unsigned long long count = 1;
+  a_type_ptr leaf = type;
+  while (leaf->kind == (a_type_kind)tk_array) {
+    count *= (unsigned long long)leaf->variant.array.variant.number_of_elements;
+    leaf = skip_typerefs(leaf->variant.array.element_type);
+  }
+  if (count == 0) return;
+  a_type i64 = synth_int_type(64, TRUE);
+  a_type i32 = synth_int_type(32, TRUE);
+  a_type_ptr vp = void_ptr_il_type();
+  Val idx_slot = alloca(&i64);
+  Val flag_slot = alloca(&i32);
+  Val exn_slot = alloca(vp);
+  Val sel_slot = alloca(&i64);
+  store(idx_slot, int_const((long long)count, &i64));
+  store(flag_slot, int_const(0, &i32));
+  int loop = new_block();
+  int body = new_block();
+  int done = new_block();
+  int resume_block = new_block();
+  int exit_block = new_block();
+  emit_br(loop);
+  start_block(loop);
+  Val idx = load(idx_slot, &i64);
+  int zero_test = new_value();
+  emit("%%%d:bool = icmp.eq %s, 0", zero_test, opnd(idx).c_str());
+  a_type bty = synth_bool_type();
+  emit_brif(val(zero_test, &bty), done, -1, body, -1);
+  start_block(body);
+  Val cur = load(idx_slot, &i64);
+  Val next = binop(eok_subtract, cur, int_const(1, &i64), &i64, &i64);
+  store(idx_slot, next);
+  unsigned long long leaf_size = (unsigned long long)skip_typerefs(leaf)->size;
+  Val addr = leaf_size == 0 ? base : scaled_byte_addr(base, next, leaf_size, leaf);
+  a_routine_ptr called = dtor;
+  if (a_routine_ptr complete = complete_destructor_for(called, 1)) {
+    called = complete;
+  }
+  bool defined = called->function_def_number != NULL_function_def_number;
+  std::string sig;
+  emit_routine_sig(called, &sig);
+  int exn = -1, sel = -1;
+  int lpad = new_invoke_lpad(&exn, &sel);
+  int normal = new_block();
+  a_type_ptr ret_ty =
+      skip_typerefs(called->type)->variant.routine.return_type;
+  bool ret_void = skip_typerefs(ret_ty)->kind == (a_type_kind)tk_void;
+  if (!ret_void) block_param(normal, 0, ret_ty);
+  ensure_open();
+  emit("%s @%s %s, ptr(void) %%%d to b%d unwind b%d",
+       defined ? "invoke" : "invoke.ext", routine_symbol_name(called).c_str(),
+       sig.c_str(), addr.n, normal, lpad);
+  terminated = true;
+  start_block(lpad);
+  store(flag_slot, int_const(1, &i32));
+  store(exn_slot, val(exn, vp));
+  store(sel_slot, val(sel, &i64));
+  emit_br(loop);
+  start_block(normal);
+  emit_br(loop);
+  start_block(done);
+  Val flag = load(flag_slot, &i32);
+  int nz = new_value();
+  emit("%%%d:bool = icmp.ne %s, 0", nz, opnd(flag).c_str());
+  emit_brif(val(nz, &bty), resume_block, -1, exit_block, -1);
+  start_block(resume_block);
+  Val exn_v = load(exn_slot, vp);
+  Val sel_v = load(sel_slot, &i64);
+  emit("resume %%%d, %%%d", exn_v.n, sel_v.n);
+  terminated = true;
+  start_block(exit_block);
 }
+
 
 void FuncEmitter::emit_cleanup_to(size_t base, size_t cleanup_base) {
   if (base > lifetime_scopes.size()) base = lifetime_scopes.size();
@@ -6828,10 +6955,14 @@ void mir_gen_be() {
   // .init entries.
   for (a_routine_ptr rout = scope->routines; rout != NULL; rout = rout->next) {
     const char *name = rout->source_corresp.name;
-    if (name != NULL && rout->function_def_number != NULL_function_def_number &&
+    bool init_routine = rout->is_initialization_routine;
+    bool munch_init =
+        name != NULL &&
         (std::strncmp(name, "__sti__", 7) == 0 ||
-         std::strncmp(name, "__std__", 7) == 0)) {
-      std::fprintf(f_out, ".init @%s\n", name);
+         std::strncmp(name, "__std__", 7) == 0);
+    if (rout->function_def_number != NULL_function_def_number &&
+        (init_routine || munch_init)) {
+      std::fprintf(f_out, ".init @%s\n", global_name_for_routine(rout).c_str());
     }
   }
   flush_pending_strings();

@@ -18,6 +18,13 @@
 #                    selectors this runner does not understand are SKIPped
 #                    with a reason.
 #
+# Tests whose result is defined by a GCC optimizer pass glcc does not
+# implement are skipped individually: the -fipa-icf cases that assert
+# identical functions/constants were merged, and the -flifetime-dse
+# cases that assert stores were eliminated at object lifetime boundaries.
+# Other tests carrying those options (lifetime-dse8, store-merging-*)
+# do not depend on the transform and still run.
+#
 # Target selectors are evaluated for the host triple and for the
 # C++ standard the test asks for. A test with no explicit -std runs once
 # at the newest standard its selector requires (C++17 otherwise), instead
@@ -403,6 +410,14 @@ while IFS=$'\036' read -r src action selector opts sources files outputs require
     case "$rel" in
         */plugin/*|*/lto/*|*/modules/*|*/analyzer/*)
             add_skip "path"; continue;;
+    esac
+
+    # Assertions that only hold when a GCC IPA pass glcc lacks runs.
+    case "$rel" in
+        g++.dg/opt/icf1.C|g++.dg/opt/icf2.C|g++.dg/opt/icf3.C)
+            add_skip "ipa-icf-unsupported"; continue;;
+        g++.dg/opt/flifetime-dse2.C|g++.dg/opt/flifetime-dse4.C|g++.dg/opt/flifetime-dse7.C)
+            add_skip "lifetime-dse-unsupported"; continue;;
     esac
 
     # No dg-do: the file is an include/helper or an auxiliary source.

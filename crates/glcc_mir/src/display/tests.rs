@@ -368,6 +368,57 @@ fn inline_asm_basic_keeps_hash_and_flags() {
 }
 
 #[test]
+fn alloca_dump_uses_the_parser_spelling() {
+    let sig = Signature::new(vec![], Ty::Void);
+    let (mut f, entry) = Function::new("t", sig);
+    emit(&mut f, entry, InstKind::Alloca { pointee: Ty::int(32), count: 1 }, Ty::ptr(Ty::int(32)));
+    emit(&mut f, entry, InstKind::Alloca { pointee: Ty::int(32), count: 2 }, Ty::ptr(Ty::int(32)));
+    f.blocks[entry].term = Some(Terminator::Return { val: None });
+
+    let mut module = Module::default();
+    module.push_func(f);
+    let text = dump_module(&module);
+    let lines: Vec<_> = text.lines().filter(|l| l.contains("alloca")).collect();
+    // The count of one is implicit; larger counts use the `x<N>` grammar.
+    assert!(lines[0].ends_with("alloca i32"), "{}", lines[0]);
+    assert!(lines[1].ends_with("alloca i32 x<2>"), "{}", lines[1]);
+}
+
+#[test]
+fn parser_accepts_display_spelling_of_void_return() {
+    let text = ".func @g sig=() -> void\nb0:\n  ret void\n";
+    let module = crate::parse::parse_module(text).expect("`ret void` parses");
+    let func = &module.funcs[crate::ir::Func::from_usize(0)];
+    let entry = func.blocks.iter().next().expect("entry block");
+    assert!(matches!(entry.term, Some(Terminator::Return { val: None })));
+}
+
+#[test]
+fn indirect_call_dump_shows_signature() {
+    let sig = Signature::new(vec![], Ty::Void);
+    let (mut f, entry) = Function::new("t", sig);
+    let fp = param(&mut f, entry, Ty::ptr(Ty::Void));
+    let arg = f.push_const(Const::Int { bits: 64, value: 0 });
+    let mut call_sig = Signature::new(vec![Ty::ptr(Ty::Void), Ty::int(32)], Ty::Void);
+    // A by-value aggregate return travels as an explicit `sret` first
+    // parameter; the dump must expose it so ABI bugs are visible.
+    call_sig.sret = true;
+    emit(
+        &mut f,
+        entry,
+        InstKind::CallIndirect { callee: fp, args: smallvec::smallvec![arg], sig: call_sig },
+        Ty::Void,
+    );
+    f.blocks[entry].term = Some(Terminator::Return { val: None });
+
+    let mut module = Module::default();
+    module.push_func(f);
+    let text = dump_module(&module);
+    let line = text.lines().find(|l| l.contains("call.ind")).expect("call.ind line");
+    assert!(line.contains("sig=(sret ptr(void), i32) -> void"), "{line}");
+}
+
+#[test]
 fn inline_asm_parses_constant_operand_as_literal() {
     let text = ".func @g sig=(i64) -> i64\n\
                 .params %0:i64\n\

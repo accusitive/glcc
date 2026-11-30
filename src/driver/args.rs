@@ -427,6 +427,12 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     job.coroutines = Some(true);
                 } else if flavor == Flavor::Cpp && s == "-fno-coroutines" {
                     job.coroutines = Some(false);
+                } else if matches!(s.as_ref(), "-funsigned-bitfields" | "-fno-signed-bitfields") {
+                    job.unsigned_bitfields = Some(true);
+                } else if matches!(s.as_ref(), "-fsigned-bitfields" | "-fno-unsigned-bitfields") {
+                    job.unsigned_bitfields = Some(false);
+                } else if flavor == Flavor::Cpp && (s == "-faligned-new" || s == "-fno-aligned-new") {
+                    job.aligned_new = Some(s == "-faligned-new");
                 } else if flavor == Flavor::Cpp && (s == "-fcontracts" || s == "-fno-contracts" || s.starts_with("-fcontract-")) {
                     // Accepted so GCC test options do not become hard
                     // errors, but this EDG release has no contract support

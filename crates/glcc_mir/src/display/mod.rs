@@ -141,7 +141,11 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
         InstKind::IntToPtr(a) => format!("inttoptr {}", val_name(func, *a)),
         InstKind::Select { cond, then_val, else_val } => format!("select {}, {}, {}", val_name(func, *cond), val_name(func, *then_val), val_name(func, *else_val)),
         InstKind::Alloca { pointee, count } => {
-            format!("alloca {} x{count}", ty_str(pointee))
+            if *count == 1 {
+                format!("alloca {}", ty_str(pointee))
+            } else {
+                format!("alloca {} x<{count}>", ty_str(pointee))
+            }
         }
         InstKind::Load { addr, flags } => format!("load{} {}", if flags.volatile { ".vol" } else { "" }, val_name(func, *addr)),
         InstKind::Store { addr, val, flags } => {
@@ -155,9 +159,14 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
             let list: Vec<_> = args.iter().map(|a| val_name(func, *a)).collect();
             format!("call.ext e{}({})", target.index(), list.join(", "))
         }
-        InstKind::CallIndirect { callee, args, .. } => {
+        InstKind::CallIndirect { callee, args, sig } => {
             let list: Vec<_> = args.iter().map(|a| val_name(func, *a)).collect();
-            format!("call.ind {}({})", val_name(func, *callee), list.join(", "))
+            format!(
+                "call.ind {} sig={} ({})",
+                val_name(func, *callee),
+                sig_str(sig),
+                list.join(", ")
+            )
         }
         InstKind::Await { fut } => format!("await {}", val_name(func, *fut)),
         InstKind::AtomicLoad { addr } => format!("atomic.load {}", val_name(func, *addr)),

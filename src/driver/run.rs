@@ -264,13 +264,17 @@ pub fn run(argv: Vec<OsString>, flavor: Flavor) -> i32 {
         job.edg_root = resolve_edg_root();
     }
     if flavor == Flavor::Cpp {
-        // The C++ runtime provides exception handling, RTTI, and
-        // `new`/`delete`. Its `-L` must precede `-lC`, and both ride at
-        // the front of the appended libs (after user objects, like g++).
+        // EDG's runtime provides exception handling, RTTI, and friends.
+        // Append it after the default C++ libraries: libstdc++ also
+        // implements the standard `__cxa_vec_*` array new/delete ABI
+        // (8-byte cookie and Itanium exception cleanup), while EDG's
+        // copy is built for its variant-cookie runtime and breaks
+        // `new[]`/`delete[]`. Keeping it last lets the standard
+        // implementations win and still resolves EDG-only symbols.
         match resolve_libc_dir() {
             Some(dir) => {
-                job.link_libs.insert(0, OsString::from("-lC"));
-                job.link_libs.insert(0, OsString::from(format!("-L{}", dir.display())));
+                job.link_libs.push(OsString::from(format!("-L{}", dir.display())));
+                job.link_libs.push(OsString::from("-lC"));
             }
             None if job.action == Action::Link => {
                 eprintln!("glcpp: warning: libC.a not found (set GLCPP_LIB_DIR); C++ exception handling will fail to link");

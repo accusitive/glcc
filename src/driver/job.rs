@@ -152,6 +152,14 @@ pub struct Job {
     /// before C++20. The MIR bridge does not lower coroutine statements,
     /// so this only gets them through the EDG front end.
     pub coroutines: Option<bool>,
+    /// `-f[no-]aligned-new` (C++ flavor): EDG's own switch for the
+    /// C++17 aligned allocation operators, also available before C++17
+    /// when g++ accepts the flag.
+    pub aligned_new: Option<bool>,
+    /// `-f[no-]unsigned-bitfields`: signedness of plain `int` bit
+    /// fields. EDG spells these `--unsigned_bit_fields` and
+    /// `--signed_bit_fields`.
+    pub unsigned_bitfields: Option<bool>,
     /// `-f[no-]contracts` (C++ flavor): recorded so it can be reported
     /// as unsupported. This EDG release has no contract support, so the
     /// flag is never forwarded to cpfe.
@@ -275,6 +283,8 @@ impl Default for Job {
             cxx_std: None,
             concepts: None,
             coroutines: None,
+            aligned_new: None,
+            unsigned_bitfields: None,
             contracts: None,
             ext_gnu: None,
             ext_ms: None,
