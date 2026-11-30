@@ -441,6 +441,10 @@ fn run_pass(
             Stmt::Align(e, line) => {
                 match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
                     Ok(RValue::Const(a)) if a > 0 && (a & (a - 1)) == 0 => {
+                        // A leading `.balign` is not only intra-section
+                        // padding: the section itself must be aligned
+                        // (kernel page tables declare PAGE_SIZE here).
+                        sections[cur_sect].align = (a as u64).max(sections[cur_sect].align);
                         let pad = pad_to(cur_off, a);
                         emit_fill(sections, cur_sect, &mut cur_off, pad, backend.text_fill());
                     }

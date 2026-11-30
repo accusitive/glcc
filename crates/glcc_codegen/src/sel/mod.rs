@@ -284,9 +284,13 @@ impl<'a> FuncSel<'a> {
             return;
         }
         let value = match &mir.values[v].def {
-            Def::Const(Const::Int { value, .. }) => i64::try_from(*value).unwrap_or_else(|_| {
-                panic!("glcc native backend: 65+-bit constant not yet supported")
-            }),
+            Def::Const(Const::Int { value, .. }) => match *value {
+                v if v >= i64::MIN as i128 && v <= i64::MAX as i128 => v as i64,
+                // Unsigned constants above i64::MAX are still one
+                // machine word; encode their two's-complement bits.
+                v if v >= 0 && v <= u64::MAX as i128 => v as u64 as i64,
+                _ => panic!("glcc native backend: 65+-bit constant not yet supported"),
+            },
             // Undef and Null are both zero: an undef read is allowed
             // to yield any value of the type.
             Def::Const(Const::Null) | Def::Const(Const::Undef) => 0,

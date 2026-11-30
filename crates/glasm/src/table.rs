@@ -468,7 +468,9 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
     if s == 0 {
         i = -1;
     }
-    let known = !input.off.unknown && input.off.segment.is_none();
+    // An external symbol is not an absolute displacement: it needs a
+    // relocation even when it has a base register (`sym(%rdx)').
+    let known = !input.off.unknown && input.off.segment.is_none() && input.off.extern_sym.is_none();
     let o = input.off.value;
 
     let (mut it, mut ix) = if is_register(i) {

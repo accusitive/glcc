@@ -85,7 +85,7 @@ echo "ARGS: \$*" >> \${GLCC_SHIM_LOG:-/dev/null}
 # freestanding link rules; glasm/glcc do not cover those yet. This is
 # assembly/link plumbing, not compiler codegen, so use GNU as/ld for
 # those paths.
-if [[ " \$* " == *"arch/x86/realmode/"* || " \$* " == *"arch/x86/boot/"* || " \$* " == *"arch/x86/kernel/head_64.S"* || " \$* " == *"arch/x86/kernel/head64.c"* || " \$* " == *"arch/x86/entry/entry_64.S"* || " \$* " == *"kernel/printk/printk.c"* || " \$* " == *"kernel/printk/printk_safe.c"* || " \$* " == *"lib/vsprintf.c"* || " \$* " == *"arch/x86/kernel/setup.c"* || " \$* " == *"arch/x86/kernel/x86_init.c"* || " \$* " == *"arch/x86/mm/ioremap.c"* || " \$* " == *"arch/x86/lib/memset_64.S"* || " \$* " == *"lib/xxhash.c"* || " \$* " == *"arch/x86/entry/vdso/"* ]]; then
+if [[ " \$* " == *"arch/x86/realmode/"* || " \$* " == *"arch/x86/boot/"* || " \$* " == *"arch/x86/entry/vdso/"* ]]; then
 	args=()
 	for a in "\$@"; do
 		case \$a in
