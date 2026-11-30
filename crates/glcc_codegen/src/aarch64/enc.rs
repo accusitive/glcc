@@ -132,12 +132,12 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         Op::Load | Op::FLoad => {
             let rt = ops_reg(inst, 0);
             let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: load without a memory operand") };
-            load_store(inst, out, rt, m, false);
+            load_store(inst, out, rt, m, false, op_of(inst.op) == Op::FLoad);
         }
         Op::Store | Op::FStore => {
             let rt = ops_reg(inst, 0);
             let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: store without a memory operand") };
-            load_store(inst, out, rt, m, true);
+            load_store(inst, out, rt, m, true, op_of(inst.op) == Op::FStore);
         }
         Op::AddRR => alu3(inst, out, 0x0B000000),
         Op::SubRR => alu3(inst, out, 0x4B000000),
@@ -174,6 +174,17 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         Op::Not => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
             word(out, log_shift(0x2A200000, inst.width) | (s as u32) << 16 | 31 << 5 | d as u32);
+        }
+        Op::Bswap => {
+            let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
+            // `rev`'s operand is Rn, not Rm: source in bits [9:5].
+            let encoded = match inst.width {
+                Width::W8 => 0x2A000000 | (s as u32) << 16 | 31 << 5 | d as u32, // orr d, xzr, s
+                Width::W16 => 0x5AC00400 | (s as u32) << 5 | d as u32,          // rev16 w
+                Width::W32 => 0x5AC00800 | (s as u32) << 5 | d as u32,          // rev w
+                Width::W64 => 0xDAC00C00 | (s as u32) << 5 | d as u32,          // rev x
+            };
+            word(out, encoded);
         }
         Op::ShlRR => alu3(inst, out, 0x1AC02000),
         Op::LshrRR => alu3(inst, out, 0x1AC02400),
@@ -575,11 +586,17 @@ fn encode_jmp_table(inst: &MInst, out: &mut EncOut) {
 /// load/store differ by opc. Displacement forms: unsigned offset
 /// (scaled imm12), unscaled (ldur/stur, -256..255), or scratch
 /// materialization for deep frames.
-fn load_store(inst: &MInst, out: &mut EncOut, rt: u8, m: &crate::machine::MemOperand, is_store: bool) {
+fn load_store(
+    inst: &MInst,
+    out: &mut EncOut,
+    rt: u8,
+    m: &crate::machine::MemOperand,
+    is_store: bool,
+    is_float: bool,
+) {
     assert!(m.index.is_none(), "glcc native backend: indexed load/store not supported");
     assert!(m.sym.is_none(), "glcc native backend: symbolic load/store not supported");
     let base = mem_base(m);
-    let is_float = matches!(op_of(inst.op), Op::FLoad | Op::FStore);
     let (size_log2, v) = match (inst.width, is_float) {
         (Width::W8, false) => (0, 0),
         (Width::W16, false) => (1, 0),
@@ -637,11 +654,11 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         (Reg::P(d), Reg::Spill(s)) => {
             let m = fp_spill(f, s);
-            load_store(inst, out, d.hw, &m, false);
+            load_store(inst, out, d.hw, &m, false, false);
         }
         (Reg::Spill(s), Reg::P(src)) => {
             let m = fp_spill(f, s);
-            load_store(inst, out, src.hw, &m, true);
+            load_store(inst, out, src.hw, &m, true, false);
         }
         _ => panic!("glcc native backend: unresolved MOVE operand ({dst:?}, {src:?})"),
     }
@@ -649,7 +666,7 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
 
 fn spill_move(f: &MFunction, inst: &MInst, out: &mut EncOut, slot: u32, hw: u8, is_store: bool) {
     let m = fp_spill(f, slot);
-    load_store(inst, out, hw, &m, is_store);
+    load_store(inst, out, hw, &m, is_store, true);
 }
 
 fn fp_spill(f: &MFunction, slot: u32) -> crate::machine::MemOperand {
@@ -683,6 +700,12 @@ mod tests {
             vreg_class: Vec::new(),
             value_slots: Vec::new(),
         }
+    }
+
+    fn f_with_spill() -> MFunction {
+        let mut func = f();
+        func.frame.slots = vec![crate::machine::Slot { size: 8, align: 8, offset: 16 }];
+        func
     }
 
     fn g(hw: u8) -> Operand {
@@ -742,6 +765,10 @@ mod tests {
         expect(&enc1(m(Op::SmulhRR, Width::W64, vec![g(0), g(1), g(2)])), &[0x9B42_7C20]);
         expect(&enc1(m(Op::Neg, Width::W64, vec![g(0), g(1)])), &[0xCB01_03E0]);
         expect(&enc1(m(Op::Not, Width::W64, vec![g(0), g(1)])), &[0xAA21_03E0]);
+        expect(&enc1(m(Op::Bswap, Width::W8, vec![g(0), g(1)])), &[0x2A01_03E0]);
+        expect(&enc1(m(Op::Bswap, Width::W16, vec![g(0), g(1)])), &[0x5AC0_0420]);
+        expect(&enc1(m(Op::Bswap, Width::W32, vec![g(2), g(3)])), &[0x5AC0_0862]);
+        expect(&enc1(m(Op::Bswap, Width::W64, vec![g(4), g(5)])), &[0xDAC0_0CA4]);
     }
 
     #[test]
@@ -778,6 +805,19 @@ mod tests {
         expect(&enc1(m(Op::Sxtb, Width::W32, vec![g(0), g(1)])), &[0x1300_1C20]);
         expect(&enc1(m(Op::Uxtb, Width::W32, vec![g(0), g(1)])), &[0x5300_1C20]);
         expect(&enc1(m(Op::Uxth, Width::W32, vec![g(0), g(1)])), &[0x5300_3C20]);
+    }
+
+    #[test]
+    fn moves_to_and_from_spill_slots() {
+        let func = f_with_spill();
+        let mut out = EncOut::new();
+        encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![g(0), Operand::Reg(Reg::Spill(0))]), &mut out);
+        encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::Spill(0)), g(0)]), &mut out);
+        encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![v(0), Operand::Reg(Reg::Spill(0))]), &mut out);
+        encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::Spill(0)), v(0)]), &mut out);
+        let words: Vec<u32> = out.bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        // ldur/stur x0, [x29, #-16]; ldur/stur d0, [x29, #-16]
+        expect(&words, &[0xF85F_03A0, 0xF81F_03A0, 0xFC5F_03A0, 0xFC1F_03A0]);
     }
 
     #[test]

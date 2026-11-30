@@ -125,7 +125,7 @@ pub fn parse_module(text: &str) -> Result<Module, MirParseError> {
 /// become ordinary Func/FuncExtern/Global relocations once every
 /// declaration in the file is known.
 fn resolve_data_relocs(module: &mut Module, names: &Names) -> Result<(), MirParseError> {
-    let mut resolve = |reloc: &mut DataReloc| -> Result<(), (u32, String)> {
+    let resolve = |reloc: &mut DataReloc| -> Result<(), (u32, String)> {
         let DataReloc::Deferred { name, addend, line } = reloc else {
             return Ok(());
         };

@@ -444,7 +444,16 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             sel.emit(MInst::new(op_id(Op::Not), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
             true
         }
-        InstKind::Bswap(_) => panic!("glcc native backend: bswap is not yet supported on aarch64"),
+        InstKind::Bswap(arg) => {
+            let dst = result_vreg(sel, mir, inst);
+            let src = sel.value_vreg(mir, *arg);
+            sel.emit(MInst::new(
+                op_id(Op::Bswap),
+                result_width(mir, inst),
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))],
+            ));
+            true
+        }
         _ => panic!("glcc native backend: cannot select {:?}", kind),
     }
 }

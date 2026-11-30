@@ -79,7 +79,6 @@ impl FunctionPass for LoopVec {
 struct Reduction {
     /// Header param slot of the accumulator.
     index: usize,
-    param: Value,
     /// `Add` or `Sub` only: float reductions would reassociate.
     op: ElemOp,
     /// The value folded in each iteration (a load, usually).
@@ -205,7 +204,6 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
         }
     }
     let (iv, iv_bits) = iv?;
-    let bound = rhs;
     Some(Shape {
         header,
         latch,
@@ -239,7 +237,7 @@ fn reduction_shape(func: &Function, index: usize, param: Value, update: Value) -
         InstKind::Sub(a, b) if *a == param => (ElemOp::Sub, *b),
         _ => return None,
     };
-    Some(Reduction { index, param, op, arg })
+    Some(Reduction { index, op, arg })
 }
 
 fn negate(pred: IcmpPred) -> Option<IcmpPred> {
@@ -273,7 +271,6 @@ fn loop_value(func: &Function, value: Value, header: Block, latch: Block) -> boo
             let block = func.insts[*inst].block;
             block == header || block == latch
         }
-        _ => false,
     }
 }
 

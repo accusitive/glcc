@@ -214,7 +214,9 @@ driver's warn-and-continue on unknown flags, so `-mno-red-zone`,
 fine for compiling, but any runtime experiment with this kernel needs them
 revisited.
 
-Sections 1–6 above are fixed (2026-11-12). The next C-side wave, by error
+Sections 1–6 and 8–9 above are fixed (2026-11-12; 8–9 verified
+2026-11-30). Section 7 remains: `-S` and stdin input still need driver
+work. The next C-side wave, by error
 count in the post-fix build log, is the two below. The glasm macro family
 (`.macro`/`.endm`/`.if`/`.endif`/`.else`/`.rept`/`.irp`/`.fill`/`.code16/32/64`,
 ~700 error lines, blocks `arch/x86/entry/entry.S`) is deliberately deferred —

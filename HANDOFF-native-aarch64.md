@@ -115,7 +115,7 @@ GLCC=target/release/glcc CFLAGS_EXTRA="-fbackend=native" \
    trampolines if the pointer-based convention is preferred. 00204
    becomes the measuring stick; also unblocks `long double` math
    tests everywhere.
-2. **bswap** (`rev`), atomic RMW/CAS (ldaddal/cas — aarch64 has clean
+2. **Atomics** — atomic RMW/CAS (ldaddal/cas — aarch64 has clean
    LSE atomics), jump tables for switch (tbz/tbnz/cbz forms would also
    shrink the comparison chains).
 3. **Direct b.cond** (drop the skip-trampoline; needs an imm19 field
