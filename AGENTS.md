@@ -251,6 +251,14 @@ External suites (shell-driven, not cargo):
   against g++ when available; `xfail.txt`, XPASS detection).
 - `tools/torture.bash` / `tests/run-llvm-cxx.sh` — gcc-c-torture / LLVM
   C++ suites (need the LLVM test-suite submodule in `tests/llvm-test-suite/`).
+- `tools/gxx-testsuite.bash` — GCC's C++ testsuite (`g++.dg`). The suite is
+  GPLv3+ and never vendored: `tools/gcc-testsuite-fetch.bash` downloads a
+  checksum-verified release into `target/gcc-testsuite/`. Runs `dg-do
+  run`/`compile` tests, evaluates target selectors and `-std=`, and skips
+  directives it cannot reproduce (`dg-final`, warning matching, plugin/LTO/
+  modules) plus subdirectories that ship their own `.exp` harness. `--list`
+  previews selection; `--allow FILE` suppresses known failures
+  (`gxx-testsuite-failures.txt` is generated, not committed).
 - `tests/sqlite/` — build SQLite amalgamation with glcc and run veryquick.
 - `tools/pp-diff.bash` — differential preprocessor test vs `clang -E`.
 

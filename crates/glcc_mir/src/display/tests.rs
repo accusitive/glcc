@@ -1,7 +1,7 @@
 use super::*;
 use crate::debug::File;
-use crate::ir::{Block, Const, Def, Inst, InstData, Value, ValueData, ValueOrigin};
-use crate::ty::{GepIndex, Signature};
+use crate::ir::{AsmBlock, AsmOperand, Block, Const, Def, Inst, InstData, Value, ValueData, ValueOrigin};
+use crate::ty::{FloatKind, GepIndex, Signature};
 
 fn param(func: &mut Function, block: Block, ty: Ty) -> Value {
     let index = func.blocks[block].params.len() as u32;
@@ -184,4 +184,212 @@ fn eh_constructs_dump() {
     assert!(dump.contains(".lpad [catch g3, catchall]"), "{dump}");
     assert!(dump.contains("invoke.ext e2 sig=(i32) -> i32 (%0) to b1 unwind b2"), "{dump}");
     assert!(dump.contains("resume %2 %3"), "{dump}");
+}
+
+fn emit_unit(func: &mut Function, block: Block, kind: InstKind) {
+    let inst = Inst::from_usize(func.insts.len());
+    func.insts.push(InstData { block, kind, result: None, loc: None });
+    func.blocks[block].insts.push(inst);
+}
+
+/// Text of one instruction as the dump prints it, including a result
+/// binding when the instruction produces a value.
+fn asm_line(func: &Function, data: &InstData) -> String {
+    match data.result {
+        Some(r) => format!("%{}:{} = {}", r.index(), ty_str(&func.values[r].ty), inst_str(func, &data.kind)),
+        None => inst_str(func, &data.kind),
+    }
+}
+
+fn find_inline_asm(func: &Function) -> &InstData {
+    func.insts
+        .iter()
+        .find(|data| matches!(data.kind, InstKind::InlineAsm { .. }))
+        .expect("inline asm instruction")
+}
+
+/// The asm instruction's dump text must survive `parse -> display`
+/// byte-for-byte (and the parsed function must verify). A full module
+/// dump is a human-readable form (`func @x:`), so the round trip is
+/// checked on the instruction line inside a minimal parser input.
+fn asm_module_text(func: &Function) -> String {
+    let line = asm_line(func, find_inline_asm(func));
+    let param_types: Vec<String> = func.blocks[func.entry]
+        .params
+        .iter()
+        .map(|p| ty_str(&func.values[*p].ty))
+        .collect();
+    let params: Vec<String> = func.blocks[func.entry]
+        .params
+        .iter()
+        .map(|p| format!("%{}:{}", p.index(), ty_str(&func.values[*p].ty)))
+        .collect();
+    let params_line = if params.is_empty() { String::new() } else { format!(".params {}\n", params.join(", ")) };
+    format!(
+        ".func @r sig=({}) -> void\n{params_line}b0:\n  {line}\n  ret\n",
+        param_types.join(", ")
+    )
+}
+
+fn parse_asm(func: &Function) -> Module {
+    let text = asm_module_text(func);
+    let parsed = crate::parse::parse_module(&text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    assert_eq!(crate::verify::verify_module(&parsed), Vec::<String>::new(), "{text}");
+    parsed
+}
+
+fn asm_text_round_trip(func: &Function) -> String {
+    let line = asm_line(func, find_inline_asm(func));
+    let parsed = parse_asm(func);
+    let parsed_func = &parsed.funcs[crate::ir::Func::from_usize(0)];
+    let again = asm_line(parsed_func, find_inline_asm(parsed_func));
+    assert_eq!(line, again);
+    line
+}
+
+fn only_inline_asm(module: &Module) -> &AsmBlock {
+    let func = &module.funcs[crate::ir::Func::from_usize(0)];
+    match &find_inline_asm(func).kind {
+        InstKind::InlineAsm { block } => block,
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn inline_asm_round_trips_every_field() {
+    let struct_ty = Ty::Struct { fields: vec![Ty::int(64), Ty::int(32)], offsets: vec![0, 8], size: 16 };
+    let array_ty = Ty::Array { elem: Box::new(Ty::int(32)), len: 3 };
+    let vector_ty = Ty::vector_shape(Ty::Float(FloatKind::F32), 4);
+    let ptr_ty = Ty::ptr_bits(Ty::int(8), 32);
+    let sig = Signature::new(
+        vec![Ty::int(64), vector_ty.clone(), array_ty.clone(), ptr_ty.clone(), struct_ty.clone()],
+        Ty::Void,
+    );
+    let (mut f, entry) = Function::new("asm_all", sig);
+    let i64_value = param(&mut f, entry, Ty::int(64));
+    let vector_value = param(&mut f, entry, vector_ty.clone());
+    let array_value = param(&mut f, entry, array_ty.clone());
+    let ptr_value = param(&mut f, entry, ptr_ty.clone());
+    let struct_value = param(&mut f, entry, struct_ty.clone());
+
+    let template = "mov\t%0, %1 # \"quoted\" \\ {brace}\nsecond line";
+    let block = AsmBlock {
+        template: template.to_string(),
+        operands: vec![
+            AsmOperand { value: i64_value, constraint: "=r".into(), ty: Ty::int(64), tie: None, name: Some("out".into()) },
+            AsmOperand { value: i64_value, constraint: "0".into(), ty: Ty::int(64), tie: Some(0), name: None },
+            AsmOperand { value: vector_value, constraint: "x".into(), ty: vector_ty.clone(), tie: None, name: Some("vec".into()) },
+            AsmOperand { value: array_value, constraint: "m".into(), ty: array_ty.clone(), tie: None, name: None },
+            AsmOperand { value: ptr_value, constraint: "rm".into(), ty: ptr_ty.clone(), tie: None, name: Some("p".into()) },
+            AsmOperand { value: struct_value, constraint: "g".into(), ty: struct_ty.clone(), tie: None, name: None },
+        ],
+        outputs: 1,
+        clobbers: vec!["cc".into(), "memory".into(), "xmm0".into()],
+        labels: vec!["done".into(), "retry".into()],
+        is_volatile: true,
+        is_basic: false,
+    };
+    let _selector = emit(&mut f, entry, InstKind::InlineAsm { block: Box::new(block) }, Ty::int(64));
+    f.blocks[entry].term = Some(Terminator::Return { val: None });
+
+    let mut module = Module::default();
+    module.push_func(f);
+    let text = asm_text_round_trip(&module.funcs[crate::ir::Func::from_usize(0)]);
+
+    assert!(text.contains("out=1"), "{text}");
+    assert!(text.contains("\\t"), "tab should be escaped: {text}");
+    assert!(text.contains("\\\"quoted\\\""), "quote should be escaped: {text}");
+    assert!(text.contains("\\\\"), "backslash should be escaped: {text}");
+    assert!(text.contains("\\nsecond line"), "newline should be escaped: {text}");
+    assert!(text.contains("tie=0"), "{text}");
+    assert!(text.contains("name=\"out\""), "{text}");
+    assert!(text.contains("clobbers=[\"cc\", \"memory\", \"xmm0\"]"), "{text}");
+    assert!(text.contains("labels=[\"done\", \"retry\"]"), "{text}");
+    assert!(text.contains(" volatile"), "{text}");
+    assert!(text.contains("v4xf32"), "{text}");
+    assert!(text.contains("[3 x i32]"), "{text}");
+    assert!(text.contains("ptr<32>(i8)"), "{text}");
+    assert!(text.contains("struct<16>{0:i64,8:i32}"), "{text}");
+
+    let parsed = parse_asm(&module.funcs[crate::ir::Func::from_usize(0)]);
+    let block = only_inline_asm(&parsed);
+    assert_eq!(block.template, template);
+    assert_eq!(block.outputs, 1);
+    assert_eq!(block.operands.len(), 6);
+    assert_eq!(block.operands[1].tie, Some(0));
+    assert_eq!(block.operands[0].name.as_deref(), Some("out"));
+    assert_eq!(block.operands[2].ty, vector_ty);
+    assert_eq!(block.operands[3].ty, array_ty);
+    assert_eq!(block.operands[4].ty, ptr_ty);
+    assert_eq!(block.operands[5].ty, struct_ty);
+    assert_eq!(block.clobbers, ["cc", "memory", "xmm0"]);
+    assert_eq!(block.labels, ["done", "retry"]);
+    assert!(block.is_volatile);
+    assert!(!block.is_basic);
+    // Value references survive as references to the same (param) values.
+    let func = &parsed.funcs[crate::ir::Func::from_usize(0)];
+    let params = &func.blocks[func.entry].params;
+    assert_eq!(block.operands[0].value, params[0]);
+    assert_eq!(block.operands[1].value, params[0]);
+    assert_eq!(block.operands[2].value, params[1]);
+    assert_eq!(block.operands[5].value, params[4]);
+}
+
+#[test]
+fn inline_asm_basic_keeps_hash_and_flags() {
+    let (mut f, entry) = Function::new("asm_nop", Signature::new(vec![], Ty::Void));
+    let block = AsmBlock {
+        template: "nop # not a comment".to_string(),
+        operands: vec![],
+        outputs: 0,
+        clobbers: vec![],
+        labels: vec![],
+        is_volatile: false,
+        is_basic: true,
+    };
+    emit_unit(&mut f, entry, InstKind::InlineAsm { block: Box::new(block) });
+    f.blocks[entry].term = Some(Terminator::Return { val: None });
+
+    let mut module = Module::default();
+    module.push_func(f);
+    let text = asm_text_round_trip(&module.funcs[crate::ir::Func::from_usize(0)]);
+    assert!(text.contains("\"nop # not a comment\""), "{text}");
+    assert!(text.contains("out=0 ops=[] clobbers=[] labels=[]"), "{text}");
+    assert!(text.contains(" basic"), "{text}");
+    assert!(!text.contains("volatile"), "{text}");
+
+    let parsed = parse_asm(&module.funcs[crate::ir::Func::from_usize(0)]);
+    let block = only_inline_asm(&parsed);
+    assert_eq!(block.template, "nop # not a comment");
+    assert_eq!(block.outputs, 0);
+    assert!(block.operands.is_empty());
+    assert!(block.is_basic);
+    assert!(!block.is_volatile);
+}
+
+#[test]
+fn inline_asm_parses_constant_operand_as_literal() {
+    let text = ".func @g sig=(i64) -> i64\n\
+                .params %0:i64\n\
+                b0:\n\
+                \x20 %1:i64 = inline.asm \"add %0, %2\" out=0 ops=[\"r\" i64 %0, \"i\" i64 7] clobbers=[] labels=[\"done\"] volatile\n\
+                \x20 ret %1\n";
+    let module = crate::parse::parse_module(text).expect("parse inline asm");
+    assert_eq!(crate::verify::verify_module(&module), Vec::<String>::new());
+
+    let func = &module.funcs[crate::ir::Func::from_usize(0)];
+    let block = only_inline_asm(&module);
+    assert_eq!(block.operands.len(), 2);
+    assert_eq!(block.labels, ["done"]);
+    assert!(block.is_volatile);
+    assert!(!block.is_basic);
+    assert_eq!(block.outputs, 0);
+    match &func.values[block.operands[1].value].def {
+        Def::Const(Const::Int { bits: 64, value: 7 }) => {}
+        other => panic!("expected the literal to be an i64 constant, got {other:?}"),
+    }
+    // Display re-emits the literal and still round-trips.
+    let dumped = asm_line(func, find_inline_asm(func));
+    assert!(dumped.contains("[\"r\" i64 %0, \"i\" i64 7]"), "{dumped}");
+    asm_text_round_trip(func);
 }

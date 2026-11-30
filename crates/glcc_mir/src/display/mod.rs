@@ -15,23 +15,75 @@ fn ty_str(ty: &Ty) -> String {
             if *bits == 64 {
                 format!("ptr({})", ty_str(pointee))
             } else {
-                format!("ptr{bits}({})", ty_str(pointee))
+                format!("ptr<{bits}>({})", ty_str(pointee))
             }
         }
         Ty::BuiltinVaList { .. } => "va_list".to_string(),
         Ty::Vector { elem, lanes } => format!("v{}x{}", lanes, ty_str(elem)),
-        Ty::Array { elem, len } => format!("[{} x {}]", ty_str(elem), len),
-        Ty::Struct { fields, .. } => {
-            let mut s = String::from("struct{");
-            for (i, f) in fields.iter().enumerate() {
+        Ty::Array { elem, len } => format!("[{len} x {}]", ty_str(elem)),
+        Ty::Struct { fields, offsets, size } => {
+            let mut s = format!("struct<{size}>{{");
+            for (i, (f, off)) in fields.iter().zip(offsets).enumerate() {
                 if i > 0 {
                     s.push(',');
                 }
-                s.push_str(&ty_str(f));
+                let _ = write!(s, "{off}:{}", ty_str(f));
             }
             s.push('}');
             s
         }
+    }
+}
+
+/// A string literal in MIR text. Escapes the characters that would
+/// otherwise end the literal or the line, so templates, constraints,
+/// names, clobbers, and labels all survive a round trip.
+fn quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\0' => out.push_str("\\0"),
+            c if (c as u32) < 0x20 || c == '\x7f' => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// An inline-asm operand value: a `%n` reference, or a literal for a
+/// constant operand (typed by the operand's declared `ty`, so the
+/// literal need not repeat it).
+fn asm_value_str(func: &Function, v: crate::ir::Value) -> String {
+    use crate::ir::Const;
+    match &func.values[v].def {
+        crate::ir::Def::Const(c) => match c {
+            Const::Int { value, .. } => value.to_string(),
+            Const::Float { kind, bits } => {
+                let kind = format!("{kind:?}").to_lowercase();
+                format!("{kind}:{bits:#x}")
+            }
+            Const::Null => "null".to_string(),
+            Const::Undef => "undef".to_string(),
+            Const::Zero => "zeroinit".to_string(),
+            Const::Bytes(bytes) => {
+                let mut out = String::from("bytes<");
+                for b in bytes {
+                    let _ = write!(out, "{b:02x}");
+                }
+                out.push('>');
+                out
+            }
+        },
+        _ => format!("%{}", v.index()),
     }
 }
 
@@ -113,13 +165,54 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
         InstKind::AtomicRmw { op, addr, val } => format!("atomic.rmw.{op:?} {} {}", val_name(func, *addr), val_name(func, *val)),
         InstKind::AtomicCas { addr, expected, replacement } => format!("atomic.cas {} {} {}", val_name(func, *addr), val_name(func, *expected), val_name(func, *replacement)),
         InstKind::AtomicFence => "atomic.fence".to_string(),
+        // Grammar (also accepted by `parse.rs`):
+        //   inline.asm "T" out=N ops=["C" TY VAL [tie=N] [name="N"], ...]
+        //            clobbers=["C", ...] labels=["L", ...] [volatile] [basic]
+        // Strings are quoted with `\\`, `\"`, `\n`, `\r`, `\t`, `\0`,
+        // and `\xNN` escapes. VAL is `%n` or a literal for a constant.
         InstKind::InlineAsm { block } => {
-            let list: Vec<_> = block
-                .operands
-                .iter()
-                .map(|operand| format!("{}:{}", operand.constraint, val_name(func, operand.value)))
-                .collect();
-            format!("inline.asm [{}]", list.join(", "))
+            let mut s = format!("inline.asm {}", quoted(&block.template));
+            let _ = write!(s, " out={}", block.outputs);
+            s.push_str(" ops=[");
+            for (i, operand) in block.operands.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(&quoted(&operand.constraint));
+                s.push(' ');
+                s.push_str(&ty_str(&operand.ty));
+                s.push(' ');
+                s.push_str(&asm_value_str(func, operand.value));
+                if let Some(tie) = operand.tie {
+                    let _ = write!(s, " tie={tie}");
+                }
+                if let Some(name) = &operand.name {
+                    s.push_str(" name=");
+                    s.push_str(&quoted(name));
+                }
+            }
+            s.push_str("] clobbers=[");
+            for (i, clobber) in block.clobbers.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(&quoted(clobber));
+            }
+            s.push_str("] labels=[");
+            for (i, label) in block.labels.iter().enumerate() {
+                if i > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(&quoted(label));
+            }
+            s.push(']');
+            if block.is_volatile {
+                s.push_str(" volatile");
+            }
+            if block.is_basic {
+                s.push_str(" basic");
+            }
+            s
         }
         InstKind::GetFramePointer => "get.frame.pointer".to_string(),
         InstKind::GetElementPtr { base, indices } => {

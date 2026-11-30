@@ -37,6 +37,10 @@ fn cpfe_argv(job: &Job, input_path: &OsStr, mode: EdgMode, extra: &[OsString]) -
     let includes = match mode {
         EdgMode::Cxx => {
             fe.push(OsString::from("--c++"));
+            if let Some(std) = &job.cxx_std {
+                fe.push(std.clone());
+            }
+            fe.extend(cxx_feature_args(job));
             &scrape.cxx_includes
         }
         // `-tused` is C++-only (template instantiation); C mode
@@ -82,6 +86,37 @@ fn cpfe_argv(job: &Job, input_path: &OsStr, mode: EdgMode, extra: &[OsString]) -
     fe.push(canon.into_os_string());
     set_edg_env(root, &scrape);
     Ok(fe)
+}
+
+/// The cpfe dialect switches for C++ language features selected by the
+/// driver's `-f` flags. Concepts are a first-class EDG option; coroutines
+/// live in EDG's generic flag table, so they use `--set_flag`/`--clear_flag`.
+pub(crate) fn cxx_feature_args(job: &Job) -> Vec<OsString> {
+    let mut args = Vec::new();
+    if let Some(enable) = job.concepts {
+        args.push(OsString::from(if enable { "--concepts" } else { "--no_concepts" }));
+    }
+    if let Some(enable) = job.coroutines {
+        args.push(OsString::from(if enable {
+            "--set_flag=coroutines"
+        } else {
+            "--clear_flag=coroutines"
+        }));
+        if enable && !cxx20_or_later(job) {
+            // EDG suppresses __cpp_impl_coroutine before C++20 even when
+            // coroutines are enabled, which makes libstdc++'s <coroutine>
+            // reject -fcoroutines. g++ defines it in every dialect.
+            args.push(OsString::from("-D__cpp_impl_coroutine=201902L"));
+        }
+    }
+    args
+}
+
+fn cxx20_or_later(job: &Job) -> bool {
+    matches!(
+        job.cxx_std.as_deref().and_then(OsStr::to_str),
+        Some("--c++20" | "--c++23" | "--c++26")
+    )
 }
 
 /// The EDG target configuration matching a frontend target. EDG knows

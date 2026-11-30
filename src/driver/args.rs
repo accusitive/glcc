@@ -342,18 +342,30 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     job.error_format = ErrorFormat::parse(rest)?;
                 } else if s.starts_with("-std=") || s == "-ansi" {
                     if s == "-ansi" {
-                        // `-ansi` means C90, like gcc.
-                        job.lang_std = Some(Std::C89);
+                        if flavor == Flavor::Cpp {
+                            // `g++ -ansi` selects C++98.
+                            job.cxx_std = Some(OsString::from("--c++03"));
+                        } else {
+                            // `-ansi` means C90, like gcc.
+                            job.lang_std = Some(Std::C89);
+                        }
                     } else {
                         let value = s.strip_prefix("-std=").expect("checked prefix");
                         match Std::parse(value) {
                             Some(std) => job.lang_std = Some(std),
+                            None if flavor == Flavor::Cpp => match cxx_std_flag(value) {
+                                Some(flag) => job.cxx_std = Some(OsString::from(flag)),
+                                None => return Err(format!("invalid argument to '-std=' (unrecognized standard '{value}')")),
+                            },
                             None => return Err(format!("invalid argument to '-std=' (unrecognized standard '{value}')")),
                         }
                     }
-                    // The preprocessor still sees the flag itself
-                    // (`__STDC_VERSION__`, its include search).
-                    job.cpp.push(arg.clone());
+                    // The preprocessor still sees the C flag itself
+                    // (`__STDC_VERSION__`, its include search); the C++
+                    // dialect is forwarded to cpfe through `cxx_std`.
+                    if flavor == Flavor::C {
+                        job.cpp.push(arg.clone());
+                    }
                 } else if s == "-O0" {
                     job.opt_level = OptLevel::None;
                 } else if s == "-Os" || s == "-Oz" {
@@ -404,6 +416,22 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     job.warn(format!("profiling instrumentation is not supported; ignoring '{s}'"));
                 } else if s == "-fglcc-async" {
                     job.async_enabled = true;
+                } else if flavor == Flavor::Cpp && (s == "-fconcepts" || s == "-fconcepts-ts") {
+                    job.concepts = Some(true);
+                } else if flavor == Flavor::Cpp && (s == "-fno-concepts" || s == "-fno-concepts-ts") {
+                    job.concepts = Some(false);
+                } else if flavor == Flavor::Cpp && s.starts_with("-fconcepts-diagnostics-depth") {
+                    // EDG has no equivalent depth knob; it does not change
+                    // whether concepts are accepted.
+                } else if flavor == Flavor::Cpp && s == "-fcoroutines" {
+                    job.coroutines = Some(true);
+                } else if flavor == Flavor::Cpp && s == "-fno-coroutines" {
+                    job.coroutines = Some(false);
+                } else if flavor == Flavor::Cpp && (s == "-fcontracts" || s == "-fno-contracts" || s.starts_with("-fcontract-")) {
+                    // Accepted so GCC test options do not become hard
+                    // errors, but this EDG release has no contract support
+                    // to forward it to (see `cxx_feature_args`).
+                    job.contracts = Some(!s.starts_with("-fno-"));
                 } else if s == "-fprism" {
                     job.prism = true;
                 } else if s == "-fno-prism" {
@@ -478,7 +506,29 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
         // as a forwarded argument, the native one as a predefine).
         job.cpp.push(OsString::from("-D__GLCC_PRISM__=1"));
     }
+    if job.contracts == Some(true) {
+        job.warn("contracts are not supported by this EDG front end; ignoring '-fcontracts'");
+    }
     Ok(job)
+}
+
+/// Map a C++ `-std=` value to EDG's dialect switch. `g++` accepts the
+/// standard, pre-standard, and GNU spellings; EDG names its switches by
+/// release year (`--c++03`, `--c++11`, ...).
+fn cxx_std_flag(value: &str) -> Option<&'static str> {
+    let base = value
+        .strip_prefix("gnu++")
+        .or_else(|| value.strip_prefix("c++"))?;
+    match base {
+        "98" | "03" => Some("--c++03"),
+        "0x" | "11" => Some("--c++11"),
+        "1y" | "14" => Some("--c++14"),
+        "1z" | "17" => Some("--c++17"),
+        "2a" | "20" => Some("--c++20"),
+        "2b" | "23" => Some("--c++23"),
+        "2c" | "26" => Some("--c++26"),
+        _ => None,
+    }
 }
 
 /// Split response-file text like gcc: whitespace-separated,

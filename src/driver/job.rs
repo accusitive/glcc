@@ -140,6 +140,22 @@ pub struct Job {
     /// the preprocessor sees, via the unchanged forwarding). `None`
     /// keeps the permissive default level.
     pub lang_std: Option<Std>,
+    /// `-std=c++NN` (C++ flavor): the EDG dialect switch (`--c++NN`).
+    /// `None` leaves EDG's default (C++17 for the scraped GCC version).
+    pub cxx_std: Option<OsString>,
+    /// `-f[no-]concepts` / `-f[no-]concepts-ts` (C++ flavor): enable
+    /// concepts in any dialect, including C++14/17 where EDG does not
+    /// turn them on automatically. `None` leaves EDG's default (on for
+    /// C++20, off before it).
+    pub concepts: Option<bool>,
+    /// `-f[no-]coroutines` (C++ flavor): enable coroutine keywords
+    /// before C++20. The MIR bridge does not lower coroutine statements,
+    /// so this only gets them through the EDG front end.
+    pub coroutines: Option<bool>,
+    /// `-f[no-]contracts` (C++ flavor): recorded so it can be reported
+    /// as unsupported. This EDG release has no contract support, so the
+    /// flag is never forwarded to cpfe.
+    pub contracts: Option<bool>,
     /// `-f[no-]gnu-extensions`: GNU-family spellings. `None` keeps the
     /// fully-permissive default (`true`).
     pub ext_gnu: Option<bool>,
@@ -256,6 +272,10 @@ impl Default for Job {
             save_temps: SaveTemps::Off,
             target: Target::native(),
             lang_std: None,
+            cxx_std: None,
+            concepts: None,
+            coroutines: None,
+            contracts: None,
             ext_gnu: None,
             ext_ms: None,
             ext_clang: None,

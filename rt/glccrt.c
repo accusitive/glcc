@@ -844,4 +844,99 @@
 #error "unsupported platform"
 #endif
 
+/* C99 complex helpers used by the EDG-lowered C++ front end. The lowered
+   form of `_Complex T` is a two-element aggregate, so these take and
+   return that aggregate directly; layout and calling convention then
+   match the MIR `struct<...>{[2 x T]}` exactly. The definitions are weak
+   so EDG's own c99_complex.c wins wherever that object is also linked. */
+#if defined(__GNUC__) && !defined(_WIN32)
+#define GLCCRT_C99_WEAK __attribute__((weak))
+#else
+#define GLCCRT_C99_WEAK
+#endif
+
+typedef struct { float v[2]; } glcc_cfloat;
+typedef struct { double v[2]; } glcc_cdouble;
+
+#define GLCC_C_NEGATE(name, C) \
+    GLCCRT_C99_WEAK C name(C z) { z.v[0] = -z.v[0]; z.v[1] = -z.v[1]; return z; }
+
+#define GLCC_C_CONJ(name, C) \
+    GLCCRT_C99_WEAK C name(C z) { z.v[1] = -z.v[1]; return z; }
+
+#define GLCC_C_ADD(name, C) \
+    GLCCRT_C99_WEAK C name(C a, C b) { C r; \
+        r.v[0] = a.v[0] + b.v[0]; r.v[1] = a.v[1] + b.v[1]; return r; }
+
+#define GLCC_C_SUBTRACT(name, C) \
+    GLCCRT_C99_WEAK C name(C a, C b) { C r; \
+        r.v[0] = a.v[0] - b.v[0]; r.v[1] = a.v[1] - b.v[1]; return r; }
+
+#define GLCC_C_MULTIPLY(name, C) \
+    GLCCRT_C99_WEAK C name(C a, C b) { C r; \
+        r.v[0] = a.v[0] * b.v[0] - a.v[1] * b.v[1]; \
+        r.v[1] = a.v[0] * b.v[1] + a.v[1] * b.v[0]; return r; }
+
+#define GLCC_C_DIVIDE(name, C, T) \
+    GLCCRT_C99_WEAK C name(C a, C b) { C r; \
+        T d = b.v[0] * b.v[0] + b.v[1] * b.v[1]; \
+        r.v[0] = (a.v[0] * b.v[0] + a.v[1] * b.v[1]) / d; \
+        r.v[1] = (a.v[1] * b.v[0] - a.v[0] * b.v[1]) / d; return r; }
+
+#define GLCC_C_EQ(name, C) \
+    GLCCRT_C99_WEAK int name(C a, C b) \
+    { return a.v[0] == b.v[0] && a.v[1] == b.v[1]; }
+
+#define GLCC_C_NE(name, C) \
+    GLCCRT_C99_WEAK int name(C a, C b) \
+    { return a.v[0] != b.v[0] || a.v[1] != b.v[1]; }
+
+#define GLCC_C_RTOC(name, C, T) \
+    GLCCRT_C99_WEAK C name(T x) { C r; r.v[0] = x; r.v[1] = (T)0; return r; }
+
+#define GLCC_C_ITOC(name, C, T) \
+    GLCCRT_C99_WEAK C name(T x) { C r; r.v[0] = (T)0; r.v[1] = x; return r; }
+
+#define GLCC_C_CTOR(name, T, C) \
+    GLCCRT_C99_WEAK T name(C z) { return z.v[0]; }
+
+#define GLCC_C_CTOI(name, T, C) \
+    GLCCRT_C99_WEAK T name(C z) { return z.v[1]; }
+
+#define GLCC_C_CAST(name, R, A, T) \
+    GLCCRT_C99_WEAK R name(A z) { R r; \
+        r.v[0] = (T)z.v[0]; r.v[1] = (T)z.v[1]; return r; }
+
+GLCC_C_NEGATE  (__c99_complex_float_negate, glcc_cfloat)
+GLCC_C_CONJ    (__c99_complex_float_conj, glcc_cfloat)
+GLCC_C_ADD     (__c99_complex_float_add, glcc_cfloat)
+GLCC_C_SUBTRACT(__c99_complex_float_subtract, glcc_cfloat)
+GLCC_C_MULTIPLY(__c99_complex_float_multiply, glcc_cfloat)
+GLCC_C_DIVIDE  (__c99_complex_float_divide, glcc_cfloat, float)
+GLCC_C_EQ      (__c99_complex_float_eq, glcc_cfloat)
+GLCC_C_NE      (__c99_complex_float_ne, glcc_cfloat)
+GLCC_C_ITOC    (__c99_ifloat_to_cfloat, glcc_cfloat, float)
+GLCC_C_RTOC    (__c99_float_to_cfloat, glcc_cfloat, float)
+GLCC_C_CTOI    (__c99_cfloat_to_ifloat, float, glcc_cfloat)
+GLCC_C_CTOR    (__c99_cfloat_to_float, float, glcc_cfloat)
+GLCC_C_CAST    (__c99_cfloat_to_cdouble, glcc_cdouble, glcc_cfloat, double)
+
+GLCC_C_NEGATE  (__c99_complex_double_negate, glcc_cdouble)
+GLCC_C_CONJ    (__c99_complex_double_conj, glcc_cdouble)
+GLCC_C_ADD     (__c99_complex_double_add, glcc_cdouble)
+GLCC_C_SUBTRACT(__c99_complex_double_subtract, glcc_cdouble)
+GLCC_C_MULTIPLY(__c99_complex_double_multiply, glcc_cdouble)
+GLCC_C_DIVIDE  (__c99_complex_double_divide, glcc_cdouble, double)
+GLCC_C_EQ      (__c99_complex_double_eq, glcc_cdouble)
+GLCC_C_NE      (__c99_complex_double_ne, glcc_cdouble)
+GLCC_C_ITOC    (__c99_idouble_to_cdouble, glcc_cdouble, double)
+GLCC_C_RTOC    (__c99_double_to_cdouble, glcc_cdouble, double)
+GLCC_C_CTOI    (__c99_cdouble_to_idouble, double, glcc_cdouble)
+GLCC_C_CTOR    (__c99_cdouble_to_double, double, glcc_cdouble)
+GLCC_C_CAST    (__c99_cdouble_to_cfloat, glcc_cfloat, glcc_cdouble, float)
+
+/* Complex long double has no helper here: the MIR ABI passes its 32-byte
+   aggregate by reference, while C passes a two-member HFA in FP
+   registers, so a C definition would not match the emitted call. */
+
 #endif /* GLCCRT_C */

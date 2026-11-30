@@ -12,7 +12,7 @@ use std::fmt;
 use smallvec::SmallVec;
 
 use crate::builder::ModuleBuilder;
-use crate::ir::{Block, Const, DataReloc, Def, Extern, FcmpPred, Func, Global, Inst, InstData, InstKind, IcmpPred, InvokeCallee, LpadClause, MemFlags, Module, Terminator, Value, ValueData};
+use crate::ir::{AsmBlock, AsmOperand, Block, Const, DataReloc, Def, Extern, FcmpPred, Func, Global, Inst, InstData, InstKind, IcmpPred, InvokeCallee, LpadClause, MemFlags, Module, Terminator, Value, ValueData};
 use crate::ty::{FloatKind, GepIndex, Signature, Ty};
 
 /// Parse failure: the 1-based source line it was detected on plus a
@@ -34,7 +34,7 @@ impl std::error::Error for MirParseError {}
 pub fn parse_module(text: &str) -> Result<Module, MirParseError> {
     let mut lines = Vec::new();
     for (i, raw) in text.lines().enumerate() {
-        let line = raw.split('#').next().unwrap_or("");
+        let line = strip_comment(raw);
         if line.trim().is_empty() {
             continue;
         }
@@ -159,10 +159,35 @@ fn resolve_data_relocs(module: &mut Module, names: &Names) -> Result<(), MirPars
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     Word(String),
+    /// A double-quoted string literal (inline-asm template, constraint,
+    /// name, clobber, or label), with escapes already decoded.
+    Str(String),
     Punct(char),
 }
 
 const PUNCT: &str = "(){}[]<>,:=";
+
+/// Cut a `#` comment, ignoring `#` bytes inside a double-quoted string.
+fn strip_comment(line: &str) -> &str {
+    let mut in_str = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+        } else if ch == '"' {
+            in_str = true;
+        } else if ch == '#' {
+            return &line[..i];
+        }
+    }
+    line
+}
 
 fn lex(line: &str) -> Vec<Tok> {
     let mut toks = Vec::new();
@@ -170,6 +195,11 @@ fn lex(line: &str) -> Vec<Tok> {
     while let Some(&c) = chars.peek() {
         if c.is_whitespace() {
             chars.next();
+            continue;
+        }
+        if c == '"' {
+            chars.next();
+            toks.push(Tok::Str(lex_string(&mut chars)));
             continue;
         }
         if PUNCT.contains(c) {
@@ -192,6 +222,33 @@ fn lex(line: &str) -> Vec<Tok> {
         toks.push(Tok::Word(word));
     }
     toks
+}
+
+fn lex_string(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
+    let mut out = String::new();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('0') => out.push('\0'),
+                Some('x') => {
+                    let hi = chars.next().and_then(|c| c.to_digit(16));
+                    let lo = chars.next().and_then(|c| c.to_digit(16));
+                    match (hi, lo) {
+                        (Some(hi), Some(lo)) => out.push(char::from((hi * 16 + lo) as u8)),
+                        _ => out.push('x'),
+                    }
+                }
+                Some(other) => out.push(other),
+                None => break,
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 struct Cursor<'t> {
@@ -232,8 +289,18 @@ impl<'t> Cursor<'t> {
     fn word(&mut self) -> Result<String, MirParseError> {
         match self.next() {
             Some(Tok::Word(w)) => Ok(w),
+            Some(Tok::Str(s)) => Err(self.err(format!("expected a token, found string \"{s}\""))),
             Some(Tok::Punct(p)) => Err(self.err(format!("expected a token, found `{p}`"))),
             None => Err(self.err("unexpected end of line")),
+        }
+    }
+
+    fn string(&mut self) -> Result<String, MirParseError> {
+        match self.next() {
+            Some(Tok::Str(s)) => Ok(s),
+            Some(Tok::Word(w)) => Err(self.err(format!("expected a quoted string, found `{w}`"))),
+            Some(Tok::Punct(p)) => Err(self.err(format!("expected a quoted string, found `{p}`"))),
+            None => Err(self.err("expected a quoted string, found end of line")),
         }
     }
 
@@ -275,6 +342,7 @@ impl<'t> Cursor<'t> {
 fn expect_done(c: &Cursor) -> Result<(), MirParseError> {
     match c.peek() {
         Some(Tok::Word(w)) => Err(c.err(format!("unexpected trailing input starting at `{w}`"))),
+        Some(Tok::Str(s)) => Err(c.err(format!("unexpected trailing input starting at string \"{s}\""))),
         Some(Tok::Punct(p)) => Err(c.err(format!("unexpected trailing input starting at `{p}`"))),
         None => Ok(()),
     }
@@ -1618,6 +1686,24 @@ fn parse_call_args(module: &mut Module, ctx: &mut FnCtx, c: &mut Cursor) -> Resu
     Ok(args)
 }
 
+/// `["a", "b"]`: a bracketed list of quoted strings (clobbers, labels).
+fn parse_string_list(c: &mut Cursor) -> Result<Vec<String>, MirParseError> {
+    c.expect_punct('[')?;
+    let mut items = Vec::new();
+    loop {
+        if c.eat_punct(']') {
+            break;
+        }
+        items.push(c.string()?);
+        if c.eat_punct(',') {
+            continue;
+        }
+        c.expect_punct(']')?;
+        break;
+    }
+    Ok(items)
+}
+
 fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Cursor) -> Result<(), MirParseError> {
     let line = c.line;
     let result = parse_result_annotation(c)?;
@@ -1697,6 +1783,75 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
     }
 
     match op.as_str() {
+        "inline.asm" => {
+            let template = c.string()?;
+            c.expect_word("out")?;
+            c.expect_punct('=')?;
+            let word = c.word()?;
+            let outputs = parse_u64_lit(&word).ok_or_else(|| c.err(format!("bad inline.asm output count `{word}`")))?;
+            let outputs = u32::try_from(outputs).map_err(|_| c.err(format!("inline.asm output count `{word}` out of range")))?;
+            c.expect_word("ops")?;
+            c.expect_punct('=')?;
+            c.expect_punct('[')?;
+            let mut operands = Vec::new();
+            loop {
+                if c.eat_punct(']') {
+                    break;
+                }
+                let constraint = c.string()?;
+                let ty = parse_ty(c)?;
+                let raw = parse_operand(module, ctx, c)?;
+                let value = materialize(module, ctx, raw, Some(&ty), line)?;
+                let mut tie = None;
+                let mut name = None;
+                loop {
+                    if c.eat_word("tie") {
+                        c.expect_punct('=')?;
+                        let word = c.word()?;
+                        let n = parse_u64_lit(&word).ok_or_else(|| c.err(format!("bad inline.asm tie index `{word}`")))?;
+                        tie = Some(u32::try_from(n).map_err(|_| c.err(format!("inline.asm tie index `{word}` out of range")))?);
+                    } else if c.eat_word("name") {
+                        c.expect_punct('=')?;
+                        name = Some(c.string()?);
+                    } else {
+                        break;
+                    }
+                }
+                operands.push(AsmOperand { value, constraint, ty, tie, name });
+                if c.eat_punct(',') {
+                    continue;
+                }
+                c.expect_punct(']')?;
+                break;
+            }
+            c.expect_word("clobbers")?;
+            c.expect_punct('=')?;
+            let clobbers = parse_string_list(c)?;
+            c.expect_word("labels")?;
+            c.expect_punct('=')?;
+            let labels = parse_string_list(c)?;
+            let mut is_volatile = false;
+            let mut is_basic = false;
+            loop {
+                if c.eat_word("volatile") {
+                    is_volatile = true;
+                } else if c.eat_word("basic") {
+                    is_basic = true;
+                } else {
+                    break;
+                }
+            }
+            if outputs as usize > operands.len() {
+                return Err(c.err(format!("inline.asm declares {outputs} outputs but has only {} operands", operands.len())));
+            }
+            let block = AsmBlock { template, operands, outputs, clobbers, labels, is_volatile, is_basic };
+            let kind = InstKind::InlineAsm { block: Box::new(block) };
+            if let Some((n, ty)) = result {
+                emit_value(module, ctx, cur, kind, n, ty, line)?;
+            } else {
+                push_inst(module, ctx, cur, kind, None);
+            }
+        }
         "select" => {
             let (n, ty) = need_result(result, &op, line)?;
             let cond = need_val_operand(module, ctx, c, "select condition")?;

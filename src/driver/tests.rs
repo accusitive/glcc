@@ -13,6 +13,7 @@ use super::args::*;
 use super::asm::*;
 use super::backend::*;
 use super::compile::*;
+use super::edg::*;
 use super::env::*;
 use super::link::*;
 use super::preprocess::*;
@@ -62,6 +63,71 @@ fn std_and_extension_flags_reach_the_frontends() {
     let job = parse(&["-c", "-std=c2x", "a.c"]);
     assert_eq!(job.lang_std, Some(Std::C23));
     assert!(language(&job).gnu, "flag doesn't imply the GNU gate");
+}
+
+#[test]
+fn cpp_std_selects_the_edg_dialect() {
+    let job = parse_cpp(&["-c", "-std=c++20", "a.cpp"]);
+    assert_eq!(job.cxx_std.as_deref(), Some(OsStr::new("--c++20")));
+    assert!(job.cpp.iter().all(|a| !a.to_string_lossy().starts_with("-std=")));
+
+    let job = parse_cpp(&["-c", "-std=gnu++1z", "a.cpp"]);
+    assert_eq!(job.cxx_std.as_deref(), Some(OsStr::new("--c++17")));
+
+    let job = parse_cpp(&["-c", "-ansi", "a.cpp"]);
+    assert_eq!(job.cxx_std.as_deref(), Some(OsStr::new("--c++03")));
+
+    let err = parse_args_flavor(&args(&["-c", "-std=c++20", "a.c"]), Flavor::C).unwrap_err();
+    assert!(err.contains("c++20"), "'{err}'");
+}
+
+#[test]
+fn cpp_feature_flags_select_the_edg_dialect() {
+    fn words(job: &Job) -> Vec<String> {
+        cxx_feature_args(job).iter().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    let job = parse_cpp(&["-c", "-std=c++14", "-fconcepts", "a.cpp"]);
+    assert_eq!(job.concepts, Some(true));
+    assert_eq!(words(&job), ["--concepts"]);
+
+    let job = parse_cpp(&["-c", "-std=c++14", "-fconcepts-ts", "a.cpp"]);
+    assert_eq!(words(&job), ["--concepts"]);
+
+    let job = parse_cpp(&["-c", "-fno-concepts", "a.cpp"]);
+    assert_eq!(words(&job), ["--no_concepts"]);
+
+    let job = parse_cpp(&["-c", "-fconcepts", "-fconcepts-diagnostics-depth=2", "a.cpp"]);
+    assert_eq!(words(&job), ["--concepts"]);
+
+    let job = parse_cpp(&["-c", "-std=c++14", "-fcoroutines", "a.cpp"]);
+    assert_eq!(job.coroutines, Some(true));
+    assert_eq!(words(&job), ["--set_flag=coroutines", "-D__cpp_impl_coroutine=201902L"]);
+
+    let job = parse_cpp(&["-c", "-std=c++20", "-fcoroutines", "a.cpp"]);
+    assert_eq!(words(&job), ["--set_flag=coroutines"]);
+
+    let job = parse_cpp(&["-c", "-fno-coroutines", "a.cpp"]);
+    assert_eq!(words(&job), ["--clear_flag=coroutines"]);
+
+    let job = parse_cpp(&["-c", "-fconcepts", "-fcoroutines", "a.cpp"]);
+    assert_eq!(words(&job), ["--concepts", "--set_flag=coroutines", "-D__cpp_impl_coroutine=201902L"]);
+
+    // Contracts are accepted but this EDG release cannot implement them,
+    // so they must not reach cpfe.
+    let job = parse_cpp(&["-c", "-std=c++2a", "-fcontracts", "-fcontract-continuation-mode=on", "a.cpp"]);
+    assert_eq!(job.contracts, Some(true));
+    assert!(job.warnings.iter().any(|w| w.contains("contracts")), "{:?}", job.warnings);
+    assert!(words(&job).is_empty());
+
+    let job = parse_cpp(&["-c", "-fcontracts", "-fno-contracts", "a.cpp"]);
+    assert_eq!(job.contracts, Some(false));
+    assert!(job.warnings.is_empty());
+
+    // The C driver accepts (and ignores) the same flags.
+    let job = parse(&["-c", "-fconcepts", "-fcontracts", "a.c"]);
+    assert_eq!(job.concepts, None);
+    assert_eq!(job.contracts, None);
 }
 
 #[test]

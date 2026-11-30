@@ -32,6 +32,7 @@
 
 #include "fe_common.h"
 #include "cmd_line.h"
+#include "il_alloc.h"
 #include "il_file.h"
 #include "il_read.h"
 #include "il_write.h"
@@ -68,6 +69,14 @@ bool type_is_aggregate(a_type_ptr type) {
   a_type_kind kind = type->kind;
   return kind == (a_type_kind)tk_struct || kind == (a_type_kind)tk_class ||
          kind == (a_type_kind)tk_union || kind == (a_type_kind)tk_array;
+}
+
+bool type_is_empty_class(a_type_ptr type) {
+  type = skip_typerefs(type);
+  return (type->kind == (a_type_kind)tk_struct ||
+          type->kind == (a_type_kind)tk_class ||
+          type->kind == (a_type_kind)tk_union) &&
+         type->variant.class_struct_union.field_list == NULL;
 }
 
 bool type_is_bool(a_type_ptr type) {
@@ -186,12 +195,16 @@ bool pointee_is_struct(a_type_ptr pointee_il) {
 }
 
 // Whether a base expression of the given IL type navigates through an
-// erased struct pointer (needing byte-offset arithmetic instead of a
-// gep step).
+// erased pointer (needing byte-offset arithmetic instead of a gep step).
+// Struct pointees spell as `ptr(void)` in MIR; a real void pointer is
+// already erased.
 bool base_pointee_erased(a_type_ptr base_il) {
   a_type_ptr ty = skip_typerefs(base_il);
-  return ty->kind == (a_type_kind)tk_pointer &&
-         pointee_is_struct(ty->variant.pointer.type);
+  if (ty->kind != (a_type_kind)tk_pointer) return false;
+  a_type_ptr pointee = skip_typerefs(ty->variant.pointer.type);
+  // Struct pointees spell as `ptr(void)`; a void pointee is already
+  // erased. Both need byte-offset navigation instead of a gep step.
+  return pointee_is_struct(pointee) || pointee->kind == (a_type_kind)tk_void;
 }
 
 // Whether an INDEX gep step on a pointer to this pointee must be
@@ -204,7 +217,8 @@ bool pointee_index_step_illegal(a_type_ptr pointee) {
   a_type_kind kind = pointee->kind;
   return kind == (a_type_kind)tk_struct || kind == (a_type_kind)tk_class ||
          kind == (a_type_kind)tk_union || kind == (a_type_kind)tk_array ||
-         kind == (a_type_kind)tk_void || kind == (a_type_kind)tk_routine;
+         kind == (a_type_kind)tk_void || kind == (a_type_kind)tk_routine ||
+         kind == (a_type_kind)tk_vector;
 }
 
 // Bit-fields never appear as MIR struct members. A maximal run of
@@ -325,6 +339,42 @@ std::string ty_name(a_type_ptr type) {
       return "[" + std::to_string(n) + " x " +
              ty_name(type->variant.array.element_type) + "]";
     }
+    case tk_vector: {
+      a_type_ptr elem = skip_typerefs(type->variant.vector.element_type);
+      unsigned long long elem_size = (unsigned long long)elem->size;
+      if (elem_size == 0 ||
+          (unsigned long long)type->size % elem_size != 0) {
+        unsupported_f("malformed vector type size=%llu elem=%s",
+                      (unsigned long long)type->size, ty_name(elem).c_str());
+      }
+      unsigned long long lanes =
+          (unsigned long long)type->size / elem_size;
+      if (elem->kind == (a_type_kind)tk_integer &&
+          elem->variant.integer.bool_type) {
+        unsupported("GNU vector of bool");
+      }
+      std::string lane;
+      if (elem->kind == (a_type_kind)tk_integer) {
+        lane = "i" + std::to_string(int_bits(elem));
+      } else if (elem->kind == (a_type_kind)tk_float) {
+        lane = float_kind_name(elem->variant.float_kind);
+      } else {
+        unsupported_f("vector element type %s", ty_name(elem).c_str());
+      }
+      if (type->size == 16 && lanes != 0 && (lanes & (lanes - 1)) == 0 &&
+          (lane == "i8" || lane == "i16" || lane == "i32" ||
+           lane == "i64" || lane == "f32" || lane == "f64")) {
+        return "v" + std::to_string(lanes) + "x" + lane;
+      }
+      // Smaller vectors bit-pun to an integer image, matching the C
+      // front end's `lower_ty`; larger shapes stay unsupported.
+      if (type->size == 1 || type->size == 2 || type->size == 4 ||
+          type->size == 8) {
+        return "i" + std::to_string((unsigned long long)type->size * 8);
+      }
+      unsupported_f("vector shape %llu x %s (only up to 128 bits are modeled)",
+                    lanes, lane.c_str());
+    }
     case tk_struct:
     case tk_class:
     case tk_union: {
@@ -357,13 +407,6 @@ std::string ty_name(a_type_ptr type) {
                     (int)type->kind, (unsigned long long)type->size,
                     (int)type->incomplete, current_entity.c_str());
   }
-}
-
-std::string entity_name(a_source_correspondence *corresp, const char *kind_desc) {
-  if (corresp->name != NULL && corresp->name[0] != '\0') {
-    return std::string(corresp->name);
-  }
-  unsupported_f("%s without a name", kind_desc);
 }
 
 // Stack-synthesized scalar types, for values the IL does not carry
@@ -491,57 +534,279 @@ std::string string_const_text(a_constant_ptr con) {
   return s;
 }
 
+// Number of repeated-constant units a type holds: one per innermost
+// array element (EDG expresses a ck_init_repeat count in those units,
+// so a repeat of a class constant over an array of classes counts
+// classes rather than their scalar fields).
+unsigned long long type_repeat_units(a_type_ptr type) {
+  type = skip_typerefs(type);
+  if (type->kind == (a_type_kind)tk_array) {
+    unsigned long long n =
+        (unsigned long long)type->variant.array.variant.number_of_elements;
+    return n * type_repeat_units(type->variant.array.element_type);
+  }
+  return 1;
+}
+
+// One top-level initializer element. `repeat` is nonzero when `con` is
+// repeated over that many units of the element (a partial
+// multi-dimensional repeat spilled from a ck_init_repeat).
+struct InitSlot {
+  a_constant_ptr con = NULL;
+  unsigned long long repeat = 0;
+};
+
+void build_array_slots(a_constant_ptr first, a_type_ptr elem_ty,
+                       unsigned long long n, std::vector<InitSlot> *out) {
+  out->assign((size_t)n, InitSlot());
+  unsigned long long cursor = 0;
+  for (a_constant_ptr elem = first; elem != NULL;) {
+    if (elem->kind == (a_constant_repr_kind)ck_designator) {
+      if (elem->variant.designator.is_generic ||
+          elem->variant.designator.is_field_designator) {
+        unsupported("non-array designator in an array initializer");
+      }
+      unsigned long long idx =
+          (unsigned long long)elem->variant.designator.variant.array_element;
+      a_constant_ptr value = elem->next;
+      if (idx < n) {
+        (*out)[(size_t)idx].con = value;
+        (*out)[(size_t)idx].repeat = 0;
+      }
+      cursor = idx + 1;
+      elem = value != NULL ? value->next : NULL;
+      continue;
+    }
+    if (elem->kind == (a_constant_repr_kind)ck_init_repeat) {
+      if (elem->variant.init_repeat.multidimensional_aggr_tail_not_repeated) {
+        unsupported("GNU range designator in a multi-dimensional initializer");
+      }
+      a_constant_ptr rep = elem->variant.init_repeat.constant;
+      unsigned long long count =
+          (unsigned long long)elem->variant.init_repeat.count;
+      if (constant_fully_initializes_type(rep, elem_ty)) {
+        while (count > 0 && cursor < n) {
+          (*out)[(size_t)cursor].con = rep;
+          cursor++;
+          count--;
+        }
+      } else {
+        unsigned long long units = type_repeat_units(elem_ty);
+        unsigned long long remaining = count;
+        while (remaining > 0 && cursor < n) {
+          unsigned long long sub = remaining < units ? remaining : units;
+          (*out)[(size_t)cursor].con = rep;
+          (*out)[(size_t)cursor].repeat = sub;
+          remaining -= sub;
+          cursor++;
+        }
+      }
+      elem = elem->next;
+      continue;
+    }
+    if (cursor < n) (*out)[(size_t)cursor].con = elem;
+    cursor++;
+    elem = elem->next;
+  }
+}
+
+void struct_field_order(a_type_ptr type, std::vector<a_field_ptr> *fields) {
+  for (a_field_ptr f = type->variant.class_struct_union.field_list; f != NULL;
+       f = f->next) {
+    fields->push_back(f);
+  }
+}
+
+void build_struct_slots(a_constant_ptr first, a_type_ptr type,
+                        const std::vector<a_field_ptr> &fields,
+                        std::vector<InitSlot> *out) {
+  out->assign(fields.size(), InitSlot());
+  size_t cursor = 0;
+  for (a_constant_ptr elem = first; elem != NULL;) {
+    if (elem->kind == (a_constant_repr_kind)ck_designator) {
+      if (elem->variant.designator.is_generic ||
+          !elem->variant.designator.is_field_designator) {
+        unsupported("generic designator in a struct initializer");
+      }
+      a_field_ptr target = elem->variant.designator.variant.field;
+      a_constant_ptr value = elem->next;
+      size_t idx = 0;
+      for (; idx < fields.size(); idx++) {
+        if (fields[idx] == target) break;
+      }
+      if (idx >= fields.size()) {
+        unsupported("designated field is not in the aggregate type");
+      }
+      (*out)[idx].con = value;
+      cursor = idx + 1;
+      elem = value != NULL ? value->next : NULL;
+      continue;
+    }
+    if (elem->kind == (a_constant_repr_kind)ck_init_repeat) {
+      unsupported("repeat aggregate initializer for a struct");
+    }
+    if (cursor < fields.size()) (*out)[cursor].con = elem;
+    cursor++;
+    elem = elem->next;
+  }
+}
+
+std::string vector_const_text(a_constant_ptr con, a_type_ptr type) {
+  a_type_ptr elem = skip_typerefs(type->variant.vector.element_type);
+  unsigned long long elem_size = (unsigned long long)elem->size;
+  unsigned long long lanes = (unsigned long long)type->size / elem_size;
+  std::vector<unsigned char> image((size_t)type->size, 0);
+  a_constant_ptr c = con;
+  if (con != NULL && con->kind == (a_constant_repr_kind)ck_aggregate) {
+    c = con->variant.aggregate.first_constant;
+  }
+  for (unsigned long long i = 0; i < lanes && c != NULL; i++, c = c->next) {
+    if (c->kind == (a_constant_repr_kind)ck_designator ||
+        c->kind == (a_constant_repr_kind)ck_init_repeat) {
+      unsupported("designated/repeat vector initializer");
+    }
+    unsigned long long base = i * elem_size;
+    if (c->kind == (a_constant_repr_kind)ck_integer) {
+      unsigned long long v = int_const_text_value(c);
+      for (unsigned long long b = 0; b < elem_size; b++) {
+        image[(size_t)(base + b)] = (unsigned char)(v >> (b * 8));
+      }
+    } else if (c->kind == (a_constant_repr_kind)ck_float) {
+      a_float_kind fk = skip_typerefs(c->type)->variant.float_kind;
+      unsigned __int128 bits = 0;
+      std::memcpy(&bits, c->variant.float_value.bytes,
+                  (size_t)float_kind_bytes(fk));
+      for (unsigned long long b = 0; b < elem_size; b++) {
+        image[(size_t)(base + b)] = (unsigned char)(bits >> (b * 8));
+      }
+    } else {
+      unsupported_f("vector element constant kind %d", (int)c->kind);
+    }
+  }
+  static const char hex[] = "0123456789abcdef";
+  std::string out = "bytes<";
+  for (unsigned char byte : image) {
+    out.push_back(hex[byte >> 4]);
+    out.push_back(hex[byte & 0xf]);
+  }
+  out += ">";
+  return out;
+}
+
+std::string const_init_for_type(a_constant_ptr con, a_type_ptr type);
+std::string repeated_init_text(a_constant_ptr con, a_type_ptr type,
+                               unsigned long long count);
+
+// One initializer for a union: zero up to the chosen member and stop
+// there (members overlap, so later entries must not be written).
+std::string union_const_text(a_constant_ptr first, a_type_ptr type) {
+  std::vector<a_field_ptr> fields;
+  struct_field_order(type, &fields);
+  if (fields.empty()) return "zeroinit";
+  a_field_ptr target = fields[0];
+  a_constant_ptr value = NULL;
+  if (first != NULL) {
+    if (first->kind == (a_constant_repr_kind)ck_designator) {
+      if (first->variant.designator.is_generic ||
+          !first->variant.designator.is_field_designator) {
+        unsupported("generic designator in a union initializer");
+      }
+      target = first->variant.designator.variant.field;
+      value = first->next;
+    } else {
+      value = first;
+    }
+  }
+  size_t idx = 0;
+  for (; idx < fields.size(); idx++) {
+    if (fields[idx] == target) break;
+  }
+  if (idx >= fields.size()) {
+    unsupported("designated field is not in the aggregate type");
+  }
+  std::string s = "[";
+  for (size_t i = 0; i <= idx; i++) {
+    if (i > 0) s += ", ";
+    if (i < idx || value == NULL) {
+      s += "zeroinit";
+    } else {
+      s += const_init_for_type(value, target->type);
+    }
+  }
+  s += "]";
+  return s;
+}
+
 // Dense aggregate init: one element per array element / struct field
 // (bit-field runs collapse into their storage unit, matching ty_name),
 // `zeroinit` for elements the constant does not cover.
-std::string aggregate_const_text(a_constant_ptr con) {
-  a_type_ptr type = skip_typerefs(con->type);
-  std::vector<a_constant_ptr> elems;
-  for (a_constant_ptr elem = con->variant.aggregate.first_constant; elem != NULL;
-       elem = elem->next) {
-    if (elem->kind == (a_constant_repr_kind)ck_designator ||
-        elem->kind == (a_constant_repr_kind)ck_init_repeat) {
-      unsupported("designated/repeat aggregate initializers");
-    }
-    elems.push_back(elem);
-  }
+std::string aggregate_list_text(a_constant_ptr first, a_type_ptr type) {
+  type = skip_typerefs(type);
   std::string s = "[";
   if (type->kind == (a_type_kind)tk_array) {
+    a_type_ptr elem_ty = type->variant.array.element_type;
     unsigned long long count =
         (unsigned long long)type->variant.array.variant.number_of_elements;
+    std::vector<InitSlot> slots;
+    build_array_slots(first, elem_ty, count, &slots);
     for (unsigned long long i = 0; i < count; i++) {
       if (i > 0) s += ", ";
-      s += i < elems.size() ? const_init_text(elems[i]) : "zeroinit";
+      const InitSlot &slot = slots[(size_t)i];
+      if (slot.con == NULL) {
+        s += "zeroinit";
+      } else if (slot.repeat != 0) {
+        s += repeated_init_text(slot.con, elem_ty, slot.repeat);
+      } else {
+        s += const_init_for_type(slot.con, elem_ty);
+      }
     }
+  } else if (type->kind == (a_type_kind)tk_union) {
+    return union_const_text(first, type);
   } else {
+    std::vector<a_field_ptr> fields;
+    struct_field_order(type, &fields);
+    std::vector<InitSlot> slots;
+    build_struct_slots(first, type, fields, &slots);
     unsigned long long elem_idx = 0;
-    bool first = true;
+    bool first_elem = true;
     for (a_field_ptr f = type->variant.class_struct_union.field_list;
          f != NULL;) {
-      if (!first) s += ", ";
-      first = false;
+      if (!first_elem) s += ", ";
+      first_elem = false;
       if (f->is_bit_field) {
         BitFieldUnit unit;
         bit_field_unit(&f, &unit);
         unsigned __int128 merged = 0;
         for (a_field_ptr m = unit.run_begin; m != unit.run_end;
              m = m->next, elem_idx++) {
-          if (elem_idx >= elems.size() || elems[elem_idx] == NULL) continue;
+          a_constant_ptr c = elem_idx < slots.size()
+                                 ? slots[(size_t)elem_idx].con
+                                 : NULL;
+          if (c == NULL) continue;
+          if (c->kind != (a_constant_repr_kind)ck_integer) {
+            unsupported("non-integer bit-field constant initializer");
+          }
           unsigned __int128 mask =
               m->bit_size >= 64
                   ? ~(unsigned __int128)0
                   : (((unsigned __int128)1 << m->bit_size) - 1);
           unsigned __int128 value =
-              (unsigned __int128)(unsigned long long)int_const_text_value(
-                  elems[elem_idx]);
+              (unsigned __int128)(unsigned long long)int_const_text_value(c);
           merged |= (value & mask)
                     << ((m->offset - unit.off) * 8 + m->offset_bit_remainder);
         }
         s += std::to_string((unsigned long long)merged);
         continue;
       }
-      s += elem_idx < elems.size() ? const_init_text(elems[elem_idx])
-                                   : "zeroinit";
+      const InitSlot &slot =
+          elem_idx < slots.size() ? slots[(size_t)elem_idx] : InitSlot();
+      if (slot.con == NULL) {
+        s += "zeroinit";
+      } else if (slot.repeat != 0) {
+        s += repeated_init_text(slot.con, f->type, slot.repeat);
+      } else {
+        s += const_init_for_type(slot.con, f->type);
+      }
       elem_idx++;
       f = f->next;
     }
@@ -550,7 +815,84 @@ std::string aggregate_const_text(a_constant_ptr con) {
   return s;
 }
 
+std::string repeated_init_text(a_constant_ptr con, a_type_ptr type,
+                               unsigned long long count) {
+  type = skip_typerefs(type);
+  if (con == NULL || count == 0) return "zeroinit";
+  if (type->kind != (a_type_kind)tk_array) {
+    if (count != 1) {
+      unsupported("repeat initializer for a non-array type");
+    }
+    return const_init_for_type(con, type);
+  }
+  if (constant_fully_initializes_type(con, type)) {
+    if (count != 1) {
+      unsupported("repeat of a fully initialized aggregate");
+    }
+    return const_init_for_type(con, type);
+  }
+  if (type->kind == (a_type_kind)tk_array) {
+    a_type_ptr elem_ty = type->variant.array.element_type;
+    unsigned long long n =
+        (unsigned long long)type->variant.array.variant.number_of_elements;
+    unsigned long long units = type_repeat_units(elem_ty);
+    unsigned long long remaining = count;
+    std::string s = "[";
+    for (unsigned long long i = 0; i < n; i++) {
+      if (i > 0) s += ", ";
+      if (remaining == 0) {
+        s += "zeroinit";
+      } else {
+        unsigned long long sub = remaining < units ? remaining : units;
+        s += repeated_init_text(con, elem_ty, sub);
+        remaining -= sub;
+      }
+    }
+    s += "]";
+    return s;
+  }
+  return const_init_for_type(con, type);
+}
+
+std::string const_init_for_type(a_constant_ptr con, a_type_ptr type) {
+  if (con == NULL) return "zeroinit";
+  if (con->kind == (a_constant_repr_kind)ck_template_param &&
+      con->variant.template_param.kind ==
+          (a_template_param_constant_kind)tpck_dependent_constant) {
+    return const_init_for_type(con->variant.template_param.variant.constant,
+                               type);
+  }
+  if (type == NULL) type = con->type;
+  if (type == NULL) unsupported("constant initializer without a type");
+  type = skip_typerefs(type);
+  if (type->kind == (a_type_kind)tk_vector) {
+    if (con->kind == (a_constant_repr_kind)ck_aggregate ||
+        con->kind == (a_constant_repr_kind)ck_integer ||
+        con->kind == (a_constant_repr_kind)ck_float) {
+      return vector_const_text(con, type);
+    }
+    unsupported_f("vector constant kind %d in static initializer",
+                  (int)con->kind);
+  }
+  if (con->kind == (a_constant_repr_kind)ck_init_repeat) {
+    if (con->variant.init_repeat.multidimensional_aggr_tail_not_repeated) {
+      unsupported("GNU range designator in a multi-dimensional initializer");
+    }
+    return repeated_init_text(con->variant.init_repeat.constant, type,
+                              (unsigned long long)con->variant.init_repeat.count);
+  }
+  if (con->kind == (a_constant_repr_kind)ck_designator) {
+    return aggregate_list_text(con, type);
+  }
+  if (con->kind == (a_constant_repr_kind)ck_aggregate) {
+    return aggregate_list_text(con->variant.aggregate.first_constant, type);
+  }
+  return const_init_text(con);
+}
+
 std::string string_global_name(a_constant_ptr con);
+std::string global_name_for_variable(a_variable_ptr var);
+std::string routine_symbol_name(a_routine_ptr rout);
 
 std::string address_const_text(a_constant_ptr con) {
   // Relocation initializer: `reloc @sym` optionally followed by a byte
@@ -559,10 +901,9 @@ std::string address_const_text(a_constant_ptr con) {
   std::string sym;
   if (con->variant.address.kind == (an_address_base_kind)abk_variable) {
     a_variable_ptr var = con->variant.address.variant.variable;
-    sym = "@" + entity_name(&var->source_corresp, "variable");
+    sym = "@" + global_name_for_variable(var);
   } else if (con->variant.address.kind == (an_address_base_kind)abk_routine) {
-    sym = "@" + entity_name(&con->variant.address.variant.routine->source_corresp,
-                            "routine");
+    sym = "@" + routine_symbol_name(con->variant.address.variant.routine);
   } else if (con->variant.address.kind == (an_address_base_kind)abk_constant) {
     a_constant_ptr inner = con->variant.address.variant.constant;
     if (inner->kind != (a_constant_repr_kind)ck_string) {
@@ -595,7 +936,17 @@ std::string const_init_text(a_constant_ptr con) {
     case ck_string:
       return string_const_text(con);
     case ck_aggregate:
-      return aggregate_const_text(con);
+      return aggregate_list_text(con->variant.aggregate.first_constant,
+                                 con->type);
+    case ck_init_repeat:
+    case ck_designator:
+      return const_init_for_type(con, con->type);
+    case ck_template_param:
+      if (con->variant.template_param.kind ==
+          (a_template_param_constant_kind)tpck_dependent_constant) {
+        return const_init_for_type(con, con->type);
+      }
+      unsupported("template parameter constant in static initializer");
     case ck_address:
       return address_const_text(con);
     default:
@@ -631,6 +982,9 @@ std::map<std::string, bool> emitted_extern_syms;
 // Names for unnamed static-storage variables, per IL entry: every
 // reference to the same variable must name the same object.
 std::map<a_variable_ptr, std::string> var_global_names;
+// Names for unnamed routines, per IL entry (compiler-generated helpers
+// that EDG did not need to mangle).
+std::map<a_routine_ptr, std::string> routine_global_names;
 
 std::string next_anon_name(const char *prefix) {
   return std::string(prefix) + std::to_string(++anon_counter);
@@ -649,6 +1003,18 @@ std::string global_name_for_variable(a_variable_ptr var) {
   if (it != var_global_names.end()) return it->second;
   std::string name = next_anon_name(".temp.");
   var_global_names.emplace(var, name);
+  return name;
+}
+
+std::string global_name_for_routine(a_routine_ptr rout) {
+  if (rout->source_corresp.name != NULL &&
+      rout->source_corresp.name[0] != '\0') {
+    return std::string(rout->source_corresp.name);
+  }
+  auto it = routine_global_names.find(rout);
+  if (it != routine_global_names.end()) return it->second;
+  std::string name = next_anon_name(".temp.func.");
+  routine_global_names.emplace(rout, name);
   return name;
 }
 
@@ -680,17 +1046,29 @@ std::string var_data_attrs(a_variable_ptr var, const std::string &name) {
 // or long variants, all modeled the same way.
 // libstdc++'s <cmath> forwards std::isnan & co. to these builtins; they
 // are lowered to glibc's per-width classification entry points.
+std::string fp_class_base(const std::string &name) {
+  static const char *const bases[] = {
+      "__builtin_isnan", "__builtin_isinf", "__builtin_isinf_sign",
+      "__builtin_isfinite", "__builtin_isnormal", "__builtin_signbit",
+      "__builtin_fpclassify", NULL};
+  for (unsigned i = 0; bases[i] != NULL; i++) {
+    std::string base = bases[i];
+    if (name == base || name == base + "f" || name == base + "l") {
+      return base;
+    }
+  }
+  return std::string();
+}
+
 bool fp_class_builtin(const std::string &name) {
-  return name == "__builtin_isnan" || name == "__builtin_isinf" ||
-         name == "__builtin_isinf_sign" || name == "__builtin_isfinite" ||
-         name == "__builtin_isnormal" || name == "__builtin_signbit" ||
-         name == "__builtin_fpclassify";
+  return !fp_class_base(name).empty();
 }
 
 bool builtin_intercepted(const std::string &name) {
   if (name == "__builtin_is_constant_evaluated" ||
       name == "__builtin_expect" || name == "__builtin_unreachable" ||
-      name == "__builtin_constant_p") {
+      name == "__builtin_constant_p" || name == "__builtin_launder" ||
+      name == "__builtin_assume_aligned" || name == "__builtin_trap") {
     return true;
   }
   return name.rfind("__builtin_clz", 0) == 0 ||
@@ -705,7 +1083,7 @@ std::string routine_symbol_name(a_routine_ptr rout) {
   if (has_gnu_routine_supp(rout) && gnu_routine_supp(rout)->asm_name != NULL) {
     return std::string(gnu_routine_supp(rout)->asm_name);
   }
-  std::string name = entity_name(&rout->source_corresp, "routine");
+  std::string name = global_name_for_routine(rout);
   static const char *const libc_builtins[] = {
       "strlen", "memcpy", "memmove", "memset", "memcmp", "memchr",
       "strchr", "strrchr", "strcmp", "strncmp", "strcpy", "strncpy",
@@ -720,9 +1098,10 @@ std::string routine_symbol_name(a_routine_ptr rout) {
       "log2f", "log10", "log10f", "pow", "powf", "fmod", "fmodf",
       "floor", "floorf", "ceil", "ceilf", "round", "roundf", "trunc",
       "truncf", "copysign", "copysignf", "copysignl", "fmin", "fminf",
+      "fmodl",
       "fmax", "fmaxf", "hypot", "hypotf", "sinh", "sinhf", "cosh",
       "coshf", "tanh", "tanhf",
-      "abs", "labs", "llabs", NULL};
+      "abs", "labs", "llabs", "malloc", "calloc", "realloc", "free", NULL};
   if (name.rfind("__builtin_", 0) == 0) {
     std::string rest = name.substr(10);
     for (unsigned i = 0; libc_builtins[i] != NULL; i++) {
@@ -818,10 +1197,14 @@ a_type_ptr string_array_il_type(a_constant_ptr con) {
   std::memset(pair, 0, sizeof(a_type) * 2);
   pair[0].kind = (a_type_kind)tk_integer;
   pair[0].variant.integer.int_kind = elem_kind;
+  pair[0].size = (a_targ_size_t)elem_bytes;
+  pair[0].alignment = (a_targ_size_t)elem_bytes;
   pair[1].kind = (a_type_kind)tk_array;
   pair[1].variant.array.element_type = &pair[0];
   pair[1].variant.array.variant.number_of_elements =
       (a_targ_size_t)count;
+  pair[1].size = (a_targ_size_t)len;
+  pair[1].alignment = (a_targ_size_t)elem_bytes;
   cache.emplace(key, &pair[1]);
   return &pair[1];
 }
@@ -900,6 +1283,128 @@ struct Val {
   const char *misc = NULL; // "undef" / "zeroinit" / "null"
 };
 
+bool bitfield_is_signed(a_field_ptr field) {
+  a_type_ptr ty = skip_typerefs(field->type);
+  if (ty->kind == (a_type_kind)tk_integer &&
+      ty->variant.integer.enum_type &&
+      !ty->variant.integer.has_explicit_enum_base &&
+      !ty->variant.integer.is_scoped_enum) {
+    // Unscoped enum with no fixed underlying type: EDG's chosen kind is
+    // treated as unsigned for bit-field reads (GCC zero-extends).
+    return false;
+  }
+  return il_int_signed(field->type);
+}
+
+std::string asm_quote(const std::string &text) {
+  std::string out = "\"";
+  static const char hex[] = "0123456789abcdef";
+  for (unsigned char ch : text) {
+    switch (ch) {
+      case '\\': out += "\\\\"; break;
+      case '"': out += "\\\""; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      case '\0': out += "\\0"; break;
+      default:
+        if (ch < 0x20 || ch >= 0x7f) {
+          out += "\\x";
+          out.push_back(hex[ch >> 4]);
+          out.push_back(hex[ch & 0xf]);
+        } else {
+          out.push_back((char)ch);
+        }
+    }
+  }
+  out += '"';
+  return out;
+}
+
+std::string asm_template_text(a_constant_ptr con) {
+  if (con == NULL || con->kind != (a_constant_repr_kind)ck_string) {
+    unsupported("asm template is not a string constant");
+  }
+  a_targ_size_t len = con->variant.string.length;
+  if (len > 0 && con->variant.string.value[len - 1] == '\0') len--;
+  std::string text;
+  text.reserve((size_t)len);
+  for (a_targ_size_t i = 0; i < len; i++) {
+    text.push_back((char)con->variant.string.value[i]);
+  }
+  return text;
+}
+
+std::string asm_operand_constraint_text(an_asm_operand_ptr op) {
+  std::string text;
+  if (op->modifiers == (an_asm_operand_modifier)aom_output) text += '=';
+  else if (op->modifiers == (an_asm_operand_modifier)aom_modify) text += '+';
+  for (an_asm_operand_constraint_ptr c = op->constraints; c != NULL;
+       c = c->next) {
+    if (c->kind == (an_asm_operand_constraint_kind)aoc_end_of_constraint) {
+      text += ',';
+      continue;
+    }
+    if (c->kind == (an_asm_operand_constraint_kind)aoc_invalid) continue;
+    char letter = asm_operand_constraint_letters[(int)c->kind];
+    if (letter != '\0') text += letter;
+  }
+  return text;
+}
+
+std::string asm_normalize_constraint(const std::string &text,
+                                     bool aggregate_operand) {
+  std::string prefix;
+  std::string body = text;
+  while (!body.empty() &&
+         (body[0] == '=' || body[0] == '+' || body[0] == '&')) {
+    prefix += body[0];
+    body.erase(0, 1);
+  }
+  std::vector<std::string> alternatives;
+  std::string cur;
+  for (char ch : body) {
+    if (ch == ',') {
+      if (!cur.empty()) alternatives.push_back(cur);
+      cur.clear();
+    } else {
+      cur += ch;
+    }
+  }
+  if (!cur.empty()) alternatives.push_back(cur);
+  if (alternatives.empty()) return text;
+  std::string chosen = alternatives[0];
+  if (aggregate_operand) {
+    std::string memory;
+    for (const std::string &alt : alternatives) {
+      std::string filtered;
+      for (char ch : alt) {
+        if (ch == 'm' || ch == 'o' || ch == 'V' || ch == 'p') {
+          filtered += ch;
+        }
+      }
+      if (!filtered.empty()) {
+        memory = filtered;
+        break;
+      }
+    }
+    if (memory.empty()) {
+      unsupported("aggregate asm operand without a memory constraint");
+    }
+    chosen = memory;
+  }
+  return prefix + chosen;
+}
+
+const char *asm_clobber_name(a_named_register reg) {
+#if GNU_X86_ASM_EXTENSIONS_ALLOWED
+  if (reg == (a_named_register)anr_flags) return "cc";
+#endif
+  if (reg == (a_named_register)anr_memory) return "memory";
+  if (reg == (a_named_register)anr_invalid) return NULL;
+  return named_register_names[(int)reg];
+}
+
 struct FuncEmitter {
   int next_value = 0;
   int next_block = 1; // b0 is the entry block.
@@ -959,9 +1464,11 @@ struct FuncEmitter {
     int sel = -1;
     std::vector<CatchClause> catches;
     int catchall_block = -1;
-    // Active lifetime-scope depth when the guarded statement started:
-    // unwinding to a handler in this try destroys everything above it.
+    // Active lifetime-scope and cleanup-attribute depths when the
+    // guarded statement started: unwinding to a handler in this try
+    // destroys everything above them.
     size_t lifetime_base = 0;
+    size_t cleanup_base = 0;
     // For `leck_internal_try`: the expression to run on the unwind path
     // (freeing `new` storage, etc.) before resuming.
     an_expr_node_ptr cleanup_expr = NULL;
@@ -977,6 +1484,38 @@ struct FuncEmitter {
   // Dynamic-initialization entries whose construction has been emitted
   // at this point in the walk; only those may be destroyed on unwind.
   std::map<a_dynamic_init_ptr, bool> constructed;
+  // Destructor epilogue entries come from the constructor-init list and
+  // carry no IL location; resolve them against `this` plus the member or
+  // non-virtual base offset.
+  struct CtorCleanupLoc {
+    unsigned long long offset = 0;
+    a_type_ptr type = NULL;
+    bool is_virtual = false;
+  };
+  std::map<a_dynamic_init_ptr, CtorCleanupLoc> ctor_cleanup_locs;
+  bool destruction_has_location(a_dynamic_init_ptr dip);
+  // Runtime VLA extents: per a_vla_dimension and per VLA array type.
+  std::map<a_vla_dimension_ptr, Val> vla_dimension_values;
+  std::map<a_type_ptr, Val> vla_type_extents;
+  bool vla_type_byte_size(a_type_ptr type, Val *bytes);
+  // GNU `__attribute__((cleanup(fn)))` variables currently in scope.
+  struct CleanupAttr {
+    a_variable_ptr var = NULL;
+    a_routine_ptr routine = NULL;
+    a_statement_ptr block = NULL;
+  };
+  std::vector<CleanupAttr> active_cleanup_attrs;
+  std::map<a_label_ptr, size_t> label_cleanup_depth;
+  void scan_label_cleanup_depths(a_statement_ptr stmt, size_t depth);
+  void push_block_cleanup_attrs(a_scope_ptr scope, a_statement_ptr block);
+  void emit_cleanup_call(a_variable_ptr var);
+  void emit_block_cleanup_attrs(a_statement_ptr block);
+  void emit_inline_asm_stmt(an_asm_entry_ptr entry);
+  void emit_cleanup_attrs_from(size_t base);
+  void pop_block_cleanup_attrs(a_statement_ptr block);
+  void emit_destruction_call(Val addr, a_routine_ptr dtor);
+  void emit_destruction_region(Val base, a_type_ptr type, a_routine_ptr dtor,
+                               unsigned long long offset);
   // The front end's cleanup-state chain at the current point, in
   // destruction order (most recently constructed first).
   std::vector<a_dynamic_init_ptr> active_destructions;
@@ -1239,7 +1778,7 @@ struct FuncEmitter {
     BitFieldUnit unit;
     out->bit = bit_field_pos(cls, field, &unit);
     out->width = field->bit_size;
-    out->is_signed = il_int_signed(field->type);
+    out->is_signed = bitfield_is_signed(field);
     out->unit_ty_obj = synth_int_type(unit.bytes * 8, /*is_signed=*/false);
     out->unit_ty = &out->unit_ty_obj;
     Val base = op == (an_expr_operator_kind)eok_dot_field ? field_base(obj)
@@ -1322,7 +1861,25 @@ struct FuncEmitter {
     return val(n, synth_ptr_il_type(type));
   }
 
+  Val materialize_pointer(Val v) {
+    if (v.n >= 0 || v.ty == NULL) return v;
+    long long value = 0;
+    if (v.const_kind == Val::IntC) {
+      value = v.int_val;
+    } else if (v.const_kind == Val::MiscC && v.misc != NULL &&
+               std::strcmp(v.misc, "null") != 0) {
+      return v;
+    }
+    a_type i64 = synth_int_type(64, TRUE);
+    ensure_open();
+    int c = new_value();
+    emit("%%%d:i64 = add 0, %lld", c, value);
+    return convert(val(c, &i64), &i64, v.ty);
+  }
+
   Val load(Val addr, a_type_ptr type) {
+    addr = materialize_pointer(addr);
+    if (addr.n < 0) return undef_val(type);
     ensure_open();
     int n = new_value();
     emit("%%%d:%s = load %%%d", n, ty_name(type).c_str(), addr.n);
@@ -1330,6 +1887,8 @@ struct FuncEmitter {
   }
 
   void store(Val addr, Val value) {
+    addr = materialize_pointer(addr);
+    if (addr.n < 0) return;
     ensure_open();
     emit("store %%%d, %s", addr.n, opnd(value).c_str());
   }
@@ -1345,11 +1904,15 @@ struct FuncEmitter {
   }
 
   void memcpy_bytes(Val dst, Val src, unsigned long long len) {
+    dst = materialize_pointer(dst);
+    src = materialize_pointer(src);
+    if (dst.n < 0 || src.n < 0) return;
     ensure_open();
     emit("memcpy %%%d, %%%d, len=%llu", dst.n, src.n, len);
   }
 
   Val gep(Val base, a_type_ptr elem_ty, const std::string &steps) {
+    base = materialize_pointer(base);
     ensure_open();
     int n = new_value();
     emit("%%%d:ptr(%s) = gep %%%d %s", n, ty_name(elem_ty).c_str(), base.n,
@@ -1473,6 +2036,27 @@ struct FuncEmitter {
   }
 
   Val icmp(const char *pred, Val a, Val b, a_type_ptr result_ty) {
+    if (a.n < 0 && b.n < 0 && a.const_kind == Val::IntC &&
+        b.const_kind == Val::IntC) {
+      long long av = a.int_val;
+      long long bv = b.int_val;
+      bool r;
+      if (std::strcmp(pred, "eq") == 0) r = av == bv;
+      else if (std::strcmp(pred, "ne") == 0) r = av != bv;
+      else if (std::strcmp(pred, "slt") == 0) r = av < bv;
+      else if (std::strcmp(pred, "sle") == 0) r = av <= bv;
+      else if (std::strcmp(pred, "sgt") == 0) r = av > bv;
+      else if (std::strcmp(pred, "sge") == 0) r = av >= bv;
+      else if (std::strcmp(pred, "ult") == 0)
+        r = (unsigned long long)av < (unsigned long long)bv;
+      else if (std::strcmp(pred, "ule") == 0)
+        r = (unsigned long long)av <= (unsigned long long)bv;
+      else if (std::strcmp(pred, "ugt") == 0)
+        r = (unsigned long long)av > (unsigned long long)bv;
+      else
+        r = (unsigned long long)av >= (unsigned long long)bv;
+      return int_const(r ? 1 : 0, result_ty);
+    }
     a_type bty = synth_bool_type();
     ensure_open();
     int n = new_value();
@@ -1499,6 +2083,11 @@ struct FuncEmitter {
   Val var_storage(a_variable_ptr var) {
     auto it = slots.find(var);
     if (it != slots.end()) {
+      if (var->is_vla) {
+        a_type_ptr elem =
+            skip_typerefs(var->type)->variant.array.element_type;
+        return load(val(it->second, NULL), synth_ptr_il_type(elem));
+      }
       return val(it->second, synth_ptr_il_type(var->type));
     }
     if (var->is_parameter) {
@@ -1539,7 +2128,7 @@ struct FuncEmitter {
       std::string init = "zeroinit";
       switch (var->init_kind) {
         case initk_static:
-          init = const_init_text(var->initializer.constant);
+          init = const_init_for_type(var->initializer.constant, var->type);
           break;
         case initk_none:
         case initk_zero:
@@ -1640,6 +2229,13 @@ struct FuncEmitter {
 
   Val binop(an_expr_operator_kind op, Val a, Val b, a_type_ptr result_ty,
             a_type_ptr operand_ty);
+  Val splat_val(Val scalar, a_type_ptr vec_ty);
+  Val vector_binop(an_expr_operator_kind op, Val a, Val b,
+                   a_type_ptr result_ty, a_type_ptr operand_ty);
+  Val vector_compare(an_expr_operator_kind op, Val a, Val b,
+                     a_type_ptr result_ty);
+  Val vector_logical(an_expr_operator_kind op, Val a, Val b,
+                     a_type_ptr result_ty);
 
   Val call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
                 a_type_ptr result_ty);
@@ -1677,12 +2273,16 @@ struct FuncEmitter {
   void ensure_typeinfo_decl(a_variable_ptr typeinfo_var);
   bool has_pending_cleanup();
   void set_cleanup_state(a_dynamic_init_ptr ptr);
-  void emit_cleanup_to(size_t base);
+  void emit_cleanup_to(size_t base, size_t cleanup_base);
   Val destruction_address(a_dynamic_init_ptr dip);
   bool eh_invoke_active();
   int new_invoke_lpad(int *exn, int *sel);
   void emit_pad_dispatch(int lpad, int exn, int sel);
   void store_const_into(Val addr, a_constant_ptr con, a_type_ptr type);
+  void store_const_repeat(Val addr, a_constant_ptr con, a_type_ptr type,
+                          unsigned long long count);
+  void store_bit_field_const(Val addr, a_field_ptr field,
+                             a_constant_ptr con);
   // Value of an address constant (relocation) as an expression
   // operand: the address of the referenced entity plus the constant's
   // byte offset.
@@ -1823,6 +2423,25 @@ Val FuncEmitter::convert(Val v, a_type_ptr from_il, a_type_ptr to_il) {
   };
   if (ty_name(from) == ty_name(to)) return retyped(v);
   if (to->kind == (a_type_kind)tk_void) return retyped(v);
+  if (to->kind == (a_type_kind)tk_vector) {
+    if (from->kind == (a_type_kind)tk_vector) {
+      int n = new_value();
+      ensure_open();
+      emit("%%%d:%s = bitcast %%%d", n, ty_name(to).c_str(), v.n);
+      return val(n, to);
+    }
+    return splat_val(v, to_il);
+  }
+  if (from->kind == (a_type_kind)tk_vector) {
+    if (from->size == to->size) {
+      int n = new_value();
+      ensure_open();
+      emit("%%%d:%s = bitcast %%%d", n, ty_name(to).c_str(), v.n);
+      return val(n, to);
+    }
+    unsupported_f("cast from vector %s to %s", ty_name(from).c_str(),
+                  ty_name(to).c_str());
+  }
   if (from->kind == (a_type_kind)tk_array &&
       to->kind == (a_type_kind)tk_pointer) {
     // Array-to-pointer decay: the value already is the address.
@@ -1962,6 +2581,265 @@ void FuncEmitter::emit_alloca_drain() {
   start_block(done);
 }
 
+Val FuncEmitter::splat_val(Val scalar, a_type_ptr vec_ty) {
+  a_type_ptr vt = skip_typerefs(vec_ty);
+  a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
+  if (skip_typerefs(scalar.ty)->kind != elem->kind ||
+      ty_name(scalar.ty) != ty_name(elem)) {
+    scalar = convert(scalar, scalar.ty, elem);
+  }
+  if (vt->size != 16) {
+    unsigned long long elem_size = (unsigned long long)elem->size;
+    unsigned long long lanes = (unsigned long long)vt->size / elem_size;
+    Val slot = alloca(vt);
+    for (unsigned long long i = 0; i < lanes; i++) {
+      Val dst = byte_offset_addr(slot, i * elem_size, elem);
+      store(dst, scalar);
+    }
+    return load(slot, vt);
+  }
+  ensure_open();
+  int n = new_value();
+  emit("%%%d:%s = splat %s", n, ty_name(vt).c_str(), opnd(scalar).c_str());
+  return val(n, vt);
+}
+
+Val FuncEmitter::vector_binop(an_expr_operator_kind op, Val a, Val b,
+                              a_type_ptr result_ty, a_type_ptr operand_ty) {
+  a_type_ptr vt = skip_typerefs(result_ty);
+  if (vt->kind != (a_type_kind)tk_vector) vt = skip_typerefs(a.ty);
+  if (vt->kind != (a_type_kind)tk_vector) vt = skip_typerefs(b.ty);
+  a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
+  bool is_float = elem->kind == (a_type_kind)tk_float;
+  if (skip_typerefs(a.ty)->kind != (a_type_kind)tk_vector) {
+    a = splat_val(a, vt);
+  }
+  if (skip_typerefs(b.ty)->kind != (a_type_kind)tk_vector) {
+    b = splat_val(b, vt);
+  }
+  if (vt->size != 16) {
+    unsigned long long elem_size = (unsigned long long)elem->size;
+    unsigned long long lanes = (unsigned long long)vt->size / elem_size;
+    Val sa = alloca(vt);
+    Val sb = alloca(vt);
+    Val out = alloca(vt);
+    store(sa, a);
+    store(sb, b);
+    for (unsigned long long i = 0; i < lanes; i++) {
+      Val ae = load(byte_offset_addr(sa, i * elem_size, elem), elem);
+      Val be = load(byte_offset_addr(sb, i * elem_size, elem), elem);
+      Val r = binop(op, ae, be, elem, elem);
+      store(byte_offset_addr(out, i * elem_size, elem), r);
+    }
+    return load(out, vt);
+  }
+  if (!is_float && (op == eok_divide || op == eok_remainder)) {
+    unsigned long long lanes =
+        (unsigned long long)vt->size / (unsigned long long)elem->size;
+    unsigned long long elem_size = (unsigned long long)elem->size;
+    Val out = alloca(vt);
+    for (unsigned long long i = 0; i < lanes; i++) {
+      ensure_open();
+      int an = new_value();
+      emit("%%%d:%s = extractlane %s, %llu", an, ty_name(elem).c_str(),
+           opnd(a).c_str(), i);
+      int bn = new_value();
+      emit("%%%d:%s = extractlane %s, %llu", bn, ty_name(elem).c_str(),
+           opnd(b).c_str(), i);
+      Val lane = binop(op, val(an, elem), val(bn, elem), elem, elem);
+      Val lane_addr = byte_offset_addr(out, i * elem_size, elem);
+      store(lane_addr, lane);
+    }
+    return load(out, vt);
+  }
+  const char *name;
+  bool signed_ops =
+      elem->kind == (a_type_kind)tk_integer && il_int_signed(elem);
+  switch (op) {
+    case eok_add: name = is_float ? "fadd" : "add"; break;
+    case eok_subtract: name = is_float ? "fsub" : "sub"; break;
+    case eok_multiply: name = is_float ? "fmul" : "mul"; break;
+    case eok_divide: name = "fdiv"; break;
+    case eok_and: name = "and"; break;
+    case eok_or: name = "or"; break;
+    case eok_xor: name = "xor"; break;
+    case eok_shiftl: name = "shl"; break;
+    case eok_shiftr: name = signed_ops ? "ashr" : "lshr"; break;
+    default: unsupported_f("vector binop %d", (int)op);
+  }
+  if (is_float && (op == eok_and || op == eok_or || op == eok_xor ||
+                   op == eok_shiftl || op == eok_shiftr)) {
+    unsupported_f("bitwise/shift vector operation %d on floating lanes",
+                  (int)op);
+  }
+  ensure_open();
+  int n = new_value();
+  emit("%%%d:%s = %s %s, %s", n, ty_name(vt).c_str(), name,
+       opnd(a).c_str(), opnd(b).c_str());
+  return val(n, vt);
+}
+
+Val FuncEmitter::vector_compare(an_expr_operator_kind op, Val a, Val b,
+                                a_type_ptr result_ty) {
+  a_type_ptr src = skip_typerefs(a.ty);
+  if (src->kind != (a_type_kind)tk_vector) src = skip_typerefs(b.ty);
+  if (src->kind != (a_type_kind)tk_vector) {
+    unsupported("vector comparison without a vector operand");
+  }
+  a_type_ptr elem = skip_typerefs(src->variant.vector.element_type);
+  bool is_float = elem->kind == (a_type_kind)tk_float;
+  if (skip_typerefs(a.ty)->kind != (a_type_kind)tk_vector) {
+    a = splat_val(a, src);
+  }
+  if (skip_typerefs(b.ty)->kind != (a_type_kind)tk_vector) {
+    b = splat_val(b, src);
+  }
+  if (src->size != 16 || skip_typerefs(result_ty)->size != 16) {
+    a_type_ptr rt = skip_typerefs(result_ty);
+    a_type_ptr mask_elem = skip_typerefs(rt->variant.vector.element_type);
+    unsigned long long elem_size = (unsigned long long)elem->size;
+    unsigned long long lanes = (unsigned long long)src->size / elem_size;
+    Val sa = alloca(src);
+    Val sb = alloca(src);
+    Val out = alloca(rt);
+    store(sa, a);
+    store(sb, b);
+    a_type bty = synth_bool_type();
+    for (unsigned long long i = 0; i < lanes; i++) {
+      Val ae = load(byte_offset_addr(sa, i * elem_size, elem), elem);
+      Val be = load(byte_offset_addr(sb, i * elem_size, elem), elem);
+      const char *p = "eq";
+      switch (op) {
+        case eok_vector_eq: p = "eq"; break;
+        case eok_vector_ne: p = "ne"; break;
+        case eok_vector_lt:
+          p = is_float ? "lt" : (il_int_signed(elem) ? "slt" : "ult");
+          break;
+        case eok_vector_le:
+          p = is_float ? "le" : (il_int_signed(elem) ? "sle" : "ule");
+          break;
+        case eok_vector_gt:
+          p = is_float ? "gt" : (il_int_signed(elem) ? "sgt" : "ugt");
+          break;
+        case eok_vector_ge:
+          p = is_float ? "ge" : (il_int_signed(elem) ? "sge" : "uge");
+          break;
+        default: unsupported_f("vector comparison %d", (int)op);
+      }
+      ensure_open();
+      int cn = new_value();
+      emit("%%%d:bool = %s.%s %s, %s", cn, is_float ? "fcmp" : "icmp", p,
+           opnd(ae).c_str(), opnd(be).c_str());
+      Val mask = convert(val(cn, &bty), &bty, mask_elem);
+      store(byte_offset_addr(out, i * elem_size, mask_elem), mask);
+    }
+    return load(out, rt);
+  }
+  const char *pred = "eq";
+  switch (op) {
+    case eok_vector_eq: pred = "eq"; break;
+    case eok_vector_ne: pred = "ne"; break;
+    case eok_vector_lt:
+      pred = is_float ? "lt" : (il_int_signed(elem) ? "slt" : "ult");
+      break;
+    case eok_vector_le:
+      pred = is_float ? "le" : (il_int_signed(elem) ? "sle" : "ule");
+      break;
+    case eok_vector_gt:
+      pred = is_float ? "gt" : (il_int_signed(elem) ? "sgt" : "ugt");
+      break;
+    case eok_vector_ge:
+      pred = is_float ? "ge" : (il_int_signed(elem) ? "sge" : "uge");
+      break;
+    default: unsupported_f("vector comparison %d", (int)op);
+  }
+  ensure_open();
+  int n = new_value();
+  emit("%%%d:%s = %s.%s %s, %s", n, ty_name(result_ty).c_str(),
+       is_float ? "fcmp" : "icmp", pred, opnd(a).c_str(), opnd(b).c_str());
+  return val(n, skip_typerefs(result_ty));
+}
+
+Val FuncEmitter::vector_logical(an_expr_operator_kind op, Val a, Val b,
+                                a_type_ptr result_ty) {
+  a_type_ptr vt = skip_typerefs(result_ty);
+  if (vt->kind != (a_type_kind)tk_vector) {
+    unsupported("vector logical operation without a vector result");
+  }
+  a_type_ptr mask_elem = skip_typerefs(vt->variant.vector.element_type);
+  if (vt->size != 16) {
+    a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
+    unsigned long long elem_size = (unsigned long long)elem->size;
+    unsigned long long lanes = (unsigned long long)vt->size / elem_size;
+    a_type bty = synth_bool_type();
+    auto lane = [&](Val v, unsigned long long i) -> Val {
+      if (v.ty != NULL && ty_name(v.ty) == ty_name(vt)) {
+        Val slot = alloca(vt);
+        store(slot, v);
+        return load(byte_offset_addr(slot, i * elem_size, elem), elem);
+      }
+      return convert(v, v.ty, elem);
+    };
+    auto mask_of = [&](Val v, unsigned long long i) -> Val {
+      Val lv = lane(v, i);
+      Val z = int_const(0, elem);
+      ensure_open();
+      int cn = new_value();
+      emit("%%%d:bool = icmp.ne %s, %s", cn, opnd(lv).c_str(),
+           opnd(z).c_str());
+      return convert(val(cn, &bty), &bty, mask_elem);
+    };
+    Val out = alloca(vt);
+    for (unsigned long long i = 0; i < lanes; i++) {
+      Val m;
+      if (op == eok_vector_not) {
+        m = mask_of(a, i);
+      } else {
+        Val ma = mask_of(a, i);
+        Val mb = mask_of(b, i);
+        ensure_open();
+        int mn = new_value();
+        emit("%%%d:%s = %s %s, %s", mn, ty_name(mask_elem).c_str(),
+             op == eok_vector_land ? "and" : "or", opnd(ma).c_str(),
+             opnd(mb).c_str());
+        m = val(mn, mask_elem);
+      }
+      store(byte_offset_addr(out, i * elem_size, mask_elem), m);
+    }
+    return load(out, vt);
+  }
+  auto truth = [&](Val v) -> Val {
+    a_type_ptr vty = skip_typerefs(v.ty);
+    a_type_ptr src = vty->kind == (a_type_kind)tk_vector ? vty : vt;
+    a_type_ptr elem = skip_typerefs(src->variant.vector.element_type);
+    bool is_float = elem->kind == (a_type_kind)tk_float;
+    if (vty->kind != (a_type_kind)tk_vector) {
+      v = convert(v, v.ty, elem);
+      v = splat_val(v, src);
+    }
+    Val zero = is_float ? float_const_bits(elem->variant.float_kind, 0)
+                        : int_const(0, elem);
+    Val z = splat_val(zero, src);
+    ensure_open();
+    int n = new_value();
+    emit("%%%d:%s = %s.%s %s, %s", n, ty_name(vt).c_str(),
+         is_float ? "fcmp" : "icmp", "ne", opnd(v).c_str(), opnd(z).c_str());
+    return val(n, vt);
+  };
+  if (op == eok_vector_not) return truth(a);
+  if (op != eok_vector_land && op != eok_vector_lor) {
+    unsupported_f("vector logical operation %d", (int)op);
+  }
+  Val av = truth(a);
+  Val bv = truth(b);
+  ensure_open();
+  int n = new_value();
+  emit("%%%d:%s = %s %s, %s", n, ty_name(vt).c_str(),
+       op == eok_vector_land ? "and" : "or", opnd(av).c_str(),
+       opnd(bv).c_str());
+  return val(n, vt);
+}
+
 // Binary arithmetic/comparison op dispatch, with the signedness taken
 // from the IL operand type. Mixed-width operands (lowering hands back
 // widened temporaries) compute in the wider width, then narrow to the
@@ -1971,6 +2849,11 @@ Val FuncEmitter::binop(an_expr_operator_kind op, Val a, Val b,
   a_type_ptr ta = skip_typerefs(a.ty);
   a_type_ptr tb = skip_typerefs(b.ty);
   a_type_ptr res = skip_typerefs(result_ty);
+  if (res->kind == (a_type_kind)tk_vector ||
+      ta->kind == (a_type_kind)tk_vector ||
+      tb->kind == (a_type_kind)tk_vector) {
+    return vector_binop(op, a, b, result_ty, operand_ty);
+  }
   if (res->kind == (a_type_kind)tk_integer &&
       ta->kind == (a_type_kind)tk_integer &&
       tb->kind == (a_type_kind)tk_integer &&
@@ -2061,7 +2944,11 @@ Val FuncEmitter::place(an_expr_node_ptr expr) {
       switch (expr->variant.operation.kind) {
         case eok_indirect: {
           Val ptr = eval(op1);
-          return val(ptr.n, synth_ptr_il_type(skip_typerefs(expr->type)));
+          // The operand may be an erased `void *` (e.g. `this` in a
+          // member function); retype it to the object pointer so field
+          // navigation sees the real pointee.
+          return convert(ptr, ptr.ty,
+                         synth_ptr_il_type(skip_typerefs(expr->type)));
         }
         case eok_dot_field:
         case eok_points_to_field: {
@@ -2075,6 +2962,7 @@ Val FuncEmitter::place(an_expr_node_ptr expr) {
             erased_base = base_pointee_erased(op1->type);
             base = eval(op1);
           }
+          if (!erased_base) erased_base = base_pointee_erased(base.ty);
           a_field_ptr field = op1->next->variant.field.ptr;
           if (erased_base) {
             return byte_offset_addr(base, (unsigned long long)field->offset,
@@ -2088,12 +2976,27 @@ Val FuncEmitter::place(an_expr_node_ptr expr) {
           return gep(base, field->type, "field " + std::to_string(index));
         }
         case eok_subscript: {
-          a_type_ptr base_ty = skip_typerefs(op1->type);
-          Val idx = eval(op1->next);
+          an_expr_node_ptr base_expr = op1;
+          an_expr_node_ptr idx_expr = op1->next;
+          a_type_kind bt = skip_typerefs(base_expr->type)->kind;
+          a_type_kind it =
+              idx_expr != NULL ? skip_typerefs(idx_expr->type)->kind
+                               : (a_type_kind)tk_error;
+          // Evaluate both operands in source order before choosing the
+          // pointer/array side; reversed subscripts put the pointer on
+          // the right.
+          Val first = eval(base_expr);
+          Val second = eval(idx_expr);
+          bool swapped =
+              bt != (a_type_kind)tk_array && bt != (a_type_kind)tk_pointer &&
+              (it == (a_type_kind)tk_array || it == (a_type_kind)tk_pointer);
+          if (swapped) std::swap(base_expr, idx_expr);
+          a_type_ptr base_ty = skip_typerefs(base_expr->type);
+          Val base = swapped ? second : first;
+          Val idx = swapped ? first : second;
           bool idx_int_const = idx.const_kind == Val::IntC;
           bool idx_const_nonneg = idx_int_const && idx.int_val >= 0;
           if (base_ty->kind == (a_type_kind)tk_array) {
-            Val base = place(op1);
             if (idx_const_nonneg) {
               return gep(base, skip_typerefs(expr->type),
                          std::to_string(idx.int_val));
@@ -2130,7 +3033,6 @@ Val FuncEmitter::place(an_expr_node_ptr expr) {
             return val(m, synth_ptr_il_type(skip_typerefs(expr->type)));
           }
           if (!idx_int_const) {
-            Val base = eval(op1);
             if (base_ty->kind == (a_type_kind)tk_pointer &&
                 pointee_index_step_illegal(
                     skip_typerefs(base_ty->variant.pointer.type))) {
@@ -2145,11 +3047,9 @@ Val FuncEmitter::place(an_expr_node_ptr expr) {
           // A negative constant index goes through scaled byte
           // arithmetic (ConstIndex steps are unsigned).
           a_targ_size_t elem_size =
-              base_pointee_erased(op1->type)
+              base_pointee_erased(base_expr->type)
                   ? skip_typerefs(base_ty->variant.pointer.type)->size
                   : skip_typerefs(expr->type)->size;
-          Val base = base_ty->kind == (a_type_kind)tk_array ? place(op1)
-                                                            : eval(op1);
           a_type i64t = synth_int_type(64, TRUE);
           if (idx.int_val < 0) {
             // Scale the negative index by the element size.
@@ -2188,6 +3088,33 @@ Val FuncEmitter::place(an_expr_node_ptr expr) {
           return gep(base, skip_typerefs(expr->type),
                      std::to_string(idx.int_val));
         }
+        case eok_vector_subscript: {
+          a_type_ptr vt = skip_typerefs(op1->type);
+          if (vt->kind != (a_type_kind)tk_vector) {
+            unsupported("vector subscript on a non-vector value");
+          }
+          Val base;
+          if (op1->is_lvalue || op1->is_xvalue) {
+            base = place(op1);
+          } else {
+            Val value = eval(op1);
+            base = alloca(vt);
+            store(base, value);
+          }
+          a_type_ptr elem = skip_typerefs(expr->type);
+          unsigned long long elem_size = (unsigned long long)elem->size;
+          Val idx = eval(op1->next);
+          if (idx.const_kind == Val::IntC) {
+            if (idx.int_val < 0) unsupported("negative vector lane index");
+            return byte_offset_addr(
+                base, (unsigned long long)idx.int_val * elem_size, elem);
+          }
+          return scaled_byte_addr(base, idx, elem_size, elem);
+        }
+        case eok_comma:
+          eval(op1);
+          if (terminated) return val(-1, expr->type);
+          return place(op1->next);
         case eok_array_to_pointer: {
           a_type_ptr op_ty = skip_typerefs(op1->type);
           if (op_ty->kind == (a_type_kind)tk_array) {
@@ -2242,6 +3169,11 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
   switch (expr->kind) {
     case enk_constant: {
       a_constant_ptr con = expr->variant.constant.ptr;
+      while (con->kind == (a_constant_repr_kind)ck_template_param &&
+             con->variant.template_param.kind ==
+                 (a_template_param_constant_kind)tpck_dependent_constant) {
+        con = con->variant.template_param.variant.constant;
+      }
       switch (con->kind) {
         case ck_integer:
           // A zero integer cast to a pointer type is a null pointer;
@@ -2328,11 +3260,46 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
     }
     case enk_routine:
       return call_addr(expr->variant.routine.ptr);
-    case enk_object_lifetime:
-      // A temporary lifetime bound around a subexpression. The wrapped
-      // expression carries the code; destructor cleanups on unwind are
-      // emitted from the enclosing scope's lifetime information.
-      return eval(expr->variant.object_lifetime.expr);
+    case enk_result_of_overriding_function: {
+      // Body of a covariant-return thunk: call the overriding routine
+      // with this wrapper's parameters. The surrounding IL casts the
+      // result to the overridden (base) return type.
+      a_routine_ptr underlying =
+          func_rout != NULL ? func_rout->overriding_function_for_wrapper
+                            : NULL;
+      if (underlying == NULL) {
+        unsupported("covariant thunk without an overriding routine");
+      }
+      an_expr_node_ptr selector = alloc_expr_node((an_expr_node_kind)enk_routine);
+      selector->type = underlying->type;
+      selector->variant.routine.ptr = underlying;
+      an_expr_node_ptr args = NULL;
+      an_expr_node_ptr tail = NULL;
+      for (size_t i = 0; i < params.size(); i++) {
+        an_expr_node_ptr arg =
+            alloc_expr_node((an_expr_node_kind)enk_param_ref);
+        arg->type = params[i]->type;
+        arg->variant.param_ref.param_num = (unsigned)(i + 1);
+        if (tail != NULL) tail->next = arg; else args = arg;
+        tail = arg;
+      }
+      return call_emit(selector, args, expr->type);
+    }
+    case enk_object_lifetime: {
+      // A temporary lifetime bound around a subexpression. Make the
+      // lifetime visible while the wrapped expression is evaluated so
+      // unwind cleanup can classify its destructor entries.
+      an_object_lifetime_ptr lt = expr->variant.object_lifetime.ptr;
+      LifetimeScope lifetime;
+      bool pushed = lt != NULL;
+      if (pushed) {
+        lifetime.lifetime = lt;
+        lifetime_scopes.push_back(&lifetime);
+      }
+      Val result = eval(expr->variant.object_lifetime.expr);
+      if (pushed) lifetime_scopes.pop_back();
+      return result;
+    }
     case enk_throw:
       emit_throw(expr);
       return val(-1, expr->type);
@@ -2363,6 +3330,7 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
           EhScope *scope = new EhScope();
           scope->cleanup_expr = catch_expr;
           scope->lifetime_base = lifetime_scopes.size();
+          scope->cleanup_base = active_cleanup_attrs.size();
           eh_scopes.push_back(scope);
           if (try_expr != NULL) eval(try_expr);
           eh_scopes.pop_back();
@@ -2387,6 +3355,143 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
           return val(-1, expr->type);
       }
       unsupported_f("lowered EH construct kind %d", (int)le.kind);
+    }
+    case enk_builtin_operation: {
+      auto &bo = expr->variant.builtin_operation;
+      a_type_ptr vt = skip_typerefs(expr->type);
+      if (vt->kind != (a_type_kind)tk_vector) {
+        unsupported_f("builtin operation %d without a vector result",
+                      (int)bo.kind);
+      }
+      a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
+      unsigned long long n = (unsigned long long)vt->size / elem->size;
+      unsigned long long elem_size = (unsigned long long)elem->size;
+      Val out = alloca(vt);
+      if (bo.kind == (a_builtin_operation_kind)bok_builtin_shufflevector) {
+        an_expr_node_ptr lhs_expr = bo.operands;
+        an_expr_node_ptr rhs_expr =
+            lhs_expr != NULL ? lhs_expr->next : NULL;
+        if (lhs_expr == NULL || rhs_expr == NULL) {
+          unsupported("__builtin_shufflevector without two vectors");
+        }
+        Val lhs = eval(lhs_expr);
+        Val rhs = eval(rhs_expr);
+        a_type arr_obj;
+        std::memset(&arr_obj, 0, sizeof(arr_obj));
+        arr_obj.kind = (a_type_kind)tk_array;
+        arr_obj.size = (a_targ_size_t)(2 * n * elem_size);
+        arr_obj.alignment = elem->alignment;
+        arr_obj.variant.array.element_type = elem;
+        arr_obj.variant.array.variant.number_of_elements =
+            (a_targ_size_t)(2 * n);
+        Val data = alloca(&arr_obj);
+        store(byte_offset_addr(data, 0, vt), lhs);
+        store(byte_offset_addr(data, n * elem_size, vt), rhs);
+        unsigned long long k = 0;
+        for (an_expr_node_ptr idx = rhs_expr->next; idx != NULL && k < n;
+             idx = idx->next, k++) {
+          if (idx->kind != (an_expr_node_kind)enk_constant) {
+            unsupported("__builtin_shufflevector with a nonconstant index");
+          }
+          a_constant_ptr c = idx->variant.constant.ptr;
+          if (c->kind != (a_constant_repr_kind)ck_integer) {
+            unsupported("__builtin_shufflevector with a noninteger index");
+          }
+          unsigned long long at = int_const_text_value(c);
+          if (at >= 2 * n) {
+            unsupported("__builtin_shufflevector lane out of range");
+          }
+          Val lane = load(byte_offset_addr(data, at * elem_size, elem), elem);
+          store(byte_offset_addr(out, k * elem_size, elem), lane);
+        }
+        return load(out, vt);
+      }
+      if (bo.kind == (a_builtin_operation_kind)bok_builtin_shuffle) {
+        an_expr_node_ptr a_expr = bo.operands;
+        an_expr_node_ptr b_expr = a_expr != NULL ? a_expr->next : NULL;
+        an_expr_node_ptr c_expr =
+            b_expr != NULL ? b_expr->next : NULL;
+        if (a_expr == NULL || b_expr == NULL) {
+          unsupported("__builtin_shuffle without data and mask");
+        }
+        Val data1 = eval(a_expr);
+        Val data2;
+        Val mask;
+        unsigned long long total = n;
+        if (c_expr != NULL) {
+          data2 = eval(b_expr);
+          mask = eval(c_expr);
+          total = n * 2;
+        } else {
+          mask = eval(b_expr);
+        }
+        a_type arr_obj;
+        std::memset(&arr_obj, 0, sizeof(arr_obj));
+        arr_obj.kind = (a_type_kind)tk_array;
+        arr_obj.size = (a_targ_size_t)(total * elem_size);
+        arr_obj.alignment = elem->alignment;
+        arr_obj.variant.array.element_type = elem;
+        arr_obj.variant.array.variant.number_of_elements =
+            (a_targ_size_t)total;
+        Val data = alloca(&arr_obj);
+        store(byte_offset_addr(data, 0, vt), data1);
+        if (c_expr != NULL) {
+          store(byte_offset_addr(data, n * elem_size, vt), data2);
+        }
+        a_type i64 = synth_int_type(64, TRUE);
+        a_type_ptr mask_elem =
+            skip_typerefs(skip_typerefs(mask.ty)->variant.vector
+                              .element_type);
+        unsigned long long mask_elem_size =
+            (unsigned long long)mask_elem->size;
+        Val mask_slot = alloca(mask.ty);
+        store(mask_slot, mask);
+        for (unsigned long long k = 0; k < n; k++) {
+          Val mask_lane =
+              load(byte_offset_addr(mask_slot, k * mask_elem_size,
+                                    mask_elem),
+                   mask_elem);
+          Val idx = convert(mask_lane, mask_elem, &i64);
+          Val total_v = int_const((long long)total, &i64);
+          ensure_open();
+          int rn = new_value();
+          emit("%%%d:i64 = urem %s, %s", rn, opnd(idx).c_str(),
+               opnd(total_v).c_str());
+          Val src = scaled_byte_addr(data, val(rn, &i64), elem_size, elem);
+          Val lane = load(src, elem);
+          Val dst = byte_offset_addr(out, k * elem_size, elem);
+          store(dst, lane);
+        }
+        return load(out, vt);
+      }
+      unsupported_f("builtin operation %d", (int)bo.kind);
+    }
+    case enk_vla_dealloc: {
+      a_variable_ptr var = expr->variant.vla_variable;
+      if (var != NULL && var->is_vla) {
+        Val ptr = var_storage(var);
+        ptr = convert(ptr, ptr.ty, void_ptr_il_type());
+        ensure_open();
+        ++invoke_suppress;
+        emit("call.ext @free ptr(void) %%%d", ptr.n);
+        --invoke_suppress;
+      }
+      return val(-1, expr->type);
+    }
+    case enk_sizeof:
+    case enk_datasizeof: {
+      auto &si = expr->variant.sizeof_info;
+      a_type_ptr ty = si.is_type ? si.variant.type : si.variant.expr->type;
+      if (skip_typerefs(ty)->kind == (a_type_kind)tk_array &&
+          (skip_typerefs(ty)->variant.array.is_vla ||
+           skip_typerefs(ty)->variant.array.is_variable_size_array)) {
+        Val bytes;
+        if (!vla_type_byte_size(ty, &bytes)) {
+          unsupported("sizeof a VLA with an unavailable runtime bound");
+        }
+        return convert(bytes, bytes.ty, expr->type);
+      }
+      unsupported("nonconstant sizeof/datasizeof expression");
     }
     case enk_operation:
       break; // handled below
@@ -2419,11 +3524,32 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       Val b = eval(op2);
       return binop(op, a, b, result_ty, op1->type);
     }
+    case eok_vector_eq:
+    case eok_vector_ne:
+    case eok_vector_gt:
+    case eok_vector_lt:
+    case eok_vector_ge:
+    case eok_vector_le: {
+      Val a = eval(op1);
+      Val b = eval(op2);
+      return vector_compare(op, a, b, result_ty);
+    }
+    case eok_vector_fill:
+      return splat_val(eval(op1), result_ty);
+    case eok_vector_not:
+      return vector_logical(op, eval(op1), Val(), result_ty);
+    case eok_vector_land:
+    case eok_vector_lor:
+      return vector_logical(op, eval(op1), eval(op2), result_ty);
     case eok_negate: {
       Val a = eval(op1);
       a_type_ptr ty = skip_typerefs(result_ty);
-      const char *name =
-          ty->kind == (a_type_kind)tk_float ? "fneg" : "neg";
+      bool is_float = ty->kind == (a_type_kind)tk_float;
+      if (ty->kind == (a_type_kind)tk_vector) {
+        is_float = skip_typerefs(ty->variant.vector.element_type)->kind ==
+                   (a_type_kind)tk_float;
+      }
+      const char *name = is_float ? "fneg" : "neg";
       int n = new_value();
       ensure_open();
       emit("%%%d:%s = %s %s", n, ty_name(ty).c_str(), name, opnd(a).c_str());
@@ -2441,6 +3567,9 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       return eval(op1);
     case eok_not: {
       Val b = to_bool(eval(op1));
+      if (b.const_kind == Val::IntC) {
+        return int_const(b.int_val ? 0 : 1, result_ty);
+      }
       // Logical negation: `not` in MIR is bitwise, which would turn a
       // canonical bool 1 into 0xfe (still truthy). Compare with zero.
       a_type bty = synth_bool_type();
@@ -2475,7 +3604,9 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
     }
     case eok_indirect: {
       // *p as an rvalue: load through the pointer (aggregates load as
-      // their address-typed value).
+      // their address-typed value). An empty class has no state, so a
+      // copy of it is a no-op even when the pointer is null.
+      if (type_is_empty_class(result_ty)) return undef_val(result_ty);
       Val ptr = eval(op1);
       return load(ptr, result_ty);
     }
@@ -2487,7 +3618,8 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       if (expr->is_lvalue || expr->is_xvalue) return addr;
       return load(addr, result_ty);
     }
-    case eok_subscript: {
+    case eok_subscript:
+    case eok_vector_subscript: {
       Val addr = place(expr);
       if (expr->is_lvalue || expr->is_xvalue) return addr;
       return load(addr, result_ty);
@@ -2495,14 +3627,14 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
     case eok_array_to_pointer:
       return place(expr);
     case eok_assign: {
+      // C++17 evaluates the right operand before the left.
+      Val src = eval(op2);
       BitRef bf;
       if (bitfield_ref(op1, &bf)) {
-        Val src = eval(op2);
         bitfield_store(bf, src, op2->type);
         return src;
       }
       Val dst = place(op1);
-      Val src = eval(op2);
       a_type_ptr ty = skip_typerefs(result_ty);
       if (type_is_aggregate(ty)) {
         memcpy_bytes(dst, src, (unsigned long long)ty->size);
@@ -2521,11 +3653,11 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
     case eok_xor_assign:
     case eok_shiftl_assign:
     case eok_shiftr_assign: {
+      Val rhs = eval(op2);
       BitRef bf;
       bool bitfield = bitfield_ref(op1, &bf);
       Val dst = bitfield ? bf.unit : place(op1);
       Val old = bitfield ? bitfield_load(bf, op1->type) : load(dst, op1->type);
-      Val rhs = eval(op2);
       // The IL enum orders shiftl/shiftr between remainder and and/or/xor
       // (`>>=` must not become `|=`); spell the mapping out instead of
       // indexing by the enum offset.
@@ -2590,9 +3722,14 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
     }
     case eok_padd:
     case eok_psubtract: {
-      Val base = eval(op1);
-      Val idx = eval(op2);
-      return pointer_arith(op, base, idx, result_ty);
+      Val a = eval(op1);
+      Val b = eval(op2);
+      if (op == (an_expr_operator_kind)eok_padd &&
+          skip_typerefs(op1->type)->kind != (a_type_kind)tk_pointer &&
+          skip_typerefs(op2->type)->kind == (a_type_kind)tk_pointer) {
+        return pointer_arith(op, b, a, result_ty);
+      }
+      return pointer_arith(op, a, b, result_ty);
     }
     case eok_pdiff: {
       a_type i64 = synth_int_type(64, TRUE);
@@ -2673,6 +3810,46 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       Val res = load(slot, &bty);
       return convert(res, &bty, result_ty);
     }
+    case eok_vector_question: {
+      a_type_ptr vt = skip_typerefs(result_ty);
+      if (vt->kind != (a_type_kind)tk_vector) {
+        unsupported("vector conditional without a vector result");
+      }
+      a_type_ptr elem = skip_typerefs(vt->variant.vector.element_type);
+      bool is_float = elem->kind == (a_type_kind)tk_float;
+      a_type img_obj;
+      a_type_ptr img = vt;
+      a_type elem_int_obj;
+      if (is_float) {
+        unsigned bits = (unsigned)elem->size * 8;
+        elem_int_obj = synth_int_type(bits, FALSE);
+        elem_int_obj.size = (a_targ_size_t)(bits / 8);
+        elem_int_obj.alignment = (a_targ_size_t)(bits / 8);
+        std::memset(&img_obj, 0, sizeof(img_obj));
+        img_obj.kind = (a_type_kind)tk_vector;
+        img_obj.size = vt->size;
+        img_obj.alignment = vt->alignment;
+        img_obj.variant.vector.element_type = &elem_int_obj;
+        img_obj.variant.vector.kind = (a_vector_kind)vk_gnu;
+        img = &img_obj;
+      }
+      Val mask = convert(eval(op1), op1->type, img);
+      Val a = eval(op2);
+      Val b = eval(op3);
+      a = convert(a, op2->type, img);
+      b = convert(b, op3->type, img);
+      a_type_ptr ielem = skip_typerefs(img->variant.vector.element_type);
+      Val all = splat_val(int_const(-1, ielem), img);
+      ensure_open();
+      int nn = new_value();
+      emit("%%%d:%s = xor %s, %s", nn, ty_name(img).c_str(),
+           opnd(mask).c_str(), opnd(all).c_str());
+      Val nmask = val(nn, img);
+      Val av = vector_binop(eok_and, a, mask, img, img);
+      Val bv = vector_binop(eok_and, b, nmask, img, img);
+      Val res = vector_binop(eok_or, av, bv, img, img);
+      return is_float ? convert(res, img, result_ty) : res;
+    }
     case eok_question: {
       Val cond = to_bool(eval(op1));
       bool has_value = skip_typerefs(result_ty)->kind != (a_type_kind)tk_void;
@@ -2686,18 +3863,18 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
       // A void ?: still evaluates both arms: they carry side effects
       // (EDG lowers EH-protected statements into a setjmp ?:).
       Val tv = eval_rvalue(op2);
-      if (has_value) {
+      if (has_value && !terminated) {
         tv = convert(tv, op2->type, result_ty);
         store_or_copy(slot, tv, result_ty);
       }
-      emit_br(b_end);
+      if (!terminated) emit_br(b_end);
       start_block(b_else);
       Val ev = eval_rvalue(op3);
-      if (has_value) {
+      if (has_value && !terminated) {
         ev = convert(ev, op3->type, result_ty);
         store_or_copy(slot, ev, result_ty);
       }
-      emit_br(b_end);
+      if (!terminated) emit_br(b_end);
       start_block(b_end);
       if (!has_value) return val(-1, result_ty);
       // A glvalue `?:` is the selected arm's place.
@@ -2717,6 +3894,7 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
     }
     case eok_comma:
       eval(op1);
+      if (terminated) return val(-1, result_ty);
       return eval(op2);
     case eok_va_start:
     case eok_va_start_single_operand: {
@@ -3048,6 +4226,12 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
         callee_ty->variant.routine.extra_info;
     if (extra != NULL && extra->prototyped) formal = extra->param_type_list;
   }
+  Val indirect_fp;
+  bool have_indirect_fp = false;
+  if (selector->kind != (an_expr_node_kind)enk_routine) {
+    indirect_fp = eval(selector);
+    have_indirect_fp = true;
+  }
   std::vector<Val> argv;
   std::string args_text;
   an_expr_node_ptr arg_node = args;
@@ -3108,8 +4292,23 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
       rout = complete;
     }
     std::string name = routine_symbol_name(rout);
+    if (name == "__builtin_cabs" && args != NULL) {
+      Val complex = eval_rvalue(args);
+      if (skip_typerefs(complex.ty)->kind != (a_type_kind)tk_pointer) {
+        complex = val(complex.n, synth_ptr_il_type(skip_typerefs(args->type)));
+      }
+      a_type f64_obj = synth_float_type("f64");
+      a_type_ptr f64 = &f64_obj;
+      Val re = load(byte_offset_addr(complex, 0, f64), f64);
+      Val im = load(byte_offset_addr(complex, 8, f64), f64);
+      ensure_open();
+      int n = new_value();
+      emit("%%%d:f64 = call.ext @hypot f64 %s, f64 %s", n,
+           opnd(re).c_str(), opnd(im).c_str());
+      return convert(val(n, f64), f64, result_ty);
+    }
     if (fp_class_builtin(name)) {
-      return emit_fp_class(name, args, result_ty);
+      return emit_fp_class(fp_class_base(name), args, result_ty);
     }
     if (name == "__builtin_alloca" && args != NULL) {
       return emit_alloca(eval(args), result_ty);
@@ -3123,6 +4322,16 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
       if (name == "__builtin_expect") {
         // Pure hint: the value is the first argument.
         return eval(args);
+      }
+      if (name == "__builtin_launder" ||
+          name == "__builtin_assume_aligned") {
+        // Identity operations: the first argument is the result.
+        return eval(args);
+      }
+      if (name == "__builtin_trap") {
+        emit("unreachable");
+        terminated = true;
+        return val(-1, result_ty);
       }
       if (name == "__builtin_constant_p") {
         // Predicate folded by GCC; at runtime codegen "not a
@@ -3180,8 +4389,9 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
          name.c_str(), args_text.c_str());
     return val(n, result_ty);
   }
-  // Indirect call through a function pointer.
-  Val fp = eval(selector);
+  // Indirect call through a function pointer. The selector was
+  // evaluated before the arguments (C++17 call sequencing).
+  Val fp = have_indirect_fp ? indirect_fp : eval(selector);
   a_type_ptr pty = skip_typerefs(selector->type);
   if (pty->kind == (a_type_kind)tk_pointer) {
     pty = skip_typerefs(pty->variant.pointer.type);
@@ -3236,6 +4446,80 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
   return val(n, result_ty);
 }
 
+// Repeat a constant over the first `count` units of `type`. EDG counts
+// innermost array elements for a multi-dimensional repeat, so the
+// repetition is distributed down the array dimensions.
+void FuncEmitter::store_const_repeat(Val addr, a_constant_ptr con,
+                                     a_type_ptr type,
+                                     unsigned long long count) {
+  a_type_ptr ty = skip_typerefs(type);
+  if (con == NULL || count == 0) {
+    store_const_into(addr, NULL, type);
+    return;
+  }
+  if (ty->kind != (a_type_kind)tk_array) {
+    if (count != 1) {
+      unsupported("repeat initializer for a non-array type");
+    }
+    store_const_into(addr, con, type);
+    return;
+  }
+  if (constant_fully_initializes_type(con, ty)) {
+    if (count != 1) {
+      unsupported("repeat of a fully initialized aggregate");
+    }
+    store_const_into(addr, con, type);
+    return;
+  }
+  if (ty->kind == (a_type_kind)tk_array) {
+    a_type_ptr elem_ty = ty->variant.array.element_type;
+    unsigned long long n =
+        (unsigned long long)ty->variant.array.variant.number_of_elements;
+    unsigned long long units = type_repeat_units(elem_ty);
+    unsigned long long remaining = count;
+    for (unsigned long long i = 0; i < n; i++) {
+      Val elem_addr = gep(addr, elem_ty, std::to_string(i));
+      if (remaining == 0) {
+        store_const_into(elem_addr, NULL, elem_ty);
+      } else {
+        unsigned long long sub = remaining < units ? remaining : units;
+        store_const_repeat(elem_addr, con, elem_ty, sub);
+        remaining -= sub;
+      }
+    }
+    return;
+  }
+  store_const_into(addr, con, type);
+}
+
+void FuncEmitter::store_bit_field_const(Val addr, a_field_ptr field,
+                                        a_constant_ptr con) {
+  a_field_ptr f = field;
+  BitFieldUnit unit;
+  bit_field_unit(&f, &unit);
+  a_type unit_ty_obj = synth_int_type(unit.bytes * 8, FALSE);
+  a_type_ptr unit_ty = &unit_ty_obj;
+  Val unit_addr = byte_offset_addr(addr, unit.off, unit_ty);
+  if (con == NULL) {
+    ensure_open();
+    emit("memset %%%d, byte=0, len=%llu", unit_addr.n, unit.bytes);
+    return;
+  }
+  if (con->kind != (a_constant_repr_kind)ck_integer) {
+    unsupported("non-integer bit-field constant initializer");
+  }
+  BitRef bf;
+  bf.unit = unit_addr;
+  bf.bit = (unsigned)((field->offset - unit.off) * 8 +
+                      field->offset_bit_remainder);
+  bf.width = field->bit_size;
+  bf.is_signed = bitfield_is_signed(field);
+  bf.unit_ty = unit_ty;
+  bitfield_store(
+      bf, const_int_val((long long)int_const_text_value(con), field->type),
+      field->type);
+}
+
 // Writes a constant into storage (used for local constant
 // initializers). A NULL constant means zero fill.
 void FuncEmitter::store_const_into(Val addr, a_constant_ptr con,
@@ -3245,6 +4529,15 @@ void FuncEmitter::store_const_into(Val addr, a_constant_ptr con,
     ensure_open();
     emit("memset %%%d, byte=0, len=%llu", addr.n, (unsigned long long)ty->size);
     return;
+  }
+  if (con->kind == (a_constant_repr_kind)ck_template_param) {
+    if (con->variant.template_param.kind ==
+        (a_template_param_constant_kind)tpck_dependent_constant) {
+      store_const_into(addr, con->variant.template_param.variant.constant,
+                       type);
+      return;
+    }
+    unsupported("template parameter constant stored into a local");
   }
   switch (con->kind) {
     case ck_integer:
@@ -3274,34 +4567,147 @@ void FuncEmitter::store_const_into(Val addr, a_constant_ptr con,
       a_type_ptr arr_ty = string_array_il_type(con);
       a_type_ptr elem_ty =
           skip_typerefs(arr_ty)->variant.array.element_type;
-      for (a_targ_size_t i = 0; i < con->variant.string.length; i++) {
-        Val byte_addr = gep(addr, elem_ty, std::to_string((unsigned long long)i));
-        Val byte = int_const((unsigned char)con->variant.string.value[i],
-                             elem_ty);
-        store(byte_addr, byte);
+      unsigned long long elem_size =
+          (unsigned long long)skip_typerefs(elem_ty)->size;
+      if (elem_size == 0) unsupported("zero-sized string element");
+      unsigned long long count =
+          (unsigned long long)con->variant.string.length / elem_size;
+      for (unsigned long long i = 0; i < count; i++) {
+        unsigned long long value = 0;
+        for (unsigned long long b = 0; b < elem_size; b++) {
+          value |= (unsigned long long)(unsigned char)
+                       con->variant.string.value[i * elem_size + b]
+                   << (b * 8);
+        }
+        Val elem_addr = gep(addr, elem_ty, std::to_string(i));
+        store(elem_addr, int_const((long long)value, elem_ty));
+      }
+      return;
+    }
+    case ck_init_repeat:
+      if (con->variant.init_repeat.multidimensional_aggr_tail_not_repeated) {
+        unsupported("GNU range designator in a multi-dimensional initializer");
+      }
+      store_const_repeat(addr, con->variant.init_repeat.constant, type,
+                         (unsigned long long)con->variant.init_repeat.count);
+      return;
+    case ck_designator: {
+      if (con->variant.designator.is_generic) {
+        unsupported("generic designator in an initializer");
+      }
+      a_constant_ptr value = con->next;
+      if (value == NULL) unsupported("designator without a value");
+      // A designator at the top of an initializer zero-fills the rest of
+      // the object.
+      ensure_open();
+      emit("memset %%%d, byte=0, len=%llu", addr.n,
+           (unsigned long long)ty->size);
+      if (con->variant.designator.is_field_designator) {
+        if (ty->kind != (a_type_kind)tk_struct &&
+            ty->kind != (a_type_kind)tk_class &&
+            ty->kind != (a_type_kind)tk_union) {
+          unsupported("field designator on a non-class type");
+        }
+        a_field_ptr field = con->variant.designator.variant.field;
+        if (field->is_bit_field) {
+          store_bit_field_const(addr, field, value);
+        } else {
+          Val field_addr =
+              gep(addr, field->type,
+                  "field " + std::to_string(mir_field_index(ty, field)));
+          store_const_into(field_addr, value, field->type);
+        }
+      } else {
+        if (ty->kind != (a_type_kind)tk_array) {
+          unsupported("array designator on a non-array type");
+        }
+        a_type_ptr elem_ty = ty->variant.array.element_type;
+        unsigned long long idx =
+            (unsigned long long)con->variant.designator.variant.array_element;
+        Val elem_addr = gep(addr, elem_ty, std::to_string(idx));
+        store_const_into(elem_addr, value, elem_ty);
       }
       return;
     }
     case ck_aggregate: {
-      std::vector<a_constant_ptr> elems;
-      for (a_constant_ptr elem = con->variant.aggregate.first_constant;
-           elem != NULL; elem = elem->next) {
-        elems.push_back(elem);
+      if (ty->kind == (a_type_kind)tk_vector) {
+        a_type_ptr elem = skip_typerefs(ty->variant.vector.element_type);
+        unsigned long long elem_size = (unsigned long long)elem->size;
+        unsigned long long lanes =
+            (unsigned long long)ty->size / elem_size;
+        ensure_open();
+        emit("memset %%%d, byte=0, len=%llu", addr.n,
+             (unsigned long long)ty->size);
+        unsigned long long i = 0;
+        for (a_constant_ptr c = con->variant.aggregate.first_constant;
+             c != NULL && i < lanes; c = c->next, i++) {
+          if (c->kind == (a_constant_repr_kind)ck_designator ||
+              c->kind == (a_constant_repr_kind)ck_init_repeat) {
+            unsupported("designated/repeat vector initializer");
+          }
+          Val lane_addr =
+              byte_offset_addr(addr, i * elem_size, elem);
+          store_const_into(lane_addr, c, elem);
+        }
+        return;
       }
       if (ty->kind == (a_type_kind)tk_array) {
         a_type_ptr elem_ty = ty->variant.array.element_type;
-        a_targ_size_t count = ty->variant.array.variant.number_of_elements;
-        for (a_targ_size_t i = 0; i < count; i++) {
-          Val elem_addr =
-              gep(addr, elem_ty, std::to_string((unsigned long long)i));
-          store_const_into(elem_addr, i < elems.size() ? elems[i] : NULL,
-                           elem_ty);
+        unsigned long long count =
+            (unsigned long long)ty->variant.array.variant.number_of_elements;
+        std::vector<InitSlot> slots;
+        build_array_slots(con->variant.aggregate.first_constant, elem_ty,
+                          count, &slots);
+        for (unsigned long long i = 0; i < count; i++) {
+          Val elem_addr = gep(addr, elem_ty, std::to_string(i));
+          const InitSlot &slot = slots[(size_t)i];
+          if (slot.con == NULL) {
+            store_const_into(elem_addr, NULL, elem_ty);
+          } else if (slot.repeat != 0) {
+            store_const_repeat(elem_addr, slot.con, elem_ty, slot.repeat);
+          } else {
+            store_const_into(elem_addr, slot.con, elem_ty);
+          }
+        }
+        return;
+      }
+      if (ty->kind == (a_type_kind)tk_union) {
+        ensure_open();
+        emit("memset %%%d, byte=0, len=%llu", addr.n,
+             (unsigned long long)ty->size);
+        a_constant_ptr first = con->variant.aggregate.first_constant;
+        a_field_ptr target = ty->variant.class_struct_union.field_list;
+        a_constant_ptr value = NULL;
+        if (first != NULL) {
+          if (first->kind == (a_constant_repr_kind)ck_designator) {
+            if (first->variant.designator.is_generic ||
+                !first->variant.designator.is_field_designator) {
+              unsupported("generic designator in a union initializer");
+            }
+            target = first->variant.designator.variant.field;
+            value = first->next;
+          } else {
+            value = first;
+          }
+        }
+        if (target == NULL) return;
+        if (target->is_bit_field) {
+          store_bit_field_const(addr, target, value);
+        } else {
+          Val field_addr =
+              gep(addr, target->type,
+                  "field " + std::to_string(mir_field_index(ty, target)));
+          store_const_into(field_addr, value, target->type);
         }
         return;
       }
       if (ty->kind == (a_type_kind)tk_struct ||
-          ty->kind == (a_type_kind)tk_class ||
-          ty->kind == (a_type_kind)tk_union) {
+          ty->kind == (a_type_kind)tk_class) {
+        std::vector<a_field_ptr> fields;
+        struct_field_order(ty, &fields);
+        std::vector<InitSlot> slots;
+        build_struct_slots(con->variant.aggregate.first_constant, ty, fields,
+                           &slots);
         size_t i = 0;
         for (a_field_ptr f = ty->variant.class_struct_union.field_list;
              f != NULL;) {
@@ -3315,8 +4721,9 @@ void FuncEmitter::store_const_into(Val addr, a_constant_ptr con,
             emit("memset %%%d, byte=0, len=%llu", unit_addr.n, unit.bytes);
             for (a_field_ptr m = unit.run_begin; m != unit.run_end;
                  m = m->next, i++) {
-              if (i >= elems.size() || elems[i] == NULL) continue;
-              if (elems[i]->kind != (a_constant_repr_kind)ck_integer) {
+              a_constant_ptr c = i < slots.size() ? slots[i].con : NULL;
+              if (c == NULL) continue;
+              if (c->kind != (a_constant_repr_kind)ck_integer) {
                 unsupported("non-integer bit-field constant initializer");
               }
               BitRef bf;
@@ -3324,20 +4731,20 @@ void FuncEmitter::store_const_into(Val addr, a_constant_ptr con,
               bf.bit = (unsigned)((m->offset - unit.off) * 8 +
                                   m->offset_bit_remainder);
               bf.width = m->bit_size;
-              bf.is_signed = il_int_signed(m->type);
+              bf.is_signed = bitfield_is_signed(m);
               bf.unit_ty = unit_ty;
               bitfield_store(bf,
                              const_int_val(
-                                 (long long)int_const_text_value(elems[i]),
+                                 (long long)int_const_text_value(c),
                                  m->type),
                              m->type);
             }
             continue;
           }
+          a_constant_ptr c = i < slots.size() ? slots[i].con : NULL;
           Val field_addr = gep(addr, f->type,
                                "field " + std::to_string(mir_field_index(ty, f)));
-          store_const_into(field_addr, i < elems.size() ? elems[i] : NULL,
-                           f->type);
+          store_const_into(field_addr, c, f->type);
           i++;
           f = f->next;
         }
@@ -3451,6 +4858,12 @@ void FuncEmitter::declare_block_locals(a_statement_ptr block) {
       // from the local-static-variable-init entry is applied by
       // var_storage at first reference; a dynamic initializer runs
       // through the guarded stmk_init statement in the body.
+      continue;
+    }
+    if (var->is_vla) {
+      a_type_ptr elem = skip_typerefs(var->type)->variant.array.element_type;
+      Val slot = alloca(synth_ptr_il_type(elem));
+      slots.emplace(var, slot.n);
       continue;
     }
     Val slot = alloca(var->type);
@@ -3666,6 +5079,12 @@ void FuncEmitter::scan_eh_statement(a_statement_ptr stmt) {
             block_scope->lifetime->destructions != NULL) {
           saw_try = true;
         }
+        if (block_scope != NULL) {
+          for (a_variable_ptr v = block_scope->nonstatic_variables; v != NULL;
+               v = v->next) {
+            if (v->cleanup_routine != NULL) saw_try = true;
+          }
+        }
         scan_eh_statement(stmt->variant.block.statements);
         break;
       }
@@ -3755,7 +5174,11 @@ void FuncEmitter::emit_try_block(a_statement_ptr stmt) {
     scope->catches.push_back(clause);
   }
 
-  scope->lifetime_base = lifetime_scopes.size();
+  // A function-try-block guards the whole body, so the function-scope
+  // lifetime (index 0) stays inside the handler boundary.
+  scope->lifetime_base = tsp->is_function_try_block ? 0 : lifetime_scopes.size();
+  scope->cleanup_base =
+      tsp->is_function_try_block ? 0 : active_cleanup_attrs.size();
   eh_scopes.push_back(scope);
   walk_statement(tsp->statement);
   eh_scopes.pop_back();
@@ -3815,9 +5238,27 @@ static bool has_destruction_location(a_dynamic_init_ptr dip) {
   return ipd != NULL && (ipd->thrown_object_address || ipd->variable != NULL);
 }
 
+bool FuncEmitter::destruction_has_location(a_dynamic_init_ptr dip) {
+  if (has_destruction_location(dip)) return true;
+  auto it = ctor_cleanup_locs.find(dip);
+  return it != ctor_cleanup_locs.end() && !it->second.is_virtual;
+}
+
 // Address of the object whose destruction entry is `dip`.
 Val FuncEmitter::destruction_address(a_dynamic_init_ptr dip) {
   if (dip->variable != NULL) return var_storage(dip->variable);
+  auto ci = ctor_cleanup_locs.find(dip);
+  if (ci != ctor_cleanup_locs.end()) {
+    if (ci->second.is_virtual) {
+      unsupported("destruction of a virtual base class");
+    }
+    a_variable_ptr this_var =
+        func_scope != NULL ? func_scope->variant.routine.this_param_variable
+                           : NULL;
+    if (this_var == NULL) unsupported("destructor cleanup without this");
+    Val base = load(var_storage(this_var), this_var->type);
+    return byte_offset_addr(base, ci->second.offset, ci->second.type);
+  }
   an_init_pos_descr *ipd = destruction_position(dip);
   if (ipd == NULL) unsupported("destruction entry without a location");
   if (ipd->thrown_object_address) return thrown_object;
@@ -3855,43 +5296,203 @@ void FuncEmitter::set_cleanup_state(a_dynamic_init_ptr ptr) {
 }
 
 bool FuncEmitter::has_pending_cleanup() {
+  if (!active_cleanup_attrs.empty()) return true;
   for (a_dynamic_init_ptr d : active_destructions) {
-    if (d->destructor != NULL && has_destruction_location(d)) return true;
+    if (d->destructor != NULL && destruction_has_location(d)) return true;
   }
   return false;
 }
 
-void FuncEmitter::emit_cleanup_to(size_t base) {
+static a_routine_ptr direct_call_routine(an_expr_node_ptr expr) {
+  while (expr != NULL &&
+         expr->kind == (an_expr_node_kind)enk_object_lifetime) {
+    expr = expr->variant.object_lifetime.expr;
+  }
+  if (expr == NULL || expr->kind != (an_expr_node_kind)enk_operation ||
+      expr->variant.operation.kind != (an_expr_operator_kind)eok_call) {
+    return NULL;
+  }
+  an_expr_node_ptr selector = expr->variant.operation.operands;
+  if (selector == NULL || selector->kind != (an_expr_node_kind)enk_routine) {
+    return NULL;
+  }
+  return selector->variant.routine.ptr;
+}
+
+static bool statement_is_destructor_call(a_statement_ptr stmt) {
+  if (stmt->kind != (a_statement_kind)stmk_expr) return false;
+  a_routine_ptr rout = direct_call_routine(stmt->expr);
+  return rout != NULL &&
+         rout->special_kind == (a_special_function_kind)sfk_destructor;
+}
+
+void FuncEmitter::scan_label_cleanup_depths(a_statement_ptr stmt,
+                                            size_t depth) {
+  for (; stmt != NULL; stmt = stmt->next) {
+    switch (stmt->kind) {
+      case stmk_block: {
+        a_scope_ptr scope = NULL;
+        if (func_scope != NULL && func_scope->assoc_block == stmt) {
+          scope = func_scope;
+        } else if (stmt->variant.block.extra_info != NULL) {
+          scope = stmt->variant.block.extra_info->assoc_scope;
+        }
+        size_t inner = depth;
+        if (scope != NULL) {
+          for (a_variable_ptr v = scope->nonstatic_variables; v != NULL;
+               v = v->next) {
+            if (v->cleanup_routine != NULL &&
+                !ignore_variable_in_back_end(v)) {
+              inner++;
+            }
+          }
+        }
+        scan_label_cleanup_depths(stmt->variant.block.statements, inner);
+        break;
+      }
+      case stmk_label:
+        label_cleanup_depth[stmt->variant.label.ptr] = depth;
+        break;
+      case stmk_if:
+        scan_label_cleanup_depths(stmt->variant.if_stmt.then_statement, depth);
+        scan_label_cleanup_depths(stmt->variant.if_stmt.else_statement, depth);
+        break;
+      case stmk_while:
+      case stmk_end_test_while:
+        scan_label_cleanup_depths(stmt->variant.loop_statement, depth);
+        break;
+      case stmk_for:
+        scan_label_cleanup_depths(
+            stmt->variant.for_loop.extra_info->initialization, depth);
+        scan_label_cleanup_depths(stmt->variant.for_loop.statement, depth);
+        break;
+      case stmk_switch:
+        scan_label_cleanup_depths(stmt->variant.switch_stmt.body_statement,
+                                  depth);
+        break;
+      case stmk_try_block: {
+        a_try_supplement_ptr tsp = stmt->variant.try_block;
+        scan_label_cleanup_depths(tsp->statement, depth);
+        for (a_handler_ptr h = tsp->handlers; h != NULL; h = h->next) {
+          scan_label_cleanup_depths(h->statement, depth);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+}
+
+void FuncEmitter::push_block_cleanup_attrs(a_scope_ptr scope,
+                                           a_statement_ptr block) {
+  if (scope == NULL) return;
+  for (a_variable_ptr var = scope->nonstatic_variables; var != NULL;
+       var = var->next) {
+    if (var->cleanup_routine == NULL || ignore_variable_in_back_end(var)) {
+      continue;
+    }
+    CleanupAttr attr;
+    attr.var = var;
+    attr.routine = var->cleanup_routine;
+    attr.block = block;
+    active_cleanup_attrs.push_back(attr);
+  }
+}
+
+void FuncEmitter::emit_cleanup_call(a_variable_ptr var) {
+  a_routine_ptr rout = var->cleanup_routine;
+  if (rout == NULL) return;
+  std::string name = routine_symbol_name(rout);
+  bool defined = rout->function_def_number != NULL_function_def_number;
+  Val addr = var_storage(var);
+  ensure_open();
+  ++invoke_suppress;
+  emit("%s @%s ptr(void) %%%d", defined ? "call" : "call.ext", name.c_str(),
+       addr.n);
+  --invoke_suppress;
+}
+
+void FuncEmitter::emit_block_cleanup_attrs(a_statement_ptr block) {
+  for (size_t i = active_cleanup_attrs.size(); i > 0; i--) {
+    CleanupAttr &attr = active_cleanup_attrs[i - 1];
+    if (attr.block == block) emit_cleanup_call(attr.var);
+  }
+}
+
+void FuncEmitter::pop_block_cleanup_attrs(a_statement_ptr block) {
+  while (!active_cleanup_attrs.empty() &&
+         active_cleanup_attrs.back().block == block) {
+    active_cleanup_attrs.pop_back();
+  }
+}
+
+void FuncEmitter::emit_cleanup_attrs_from(size_t base) {
+  if (base > active_cleanup_attrs.size()) base = active_cleanup_attrs.size();
+  for (size_t i = active_cleanup_attrs.size(); i > base; i--) {
+    emit_cleanup_call(active_cleanup_attrs[i - 1].var);
+  }
+}
+
+void FuncEmitter::emit_destruction_call(Val addr, a_routine_ptr dtor) {
+  // The same complete-object case as in call_emit: never call the
+  // subobject destructor without its VTT argument.
+  if (a_routine_ptr complete = complete_destructor_for(dtor, 1)) {
+    dtor = complete;
+  }
+  bool defined = dtor->function_def_number != NULL_function_def_number;
+  std::string name = routine_symbol_name(dtor);
+  ensure_open();
+  ++invoke_suppress;
+  int result = new_value();
+  emit("%%%d:ptr(void) = %s @%s ptr(void) %%%d", result,
+       defined ? "call" : "call.ext", name.c_str(), addr.n);
+  --invoke_suppress;
+}
+
+void FuncEmitter::emit_destruction_region(Val base, a_type_ptr type,
+                                          a_routine_ptr dtor,
+                                          unsigned long long offset) {
+  type = skip_typerefs(type);
+  if (type->kind == (a_type_kind)tk_array) {
+    a_type_ptr elem_ty = type->variant.array.element_type;
+    unsigned long long n =
+        (unsigned long long)type->variant.array.variant.number_of_elements;
+    unsigned long long stride = (unsigned long long)skip_typerefs(elem_ty)->size;
+    for (unsigned long long i = n; i > 0; i--) {
+      emit_destruction_region(base, elem_ty, dtor, offset + (i - 1) * stride);
+    }
+    return;
+  }
+  Val addr = offset == 0 ? base : byte_offset_addr(base, offset, type);
+  emit_destruction_call(addr, dtor);
+}
+
+void FuncEmitter::emit_cleanup_to(size_t base, size_t cleanup_base) {
   if (base > lifetime_scopes.size()) base = lifetime_scopes.size();
-  std::map<an_object_lifetime_ptr, bool> allowed;
-  for (size_t i = base; i < lifetime_scopes.size(); i++) {
+  emit_cleanup_attrs_from(cleanup_base);
+  // Lifetimes that enclose the handler survive it. The state chain is
+  // innermost-first, so the first enclosing lifetime ends the list.
+  std::map<an_object_lifetime_ptr, bool> enclosing;
+  for (size_t i = 0; i < base; i++) {
     if (lifetime_scopes[i]->lifetime != NULL) {
-      allowed.emplace(lifetime_scopes[i]->lifetime, true);
+      enclosing.emplace(lifetime_scopes[i]->lifetime, true);
     }
   }
   for (a_dynamic_init_ptr d : active_destructions) {
-    if (d->lifetime != NULL && !allowed.count(d->lifetime)) {
-      // The state chain runs innermost-first; everything past the
-      // handler boundary belongs to an enclosing scope.
+    if (d->lifetime != NULL && enclosing.count(d->lifetime)) {
       break;
     }
-    if (d->destructor == NULL || !has_destruction_location(d)) continue;
-    Val addr = destruction_address(d);
+    if (d->destructor == NULL || !destruction_has_location(d)) continue;
     a_routine_ptr dtor = d->destructor;
-    // The same complete-object case as in call_emit: never call the
-    // subobject destructor without its VTT argument.
-    if (a_routine_ptr complete = complete_destructor_for(dtor, 1)) {
-      dtor = complete;
+    Val addr = destruction_address(d);
+    a_type_ptr var_ty =
+        d->variable != NULL ? skip_typerefs(d->variable->type) : NULL;
+    if (var_ty != NULL && var_ty->kind == (a_type_kind)tk_array) {
+      emit_destruction_region(addr, var_ty, dtor, 0);
+    } else {
+      emit_destruction_call(addr, dtor);
     }
-    bool defined =
-        dtor->function_def_number != NULL_function_def_number;
-    std::string name = routine_symbol_name(dtor);
-    ensure_open();
-    ++invoke_suppress;
-    int result = new_value();
-    emit("%%%d:ptr(void) = %s @%s ptr(void) %%%d", result,
-         defined ? "call" : "call.ext", name.c_str(), addr.n);
-    --invoke_suppress;
   }
 }
 
@@ -3993,7 +5594,8 @@ void FuncEmitter::emit_eh_dispatch(EhScope *pad) {
       }
       if (target_index < 0) target_index = (int)eh_scopes.size();
     }
-    emit_cleanup_to(target != NULL ? target->lifetime_base : 0);
+    emit_cleanup_to(target != NULL ? target->lifetime_base : 0,
+                    target != NULL ? target->cleanup_base : 0);
     for (int i = (int)eh_scopes.size() - 1; i > target_index; --i) {
       EhScope *inner = eh_scopes[i];
       if (inner->cleanup_expr == NULL) continue;
@@ -4092,6 +5694,206 @@ void FuncEmitter::emit_throw(an_expr_node_ptr expr) {
   terminated = true;
 }
 
+static int asm_template_max_operand(const std::string &text) {
+  int max_index = -1;
+  for (size_t i = 0; i + 1 < text.size(); i++) {
+    if (text[i] != '%') continue;
+    if (text[i + 1] == '%') {
+      i++;
+      continue;
+    }
+    if (text[i + 1] >= '0' && text[i + 1] <= '9') {
+      int value = text[i + 1] - '0';
+      if (value > max_index) max_index = value;
+    }
+  }
+  return max_index;
+}
+
+void FuncEmitter::emit_inline_asm_stmt(an_asm_entry_ptr entry) {
+  std::vector<a_label_ptr> asm_labels;
+  std::vector<std::string> label_names;
+  if (entry->is_asm_goto) {
+    for (a_label_list_ptr l = entry->labels; l != NULL; l = l->next) {
+      a_label_ptr label = l->label;
+      if (label == NULL || label->source_corresp.name == NULL) {
+        unsupported("asm goto label without a name");
+      }
+      asm_labels.push_back(label);
+      label_names.push_back(std::string(label->source_corresp.name));
+    }
+    if (asm_labels.empty()) unsupported("asm goto without labels");
+  }
+  std::string template_text = asm_template_text(entry->asm_string);
+  std::vector<std::string> ops;
+  std::vector<std::pair<unsigned, std::pair<Val, a_type_ptr>>> plus_outputs;
+  unsigned outputs = 0;
+  unsigned inputs = 0;
+  for (an_asm_operand_ptr op = entry->operands; op != NULL; op = op->next) {
+    bool is_output = op->modifiers != (an_asm_operand_modifier)aom_input;
+    if (is_output) outputs++;
+    else inputs++;
+  }
+  unsigned output_index = 0;
+  for (an_asm_operand_ptr op = entry->operands; op != NULL; op = op->next) {
+    bool is_output = op->modifiers != (an_asm_operand_modifier)aom_input;
+    std::string constraint = asm_operand_constraint_text(op);
+    an_expr_node_ptr expr = op->expression;
+    if (expr == NULL) unsupported("asm operand without an expression");
+    a_type_ptr expr_ty = skip_typerefs(expr->type);
+    constraint =
+        asm_normalize_constraint(constraint, type_is_aggregate(expr_ty));
+    if (is_output) {
+      if (get_top_level_type_qualifiers(expr->type) & TQ_CONST) {
+        unsupported("asm output writes a read-only object");
+      }
+      if (bitfield_ref(expr, NULL)) {
+        unsupported("bit-field asm output");
+      }
+      Val addr = place(expr);
+      if (op->modifiers == (an_asm_operand_modifier)aom_modify) {
+        plus_outputs.push_back(
+            std::make_pair(output_index, std::make_pair(addr, expr->type)));
+      }
+      std::string item = asm_quote(constraint) + " " + ty_name(expr->type) +
+                         " %" + std::to_string(addr.n);
+      if (op->name != NULL) {
+        item += " name=" + asm_quote(std::string(op->name));
+      }
+      ops.push_back(item);
+      output_index++;
+      continue;
+    }
+    bool memory = constraint.find('m') != std::string::npos ||
+                  constraint.find('o') != std::string::npos ||
+                  constraint.find('V') != std::string::npos ||
+                  constraint.find('p') != std::string::npos;
+    Val value;
+    a_type_ptr operand_ty = expr->type;
+    if (memory) {
+      if (yields_place(expr)) {
+        value = place(expr);
+      } else {
+        Val slot = alloca(expr->type);
+        if (expr->kind == (an_expr_node_kind)enk_constant) {
+          store_const_into(slot, expr->variant.constant.ptr, expr->type);
+        } else {
+          Val v = eval_rvalue(expr);
+          store_or_copy(slot, v, expr->type);
+        }
+        value = slot;
+      }
+    } else {
+      value = eval_rvalue(expr);
+      if (type_is_aggregate(expr_ty)) operand_ty = void_ptr_il_type();
+    }
+    std::string item = asm_quote(constraint) + " " + ty_name(operand_ty) + " " +
+                       opnd(value);
+    std::string body = constraint;
+    if (!body.empty() && (body[0] == '=' || body[0] == '+' || body[0] == '&')) {
+      body.erase(0, 1);
+    }
+    if (body.size() == 1 && body[0] >= '0' && body[0] <= '9') {
+      item += " tie=" + std::string(1, body[0]);
+    }
+    if (op->name != NULL) item += " name=" + asm_quote(std::string(op->name));
+    ops.push_back(item);
+  }
+  int max_operand = asm_template_max_operand(template_text);
+  unsigned total_operands = outputs + inputs;
+  if (max_operand >= (int)total_operands) {
+    unsigned missing = (unsigned)max_operand + 1 - total_operands;
+    if (inputs != 0 || missing > plus_outputs.size()) {
+      unsupported("asm template operand index is out of range");
+    }
+    for (unsigned i = 0; i < missing; i++) {
+      unsigned output_index = plus_outputs[i].first;
+      Val addr = plus_outputs[i].second.first;
+      a_type_ptr ty = plus_outputs[i].second.second;
+      Val value = load(addr, ty);
+      std::string item = asm_quote("0") + " " + ty_name(ty) + " " + opnd(value);
+      item += " tie=" + std::to_string(output_index);
+      ops.push_back(item);
+    }
+  }
+  std::string line = "inline.asm " + asm_quote(template_text);
+  line += " out=" + std::to_string(outputs);
+  line += " ops=[";
+  for (size_t i = 0; i < ops.size(); i++) {
+    if (i > 0) line += ", ";
+    line += ops[i];
+  }
+  line += "] clobbers=[";
+  bool first_clobber = true;
+  for (a_named_register_list_ptr c = entry->clobbers; c != NULL; c = c->next) {
+    const char *name = asm_clobber_name(c->reg);
+    if (name == NULL) continue;
+    if (!first_clobber) line += ", ";
+    first_clobber = false;
+    line += asm_quote(name);
+  }
+  line += "] labels=[";
+  for (size_t i = 0; i < label_names.size(); i++) {
+    if (i > 0) line += ", ";
+    line += asm_quote(label_names[i]);
+  }
+  line += "]";
+  if (entry->is_volatile) line += " volatile";
+  if (!entry->gnu_asm_form) line += " basic";
+  ensure_open();
+  if (asm_labels.empty()) {
+    emit("%s", line.c_str());
+    return;
+  }
+  int sel = new_value();
+  emit("%%%d:i64 = %s", sel, line.c_str());
+  a_type bty = synth_bool_type();
+  for (size_t i = 0; i < asm_labels.size(); i++) {
+    ensure_open();
+    int n = new_value();
+    emit("%%%d:bool = icmp.eq %%%d, %d", n, sel, (int)i + 1);
+    int next = new_block();
+    emit_brif(val(n, &bty), label_block(asm_labels[i]), -1, next, -1);
+    start_block(next);
+  }
+}
+
+bool FuncEmitter::vla_type_byte_size(a_type_ptr type, Val *bytes) {
+  a_type_ptr cur = skip_typerefs(type);
+  a_type i64 = synth_int_type(64, TRUE);
+  Val total = int_const(1, &i64);
+  while (cur->kind == (a_type_kind)tk_array) {
+    Val extent;
+    if (cur->variant.array.is_vla) {
+      auto it = vla_type_extents.find(cur);
+      if (it == vla_type_extents.end()) return false;
+      extent = it->second;
+    } else if (cur->variant.array.is_variable_size_array) {
+      return false;
+    } else {
+      extent = int_const(
+          (long long)cur->variant.array.variant.number_of_elements, &i64);
+    }
+    ensure_open();
+    int n = new_value();
+    emit("%%%d:i64 = mul %s, %s", n, opnd(total).c_str(),
+         opnd(extent).c_str());
+    total = val(n, &i64);
+    cur = skip_typerefs(cur->variant.array.element_type);
+  }
+  unsigned long long elem_size = (unsigned long long)cur->size;
+  if (elem_size != 1) {
+    Val size = int_const((long long)elem_size, &i64);
+    ensure_open();
+    int n = new_value();
+    emit("%%%d:i64 = mul %s, %s", n, opnd(total).c_str(),
+         opnd(size).c_str());
+    total = val(n, &i64);
+  }
+  *bytes = total;
+  return true;
+}
+
 void FuncEmitter::walk_statements(a_statement_ptr stmt) {
   for (; stmt != NULL; stmt = stmt->next) {
     walk_statement(stmt);
@@ -4114,7 +5916,27 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
         lifetime.lifetime = block_scope->lifetime;
         lifetime_scopes.push_back(&lifetime);
       }
-      walk_statements(stmt->variant.block.statements);
+      push_block_cleanup_attrs(block_scope, stmt);
+      std::vector<a_statement_ptr> stmts;
+      for (a_statement_ptr s = stmt->variant.block.statements; s != NULL;
+           s = s->next) {
+        stmts.push_back(s);
+      }
+      // A block's normal destruction calls are its trailing statements;
+      // cleanup functions run before them (GCC runs a cleanup function
+      // before the destructor of the same variable).
+      size_t split = stmts.size();
+      while (split > 0 && statement_is_destructor_call(stmts[split - 1])) {
+        split--;
+      }
+      for (size_t i = 0; i < split; i++) walk_statement(stmts[i]);
+      if (split == stmts.size()) {
+        if (!terminated) emit_block_cleanup_attrs(stmt);
+      } else {
+        emit_block_cleanup_attrs(stmt);
+        for (size_t i = split; i < stmts.size(); i++) walk_statement(stmts[i]);
+      }
+      pop_block_cleanup_attrs(stmt);
       if (pushed) lifetime_scopes.pop_back();
       break;
     }
@@ -4337,9 +6159,11 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
           if (!type_is_aggregate(skip_typerefs(ret_ty))) {
             v = convert(v, stmt->expr->type, ret_ty);
           }
+          emit_cleanup_attrs_from(0);
           emit_alloca_drain();
           emit("ret %s", opnd(v).c_str());
         } else {
+          emit_cleanup_attrs_from(0);
           emit_alloca_drain();
           emit("ret");
         }
@@ -4350,9 +6174,11 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
           // A value-less return in a non-void function: unreachable
           // code after a [[noreturn]] call. Keep the terminator well
           // formed.
+          emit_cleanup_attrs_from(0);
           emit_alloca_drain();
           emit("ret undef");
         } else {
+          emit_cleanup_attrs_from(0);
           emit_alloca_drain();
           emit("ret");
         }
@@ -4360,9 +6186,15 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
       terminated = true;
       break;
     }
-    case stmk_goto:
+    case stmk_goto: {
+      auto it = label_cleanup_depth.find(stmt->variant.label.ptr);
+      if (it != label_cleanup_depth.end() &&
+          active_cleanup_attrs.size() > it->second) {
+        emit_cleanup_attrs_from(it->second);
+      }
       emit_br(label_block(stmt->variant.label.ptr));
       break;
+    }
     case stmk_label:
       start_block(label_block(stmt->variant.label.ptr));
       break;
@@ -4372,11 +6204,52 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
       // Locals are declared from the block's associated scope (see
       // declare_block_locals); the statement itself carries nothing.
       break;
+    case stmk_set_vla_size: {
+      a_vla_dimension_ptr vd = stmt->variant.vla_dimension;
+      a_type i64 = synth_int_type(64, TRUE);
+      Val extent;
+      if (vd->dimension_expr != NULL) {
+        extent = convert(eval_rvalue(vd->dimension_expr),
+                         vd->dimension_expr->type, &i64);
+      } else {
+        auto it = vla_dimension_values.find(vd->original_dimension);
+        if (it == vla_dimension_values.end()) {
+          unsupported("VLA dimension copy without its original extent");
+        }
+        extent = it->second;
+      }
+      vla_dimension_values[vd] = extent;
+      if (vd->type != NULL) vla_type_extents[vd->type] = extent;
+      break;
+    }
+    case stmk_vla_decl: {
+      if (stmt->variant.vla.is_typedef_decl) break;
+      a_variable_ptr var = stmt->variant.vla.variant.variable;
+      if (var == NULL || !var->is_vla) break;
+      Val bytes;
+      if (!vla_type_byte_size(var->type, &bytes)) {
+        unsupported("VLA with an unavailable runtime bound");
+      }
+      ensure_open();
+      int p = new_value();
+      emit("%%%d:ptr(void) = call.ext @malloc i64 %s", p,
+           opnd(bytes).c_str());
+      a_type_ptr elem =
+          skip_typerefs(var->type)->variant.array.element_type;
+      Val ptr = convert(val(p, void_ptr_il_type()), void_ptr_il_type(),
+                        synth_ptr_il_type(elem));
+      auto slot = slots.find(var);
+      if (slot == slots.end()) {
+        unsupported("VLA declaration without a pointer slot");
+      }
+      store(val(slot->second, NULL), ptr);
+      break;
+    }
     case stmk_try_block:
       emit_try_block(stmt);
       break;
     case stmk_asm:
-      unsupported("inline asm statement");
+      emit_inline_asm_stmt(stmt->variant.asm_entry);
       break;
     default:
       unsupported_f("statement kind %d (in '%s')", (int)stmt->kind,
@@ -4417,6 +6290,14 @@ void scan_const_strings(a_constant_ptr con) {
   } else if (con->kind == (a_constant_repr_kind)ck_address &&
              con->variant.address.kind == (an_address_base_kind)abk_constant) {
     scan_const_strings(con->variant.address.variant.constant);
+  } else if (con->kind == (a_constant_repr_kind)ck_init_repeat) {
+    scan_const_strings(con->variant.init_repeat.constant);
+  } else if (con->kind == (a_constant_repr_kind)ck_designator) {
+    scan_const_strings(con->next);
+  } else if (con->kind == (a_constant_repr_kind)ck_template_param &&
+             con->variant.template_param.kind ==
+                 (a_template_param_constant_kind)tpck_dependent_constant) {
+    scan_const_strings(con->variant.template_param.variant.constant);
   }
 }
 
@@ -4482,7 +6363,7 @@ void emit_variable(a_variable_ptr var) {
     // but never for a definition.
     if (var->storage_class == (a_storage_class)sc_extern) {
       std::fprintf(f_out, ".dataextern @%s ty=ptr(void)\n",
-                   entity_name(&var->source_corresp, "variable").c_str());
+                   global_name_for_variable(var).c_str());
       return;
     }
     unsupported_f("variable '%s' with an unwritten type",
@@ -4509,7 +6390,7 @@ void emit_variable(a_variable_ptr var) {
   std::string init = "zeroinit";
   switch (var->init_kind) {
     case initk_static:
-      init = const_init_text(var->initializer.constant);
+      init = const_init_for_type(var->initializer.constant, var->type);
       break;
     case initk_zero:
     case initk_function_local:
@@ -4520,7 +6401,7 @@ void emit_variable(a_variable_ptr var) {
       if (dip != NULL &&
           dip->kind == (a_dynamic_init_kind)dik_constant &&
           !dip->follows_an_exec_statement) {
-        init = const_init_text(dip->variant.constant.ptr);
+        init = const_init_for_type(dip->variant.constant.ptr, var->type);
       } else if (var->initialization_rewritten_as_assignment) {
         // The dynamic init runs in a generated __sti__ routine before
         // main; the storage starts zeroed.
@@ -4620,6 +6501,7 @@ void emit_builtin_support_externs() {
   } entries[] = {
       {"malloc", "sig=(i64) -> ptr(void)"},
       {"free", "sig=(ptr(void)) -> void"},
+      {"hypot", "sig=(f64, f64) -> f64"},
   };
   for (const auto &entry : entries) {
     if (emitted_extern_syms.count(entry.name)) continue;
@@ -4651,20 +6533,58 @@ void emit_eh_runtime_externs() {
 }
 
 void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
-  current_entity = "function " + std::string(entity_name(&rout->source_corresp, "routine"));
+  current_entity = "function " + global_name_for_routine(rout);
   // Special member functions (sfk_constructor/destructor/...) are
   // ordinary routines after lowering: their bodies contain the full
   // D0/D1/D2, C1/C2 and copy/move lowering, so nothing is filtered
-  // here. The scope's residual constructor_inits list is bookkeeping
-  // only -- lower_ctor_init/lower_dtor_init already expanded every
-  // entry into the body statements -- so it is ignored.
+  // here. A destructor's constructor_inits list still identifies the
+  // epilogue member/base destructions and their `this`-relative
+  // locations.
   FuncEmitter em;
   em.func_scope = scope;
   em.func_rout = rout;
+  if (rout->special_kind == (a_special_function_kind)sfk_destructor) {
+    // Destructor epilogue entries come from the constructor-init list
+    // and have no IL location. Record `this`-relative offsets before
+    // seeding the cleanup state.
+    for (a_constructor_init_ptr ci = scope->variant.routine.constructor_inits;
+         ci != NULL; ci = ci->next) {
+      a_dynamic_init_ptr di = ci->initializer;
+      if (di == NULL &&
+          ci->kind == (a_constructor_init_kind)cik_field &&
+          ci->variant.field != NULL) {
+        di = ci->variant.field->initializer;
+      }
+      if (di == NULL) continue;
+      FuncEmitter::CtorCleanupLoc loc;
+      if (ci->kind == (a_constructor_init_kind)cik_field) {
+        loc.offset = ci->variant.field->offset;
+        loc.type = ci->variant.field->type;
+      } else if (ci->kind == (a_constructor_init_kind)cik_direct_base_class) {
+        loc.offset = ci->variant.base_class->offset;
+        loc.type = ci->variant.base_class->type;
+        loc.is_virtual = ci->variant.base_class->is_virtual;
+      } else if (ci->kind ==
+                 (a_constructor_init_kind)cik_virtual_base_class) {
+        loc.type = ci->variant.base_class->type;
+        loc.is_virtual = true;
+      } else {
+        continue;
+      }
+      em.ctor_cleanup_locs[di] = loc;
+    }
+    // A destructor's member subobjects are still alive when its body
+    // starts; seed the epilogue destruction list so a throwing call in
+    // the body unwinds through them.
+    if (scope->lifetime != NULL) {
+      em.set_cleanup_state(scope->lifetime->destructions);
+    }
+  }
   // Collect the function-wide exception type table and whether a
   // landing pad/personality are needed before printing the `.func`
   // line (the personality is a declaration attribute).
   em.scan_eh_statement(scope->assoc_block);
+  em.scan_label_cleanup_depths(scope->assoc_block, 0);
   em.finalize_eh_types();
   // The function scope's local static variable init entries: their
   // constants are in this function's memory region and must be
@@ -4747,7 +6667,7 @@ void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
   f_out = outer_out;
   bool eh = em.saw_try || em.emitted_invoke;
   std::fprintf(f_out, ".func @%s%s %s%s\n",
-               entity_name(&rout->source_corresp, "routine").c_str(),
+               global_name_for_routine(rout).c_str(),
                attrs.c_str(), sig.c_str(),
                eh ? " personality=@__gxx_personality_v0" : "");
   if (body_len != 0) std::fwrite(body, 1, body_len, f_out);
@@ -4782,6 +6702,19 @@ void scan_const_var_deps(a_constant_ptr con, std::vector<a_variable_ptr> &deps) 
       } else if (con->variant.address.kind ==
                  (an_address_base_kind)abk_constant) {
         scan_const_var_deps(con->variant.address.variant.constant, deps);
+      }
+      break;
+    case ck_init_repeat:
+      scan_const_var_deps(con->variant.init_repeat.constant, deps);
+      break;
+    case ck_designator:
+      scan_const_var_deps(con->next, deps);
+      break;
+    case ck_template_param:
+      if (con->variant.template_param.kind ==
+          (a_template_param_constant_kind)tpck_dependent_constant) {
+        scan_const_var_deps(con->variant.template_param.variant.constant,
+                            deps);
       }
       break;
     default:
