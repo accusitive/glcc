@@ -104,21 +104,76 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                         other => panic!("glcc native backend: asm operand {other:?} was not allocated"),
                     }
                 }
-                let (bytes, _, _, _) = crate::asm::blob_x86_64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i))
+                let (bytes, relocs, sides, text_symbols) = crate::asm::blob_x86_64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i))
                     .unwrap_or_else(|reason| panic!("glcc native backend: inline asm encoding failed: {reason}"));
                 out.bytes.extend_from_slice(&bytes);
-                for (rel, symop) in &blob.sym_relocs {
+                // The probe at selection time used stand-in registers,
+                // whose encodings can differ in length from the
+                // allocated ones; re-pair the fresh offsets with the
+                // symbols resolved during selection.
+                assert_eq!(relocs.len(), blob.sym_relocs.len());
+                for (rel, (resolved, symop)) in relocs.iter().zip(&blob.sym_relocs) {
                     out.relocs.push(RelocReq {
                         at: rel.offset,
                         size: rel.size,
                         pcrel: rel.pcrel,
                         addend: rel.addend,
-                        local: rel.local.clone(),
+                        local: resolved.local.clone(),
                         sym: symop.clone(),
                     });
                 }
-                out.sides = blob.side_sections.clone();
-                out.text_symbols = blob.text_symbols.clone();
+                assert_eq!(sides.len(), blob.side_sections.len());
+                out.sides = sides
+                    .into_iter()
+                    .zip(blob.side_sections.iter())
+                    .map(|(side, resolved)| {
+                        assert_eq!(side.relocs.len(), resolved.relocs.len());
+                        crate::machine::AsmSideSection {
+                            name: side.name,
+                            write: side.write,
+                            exec: side.exec,
+                            nobits: side.nobits,
+                            data: side.data,
+                            relocs: side
+                                .relocs
+                                .into_iter()
+                                .zip(resolved.relocs.iter())
+                                .map(|(rel, (resolved, symop))| {
+                                    (
+                                        crate::machine::AsmSymReloc {
+                                            offset: rel.offset,
+                                            size: rel.size,
+                                            pcrel: rel.pcrel,
+                                            addend: rel.addend,
+                                            local: resolved.local.clone(),
+                                            sym: resolved.sym.clone(),
+                                        },
+                                        symop.clone(),
+                                    )
+                                })
+                                .collect(),
+                            symbols: side
+                                .symbols
+                                .into_iter()
+                                .map(|sym| crate::machine::AsmSideSymbol {
+                                    name: sym.name,
+                                    value: sym.value,
+                                    global: sym.global,
+                                    weak: sym.weak,
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect();
+                out.text_symbols = text_symbols
+                    .into_iter()
+                    .map(|sym| crate::machine::AsmSideSymbol {
+                        name: sym.name,
+                        value: sym.value,
+                        global: sym.global,
+                        weak: sym.weak,
+                    })
+                    .collect();
             }
             other => panic!("glcc native backend: cannot encode pseudo op {other:?}"),
         };

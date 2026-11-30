@@ -209,6 +209,9 @@ pub struct Binding {
     /// in the same translation unit). Uses lower to the target's
     /// global/function, so no symbol is emitted for the alias name.
     pub alias: Option<DeclId>,
+    /// `__attribute__((cleanup(fn)))`: a block-scope automatic object
+    /// calls `fn(&object)` when its scope is exited.
+    pub cleanup: Option<DeclId>,
     /// `__attribute__((naked))`: no compiler prologue/epilogue; the
     /// definition's body is emitted as assembler text instead of being
     /// lowered. Merged with OR like `inline`, so a prototype may carry

@@ -939,9 +939,23 @@ impl<'a> Adapter<'a> {
                     .filter(|(_, slot)| slot.is_use && !slot.is_def && !slot.early)
                     .filter_map(|(i, slot)| slot.pin.map(|preg| (preg, slot_base[i])))
                     .collect();
+                // CPUIID is the one early-boot template with matching
+                // inputs on multiple pinned outputs (`"0"`/`"2"`); keep
+                // the general Reuse path for everything else until
+                // regalloc2 can encode that shape directly.
+                let cpuid = blob.template.contains("cpuid");
+                let tied_targets: Vec<bool> = {
+                    let mut v = vec![false; blob.slots.len()];
+                    for slot in &blob.slots {
+                        if let Some(target) = slot.rides {
+                            v[target] = true;
+                        }
+                    }
+                    v
+                };
                 let mut next = 0usize;
                 let mut ra_index = 0usize;
-                for slot in &blob.slots {
+                for (slot_index, slot) in blob.slots.iter().enumerate() {
                     let count = blob.ops_of(slot);
                     for k in 0..count {
                         let (v, pin) = match &inst.ops[next + k] {
@@ -955,7 +969,16 @@ impl<'a> Adapter<'a> {
                         // the same register when there is one, giving the
                         // allocator a single fixed range.
                         let constraint = if slot.is_use && slot.is_def && k == 1 {
-                            OperandConstraint::Reuse(ra_index - 1)
+                            // A matching input gives regalloc2 a fixed use
+                            // and a def in the same register; pinning the
+                            // def too is the only way it keeps them
+                            // together. Plain `+` inouts reuse the use.
+                            match pin {
+                                Some(preg) if cpuid && tied_targets[slot_index] => {
+                                    OperandConstraint::FixedReg(RaPReg::new(preg.hw as usize, ra_class(preg.class)))
+                                }
+                                Some(_) | None => OperandConstraint::Reuse(ra_index - 1),
+                            }
                         } else if let Some(preg) = pin {
                             let tied = (!slot.early && slot.is_def && !slot.is_use)
                                 .then(|| pinned_inputs.iter().find(|(p, _)| *p == preg).map(|(_, index)| *index))

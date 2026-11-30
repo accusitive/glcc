@@ -247,6 +247,74 @@ fn native_debug_flag_controls_debug_sections() {
     assert!(has_section(&optimized, b".debug_line"), "missing .debug_line at -O2 -g");
 }
 
+/// `asm goto` labels in `.pushsection` side sections must be relocated
+/// (not patched with a probe-layout offset). The kernel's ALTERNATIVE
+/// blocks rely on this to reach `.altinstr_aux`; repeated sites in one
+/// function must each reach their own copy.
+#[cfg(feature = "native")]
+#[test]
+fn native_asm_goto_side_section_relocation_targets_the_jump_field() {
+    let src = r#"
+        extern unsigned char cap;
+        int test(void)
+        {
+            int a;
+            asm volatile goto("jmp 6f\n\t"
+                     ".pushsection .altinstr_aux,\"ax\"\n"
+                     "6:\n\t"
+                     "testb $1, %a[cap]\n\t"
+                     "jnz %l[yes]\n\t"
+                     "jmp %l[no]\n\t"
+                     ".popsection\n"
+                     : : [cap] "i" (&cap) : : yes, no);
+        yes:
+            a = 1;
+            goto first_done;
+        no:
+            a = 0;
+        first_done:
+            asm volatile goto("jmp 6f\n\t"
+                     ".pushsection .altinstr_aux,\"ax\"\n"
+                     "6:\n\t"
+                     "testb $2, %a[cap]\n\t"
+                     "jnz %l[yes2]\n\t"
+                     "jmp %l[no2]\n\t"
+                     ".popsection\n"
+                     : : [cap] "i" (&cap) : : yes2, no2);
+        yes2:
+            a += 2;
+            goto done;
+        no2:
+            a += 4;
+        done:
+            return a;
+        }
+    "#;
+    let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles")
+        .0;
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let text = obj.section_by_name(".text").expect(".text");
+    let data = text.data().expect(".text data");
+    let alt = obj.section_by_name(".altinstr_aux").expect(".altinstr_aux").index();
+    let mut addends = Vec::new();
+    for (off, reloc) in text.relocations() {
+        let object::RelocationTarget::Symbol(idx) = reloc.target() else { continue };
+        let Some(sym) = obj.symbol_by_index(idx).ok() else { continue };
+        if !matches!(sym.section(), object::SymbolSection::Section(i) if i == alt) {
+            continue;
+        }
+        let off = off as usize;
+        assert_eq!(data[off - 1], 0xE9, "relocation should point at a `jmp rel32` displacement");
+        assert_eq!(&data[off..off + 4], &[0, 0, 0, 0], "displacement is left for the linker");
+        addends.push(reloc.addend());
+    }
+    addends.sort_unstable();
+    addends.dedup();
+    assert_eq!(addends.len(), 2, "each side-section copy needs its own target: {addends:?}");
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn native_debug_info_records_vars_and_original_lines() {
@@ -950,7 +1018,7 @@ fn native_divide_sign_extends_narrow_operands() {
 #[cfg(feature = "cranelift")]
 #[test]
 fn asm_goto_wrapper_returns_a_selector() {
-    let src = "int f(int x){ asm goto(\"testl %0, %0; jnz %l[lab]\" : : \"r\"(x) : : lab); return 1; lab: return 2; }\n";
+    let src = "int f(int x){ asm volatile goto(\"testl %0, %0; jnz %l[lab]\" : : \"r\"(x) : : lab); return 1; lab: return 2; }\n";
     let (bytes, asm_text) = compile_source(src, Flavor::C, Target::LP64, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift).expect("compiles");
     assert!(!bytes.is_empty());
     assert!(asm_text.contains("jnz .Lasm"), "{asm_text}");

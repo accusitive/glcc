@@ -1349,6 +1349,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 // definition); see `Sema::weak_extern_inline`.
                 weak: attrs.is_weak() || specifiers.attrs.is_weak() || self.weak_annotation || (self.sema.weak_extern_inline && specifiers.is_inline() && !specifiers.has_storage(StorageClass::Static)),
                 alias: None,
+                cleanup: None,
                 naked,
                 is_async,
                 inline: specifiers.is_inline(),
@@ -1413,6 +1414,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                         destructor: None,
                         weak: false,
                         alias: None,
+                        cleanup: None,
                         naked: false,
                         noinline: false,
                         gnu_inline: false,
@@ -1664,6 +1666,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     destructor: None,
                     weak: false,
                     alias: None,
+                    cleanup: None,
                     naked: false,
                     noinline: false,
                     gnu_inline: false,
@@ -3538,6 +3541,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 destructor: None,
                 weak: false,
                 alias: None,
+                cleanup: None,
                 naked: false,
                 noinline: false,
                 gnu_inline: false,
@@ -3633,6 +3637,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 destructor: None,
                 weak: false,
                 alias: None,
+                cleanup: None,
                 naked: false,
                 noinline: false,
                 gnu_inline: false,
@@ -4315,6 +4320,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                 destructor: if kind == BindingKind::Func { suffix.destructor } else { None },
                 weak: suffix.is_weak() || specifiers.attrs.is_weak() || self.weak_annotation,
                 alias,
+                cleanup: if !file_scope && kind == BindingKind::Var && !block_static {
+                    suffix.cleanup.or(specifiers.attrs.cleanup).and_then(|name| self.sema.lookup_symbol(name))
+                } else {
+                    None
+                },
                 naked,
                 is_async,
                 inline: kind == BindingKind::Func && specifiers.is_inline(),
@@ -4980,6 +4990,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                         destructor: None,
                         weak: false,
                         alias: None,
+                        cleanup: None,
                         naked: false,
                         noinline: false,
                         gnu_inline: false,
@@ -6125,6 +6136,17 @@ impl<'a, 'b> Parser<'a, 'b> {
                     let target = self.intern.get_or_intern(&body);
                     out.alias = out.alias.or(Some(target));
                     self.expect_punct(Punctuator::RParen);
+                } else if normalized == "cleanup" {
+                    self.tokens.advance();
+                    let func = match self.tokens.advance().map(|located| located.val) {
+                        Some(Token::Identifier(sym)) => sym,
+                        other => {
+                            let span = self.peek_span();
+                            return self.fail(span, format!("attribute `cleanup` needs a function name, got {}", self.describe_token(other)));
+                        }
+                    };
+                    out.cleanup = out.cleanup.or(Some(func));
+                    self.expect_punct(Punctuator::RParen);
                 } else if normalized == "section" {
                     // `section("name")`: the object lands in that
                     // section (bare-metal vector tables, `.noinit`, ...).
@@ -6541,6 +6563,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     destructor: None,
                     weak: false,
                     alias: None,
+                    cleanup: None,
                     naked: false,
                     noinline: false,
                     gnu_inline: false,
@@ -8134,6 +8157,10 @@ pub(crate) struct GnuAttributes {
     /// named one's storage; the spelling is resolved to the target's
     /// declaration when the declaration is registered.
     pub alias: Option<SymbolU32>,
+    /// `__attribute__((cleanup(fn)))`: call `fn(&object)` when a
+    /// block-scope automatic object goes out of scope. Kernel guard
+    /// helpers (`scoped_guard`, `CLASS`) rely on this.
+    pub cleanup: Option<SymbolU32>,
     /// `__attribute__((section("name")))`: place the object (or a naked
     /// function) in that section; the linker script decides where the
     /// section lands.
@@ -8184,6 +8211,7 @@ impl GnuAttributes {
         self.constructor = self.constructor.or(other.constructor);
         self.destructor = self.destructor.or(other.destructor);
         self.alias = self.alias.or(other.alias);
+        self.cleanup = self.cleanup.or(other.cleanup);
         self.section = self.section.or(other.section);
         self.asm_label = self.asm_label.or(other.asm_label);
         self.prism.merge(other.prism);

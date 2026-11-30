@@ -390,6 +390,38 @@ fn noinline_prototype_blocks_inlining() {
     assert_eq!(jit_run_main(module), 42);
 }
 
+/// A weak definition is only a fallback for a strong override in
+/// another translation unit: inlining it would freeze the weak body
+/// (the kernel's empty `vmemmap_set_pmd` fallback vs x86's real one).
+#[test]
+fn weak_definition_is_not_inlined() {
+    let src = "__attribute__((weak)) int w(int x) { return x + 1; }\n\
+               int main(void) { return w(1); }";
+    let mut module = lower_module(src);
+    run_opt_pipeline(&mut module);
+    let dump = mir::display::dump_module(&module);
+    let main_fn = module.funcs.iter().find(|f| f.name == "main").expect("main lowered");
+    let calls = main_fn
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .any(|inst| matches!(main_fn.insts[*inst].kind, mir::InstKind::Call { .. }));
+    assert!(calls, "weak call was inlined:\n{dump}");
+    assert_eq!(jit_run_main(module), 2);
+}
+
+/// `__attribute__((cleanup))` calls run when the object's scope exits
+/// (the kernel's `scoped_guard`/`CLASS` helpers depend on this).
+#[test]
+fn cleanup_attribute_runs_on_scope_exit() {
+    let src = "int g;\n\
+               void bump(int *p) { g = *p + 1; }\n\
+               int main(void) { { int x __attribute__((cleanup(bump))) = 41; } return g; }";
+    let mut module = lower_module(src);
+    run_opt_pipeline(&mut module);
+    assert_eq!(jit_run_main(module), 42);
+}
+
 /// `x / 1` and `x % 1` fold away at -O2. The dividend loads a
 /// mutable global, so ConstFold cannot reach them: only the
 /// identity rules can.

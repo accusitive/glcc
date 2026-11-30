@@ -134,8 +134,11 @@ impl Inline {
                 // move the re-entry point with it without marking the
                 // caller, whose promoted slots are then stale after
                 // `longjmp`.
-                if module.funcs[callee].noinline || module.funcs[callee].returns_twice {
-                    if std::env::var_os("GLCC_INLDBG").is_some() { eprintln!("INLDBG skip noinline/rtw {}", module.funcs[callee].name); }
+                // A weak definition is the fallback for a strong override
+                // in another translation unit (the kernel's
+                // `vmemmap_set_pmd`), so the call must stay symbolic.
+                if module.funcs[callee].noinline || module.funcs[callee].returns_twice || module.funcs[callee].weak {
+                    if std::env::var_os("GLCC_INLDBG").is_some() { eprintln!("INLDBG skip noinline/rtw/weak {}", module.funcs[callee].name); }
                     continue;
                 }
                 let marked = module.funcs[callee].inline;

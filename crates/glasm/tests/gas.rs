@@ -1,7 +1,7 @@
 //! GAS/AT&T frontend tests: semantic link-and-run checks against the
 //! system assembler's behavior, plus the asm glcc's own driver emits.
 
-use object::read::{Object, ObjectSymbol};
+use object::read::{Object, ObjectSection, ObjectSymbol};
 use std::process::Command;
 
 fn assemble(src: &str, obj: &std::path::Path) -> Result<(), String> {
@@ -534,6 +534,18 @@ UACCESS movzbl (%rax),%edx
         Ok(_) => {}
         Err(errs) => panic!("mixed macro arguments failed: {errs:?}"),
     }
+}
+
+#[test]
+fn iret_and_far_return_keep_their_operand_size() {
+    let dir = std::env::temp_dir();
+    let path = dir.join("glasm-gas-sized-returns.o");
+    assemble(".text\niretq\nretfq\niretw\n", &path).expect("assemble");
+    let bytes = std::fs::read(&path).expect("read object");
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let text = obj.section_by_name(".text").expect(".text");
+    assert_eq!(text.data().expect("text data"), &[0x48, 0xCF, 0x48, 0xCB, 0x66, 0xCF]);
+    std::fs::remove_file(&path).ok();
 }
 
 #[test]

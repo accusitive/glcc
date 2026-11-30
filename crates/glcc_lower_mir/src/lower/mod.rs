@@ -90,6 +90,10 @@ pub(crate) struct Frame {
     /// The pointer slots of the function's VLA objects, drained at every
     /// return. Each slot holds the site's current allocation or null.
     pub(crate) vla_slots: Vec<mir::Value>,
+    /// Automatic objects with `__attribute__((cleanup(fn)))`, grouped by
+    /// lexical scope. Emitted in reverse declaration order on scope exit
+    /// and before every `return`.
+    pub(crate) cleanup_scopes: Vec<Vec<(fe::sema::DeclId, fe::sema::DeclId)>>,
 }
 
 impl Frame {
@@ -107,6 +111,7 @@ impl Frame {
             alloca_head: None,
             vla_extents: HashMap::new(),
             vla_slots: Vec::new(),
+            cleanup_scopes: Vec::new(),
         }
     }
 }

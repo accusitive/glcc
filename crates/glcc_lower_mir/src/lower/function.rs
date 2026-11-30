@@ -119,6 +119,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         globals: &HashMap<fe::sema::DeclId, mir::Global>,
         compound: &fe::parse::Compound,
     ) {
+        frame.cleanup_scopes.push(Vec::new());
         for item in compound.items {
             match item {
                 fe::parse::BlockItem::Decl { ids, .. } => {
@@ -129,6 +130,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 fe::parse::BlockItem::Stmt(stmt) => self.lower_stmt(module, func, frame, funcs, externs, globals, stmt),
             }
         }
+        let scope = frame.cleanup_scopes.pop().expect("compound scope");
+        self.emit_cleanups(module, func, frame, funcs, externs, globals, scope);
     }
 
     pub(crate) fn lower_local(
@@ -179,6 +182,40 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         frame.slots.insert(id, slot);
         if let Some(init) = self.sema.inits.get(&id) {
             self.lower_init(module, func, frame, funcs, externs, globals, slot, &binding.ty, init);
+        }
+        if let Some(cleanup) = binding.cleanup {
+            frame
+                .cleanup_scopes
+                .last_mut()
+                .expect("cleanup object outside a cleanup scope")
+                .push((id, cleanup));
+        }
+    }
+
+    /// Emit the `cleanup(fn)` calls for one scope, last declaration first.
+    fn emit_cleanups(
+        &self,
+        module: &mut mir::ModuleBuilder,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        funcs: &HashMap<fe::sema::DeclId, mir::Func>,
+        externs: &HashMap<fe::sema::DeclId, mir::Extern>,
+        globals: &HashMap<fe::sema::DeclId, mir::Global>,
+        scope: Vec<(fe::sema::DeclId, fe::sema::DeclId)>,
+    ) {
+        if frame.current.is_none() {
+            return;
+        }
+        for (var, cleanup) in scope.into_iter().rev() {
+            let addr = self.place_of_var(func, frame, globals, var);
+            let kind = if let Some(&callee) = funcs.get(&cleanup) {
+                mir::InstKind::Call { callee, args: [addr].into_iter().collect() }
+            } else if let Some(&target) = externs.get(&cleanup) {
+                mir::InstKind::CallExtern { target, args: [addr].into_iter().collect() }
+            } else {
+                continue;
+            };
+            self.emit(func, frame, kind, mir::Ty::Void);
         }
     }
 
@@ -473,6 +510,10 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                         self.undef_value(func, result_ty)
                     }))
                 };
+                let scopes = frame.cleanup_scopes.clone();
+                for scope in scopes.into_iter().rev() {
+                    self.emit_cleanups(module, func, frame, funcs, externs, globals, scope);
+                }
                 self.terminate(func, frame, mir::Terminator::Return { val });
             }
             fe::parse::Stmt::Compound(inner) => self.lower_compound(module, func, frame, funcs, externs, globals, inner),
@@ -579,6 +620,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             }
             fe::parse::Stmt::For { init, cond, step, body, .. } => {
                 let labels = core::mem::take(&mut frame.pending_loop_labels);
+                frame.cleanup_scopes.push(Vec::new());
                 match init {
                     fe::parse::ForInit::Decl(ids) => {
                         for id in *ids {
@@ -637,6 +679,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     self.branch(func, frame, header, vec![]);
                 }
                 frame.current = Some(exit);
+                let scope = frame.cleanup_scopes.pop().expect("for scope");
+                self.emit_cleanups(module, func, frame, funcs, externs, globals, scope);
             }
             fe::parse::Stmt::Break { label, .. } => {
                 // Loops and `switch`es share one stack so `break`

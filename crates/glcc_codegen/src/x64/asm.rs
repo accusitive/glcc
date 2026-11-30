@@ -36,7 +36,7 @@ pub(super) fn select_asm(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let is_goto = !block.labels.is_empty();
     let unique = crate::asm::next_site();
 
-    let plan = crate::asm::plan_x86_64(block, mir, sel.module);
+    let mut plan = crate::asm::plan_x86_64(block, mir, sel.module);
 
     // Probe: render the template with stand-in registers (real pregs
     // where a constraint pins one) and let glasm reject anything it
@@ -48,29 +48,32 @@ pub(super) fn select_asm(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let (sym_relocs, side_sections, text_symbols) = match crate::asm::blob_x86_64(&block.template, &plan.slots, &block.labels, block.is_basic, is_goto, unique, &probe_of) {
         Ok((_, relocs, sides, text_symbols)) => {
             let resolve_one = |rel: &crate::asm::FragmentReloc| -> (crate::machine::AsmSymReloc, crate::machine::SymOperand) {
+                // A defined local label is rebased later against its
+                // own output section. glasm reports a cross-section
+                // label either as a section symbol (`<section X>`) or
+                // with its (section, offset) pair; normalise both to the
+                // latter. A label in `.text` lands inside the enclosing
+                // function, everything else in a side section.
+                let local = rel.local.clone().or_else(|| {
+                    rel.sym
+                        .strip_prefix("<section ")
+                        .and_then(|s| s.strip_suffix('>'))
+                        .map(|s| (s.to_string(), 0))
+                });
+                // Local labels are section-relative data, not callable
+                // symbols: use PC32 rather than PLT32 so the linker keeps
+                // them relative to their section.
                 let reloc = match (rel.pcrel, rel.size) {
+                    (true, 4) if local.is_some() => crate::machine::RelocKind::PcRel32,
                     (true, 4) => crate::machine::RelocKind::Plt32,
                     (false, 8) => crate::machine::RelocKind::Abs64,
                     (false, 4) => crate::machine::RelocKind::Abs32S,
                     (p, s) => panic!("glcc native backend: inline asm symbol field (pcrel={p}, size={s}) is not supported"),
                 };
-                if rel.local.is_some() {
-                    // Fragment-local label: the caller synthesizes a
-                    // symbol at its position (or retargets `.text`
-                    // locals to the enclosing function).
+                if let Some(local) = local {
                     return (
-                        crate::machine::AsmSymReloc { offset: rel.offset, size: rel.size, pcrel: rel.pcrel, addend: rel.addend, local: rel.local.clone(), sym: rel.sym.clone() },
+                        crate::machine::AsmSymReloc { offset: rel.offset, size: rel.size, pcrel: rel.pcrel, addend: rel.addend, local: Some(local), sym: rel.sym.clone() },
                         crate::machine::SymOperand { target: crate::machine::SymTarget::Named(FRAG_LOCAL), reloc, addend: 0 },
-                    );
-                }
-                // `<section X>`: a fragment-local label in the fragment's
-                // own text; it resolves against the enclosing function's
-                // symbol once the blob's offset within the function is
-                // added to the addend.
-                if rel.sym.starts_with("<section ") {
-                    return (
-                        crate::machine::AsmSymReloc { offset: rel.offset, size: rel.size, pcrel: rel.pcrel, addend: rel.addend, local: None, sym: rel.sym.clone() },
-                        crate::machine::SymOperand { target: crate::machine::SymTarget::Func(sel.func_id.expect("selecting without a function id")), reloc, addend: 0 },
                     );
                 }
                 // Symbols the module does not declare (GCC asm may
@@ -118,7 +121,8 @@ TEMPLATE:
 
     let mut ops: smallvec::SmallVec<[Operand; 4]> = smallvec::smallvec![];
     let mut slot_vregs: Vec<Option<crate::machine::VReg>> = vec![None; plan.slots.len()];
-    for (i, slot) in plan.slots.iter().enumerate() {
+    for i in 0..plan.slots.len() {
+        let slot = plan.slots[i].clone();
         match &slot.kind {
             crate::machine::AsmSlotKind::Imm(_) | crate::machine::AsmSlotKind::SymImm { .. } => {}
             crate::machine::AsmSlotKind::Mem => {

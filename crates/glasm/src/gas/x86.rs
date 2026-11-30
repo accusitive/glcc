@@ -139,6 +139,13 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
             return insn(intel, None, None, false);
         }
     }
+    // Far returns and interrupts have no operands, so their operand-size
+    // suffix is part of the mnemonic (iretq/retfq need the table's REX.W);
+    // stripping it would turn `iretq` into plain `iret`.
+    const SIZED_NO_OPERAND: &[&str] = &["iret", "iretw", "iretd", "iretq", "retf", "retfw", "retfd", "retfq"];
+    if SIZED_NO_OPERAND.contains(&mn) && crate::parse::opcode_index(mn).is_some() {
+        return insn(leak(mn), None, None, false);
+    }
     // Integer forms take precedence over same-named SSE mnemonics
     // (movq the SSE move vs movq the integer alias).
     if let Some((base, size)) = strip_size_suffix(mn) {
