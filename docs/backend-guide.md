@@ -213,7 +213,8 @@ assemble it:
 `glasm` provides:
 
 - `glasm::gas::assemble_to_elf(src, arch)` — GAS/AT&T front end for x86-64,
-  AArch64, and RISC-V, producing ELF64. This is the path the driver uses.
+  AArch64, RISC-V, and PowerPC64 (object output only), producing ELF64.
+  This is the path the driver uses.
 - `glasm::assemble_to_elf64(src)` — NASM/Intel-syntax x86-64 convenience
   entry point.
 - A native assembler used by the native backend for inline asm and the

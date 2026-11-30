@@ -76,7 +76,7 @@ Codegen (last -O* wins, like gcc; default -O0):
   -fbackend=cranelift|native
                      code generator: Cranelift when the build has it
                      (default), else the in-repo native backend
-                     (x86-64/aarch64 Linux ELF only). Each backend can
+                     (x86-64/aarch64/ppc64 Linux ELF). Each backend can
                      be compiled out with cargo features; selecting one
                      that is not built in is an error.
   -O0                no optimization, best debug fidelity
@@ -108,9 +108,10 @@ Language level:
                      `__cdecl`, `__intN`; clang: `_Float32`/`_Float64`).
                      All on by default.
 Target (native by default):
-  --target=T         compile for T: x86_64, aarch64, riscv64, or
+  --target=T         compile for T: x86_64, aarch64, riscv64, ppc64, or
                      x86_64-windows (short names or triples, e.g.
-                     aarch64-linux-gnu or x86_64-w64-mingw32); forwards
+                     aarch64-linux-gnu, powerpc64-linux-gnu, or
+                     x86_64-w64-mingw32); forwards
                      --target= to clang and the link driver, and selects
                      the frontend sizes and the Cranelift ISA. Cross
                      linking needs a matching GLCC_CC. x86_64-windows
@@ -231,9 +232,10 @@ fn argv_target(argv: &[OsString]) -> Target {
             }
         } else if s == "--target"
             && let Some(next) = it.next()
-                && let Some(t) = Target::from_name(&next.to_string_lossy()) {
-                    target = t;
-                }
+            && let Some(t) = Target::from_name(&next.to_string_lossy())
+        {
+            target = t;
+        }
     }
     target
 }
@@ -321,4 +323,3 @@ pub fn run(argv: Vec<OsString>, flavor: Flavor) -> i32 {
         Err(Fail::Quiet) => 1,
     }
 }
-

@@ -765,7 +765,10 @@ fn target_flag() {
     assert_eq!(parse(&["--target=aarch64", "a.c"]).target, Target::AARCH64);
     assert_eq!(parse(&["--target", "riscv64", "a.c"]).target, Target::RISCV64);
     assert_eq!(parse(&["--target=aarch64-linux-gnu", "a.c"]).target, Target::AARCH64);
+    assert_eq!(parse(&["--target=ppc64", "a.c"]).target, Target::PPC64);
+    assert_eq!(parse(&["--target=powerpc64-linux-gnu", "a.c"]).target, Target::PPC64);
     assert_eq!(parse(&["--target=x86_64", "a.c"]).target, Target::X86_64);
+    assert!(parse_args(&args(&["--target=ppc64le", "a.c"])).is_err());
     // Last wins, like -O.
     assert_eq!(parse(&["--target=aarch64", "--target=riscv64", "a.c"]).target, Target::RISCV64);
     // Unknown targets are hard errors.
@@ -909,6 +912,25 @@ fn native_extern_globals_stay_undefined() {
     let obj = object::File::parse(&*bytes).expect("object parses");
     let sym = obj.symbols().find(|s| s.name() == Ok("ext_counter")).expect("ext_counter symbol");
     assert!(!sym.is_definition(), "a declaration must not define storage");
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn native_ppc64_emits_big_endian_elfv1_descriptors() {
+    let src = "long add(long a, long b) { return a + b; }\n";
+    let (bytes, _) = compile_source(src, Flavor::C, Target::PPC64, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles");
+    assert_eq!(&bytes[..4], b"\x7fELF");
+    assert_eq!((bytes[4], bytes[5]), (2, 2), "ELF64 big-endian");
+    assert_eq!(&bytes[18..20], &[0, 21], "EM_PPC64");
+    let e_flags = u32::from_be_bytes(bytes[48..52].try_into().expect("e_flags"));
+    assert_eq!(e_flags & 3, 1, "EF_PPC64_ABI selects ELFv1");
+    let obj = object::File::parse(&*bytes).expect("object parses");
+    assert_eq!(obj.architecture(), object::Architecture::PowerPc64);
+    obj.section_by_name(".opd").expect(".opd section");
+    let add = obj.symbol_by_name("add").expect("add symbol");
+    assert!(add.is_definition(), "add is defined");
+    assert!(add.section_index().is_some(), "function symbols carry a section");
 }
 
 #[cfg(feature = "cranelift")]

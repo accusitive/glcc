@@ -75,6 +75,8 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool) ->
     let mut extern_syms: Vec<Option<usize>> = vec![None; mir.externs.len()];
     let mut func_text_offset: Vec<Option<u32>> = vec![None; mir.funcs.len()];
     let mut named_syms: NamedSyms = NamedSyms::new();
+    let (data_reloc64, data_reloc32) = isa.elf_data_relocs();
+    let descriptors = isa.function_descriptors();
 
     // Pre-create every symbol row so functions can reference data
     // defined later in the module.
@@ -124,10 +126,12 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool) ->
             let sym = func_syms[fi.index()].expect("function symbol");
             let start = asm.sections[0].data.len() as u32;
             func_text_offset[fi.index()] = Some(start);
-            asm.sections[0].data.extend_from_slice(&[0xCC]); // int3 stub
-            asm.symbols[sym].defined = true;
-            asm.symbols[sym].sect = Some(0);
-            asm.symbols[sym].value = start as i64;
+            if isa.big_endian() {
+                asm.sections[0].data.extend_from_slice(&[0x7F, 0xE0, 0x00, 0x08]); // trap
+            } else {
+                asm.sections[0].data.push(0xCC); // int3 stub
+            }
+            define_function(&mut asm, sym, &f.name, start, descriptors, data_reloc64);
             continue;
         };
         printer.function(&mf, isa);
@@ -151,22 +155,19 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool) ->
         );
         asm.sections[0].data.extend_from_slice(&tb.text);
         asm.relocs.append(&mut tb.out_relocs);
-        asm.symbols[sym].defined = true;
-        asm.symbols[sym].sect = Some(0);
-        asm.symbols[sym].value = start as i64;
+        define_function(&mut asm, sym, &f.name, start, descriptors, data_reloc64);
         if let Some(debug) = &mut debug_info {
             crate::debug::collect_function(debug, f, &mf, mir, tb.text.len() as u32, &tb.srclocs);
         }
     }
 
-    let (data_reloc64, data_reloc32) = isa.elf_data_relocs();
     for (gi, g) in mir.globals.iter_enumerated() {
         if g.external {
             // Declarations only: no storage, an undefined symbol.
             sym_index(&mut asm, &mut global_syms, gi.index(), false, &g.name, g.local, g.weak, true);
             continue;
         }
-        emit_global(&mut asm, &func_syms, &mut global_syms, &extern_syms, gi.index(), g, data_reloc64, data_reloc32)?;
+        emit_global(&mut asm, &func_syms, &mut global_syms, &extern_syms, gi.index(), g, data_reloc64, data_reloc32, isa.big_endian())?;
     }
 
     emit_init_array(&mut asm, mir, &func_syms, data_reloc64);
@@ -394,6 +395,48 @@ fn resolve_function_refs(
     }
 }
 
+/// Define a function symbol at its code offset, going through an
+/// ELFv1 function descriptor first on big-endian PowerPC64. The code
+/// symbol is local (`.L<name>`); callers that take its address see the
+/// descriptor, while direct intra-object calls are patched to the code.
+fn define_function(asm: &mut AsmModule, sym: usize, name: &str, start: u32, descriptors: bool, r_type64: u32) {
+    if !descriptors {
+        asm.symbols[sym].defined = true;
+        asm.symbols[sym].sect = Some(0);
+        asm.symbols[sym].value = start as i64;
+        return;
+    }
+    let code_symbol = asm.symbols.len();
+    asm.symbols.push(Symbol {
+        name: format!(".L{name}"),
+        defined: true,
+        seen: true,
+        extern_: false,
+        global: false,
+        weak: false,
+        sect: Some(0),
+        value: start as i64,
+    });
+    let opd = ensure_section(asm, ".opd", SectionFlags::Data);
+    asm.sections[opd].align = 8;
+    let at = asm.sections[opd].data.len() as i64;
+    asm.sections[opd].data.extend_from_slice(&[0u8; 24]);
+    asm.relocs.push(Reloc {
+        section: opd,
+        offset: at,
+        size: 8,
+        pcrel: false,
+        addend: 0,
+        target: RelocTarget::Symbol(code_symbol),
+        r_type: r_type64,
+    });
+    // Words 1 (TOC base) and 2 (environment pointer) stay zero: this
+    // backend addresses globals absolutely and does not use a TOC.
+    asm.symbols[sym].defined = true;
+    asm.symbols[sym].sect = Some(opd);
+    asm.symbols[sym].value = at;
+}
+
 fn sym_index(
     asm: &mut AsmModule,
     table: &mut [Option<usize>],
@@ -430,13 +473,20 @@ fn emit_global(
     g: &glcc_mir::GlobalData,
     r_type64: u32,
     r_type32: u32,
+    big_endian: bool,
 ) -> Result<(), String> {
     let size = g.ty.size_bytes() as usize;
     let (section, data) = match &g.init {
         None => (ensure_section(asm, ".bss", SectionFlags::Bss), vec![0u8; size]),
         Some(Const::Zero) => (section_for_global(asm, g), vec![0u8; size]),
-        Some(Const::Bytes(b)) => (section_for_global(asm, g), b.clone()),
-        Some(c) => (section_for_global(asm, g), const_bytes(c, size)),
+        Some(Const::Bytes(b)) => {
+            let mut image = b.clone();
+            if big_endian {
+                crate::endian::image_to_big(&g.ty, &mut image);
+            }
+            (section_for_global(asm, g), image)
+        }
+        Some(c) => (section_for_global(asm, g), const_bytes(c, size, big_endian)),
     };
     let start = asm.sections[section].data.len() as u64;
     asm.sections[section].data.extend_from_slice(&data);
@@ -491,18 +541,27 @@ fn ensure_section(asm: &mut AsmModule, name: &str, flags: SectionFlags) -> usize
 
 /// Scalar/aggregate constant image bytes; aggregate-level relocations
 /// ride separately in `GlobalData::relocs` over a zeroed image.
-fn const_bytes(c: &Const, size: usize) -> Vec<u8> {
+fn const_bytes(c: &Const, size: usize, big_endian: bool) -> Vec<u8> {
     let mut out = vec![0u8; size];
-    match c {
-        Const::Int { value, .. } => {
-            let bytes = value.to_le_bytes();
-            let n = bytes.len().min(size);
-            out[..n].copy_from_slice(&bytes[..n]);
+    let write = |raw_le: [u8; 16], width: usize, out: &mut [u8]| {
+        let n = width.min(size);
+        if big_endian {
+            for i in 0..n {
+                out[i] = raw_le[n - 1 - i];
+            }
+        } else {
+            out[..n].copy_from_slice(&raw_le[..n]);
         }
-        Const::Float { bits, .. } => {
-            let bytes = bits.to_le_bytes();
-            let n = bytes.len().min(size);
-            out[..n].copy_from_slice(&bytes[..n]);
+    };
+    match c {
+        Const::Int { bits, value } => write(value.to_le_bytes(), (*bits as usize).div_ceil(8), &mut out),
+        Const::Float { kind, bits } => {
+            let width = match kind {
+                glcc_mir::FloatKind::F32 => 4,
+                glcc_mir::FloatKind::F64 => 8,
+                _ => 16,
+            };
+            write(bits.to_le_bytes(), width, &mut out);
         }
         Const::Null | Const::Undef | Const::Zero | Const::Bytes(_) => {}
     }

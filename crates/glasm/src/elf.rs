@@ -17,6 +17,13 @@ pub fn write_module_elf(module: &Module, arch: crate::arch::Arch) -> Result<Vec<
 
 pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8>, String> {
     let mut obj = Object::new(BinaryFormat::Elf, backend.object_arch(), backend.endianness());
+    if let Some(e_flags) = backend.e_flags() {
+        obj.flags = object::FileFlags::Elf {
+            os_abi: object::elf::ELFOSABI_NONE,
+            abi_version: 0,
+            e_flags: object::elf::FileFlags(e_flags),
+        };
+    }
 
     let mut section_ids: Vec<SectionId> = Vec::with_capacity(module.sections.len());
     for s in &module.sections {
@@ -67,9 +74,16 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
             (false, None) if sym.defined => SymbolSection::Absolute,
             (false, None) => SymbolSection::Undefined,
         };
-        let kind = match sym.sect.map(|si| &module.sections[si].flags) {
-            Some(SectionFlags::Text) => SymbolKind::Text,
-            Some(_) => SymbolKind::Data,
+        let kind = match sym.sect.map(|si| &module.sections[si]) {
+            Some(section) if section.name == ".opd" => {
+                // ELFv1 PowerPC function symbols live in `.opd` but are
+                // still STT_FUNC (the linker follows the descriptor).
+                SymbolKind::Text
+            }
+            Some(section) => match section.flags {
+                SectionFlags::Text => SymbolKind::Text,
+                _ => SymbolKind::Data,
+            },
             None => SymbolKind::Unknown,
         };
         // Explicit flags: the object crate maps Scope::Linkage to

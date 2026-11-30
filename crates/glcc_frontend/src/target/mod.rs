@@ -98,13 +98,15 @@ pub struct Target {
 /// Instruction set family. Data model and ABI are decided by `arch`
 /// together with [`Os`] — x86-64 carries both LP64 Linux and LLP64
 /// Windows variants — and the backend maps each combination to its
-/// Cranelift ISA/ABI lowering. Every supported target is
-/// little-endian.
+/// Cranelift ISA/ABI lowering. All targets are little-endian except
+/// big-endian PowerPC64 (`ppc64`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
     X86_64,
     Aarch64,
     Riscv64,
+    /// 64-bit big-endian PowerPC (PS3-era PowerPC 2.02 + AltiVec).
+    Ppc64,
 }
 
 /// Operating system / ABI family. Selects the data model where it
@@ -296,6 +298,52 @@ impl Target {
         little_endian: true,
     };
 
+    /// 64-bit big-endian PowerPC Linux (ELFv1, PowerPC 2.02 + AltiVec).
+    /// Matches `clang --target=powerpc64-linux-gnu`: unsigned plain
+    /// `char`, signed 32-bit `wchar_t`, a pointer-sized `va_list`
+    /// (old-style, a single `char *`), and big-endian bit-field order.
+    ///
+    /// `long double` is IBM 128-bit double-double. The frontend has no
+    /// double-double arithmetic, so it is modelled as F128 here (same
+    /// size and alignment); the backend rejects its arithmetic loudly.
+    pub const PPC64: Target = Target {
+        arch: Arch::Ppc64,
+        os: Os::Linux,
+        env: Env::Msvc,
+        long_double: LongDoubleKind::F128,
+        va_list_size: 8,
+        va_list_align: 8,
+        bool_size: 1,
+        bool_align: 1,
+        char_size: 1,
+        char_align: 1,
+        char_signed: false,
+        wchar_signed: true,
+        wchar_size: 4,
+        short_size: 2,
+        short_align: 2,
+        int_size: 4,
+        int_align: 4,
+        long_size: 8,
+        long_align: 8,
+        long_long_size: 8,
+        long_long_align: 8,
+        int128_size: 16,
+        int128_align: 16,
+        float_size: 4,
+        float_align: 4,
+        double_size: 8,
+        double_align: 8,
+        long_double_size: 16,
+        long_double_align: 16,
+        pointer_size: 8,
+        pointer_align: 8,
+        enum_size: 4,
+        enum_align: 4,
+        max_useful_align: 16,
+        little_endian: false,
+    };
+
     /// x86-64 Windows (LLP64, Microsoft x64 ABI): signed plain
     /// `char`, 32-bit `long`, `long double` == `double`, 16-bit
     /// unsigned `wchar_t`, `size_t` == `unsigned long long`, and a
@@ -377,6 +425,7 @@ impl Target {
             (Arch::X86_64, Os::Linux, _) => "x86_64",
             (Arch::Aarch64, _, _) => "aarch64",
             (Arch::Riscv64, _, _) => "riscv64",
+            (Arch::Ppc64, _, _) => "ppc64",
         }
     }
 
@@ -392,6 +441,7 @@ impl Target {
             (Arch::X86_64, Os::Linux, _) => "x86_64-linux-gnu",
             (Arch::Aarch64, _, _) => "aarch64-linux-gnu",
             (Arch::Riscv64, _, _) => "riscv64-linux-gnu",
+            (Arch::Ppc64, _, _) => "powerpc64-linux-gnu",
         }
     }
 
@@ -434,6 +484,9 @@ impl Target {
             "x86_64" | "x64" | "amd64" => Arch::X86_64,
             "aarch64" | "arm64" => Arch::Aarch64,
             "riscv64" => Arch::Riscv64,
+            // Little-endian `ppc64le` is a different ABI (ELFv2) and is
+            // deliberately not accepted here.
+            "ppc64" | "powerpc64" => Arch::Ppc64,
             _ => return None,
         };
         Some(match (arch, os, env) {
@@ -442,6 +495,7 @@ impl Target {
             (Arch::X86_64, Os::Linux, _) => Target::X86_64,
             (Arch::Aarch64, _, _) => Target::AARCH64,
             (Arch::Riscv64, _, _) => Target::RISCV64,
+            (Arch::Ppc64, _, _) => Target::PPC64,
         })
     }
 
@@ -480,4 +534,3 @@ impl Target {
 
 #[cfg(test)]
 mod tests;
-

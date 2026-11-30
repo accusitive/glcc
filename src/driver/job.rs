@@ -121,7 +121,7 @@ pub struct Job {
     pub integrated_as: bool,
     /// Code generator: `-fbackend=cranelift|native`; the build's default
     /// is Cranelift when the `cranelift` feature is compiled in, else the
-    /// native machine-code backend (x86-64/aarch64 Linux ELF only).
+    /// native machine-code backend (x86-64/aarch64/ppc64 Linux ELF).
     pub backend: Backend,
     /// Whether `backend` came from `-fbackend=` rather than the build's
     /// default, which is chosen after the target is known.
@@ -316,4 +316,3 @@ pub(crate) fn warn_unused_link_inputs(job: &Job, action: &str) {
 pub(crate) fn has_compilable(job: &Job) -> bool {
     job.order.iter().any(|item| matches!(item, OrderItem::Input(_)))
 }
-

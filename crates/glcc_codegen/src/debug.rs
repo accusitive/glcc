@@ -72,6 +72,7 @@ pub(crate) fn frame_base_register(isa: &dyn TargetIsa) -> u16 {
     match isa.asm_arch() {
         glasm::Arch::X86_64 => 6,   // DWARF %rbp
         glasm::Arch::Aarch64 => 29, // DWARF x29
+        glasm::Arch::Ppc64 => 31,   // DWARF r31
         other => panic!("glcc native backend: no DWARF frame base for {}", other.name()),
     }
 }
@@ -129,15 +130,25 @@ pub(crate) fn attach(asm: &mut AsmModule, debug: &LoweredDebug, module: &mir::Mo
     }
 
     let (r_type64, r_type32) = isa.elf_data_relocs();
+    // ELFv1 function symbols name their `.opd` descriptor; DWARF wants
+    // the code address, which is the local `.L<name>` symbol.
+    let function_name = |name: &str| -> String {
+        if isa.function_descriptors() && module.funcs.iter().any(|f| f.name == name) {
+            format!(".L{name}")
+        } else {
+            name.to_string()
+        }
+    };
     for reloc in &built.relocs {
         let section_name = built.sections.get(reloc.section).ok_or("debug relocation in a missing section")?.name;
         let section = *section_indices.get(section_name).ok_or("debug section was not emitted")?;
         let (target, r_type) = match &reloc.target {
             glcc_dwarf::DebugRelocTarget::Symbol(name) => {
+                let name = function_name(name);
                 let symbol = asm
                     .symbols
                     .iter()
-                    .position(|symbol| symbol.name == *name)
+                    .position(|symbol| symbol.name == name)
                     .ok_or_else(|| format!("debug info references unknown symbol '{name}'"))?;
                 let r_type = match reloc.size {
                     8 => r_type64,

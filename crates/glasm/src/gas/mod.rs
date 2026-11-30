@@ -50,6 +50,9 @@ impl LexMode {
             Arch::X86_64 => LexMode::X86,
             Arch::Riscv32 | Arch::Riscv64 => LexMode::Riscv,
             Arch::Aarch64 => LexMode::A64,
+            // Unsupported for input, but the lexer mode still has to be
+            // a valid value; `#` immediates are the least surprising.
+            Arch::Ppc64 => LexMode::A64,
         }
     }
 }
@@ -96,7 +99,10 @@ pub fn parse_module(src: &str, arch: Arch) -> Result<Vec<Stmt>, Vec<ParseError>>
         Ok(stmts)
     } else {
         if std::env::var_os("GLCC_DUMP_FAILED_ASM").is_some() {
-            let _ = std::fs::write("/tmp/glcc-pp-out.s", expanded.iter().map(|(text, line)| format!("{text} !line {line}\n")).collect::<String>());
+            let _ = std::fs::write(
+                "/tmp/glcc-pp-out.s",
+                expanded.iter().map(|(text, line)| format!("{text} !line {line}\n")).collect::<String>(),
+            );
         }
         Err(errors)
     }

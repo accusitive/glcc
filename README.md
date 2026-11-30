@@ -1,6 +1,6 @@
 # GLCC - George Lewis's C Compiler
 
-C compiler targeting x86_64 linux/windows, risc-v linux, and aarch64 linux
+C compiler targeting x86_64 linux/windows, risc-v linux, aarch64 linux, and big-endian ppc64 linux
 It was once mostly handwritten but has now been ~90%+ diluted to AI slop. Its tested extensively against existing test suites so I presume its ok. don't use in production
 The parser should be fairly portable/extensible if you want to programmatically parse C code and reason about it from Rust without dependencies (works on web for example)
 

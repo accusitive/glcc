@@ -1,0 +1,145 @@
+use glcc_mir::{Function, Inst, InstKind, Ty, Value};
+
+use crate::machine::{MInst, Operand, Reg, Width};
+use crate::sel::{FuncSel, result_vreg, value_width};
+
+use super::helpers::{check_no_quad, float_width};
+use super::mem::copy_bytes;
+use super::regs;
+use super::tables::{Op, op_id};
+
+/// Old-style (ELFv1 big-endian) va_list: a single pointer into the
+/// caller's contiguous parameter area. The entry hook set
+/// `va_overflow_disp` to the first anonymous slot relative to fp.
+pub(super) fn va_start(sel: &mut FuncSel, mir: &Function, ap: Value) {
+    let dst = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::Lea),
+        Width::W64,
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(dst)),
+            Operand::Mem(crate::machine::MemOperand {
+                base: Some(Reg::P(crate::machine::PReg::gpr(regs::R31))),
+                index: None,
+                scale: 0,
+                disp: sel.va_overflow_disp,
+                sym: None,
+            }),
+        ],
+    ));
+    let m = sel.mem_of(mir, ap);
+    sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(m)]));
+}
+
+fn load_cur(sel: &mut FuncSel, mir: &Function, ap: Value) -> crate::machine::VReg {
+    let cur = sel.alloc_vreg();
+    let m = sel.mem_of(mir, ap);
+    sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Mem(m)]));
+    cur
+}
+
+fn store_cur(sel: &mut FuncSel, mir: &Function, ap: Value, cur: crate::machine::VReg) {
+    let m = sel.mem_of(mir, ap);
+    sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Mem(m)]));
+}
+
+fn add_const(sel: &mut FuncSel, src: crate::machine::VReg, imm: i64) -> crate::machine::VReg {
+    let dst = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::AddI),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(imm)],
+    ));
+    dst
+}
+
+pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
+    let InstKind::VaArg { ap } = mir.insts[inst].kind else { unreachable!() };
+    let res = mir.insts[inst].result.expect("va_arg has a result");
+    let ty = mir.values[res].ty.clone();
+    check_no_quad(&ty);
+    if matches!(ty, Ty::WideInt { .. }) {
+        panic!("glcc native backend: va_arg of {ty:?} is not yet supported");
+    }
+    let cur = load_cur(sel, mir, ap);
+
+    if ty.is_aggregate() {
+        let align = glcc_mir::ty::ty_align(&ty).max(1);
+        let mut ptr = cur;
+        if align > 8 {
+            // Round up to the aggregate's alignment (a power of two).
+            let plus = add_const(sel, ptr, align as i64 - 1);
+            let mask = sel.alloc_vreg();
+            let m = -(align as i64); // ty_align is a power of two
+            sel.emit(MInst::new(
+                sel.isa.const_move_op(m),
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(Reg::V(mask)), Operand::Imm(m)],
+            ));
+            let rounded = sel.alloc_vreg();
+            sel.emit(MInst::new(
+                op_id(Op::AndRR),
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(Reg::V(rounded)), Operand::Reg(Reg::V(plus)), Operand::Reg(Reg::V(mask))],
+            ));
+            ptr = rounded;
+        }
+        let slot = sel.slot(ty.size_bytes().max(1) as u32, align.max(8) as u32);
+        sel.set_slot(res, slot);
+        let dst = crate::machine::MemOperand {
+            base: Some(Reg::FI(slot)),
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: None,
+        };
+        let src = crate::machine::MemOperand {
+            base: Some(Reg::V(ptr)),
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: None,
+        };
+        copy_bytes(sel, &dst, &src, ty.size_bytes(), align.min(8));
+        let next = add_const(sel, ptr, ty.size_bytes().next_multiple_of(8) as i64);
+        store_cur(sel, mir, ap, next);
+        return true;
+    }
+
+    let dst = result_vreg(sel, mir, inst);
+    if matches!(ty, Ty::Float(_)) {
+        let width = float_width(mir, res);
+        sel.emit(MInst::new(
+            op_id(Op::FLoad),
+            width,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::V(cur)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None
+                })
+            ],
+        ));
+    } else {
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            value_width(&ty),
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::V(cur)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None
+                })
+            ],
+        ));
+    }
+    let next = add_const(sel, cur, 8);
+    store_cur(sel, mir, ap, next);
+    true
+}

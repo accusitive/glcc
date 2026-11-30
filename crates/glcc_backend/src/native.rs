@@ -3,12 +3,13 @@
 use glcc_frontend::target::Arch;
 use glcc_mir::Module;
 
-use crate::{support, BackendError, EmitOptions, Emitted, MirBackend, Target};
+use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target, support};
 
 /// MIR → machine IR → regalloc2 → encoded ELF, without Cranelift.
 ///
-/// x86-64 and AArch64 Linux only, integer and F32/F64 code; it has no
-/// Windows, RISC-V, exception-handling, or PIC mode yet. `pic` and
+/// x86-64, AArch64, and big-endian PowerPC64 Linux, integer and F32/F64
+/// code; it has no Windows, RISC-V, exception-handling, or PIC mode yet.
+/// `pic` and
 /// `opt_level` are accepted but have no effect: register allocation and
 /// encoding are already position-independent where they can be, and MIR
 /// optimization happens before the backend runs.
@@ -31,6 +32,7 @@ fn codegen_arch(target: &Target) -> Option<glcc_codegen::Arch> {
         Arch::X86_64 => Some(glcc_codegen::Arch::X86_64),
         Arch::Aarch64 => Some(glcc_codegen::Arch::Aarch64),
         Arch::Riscv64 => None,
+        Arch::Ppc64 => Some(glcc_codegen::Arch::Ppc64),
     }
 }
 
@@ -47,10 +49,7 @@ impl MirBackend for NativeBackend {
         if let Some(path) = std::env::var_os("GLCC_NATIVE_MIR_DUMP") {
             let text = glcc_mir::display::dump_module(module);
             if let Err(error) = std::fs::write(&path, text) {
-                eprintln!(
-                    "glcc: warning: cannot write MIR dump '{}': {error}",
-                    std::path::Path::new(&path).display()
-                );
+                eprintln!("glcc: warning: cannot write MIR dump '{}': {error}", std::path::Path::new(&path).display());
             }
         }
         let arch = codegen_arch(&options.target).ok_or_else(|| support::unsupported("this target"))?;
