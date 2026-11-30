@@ -45,13 +45,13 @@ pub(super) fn select_asm(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     // the allocator may choose, so a passing probe guarantees the
     // encode-time render assembles too.
     let probe_of = |i: usize| plan.slots[i].pin.unwrap_or_else(|| PReg::gpr(regs::R11));
-    let (sym_relocs, side_sections) = match crate::asm::blob_x86_64(&block.template, &plan.slots, &block.labels, block.is_basic, is_goto, unique, &probe_of) {
-        Ok((_, relocs, sides)) => {
+    let (sym_relocs, side_sections, text_symbols) = match crate::asm::blob_x86_64(&block.template, &plan.slots, &block.labels, block.is_basic, is_goto, unique, &probe_of) {
+        Ok((_, relocs, sides, text_symbols)) => {
             let resolve_one = |rel: &crate::asm::FragmentReloc| -> (crate::machine::AsmSymReloc, crate::machine::SymOperand) {
                 let reloc = match (rel.pcrel, rel.size) {
                     (true, 4) => crate::machine::RelocKind::Plt32,
                     (false, 8) => crate::machine::RelocKind::Abs64,
-                    (false, 4) => crate::machine::RelocKind::Abs32,
+                    (false, 4) => crate::machine::RelocKind::Abs32S,
                     (p, s) => panic!("glcc native backend: inline asm symbol field (pcrel={p}, size={s}) is not supported"),
                 };
                 if rel.local.is_some() {
@@ -93,9 +93,23 @@ pub(super) fn select_asm(sel: &mut FuncSel, mir: &Function, inst: Inst) {
                     nobits: s.nobits,
                     data: s.data,
                     relocs: s.relocs.iter().map(resolve_one).collect(),
+                    symbols: s
+                        .symbols
+                        .iter()
+                        .map(|sym| crate::machine::AsmSideSymbol {
+                            name: sym.name.clone(),
+                            value: sym.value,
+                            global: sym.global,
+                            weak: sym.weak,
+                        })
+                        .collect(),
                 })
                 .collect();
-            (resolved, sides)
+            let text_symbols: Vec<crate::machine::AsmSideSymbol> = text_symbols
+                .into_iter()
+                .map(|sym| crate::machine::AsmSideSymbol { name: sym.name, value: sym.value, global: sym.global, weak: sym.weak })
+                .collect();
+            (resolved, sides, text_symbols)
         }
         Err(reason) => panic!("glcc native backend: inline asm cannot be lowered: {reason}
 TEMPLATE:
@@ -210,6 +224,10 @@ TEMPLATE:
         is_goto,
         sym_relocs,
         side_sections,
+        text_symbols: text_symbols
+            .into_iter()
+            .map(|sym| crate::machine::AsmSideSymbol { name: sym.name, value: sym.value, global: sym.global, weak: sym.weak })
+            .collect(),
         func_name: mir.name.clone(),
     }));
     sel.emit(asm_inst);

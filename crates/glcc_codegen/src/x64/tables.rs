@@ -93,9 +93,11 @@ pub enum Op {
     MovqX2G,
     MulQU,
     MulQS,
+    Bsf,
+    Bsr,
 }
 
-pub const OP_COUNT: u32 = Op::MulQS as u32 + 1;
+pub const OP_COUNT: u32 = Op::Bsr as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -274,6 +276,8 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         // a live dividend from being allocated there across the mul.
         spec("mulh.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()), // MulQU
         spec("mulh.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()), // MulQS
+        plain("bsf", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),              // Bsf
+        plain("bsr", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),              // Bsr
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -489,5 +493,7 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
         Enc::Sse { prefix: 0x66, opc: 0x7E, dir: Dir::ToRm, reg_slot: 1, rm_slot: 0 },       // MovqX2G
         Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 4, rm_slot: 2 },                           // MulQU
         Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 5, rm_slot: 2 },                           // MulQS
+        Enc::Rm2 { opc: 0xBC, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Bsf
+        Enc::Rm2 { opc: 0xBD, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Bsr
     ]
 });

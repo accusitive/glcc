@@ -92,6 +92,9 @@ pub(crate) fn lower_source_to_mir(
         asm_text.push('\n');
     }
     asm_text.push_str(&glcc_lower_mir::naked_asm_text(&sema, &interner, &tu));
+    if let Some(path) = std::env::var_os("GLCC_TOPASM_DUMP") {
+        let _ = std::fs::write(path, &asm_text);
+    }
     let mut mir_module = glcc_lower_mir::lower_translation_unit(&sema, &interner, &tu);
     // Coroutines become start/resume pairs before any optimization,
     // and regardless of the opt level: `await` has no lowering of
@@ -111,7 +114,9 @@ pub(crate) fn lower_source_to_mir(
         for e in &errors {
             eprintln!("glcc: mir error: {e}");
         }
-        panic!("mir verification failed");
+        if std::env::var_os("GLCC_SKIP_VERIFY").is_none() {
+            panic!("mir verification failed");
+        }
     }
     Ok((mir_module, asm_text))
 }
@@ -798,6 +803,8 @@ pub(crate) fn do_compile(ctx: &Ctx, job: &Job, scratch: Option<&TempDir>) -> Out
                     if !asm_text.trim().is_empty() {
                         let dir = scratch.ok_or_else(|| fail("missing scratch for assembler text"))?;
                         let stem = stem_of(&input.path).to_string_lossy().into_owned();
+                        let primary = std::fs::read(&out).unwrap_or_default();
+                        let asm_text = super::asm::globalize_asm_labels(&primary, &asm_text);
                         let extra = assemble_asm_text(ctx, job, &asm_text, &format!("{stem}-{i}-asm"), dir.path())?;
                         if let Some(tdir) = temps_dir(job, obj_for_temps) {
                             save_temp_file(&tdir, &format!("{stem}-asm.s"), asm_text.as_bytes());

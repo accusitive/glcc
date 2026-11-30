@@ -141,6 +141,56 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
             true
         }
+        InstKind::Clz(v) | InstKind::Ctz(v) => {
+            let dst = result_vreg(sel, mir, inst);
+            let src = sel.value_vreg(mir, *v);
+            let bits = scalar_bits_of(mir, *v);
+            // bsr/bsf are 16/32/64-bit only and read the whole operand,
+            // so narrow values are zero-extended first and the count is
+            // corrected back to the source width.
+            let (work, work_bits) = if bits <= 8 {
+                let t = sel.alloc_vreg();
+                sel.emit(MInst::new(op_id(Op::Movzx8), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(src))]));
+                (t, 32)
+            } else if bits <= 16 {
+                let t = sel.alloc_vreg();
+                sel.emit(MInst::new(op_id(Op::Movzx16), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(src))]));
+                (t, 32)
+            } else {
+                (src, bits)
+            };
+            let width = if work_bits == 64 { Width::W64 } else { Width::W32 };
+            let scanned = sel.alloc_vreg();
+            let op = if matches!(kind, InstKind::Clz(_)) { Op::Bsr } else { Op::Bsf };
+            sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(scanned)), Operand::Reg(Reg::V(work))]));
+            let count = if matches!(kind, InstKind::Clz(_)) {
+                let inverted = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    op_id(Op::XorI),
+                    width,
+                    smallvec::smallvec![Operand::Reg(Reg::V(inverted)), Operand::Reg(Reg::V(scanned)), Operand::Imm(i64::from(work_bits - 1))],
+                ));
+                if bits < 32 {
+                    let adjusted = sel.alloc_vreg();
+                    sel.emit(MInst::new(
+                        op_id(Op::SubI),
+                        width,
+                        smallvec::smallvec![Operand::Reg(Reg::V(adjusted)), Operand::Reg(Reg::V(inverted)), Operand::Imm(i64::from(32 - bits))],
+                    ));
+                    adjusted
+                } else {
+                    inverted
+                }
+            } else {
+                scanned
+            };
+            sel.emit(MInst::new(
+                op_id(Op::MovRR),
+                result_width(mir, inst),
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(count))],
+            ));
+            true
+        }
         InstKind::PtrToInt(_) | InstKind::IntToPtr(_) | InstKind::Bitcast(_) => {
             let dst = result_vreg(sel, mir, inst);
             let src_v = single_value(mir, inst);
@@ -371,10 +421,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             }
             let ty = mir.values[res].ty.clone();
             if ty.is_aggregate() {
-                // Aggregate values are addresses: load into a fresh
-                // scratch slot; its address is the value.
-                let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
-                sel.set_slot(res, slot);
+                // Aggregate values are addresses: load into the value's
+                // home slot; its address is the value.
+                let slot = sel.ensure_slot(res, ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
                 let src = sel.mem_of(mir, *addr);
                 let dstm = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
                 copy_bytes(sel, &dstm, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1) as u64);
@@ -418,8 +467,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let agg_ty = mir.values[*agg].ty.clone();
             let (off, field_ty) = crate::sel::aggregate_field(&agg_ty, *index);
             if field_ty.is_aggregate() {
-                let slot = sel.slot(field_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&field_ty).max(1) as u32);
-                sel.set_slot(res, slot);
+                let slot = sel.ensure_slot(res, field_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&field_ty).max(1) as u32);
                 let src = crate::machine::MemOperand { disp: off as i64, ..sel.mem_of(mir, *agg) };
                 let dstm = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
                 copy_bytes(sel, &dstm, &src, field_ty.size_bytes(), glcc_mir::ty::ty_align(&field_ty).max(1) as u64);
@@ -444,8 +492,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let res = mir.insts[inst].result.expect("insertvalue has a result");
             let agg_ty = mir.values[*agg].ty.clone();
             let (off, field_ty) = crate::sel::aggregate_field(&agg_ty, *index);
-            let slot = sel.slot(agg_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&agg_ty).max(1) as u32);
-            sel.set_slot(res, slot);
+            let slot = sel.ensure_slot(res, agg_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&agg_ty).max(1) as u32);
             let src = sel.mem_of(mir, *agg);
             let dstm = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
             if !matches!(mir.values[*agg].def, Def::Const(Const::Undef) | Def::Const(Const::Zero)) {

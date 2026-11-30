@@ -143,7 +143,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     fe::parse::Ty::Array { elem, .. } => {
                         let mut index = 0u64;
                         for item in *items {
-                            index = self.array_init_item(module, func, frame, funcs, externs, globals, slot, elem, item, index);
+                            index = self.array_init_item(module, func, frame, funcs, externs, globals, slot, fe_ty, elem, item, index);
                         }
                     }
                     fe::parse::Ty::Struct(id) => {
@@ -242,6 +242,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         // Mirror of the walk in MIR types for well-typed GEPs.
         let mut mir_ty = lower_ty(&fe_ty, self.sema, self.interner);
         let mut bf = None;
+        if std::env::var_os("GLCC_INITDBG").is_some() {
+            eprintln!("INITDBG init_addr n={} addr={:?} fe={:?} mir={:?}", designators.len(), func.values[addr].ty, fe_ty, mir_ty);
+        }
         for (di, des) in designators.iter().enumerate() {
             // Bit-fields have no addressable subobjects: anything
             // below one is invalid C rejected above, backstopped here.
@@ -293,6 +296,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     fe_ty = elem.as_ref().clone();
                 }
             }
+            if std::env::var_os("GLCC_INITDBG").is_some() {
+                eprintln!("INITDBG   step {} {:?} -> addr={:?} fe={:?} mir={:?}", di, des, func.values[addr].ty, fe_ty, mir_ty);
+            }
         }
         (addr, fe_ty, bf)
     }
@@ -307,6 +313,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         externs: &HashMap<fe::sema::DeclId, mir::Extern>,
         globals: &HashMap<fe::sema::DeclId, mir::Global>,
         slot: mir::Value,
+        array_ty: &fe::parse::Ty,
         elem_ty: &fe::parse::Ty,
         item: &fe::parse::InitItem,
         cursor: u64,
@@ -322,12 +329,10 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             let (addr, _) = self.gep(func, frame, slot, inner.as_ref(), vec![mir::GepIndex::ConstIndex(cursor)]);
             (addr, elem_ty.clone(), None)
         } else {
-            let array_ty = fe::parse::Ty::Array {
-                elem: Box::new(elem_ty.clone()),
-                quals: fe::parse::TypeQualifiers::empty(),
-                bound: None,
-            };
-            self.init_addr(func, frame, slot, array_ty, item.designators)
+            // Keep the declared bound: lowering an unsized array gives
+            // a `Ptr` element type, which cannot then be walked with
+            // struct field steps (the following initializers).
+            self.init_addr(func, frame, slot, array_ty.clone(), item.designators)
         };
         match bf {
             Some(t) => self.init_bitfield(module, func, frame, funcs, externs, globals, addr, &t, item.init),

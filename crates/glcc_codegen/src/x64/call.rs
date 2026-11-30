@@ -94,7 +94,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     if let Some(res) = result {
         if matches!(sel.isa.abi().ret_loc(&sig.ret), RetLoc::Memory) {
             let ty = mir.values[res].ty.clone();
-            let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
+            let slot = sel.ensure_slot(res, ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
             let addr = sel.alloc_vreg();
             sel.emit(MInst::new(
                 op_id(Op::Lea),
@@ -102,7 +102,6 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None })],
             ));
             ops.push(Operand::FixedReg(Reg::V(addr), PReg::gpr(regs::RDI)));
-            sel.set_slot(res, slot);
             gp = 1;
         }
     }
@@ -234,8 +233,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
         // rounded to whole eightbytes: the pieces carry full registers
         // (their tails are garbage past the struct's size, never read).
         let ty = mir.values[res].ty.clone();
-        let slot = sel.slot(ty.size_bytes().next_multiple_of(8).max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
-        sel.set_slot(res, slot);
+        let slot = sel.ensure_slot(res, ty.size_bytes().next_multiple_of(8).max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
         let pregs = match sel.isa.abi().ret_loc(&sig.ret) {
             RetLoc::Regs(p, _) => p,
             _ => unreachable!(),

@@ -106,11 +106,17 @@ pub(crate) fn assemble_cmd(job: &Job, input: &OsStr, output: &Path) -> (OsString
 pub(crate) fn assemble_asm_text(ctx: &Ctx, job: &Job, text: &str, stem: &str, dir: &Path) -> Outcome<PathBuf> {
     let s_path = dir.join(format!("{stem}.s"));
     let o_path = dir.join(format!("{stem}.o"));
+    if std::env::var_os("GLCC_ASMDBG").is_some() {
+        eprintln!("ASMDBG {stem} len={} integrated={}", text.len(), integrated_as_ok(job));
+    }
     std::fs::write(&s_path, text).map_err(|e| fail(format!("cannot write '{}': {e}", s_path.display())))?;
     if integrated_as_ok(job) {
-        return assemble_in_process(s_path.as_os_str(), &o_path, integrated_as_arch(job.target).expect("checked by integrated_as_ok"))
-            .map_err(|e| fail(format!("assembling '{}' failed:\n{e}", s_path.display())))
-            .map(|_| o_path);
+        assemble_in_process(s_path.as_os_str(), &o_path, integrated_as_arch(job.target).expect("checked by integrated_as_ok"))
+            .map_err(|e| fail(format!("assembling '{}' failed:\n{e}", s_path.display())))?;
+        if let Some(dir) = std::env::var_os("GLCC_ASMOBJ_DUMP") {
+            let _ = std::fs::copy(&o_path, std::path::Path::new(&dir).join(format!("{stem}.o")));
+        }
+        return Ok(o_path);
     }
     let (prog, args) = assemble_cmd(job, s_path.as_os_str(), &o_path);
     let out = run_cmd(ctx, &prog, &args).map_err(|e| fail(format!("cannot run assembler driver: {e}")))?.unwrap();
@@ -125,21 +131,165 @@ pub(crate) fn assemble_asm_text(ctx: &Ctx, job: &Job, text: &str, stem: &str, di
     Ok(o_path)
 }
 
+/// Make labels this asm text defines but the MIR object references
+/// globally visible. glasm elides unreferenced local symbols, so a
+/// primary-object reference would otherwise have nothing to bind to
+/// (the kernel's `int3_magic` label).
+pub(crate) fn globalize_asm_labels(primary: &[u8], text: &str) -> String {
+    use object::{Object, ObjectSymbol};
+    let Ok(file) = object::File::parse(primary) else { return text.to_string() };
+    let undefined: std::collections::HashSet<&str> = file
+        .symbols()
+        .filter(|sym| sym.is_undefined())
+        .filter_map(|sym| sym.name().ok())
+        .collect();
+    if undefined.is_empty() {
+        return text.to_string();
+    }
+    let mut globals = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(name) = line.strip_suffix(':') else { continue };
+        if !name.is_empty()
+            && undefined.contains(name)
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))
+        {
+            globals.push(name.to_string());
+        }
+    }
+    if globals.is_empty() {
+        return text.to_string();
+    }
+    globals.sort();
+    globals.dedup();
+    let mut out = String::new();
+    for name in globals {
+        out.push_str(".globl ");
+        out.push_str(&name);
+        out.push('\n');
+    }
+    out.push_str(text);
+    out
+}
+
+/// Symbols the extra (file-scope asm) object needs that the primary
+/// object defines with local binding. Such references cannot cross an
+/// `ld -r` boundary until the primary symbol is globalized.
+fn asm_missing_local_symbols(primary: &Path, extra: &Path) -> Vec<String> {
+    use object::{Object, ObjectSymbol};
+    let Ok(primary_data) = std::fs::read(primary) else { return Vec::new() };
+    let Ok(extra_data) = std::fs::read(extra) else { return Vec::new() };
+    let Ok(primary) = object::File::parse(&*primary_data) else { return Vec::new() };
+    let Ok(extra) = object::File::parse(&*extra_data) else { return Vec::new() };
+    let locals: std::collections::HashSet<String> = primary
+        .symbols()
+        .filter(|sym| sym.is_definition() && sym.is_local())
+        .filter_map(|sym| sym.name().ok().map(str::to_string))
+        .collect();
+    let mut out: Vec<String> = extra
+        .symbols()
+        .filter(|sym| sym.is_undefined())
+        .filter_map(|sym| sym.name().ok().map(str::to_string))
+        .filter(|name| locals.contains(name))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Symbols the primary (MIR) object needs that the extra asm defines
+/// with local binding (inline asm labels such as `int3_magic`).
+fn asm_missing_extra_local_symbols(primary: &Path, extra: &Path) -> Vec<String> {
+    use object::{Object, ObjectSymbol};
+    let Ok(primary_data) = std::fs::read(primary) else { return Vec::new() };
+    let Ok(extra_data) = std::fs::read(extra) else { return Vec::new() };
+    let Ok(primary) = object::File::parse(&*primary_data) else { return Vec::new() };
+    let Ok(extra) = object::File::parse(&*extra_data) else { return Vec::new() };
+    let locals: std::collections::HashSet<String> = extra
+        .symbols()
+        .filter(|sym| sym.is_definition() && sym.is_local())
+        .filter_map(|sym| sym.name().ok().map(str::to_string))
+        .collect();
+    let mut out: Vec<String> = primary
+        .symbols()
+        .filter(|sym| sym.is_undefined())
+        .filter_map(|sym| sym.name().ok().map(str::to_string))
+        .filter(|name| locals.contains(name))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+fn target_binutils(target: &Target, tool: &str) -> OsString {
+    if target.is_native() {
+        OsString::from(tool)
+    } else {
+        OsString::from(format!("{}-{tool}", target.triple()))
+    }
+}
+
 /// Relocatably merge `extra` into `primary` so `-c` still yields one
 /// object file.
 pub(crate) fn merge_objects(ctx: &Ctx, job: &Job, primary: &Path, extra: &Path) -> Outcome<()> {
     let name = primary.file_name().unwrap_or_default().to_string_lossy().into_owned();
     let tmp = primary.with_file_name(format!("{name}.glcc-merge-{}", std::process::id()));
+    let mut globalized = asm_missing_local_symbols(primary, extra);
+    let extra_globalized = asm_missing_extra_local_symbols(primary, extra);
+    let global_primary = primary.with_file_name(format!("{name}.glcc-global-{}", std::process::id()));
+    let global_extra = extra.with_file_name(format!("{name}.glcc-extra-global-{}", std::process::id()));
+    let primary_input = if globalized.is_empty() {
+        primary.to_path_buf()
+    } else {
+        let mut args = Vec::new();
+        for sym in &globalized {
+            args.push(OsString::from(format!("--globalize-symbol={sym}")));
+        }
+        args.push(primary.as_os_str().to_os_string());
+        args.push(global_primary.as_os_str().to_os_string());
+        let out = run_cmd(ctx, &target_binutils(&job.target, "objcopy"), &args)
+            .map_err(|e| fail(format!("cannot run objcopy: {e}")))?
+            .unwrap();
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&global_primary);
+        let _ = std::fs::remove_file(&global_extra);
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(fail(format!("globalizing asm-referenced symbols failed:\n{}", err.trim_end())));
+        }
+        global_primary.clone()
+    };
+    let extra_input = if extra_globalized.is_empty() {
+        extra.to_path_buf()
+    } else {
+        let mut args = Vec::new();
+        for sym in &extra_globalized {
+            args.push(OsString::from(format!("--globalize-symbol={sym}")));
+        }
+        args.push(extra.as_os_str().to_os_string());
+        args.push(global_extra.as_os_str().to_os_string());
+        let out = run_cmd(ctx, &target_binutils(&job.target, "objcopy"), &args)
+            .map_err(|e| fail(format!("cannot run objcopy: {e}")))?
+            .unwrap();
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&global_primary);
+            let _ = std::fs::remove_file(&global_extra);
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(fail(format!("globalizing extra asm symbols failed:\n{}", err.trim_end())));
+        }
+        global_extra.clone()
+    };
+    globalized.extend(extra_globalized);
     let mut args = vec![OsString::from("-r"), OsString::from("-o"), tmp.as_os_str().to_os_string()];
     if !link_driver_implies_target(&job.target) {
         args.extend(job.target_args());
     }
-    args.push(primary.as_os_str().to_os_string());
-    args.push(extra.as_os_str().to_os_string());
+    args.push(primary_input.as_os_str().to_os_string());
+    args.push(extra_input.as_os_str().to_os_string());
     let prog = link_driver(&job.target);
     let out = run_cmd(ctx, &prog, &args).map_err(|e| fail(format!("cannot run linker driver: {e}")))?.unwrap();
     if !out.status.success() {
         let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&global_primary);
         let err = String::from_utf8_lossy(&out.stderr);
         let err = err.trim_end();
         if err.is_empty() {
@@ -147,6 +297,28 @@ pub(crate) fn merge_objects(ctx: &Ctx, job: &Job, primary: &Path, extra: &Path) 
         }
         return Err(fail(format!("relocatable link of '{}' failed:\n{err}", primary.display())));
     }
-    std::fs::rename(&tmp, primary).map_err(|e| fail(format!("cannot replace '{}': {e}", primary.display())))
+    if !globalized.is_empty() {
+        let mut localize = Vec::new();
+        for name in &globalized {
+            localize.push(OsString::from(format!("--localize-symbol={name}")));
+        }
+        localize.push(tmp.as_os_str().to_os_string());
+        let out = run_cmd(ctx, &target_binutils(&job.target, "objcopy"), &localize)
+            .map_err(|e| fail(format!("cannot run objcopy: {e}")))?.unwrap();
+        if !out.status.success() {
+            let _ = std::fs::remove_file(&tmp);
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(fail(format!("localizing merged symbols failed:\n{}", err.trim_end())));
+        }
+    }
+    let _ = std::fs::remove_file(&global_primary);
+    let _ = std::fs::remove_file(&global_extra);
+    let result = std::fs::rename(&tmp, primary).map_err(|e| fail(format!("cannot replace '{}': {e}", primary.display())));
+    if result.is_ok()
+        && let Some(dir) = std::env::var_os("GLCC_ASMOBJ_DUMP")
+    {
+        let _ = std::fs::copy(primary, std::path::Path::new(&dir).join("merged.o"));
+    }
+    result
 }
 

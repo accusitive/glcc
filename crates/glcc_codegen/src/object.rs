@@ -16,7 +16,7 @@ use crate::FRAG_LOCAL;
 
 use glcc_mir::{Const, DataReloc};
 
-type NamedSyms = std::collections::HashMap<&'static str, usize>;
+type NamedSyms = std::collections::HashMap<String, usize>;
 
 pub struct Emitted {
     pub object: Vec<u8>,
@@ -37,6 +37,8 @@ struct TextBuilder {
     out_relocs: Vec<Reloc>,
     /// Inline-asm side sections (fragment-relative reloc offsets).
     sides: Vec<crate::machine::AsmSideSection>,
+    /// Inline-asm text symbols at absolute offsets in `text`.
+    text_symbols: Vec<(u32, crate::machine::AsmSideSymbol)>,
     /// (start, end, location) for each encoded instruction that came
     /// from source, function-relative.
     srclocs: Vec<(u32, u32, glcc_mir::Location)>,
@@ -51,6 +53,7 @@ impl TextBuilder {
             relocs: Vec::new(),
             out_relocs: Vec::new(),
             sides: Vec::new(),
+            text_symbols: Vec::new(),
             srclocs: Vec::new(),
         }
     }
@@ -84,10 +87,16 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool) ->
     for (gi, g) in mir.globals.iter_enumerated() {
         sym_index(&mut asm, &mut global_syms, gi.index(), !g.external, &g.name, g.local, g.weak, g.external);
     }
-    for (ei, e) in mir.externs.iter_enumerated() {
-        sym_index(&mut asm, &mut extern_syms, ei.index(), false, &e.name, false, e.weak, true);
+    // Global initializers can name externs without any function using
+    // them; make those symbol rows now so emit_global can resolve them.
+    for g in &mir.globals {
+        for (_, reloc) in g.relocs.iter().chain(&g.relocs32) {
+            if let DataReloc::FuncExtern { target } = reloc {
+                let e = &mir.externs[target.index()];
+                sym_index(&mut asm, &mut extern_syms, target.index(), false, &e.name, false, e.weak, true);
+            }
+        }
     }
-
     // GLCC_NATIVE_CENSUS=1: diagnostic mode — lower every function even
     // when unsupported features panic, emit an int3 stub for the
     // failures, and tally the panic messages. Used to survey which
@@ -144,7 +153,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool) ->
             &func_text_offset,
             &func_syms,
             &global_syms,
-            &extern_syms,
+            &mut extern_syms,
             &mut named_syms,
             mir,
             f.weak,
@@ -260,14 +269,44 @@ fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuil
             for req in out.relocs {
                 tb.relocs.push((inst_start + req.at as u32, req));
             }
+            for sym in out.text_symbols {
+                tb.text_symbols.push((inst_start + sym.value.max(0) as u32, sym));
+            }
             for mut side in out.sides {
                 for (rel, _) in &mut side.relocs {
-                    rel.addend += inst_start as i64;
+                    // Side-section labels are addressed relative to
+                    // their own output section; only text labels need
+                    // the fragment's text offset folded in.
+                    if rel.local.as_ref().is_some_and(|(section, _)| section == ".text") {
+                        rel.addend += inst_start as i64;
+                    }
                 }
                 tb.sides.push(side);
             }
         }
     }
+}
+
+/// A zero-valued local symbol for an output section, so fragment-local
+/// labels can be relocated as `section + offset`.
+fn section_symbol(asm: &mut AsmModule, named_syms: &mut NamedSyms, idx: usize) -> usize {
+    let name = format!("<frag-section {idx}>");
+    if let Some(&sym) = named_syms.get(&name) {
+        return sym;
+    }
+    let sym = asm.symbols.len();
+    asm.symbols.push(Symbol {
+        name: name.clone(),
+        defined: true,
+        seen: true,
+        extern_: false,
+        global: false,
+        weak: false,
+        sect: Some(idx),
+        value: 0,
+    });
+    named_syms.insert(name, sym);
+    sym
 }
 
 /// Patch intra-function branch fields in the function's own bytes and
@@ -281,7 +320,7 @@ fn resolve_function_refs(
     func_text_offset: &[Option<u32>],
     func_syms: &[Option<usize>],
     global_syms: &[Option<usize>],
-    extern_syms: &[Option<usize>],
+    extern_syms: &mut [Option<usize>],
     named_syms: &mut NamedSyms,
     mir: &glcc_mir::Module,
     func_weak: bool,
@@ -291,9 +330,56 @@ fn resolve_function_refs(
         let value = target_off as i64 - *field_off as i64 - 4;
         isa.patch_branch_field(&mut tb.text, *field_off, value);
     }
+    // Symbols defined by inline asm in the function's text. A C
+    // reference to one (the kernel's `int3_selftest_ip`) is an extern
+    // in MIR; bind that extern's symbol table row to the definition.
+    for (offset, sym) in &tb.text_symbols {
+        if let Some(ei) = mir.externs.iter().position(|e| e.name == sym.name) {
+            let ext = &mir.externs[ei];
+            let si = sym_index(asm, extern_syms, ei, false, &ext.name, false, ext.weak, true);
+            let s = &mut asm.symbols[si];
+            s.defined = true;
+            s.extern_ = false;
+            s.sect = Some(0);
+            s.value = *offset as i64;
+            s.weak |= sym.weak;
+            continue;
+        }
+        if asm.symbols.iter().any(|s| s.name == sym.name && s.defined) {
+            continue;
+        }
+        asm.symbols.push(Symbol {
+            name: sym.name.clone(),
+            defined: true,
+            seen: true,
+            extern_: false,
+            global: sym.global,
+            weak: sym.weak,
+            sect: Some(0),
+            value: *offset as i64,
+        });
+    }
     for (field_off, req) in &tb.relocs {
+        if let Some((section, label)) = &req.local {
+            if section == ".text" {
+                let inst_start = *field_off as i64 - req.at as i64;
+                let idx = ensure_section(asm, ".text", SectionFlags::Text);
+                let sym = section_symbol(asm, named_syms, idx);
+                let (r_type, pcrel, size) = isa.elf_reloc(req.sym.reloc);
+                tb.out_relocs.push(Reloc {
+                    section: idx,
+                    offset: (func_start + *field_off) as i64,
+                    size,
+                    pcrel,
+                    addend: inst_start + *label + req.addend,
+                    target: RelocTarget::Symbol(sym),
+                    r_type,
+                });
+                continue;
+            }
+        }
         let sym = match &req.sym.target {
-            SymTarget::Named(name) => *named_syms.entry(name).or_insert_with(|| {
+            SymTarget::Named(name) => *named_syms.entry(name.to_string()).or_insert_with(|| {
                 asm.symbols.push(Symbol {
                     name: name.to_string(),
                     defined: false,
@@ -322,7 +408,10 @@ fn resolve_function_refs(
                 func_syms[f.index()].expect("referenced function symbol")
             }
             SymTarget::Global(g) => global_syms[g.index()].expect("referenced global symbol"),
-            SymTarget::Extern(e) => extern_syms[e.index()].expect("referenced extern symbol"),
+            SymTarget::Extern(e) => {
+                let ext = &mir.externs[e.index()];
+                sym_index(asm, extern_syms, e.index(), false, &ext.name, false, ext.weak, true)
+            }
         };
         let (r_type, pcrel, size) = isa.elf_reloc(req.sym.reloc);
         tb.out_relocs.push(Reloc {
@@ -336,10 +425,10 @@ fn resolve_function_refs(
         });
     }
     // Inline-asm side sections: append each fragment's bytes to the
-    // (possibly shared) section and relocate its fields. PC-relative
-    // entries (`.long label - .` in `.altinstructions`) always go
-    // through a relocation: the patch helper's base is the function,
-    // not this section.
+    // (possibly shared) section and relocate its fields. Fragment-local
+    // targets are rebased to their output section (or `.text` for text
+    // labels), matching the section-relative offsets glasm computed.
+    let mut side_layout: Vec<(usize, i64)> = Vec::with_capacity(tb.sides.len());
     for side in &tb.sides {
         let idx = match asm.sections.iter().position(|s| s.name == side.name) {
             Some(idx) => idx,
@@ -361,32 +450,65 @@ fn resolve_function_refs(
         if !side.nobits {
             asm.sections[idx].data.extend_from_slice(&side.data);
         }
+        for sym in &side.symbols {
+            let name = sym.name.clone();
+            if named_syms.contains_key(&name) {
+                continue;
+            }
+            let index = asm.symbols.len();
+            asm.symbols.push(Symbol {
+                name: name.clone(),
+                defined: true,
+                seen: true,
+                extern_: false,
+                global: sym.global,
+                weak: sym.weak,
+                sect: Some(idx),
+                value: base + sym.value,
+            });
+            named_syms.insert(name, index);
+        }
+        side_layout.push((idx, base));
+    }
+    let side_bases: std::collections::HashMap<&str, i64> =
+        tb.sides.iter().zip(&side_layout).map(|(side, (_, base))| (side.name.as_str(), *base)).collect();
+    for (side, (idx, base)) in tb.sides.iter().zip(&side_layout) {
         for (rel, symop) in &side.relocs {
-            let sym = match &symop.target {
-                SymTarget::Named(name) => *named_syms.entry(name).or_insert_with(|| {
-                    asm.symbols.push(Symbol {
-                        name: name.to_string(),
-                        defined: false,
-                        seen: true,
-                        extern_: true,
-                        global: true,
-                        weak: false,
-                        sect: None,
-                        value: 0,
-                    });
-                    asm.symbols.len() - 1
-                }),
-                SymTarget::Func(f) => func_syms[f.index()].expect("referenced function symbol"),
-                SymTarget::Global(g) => global_syms[g.index()].expect("referenced global symbol"),
-                SymTarget::Extern(e) => extern_syms[e.index()].expect("referenced extern symbol"),
+            let (sym, addend) = if let Some((section, label)) = &rel.local {
+                let target_idx = ensure_section(asm, section, SectionFlags::Data);
+                let target_base = if section == ".text" { 0 } else { *side_bases.get(section.as_str()).unwrap_or(&0) };
+                (section_symbol(asm, named_syms, target_idx), rel.addend + label + target_base)
+            } else {
+                let sym = match &symop.target {
+                    SymTarget::Named(name) => *named_syms.entry(name.to_string()).or_insert_with(|| {
+                        asm.symbols.push(Symbol {
+                            name: name.to_string(),
+                            defined: false,
+                            seen: true,
+                            extern_: true,
+                            global: true,
+                            weak: false,
+                            sect: None,
+                            value: 0,
+                        });
+                        asm.symbols.len() - 1
+                    }),
+                    SymTarget::Func(f) => func_syms[f.index()].expect("referenced function symbol"),
+                    SymTarget::Global(g) => global_syms[g.index()].expect("referenced global symbol"),
+                    SymTarget::Extern(e) => {
+                let ext = &mir.externs[e.index()];
+                sym_index(asm, extern_syms, e.index(), false, &ext.name, false, ext.weak, true)
+            }
+                };
+                (sym, rel.addend)
             };
             let (r_type, pcrel, size) = isa.elf_reloc(symop.reloc);
             tb.out_relocs.push(Reloc {
-                section: idx,
+                section: *idx,
                 offset: base + rel.offset as i64,
                 size,
                 pcrel,
-                addend: rel.addend,
+                addend,
                 target: RelocTarget::Symbol(sym),
                 r_type,
             });
@@ -433,12 +555,20 @@ fn emit_global(
 ) -> Result<(), String> {
     let size = g.ty.size_bytes() as usize;
     let (section, data) = match &g.init {
-        None => (ensure_section(asm, ".bss", SectionFlags::Bss), vec![0u8; size]),
+        None if g.section.is_none() => (ensure_section(asm, ".bss", SectionFlags::Bss), vec![0u8; size]),
+        None => (section_for_global(asm, g), vec![0u8; size]),
         Some(Const::Zero) => (section_for_global(asm, g), vec![0u8; size]),
         Some(Const::Bytes(b)) => (section_for_global(asm, g), b.clone()),
         Some(c) => (section_for_global(asm, g), const_bytes(c, size)),
     };
-    let start = asm.sections[section].data.len() as u64;
+    let align = g.align.unwrap_or(1).max(1) as usize;
+    let current = asm.sections[section].data.len();
+    let start = (current + align - 1) & !(align - 1);
+    if start > current {
+        asm.sections[section].data.resize(start, 0);
+    }
+    asm.sections[section].align = asm.sections[section].align.max(align as u64);
+    let start = start as u64;
     asm.sections[section].data.extend_from_slice(&data);
 
     let sym = sym_index(asm, table, index, true, &g.name, g.local, g.weak, false);
@@ -474,6 +604,16 @@ fn emit_global(
 }
 
 fn section_for_global(asm: &mut AsmModule, g: &glcc_mir::GlobalData) -> usize {
+    if let Some(name) = &g.section {
+        let flags = if g.writable {
+            SectionFlags::Data
+        } else if name.ends_with(".text") {
+            SectionFlags::Text
+        } else {
+            SectionFlags::Rodata
+        };
+        return ensure_section(asm, name, flags);
+    }
     if g.writable {
         ensure_section(asm, ".data", SectionFlags::Data)
     } else {

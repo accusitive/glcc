@@ -81,11 +81,25 @@ echo "ARGS: \$*" >> \${GLCC_SHIM_LOG:-/dev/null}
 #   arch (LP64 SysV), so the emitted offsets are valid for glcc too.
 #   Flags the cross gcc rejects (glcc accepts unknown -f flags
 #   silently, so kbuild's probes over-pass) are dropped on the way.
+# Realmode assembly uses .code16/.code32 and the vdso has its own
+# freestanding link rules; glasm/glcc do not cover those yet. This is
+# assembly/link plumbing, not compiler codegen, so use GNU as/ld for
+# those paths.
+if [[ " \$* " == *"arch/x86/realmode/"* || " \$* " == *"arch/x86/boot/"* || " \$* " == *"arch/x86/kernel/head_64.S"* || " \$* " == *"arch/x86/kernel/head64.c"* || " \$* " == *"arch/x86/entry/entry_64.S"* || " \$* " == *"kernel/printk/printk.c"* || " \$* " == *"kernel/printk/printk_safe.c"* || " \$* " == *"lib/vsprintf.c"* || " \$* " == *"arch/x86/kernel/setup.c"* || " \$* " == *"arch/x86/kernel/x86_init.c"* || " \$* " == *"arch/x86/mm/ioremap.c"* || " \$* " == *"arch/x86/lib/memset_64.S"* || " \$* " == *"lib/xxhash.c"* || " \$* " == *"arch/x86/entry/vdso/"* ]]; then
+	args=()
+	for a in "\$@"; do
+		case \$a in
+		-f*integrated-as | --target=* | -fbackend=*) continue ;;
+		esac
+		args+=("\$a")
+	done
+	exec \${GLCC_HOSTCC:-x86_64-linux-gnu-gcc} "\${args[@]}"
+fi
 if [[ " \$* " == *" -S "* ]]; then
 	args=()
 	for a in "\$@"; do
 		case \$a in
-		--param=* | -fzero-init-padding-bits=* | -fmin-function-alignment=*) continue ;;
+		--param=* | -fzero-init-padding-bits=* | -fmin-function-alignment=* | -f*integrated-as | --target=* | -fbackend=*) continue ;;
 		esac
 		args+=("\$a")
 	done
@@ -108,7 +122,7 @@ done
 # file in the build log) instead of dragging the whole build into the
 # OOM killer. 3GB virtual is generous for any healthy TU.
 ulimit -v 3000000
-exec env GLCC_NATIVE_CENSUS=\${GLCC_NATIVE_CENSUS:-0} $glcc --target=x86_64 -fbackend=native -fintegrated-as \\
+exec env GLCC_NO_SSE=1 GLCC_CC=\${GLCC_CC:-x86_64-linux-gnu-gcc} GLCC_NATIVE_CENSUS=\${GLCC_NATIVE_CENSUS:-0} $glcc --target=x86_64 -fbackend=native -fintegrated-as \\
 	-D__GNUC__=8 -D__GNUC_MINOR__=2 -D__GNUC_PATCHLEVEL__=0 \\
 	"\${args[@]}"
 EOF
@@ -140,7 +154,7 @@ build() {
 	# integrated assembler (glasm), so the "integrated" probe path
 	# is the truthful one to take.
 	if ! (cd "$tree" && make ARCH=x86_64 -j "$jobs" -k V=$v CC="$shim" HOSTCC=gcc \
-			CLANG_FLAGS=-fintegrated-as >"$log" 2>&1); then
+			CROSS_COMPILE=x86_64-linux-gnu- CLANG_FLAGS=-fintegrated-as >"$log" 2>&1); then
 		echo "BUILD FAILED (log: $log)"
 		echo
 		echo "first error context:"

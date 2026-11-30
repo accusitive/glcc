@@ -116,6 +116,10 @@ pub struct StructDef {
     /// `__attribute__((packed))` on the definition: every member
     /// packs (alignment 1 unless a member raises it).
     pub packed: bool,
+    /// `__attribute__((transparent_union))`: a parameter of this union
+    /// accepts any member type and passes as the first member's ABI
+    /// (the kernel's `release_pages` argument).
+    pub transparent_union: bool,
     /// `__attribute__((aligned(n)))` on the definition: a minimum
     /// overall alignment (GCC semantics).
     pub align_override: Option<u64>,
@@ -354,6 +358,10 @@ pub struct Sema<'a> {
     /// The backend reads this (via `is_address_taken`) to decide
     /// which locals must live in memory.
     pub address_taken: RefCell<HashSet<DeclId>>,
+    /// Function definitions spelled `extern inline` (as opposed to a
+    /// plain `inline` definition): under `__attribute__((gnu_inline))`
+    /// only these provide no external symbol.
+    pub extern_inline_defs: RefCell<HashSet<DeclId>>,
     /// Original (pre-preprocessor) line per TU-buffer line, from
     /// linemarkers (`# 26 "tcc.h"` means the next line is 26). The
     /// lexer keeps spans buffer-relative (see `SourceFiles`), so the
@@ -657,6 +665,7 @@ impl<'a> Sema<'a> {
             label_ids: HashMap::new(),
             vla_bounds: Vec::new(),
             address_taken: RefCell::new(HashSet::new()),
+            extern_inline_defs: RefCell::new(HashSet::new()),
             orig_lines: Vec::new(),
             toplevel_asm: Vec::new(),
         }
@@ -678,6 +687,7 @@ impl<'a> Sema<'a> {
         self.structs.push(StructDef {
             tag: None,
             is_union: false,
+            transparent_union: false,
             members: vec![
                 Member {
                     name: None,
@@ -995,6 +1005,7 @@ impl<'a> Sema<'a> {
             members: vec![],
             complete: false,
             packed: false,
+            transparent_union: false,
             align_override: None,
             pack: None,
             layout_cache: RefCell::new(None),
@@ -1014,6 +1025,7 @@ impl<'a> Sema<'a> {
             members: vec![],
             complete: false,
             packed: false,
+            transparent_union: false,
             align_override: None,
             pack: None,
             layout_cache: RefCell::new(None),

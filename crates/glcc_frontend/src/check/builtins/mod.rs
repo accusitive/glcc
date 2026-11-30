@@ -176,6 +176,7 @@ pub enum ScalarKind {
     Abs,
     Clz,
     Ctz,
+    Ffs,
     Clrsb,
     Parity,
     Popcnt,
@@ -268,6 +269,9 @@ pub enum CheckedKind {
     FrameAddress {
         returns_address: bool,
     },
+    /// `__builtin_extract_return_addr`: identity on x86 (no return
+    /// address signing); retypes the operand like a cast.
+    ExtractReturnAddr,
     Overflow {
         op: OverflowOp,
         typed: Option<TySpec>,
@@ -357,6 +361,9 @@ pub static BUILTINS: &[BuiltinSpec] = &[
     proto("__builtin_ctz", &[], BuiltinClass::Scalar(ScalarKind::Ctz), Guard::Always, TySpec::Int, &[TySpec::UnsignedInt], false),
     proto("__builtin_ctzl", &[], BuiltinClass::Scalar(ScalarKind::Ctz), Guard::Always, TySpec::Int, &[TySpec::UnsignedLong], false),
     proto("__builtin_ctzll", &[], BuiltinClass::Scalar(ScalarKind::Ctz), Guard::Always, TySpec::Int, &[TySpec::UnsignedLongLong], false),
+    proto("__builtin_ffs", &[], BuiltinClass::Scalar(ScalarKind::Ffs), Guard::Always, TySpec::Int, &[TySpec::UnsignedInt], false),
+    proto("__builtin_ffsl", &[], BuiltinClass::Scalar(ScalarKind::Ffs), Guard::Always, TySpec::Int, &[TySpec::UnsignedLong], false),
+    proto("__builtin_ffsll", &[], BuiltinClass::Scalar(ScalarKind::Ffs), Guard::Always, TySpec::Int, &[TySpec::UnsignedLongLong], false),
     proto("__builtin_popcount", &[], BuiltinClass::Scalar(ScalarKind::Popcnt), Guard::Always, TySpec::Int, &[TySpec::UnsignedInt], false),
     proto("__builtin_popcountl", &[], BuiltinClass::Scalar(ScalarKind::Popcnt), Guard::Always, TySpec::Int, &[TySpec::UnsignedLong], false),
     proto("__builtin_popcountll", &[], BuiltinClass::Scalar(ScalarKind::Popcnt), Guard::Always, TySpec::Int, &[TySpec::UnsignedLongLong], false),
@@ -447,6 +454,7 @@ pub static BUILTINS: &[BuiltinSpec] = &[
     row("__builtin_await", &[], BuiltinClass::Checked(CheckedKind::Await), Guard::Always),
     row("__builtin_frame_address", &[], BuiltinClass::Checked(CheckedKind::FrameAddress { returns_address: false }), Guard::Always),
     row("__builtin_return_address", &[], BuiltinClass::Checked(CheckedKind::FrameAddress { returns_address: true }), Guard::Always),
+    row("__builtin_extract_return_addr", &[], BuiltinClass::Checked(CheckedKind::ExtractReturnAddr), Guard::Always),
     // ---- overflow: the generic spellings; typed ones are generated ----
     row("__builtin_add_overflow", &[], BuiltinClass::Checked(CheckedKind::Overflow { op: OverflowOp::Add, typed: None }), Guard::Always),
     row("__builtin_sub_overflow", &[], BuiltinClass::Checked(CheckedKind::Overflow { op: OverflowOp::Sub, typed: None }), Guard::Always),
@@ -568,6 +576,7 @@ impl<'a> Sema<'a> {
             Checked(Prefetch) => self.check_prefetch(args, interner, span),
             Checked(Alloca) => self.check_alloca(args, interner, span),
             Checked(FrameAddress { returns_address }) => self.check_frame_address(args, interner, span, returns_address),
+            Checked(ExtractReturnAddr) => self.check_extract_return_addr(args, interner, span),
             Checked(Overflow { op, typed }) => self.check_overflow(op, args, interner, span, typed.map(|ty| ty.ty())),
             Ia32 => {
                 return Some(match self.check_ia32(name, args, interner, span) {

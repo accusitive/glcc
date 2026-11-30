@@ -81,10 +81,10 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 word(out, 0x91000000 | (d as u32) << 5 | d as u32);
                 let mut page = sym.clone();
                 page.reloc = RelocKind::PagePc;
-                out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: m.disp, sym: page });
+                out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: m.disp, local: None, sym: page });
                 let mut lo12 = sym.clone();
                 lo12.reloc = RelocKind::Lo12;
-                out.relocs.push(RelocReq { at: 4, size: 4, pcrel: false, addend: m.disp, sym: lo12 });
+                out.relocs.push(RelocReq { at: 4, size: 4, pcrel: false, addend: m.disp, local: None, sym: lo12 });
                 return;
             }
             let base = match m.base {
@@ -120,10 +120,10 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             word(out, ldr);
             let mut page = sym.clone();
             page.reloc = RelocKind::GotPage;
-            out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: m.disp, sym: page });
+            out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: m.disp, local: None, sym: page });
             let mut lo12 = sym.clone();
             lo12.reloc = RelocKind::GotLo12;
-            out.relocs.push(RelocReq { at: 4, size: 4, pcrel: false, addend: m.disp, sym: lo12 });
+            out.relocs.push(RelocReq { at: 4, size: 4, pcrel: false, addend: m.disp, local: None, sym: lo12 });
         }
         Op::Load | Op::FLoad => {
             let rt = ops_reg(inst, 0);
@@ -242,7 +242,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             word(out, 0x94000000);
             let mut s = sym;
             s.reloc = RelocKind::Call26;
-            out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: 0, sym: s });
+            out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: 0, local: None, sym: s });
         }
         Op::Blr => {
             // Call operands are dynamic (result/argument pins around

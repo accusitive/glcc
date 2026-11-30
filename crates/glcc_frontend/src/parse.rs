@@ -222,6 +222,10 @@ pub struct Parser<'a, 'b> {
     /// parses: its asm statements are whole function bodies, so
     /// non-empty templates are expected there.
     pub(crate) naked_function: bool,
+    /// A `weak` attribute seen while skipping pointer-level annotations
+    /// (`int * __attribute__((weak)) f(void)`), applied to this
+    /// declarator's binding.
+    pub(crate) weak_annotation: bool,
     /// Nesting depth inside function prototype scopes
     /// (`parse_function_suffix` pushes one): `[*]` bounds are only
     /// legal here.
@@ -544,6 +548,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             function_return: None,
             function_name: None,
             naked_function: false,
+            weak_annotation: false,
             prototype_depth: 0,
             struct_depth: 0,
             pending_gotos: Vec::new(),
@@ -1342,7 +1347,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 // driver (vague linkage for EDG-lowered COMDAT inline
                 // functions, which lose their `extern` on the
                 // definition); see `Sema::weak_extern_inline`.
-                weak: attrs.is_weak() || specifiers.attrs.is_weak() || (self.sema.weak_extern_inline && specifiers.is_inline() && !specifiers.has_storage(StorageClass::Static)),
+                weak: attrs.is_weak() || specifiers.attrs.is_weak() || self.weak_annotation || (self.sema.weak_extern_inline && specifiers.is_inline() && !specifiers.has_storage(StorageClass::Static)),
                 alias: None,
                 naked,
                 is_async,
@@ -1357,6 +1362,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             },
         );
         let id = self.unwrap_diag(declared);
+        if specifiers.is_extern() && specifiers.is_inline() {
+            self.sema.extern_inline_defs.borrow_mut().insert(id);
+        }
         if self.failed() {
             return id;
         }
@@ -4280,6 +4288,11 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.sema.future_handle((**ret).clone());
             }
         }
+        if (suffix.is_transparent_union() || specifiers.attrs.is_transparent_union())
+            && let Ty::Struct(id) = ty.unqualified()
+        {
+            self.sema.structs[id.0 as usize].transparent_union = true;
+        }
         let section = suffix.section.or(specifiers.attrs.section);
         if section.is_some() && kind == BindingKind::Func && !naked {
             self.warn(span, "attribute `section` on a function is ignored");
@@ -4300,7 +4313,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 // the extern prototype usually carries the attribute.
                 constructor: if kind == BindingKind::Func { suffix.constructor } else { None },
                 destructor: if kind == BindingKind::Func { suffix.destructor } else { None },
-                weak: suffix.is_weak() || specifiers.attrs.is_weak(),
+                weak: suffix.is_weak() || specifiers.attrs.is_weak() || self.weak_annotation,
                 alias,
                 naked,
                 is_async,
@@ -4315,7 +4328,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             },
         );
         
-        self.unwrap_diag(declared)
+        let id = self.unwrap_diag(declared);
+        if kind == BindingKind::Func && defined && specifiers.is_extern() && specifiers.is_inline() {
+            self.sema.extern_inline_defs.borrow_mut().insert(id);
+        }
+        id
     }
     /// Linkage for one declaration (C17 §6.2.2): `typedef` never has
     /// any; `static` at file scope is internal (a block-scope `static`
@@ -4613,12 +4630,15 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
     pub fn parse_declarator(&mut self) -> Declarator {
         let start = self.mark();
+        self.weak_annotation = false;
         // Annotations between the specifiers and the declarator
         // (`static int __attribute__((noinline)) f(void);` in sqlite):
         // every declarator position funnels through here.
         self.skip_gnu_suffixes();
         let pointer = self.parse_pointer();
+        let pointer_weak = self.weak_annotation;
         let direct = self.parse_direct_declarator();
+        self.weak_annotation = pointer_weak;
         let span = self.span_since(start);
         Declarator { pointer, direct, span }
     }
@@ -5579,6 +5599,9 @@ impl<'a, 'b> Parser<'a, 'b> {
             if attrs.is_packed() {
                 def.packed = true;
             }
+            if attrs.is_transparent_union() {
+                def.transparent_union = true;
+            }
             if let Some(n) = attrs.aligned {
                 def.align_override = Some(def.align_override.map_or(n, |m| m.max(n)));
             }
@@ -5646,7 +5669,9 @@ impl<'a, 'b> Parser<'a, 'b> {
     fn skip_gnu_suffixes(&mut self) {
         // Effects discarded: positions that use them (`parse_struct_specifier`,
         // `parse_struct_declaration_list`) call `parse_gnu_annotations` directly.
-        self.parse_gnu_annotations();
+        // `weak` still binds to the declarator being parsed.
+        let attrs = self.parse_gnu_annotations();
+        self.weak_annotation |= attrs.is_weak();
     }
 
     /// Parse GNU annotations into decoded effects: `__attribute__`
@@ -6190,6 +6215,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
             } else if normalized == "packed" {
                 out.flags.insert(GnuAttrFlags::PACKED);
+            } else if normalized == "transparent_union" {
+                out.flags.insert(GnuAttrFlags::TRANSPARENT_UNION);
             } else if normalized == "weak" || normalized == "weakref" {
                 out.flags.insert(GnuAttrFlags::WEAK);
             } else if normalized == "naked" {
@@ -7407,7 +7434,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                         && let Some(text) = self.intern.resolve(*name) {
                             let target = text
                                 .strip_prefix("__builtin_")
-                                .filter(|libc| Self::libc_prototype(libc, &self.sema.target.size_type()).is_some())
+                                .filter(|libc| {
+                                    crate::check::builtins::builtin_class(text).is_none()
+                                        && Self::libc_prototype(libc, &self.sema.target.size_type()).is_some()
+                                })
                                 .map(str::to_owned)
                                 .or_else(|| {
                                     Self::RUNTIME_BUILTIN_NAMES
@@ -8075,6 +8105,7 @@ bitflags::bitflags! {
         const ASYNC = 1 << 4;
         const GNU_INLINE = 1 << 5;
         const ALWAYS_INLINE = 1 << 6;
+        const TRANSPARENT_UNION = 1 << 7;
     }
 }
 
@@ -8137,6 +8168,9 @@ impl GnuAttributes {
     }
     pub fn is_async(&self) -> bool {
         self.flags.contains(GnuAttrFlags::ASYNC)
+    }
+    pub fn is_transparent_union(&self) -> bool {
+        self.flags.contains(GnuAttrFlags::TRANSPARENT_UNION)
     }
 
     fn merge(&mut self, other: GnuAttributes) {

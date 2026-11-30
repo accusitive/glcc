@@ -618,15 +618,46 @@ fn first_word(code: &str) -> Option<String> {
     Some(trimmed[1..end].trim_end().to_string())
 }
 
-/// Split macro arguments on commas and spaces outside quotes and
-/// bracketing punctuation (GAS separates macro arguments on either).
+/// Split macro arguments on commas and on separating whitespace, outside
+/// quotes and bracketing punctuation. Whitespace adjacent to an
+/// expression operator is part of the argument (GAS keeps
+/// `type=(1 | 2) | 3` together while `movzbl (%rax)` has two words).
 fn split_args(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let is_op = |c: char| matches!(c, '|' | '&' | '^' | '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!' | '=' | '?' | ':' | '~');
+    let mut sep = vec![false; chars.len()];
+    let mut depth = 0u32;
+    let mut in_str = false;
+    let mut quote = ' ';
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if in_str {
+            if c == quote {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                in_str = true;
+                quote = c;
+            }
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 && (c == ' ' || c == '\t') => {
+                let prev = chars[..i].iter().rposition(|c| *c != ' ' && *c != '\t').map(|j| chars[j]);
+                let next = chars[i + 1..].iter().find(|c| **c != ' ' && **c != '\t').copied();
+                sep[i] = !prev.is_some_and(is_op) && !next.is_some_and(is_op);
+            }
+            _ => {}
+        }
+    }
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut depth = 0u32;
     let mut in_str = false;
     let mut quote = ' ';
-    for c in text.chars() {
+    for (i, c) in chars.into_iter().enumerate() {
         if in_str {
             cur.push(c);
             if c == quote {
@@ -640,8 +671,6 @@ fn split_args(text: &str) -> Vec<String> {
                 quote = c;
                 cur.push(c);
             }
-            // `<`/`>` are shift operators on x86, not argument
-            // grouping: `(a << 2)` must not swallow the commas after it.
             '(' | '[' => {
                 depth += 1;
                 cur.push(c);
@@ -654,7 +683,7 @@ fn split_args(text: &str) -> Vec<String> {
                 args.push(cur.trim().to_string());
                 cur = String::new();
             }
-            c if depth == 0 && (c == ' ' || c == '\t') => {
+            c if depth == 0 && sep[i] => {
                 if !cur.trim().is_empty() {
                     args.push(cur.trim().to_string());
                     cur = String::new();

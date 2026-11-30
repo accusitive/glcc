@@ -92,6 +92,7 @@ impl TargetIsa for X64 {
             K::Plt32 => (object::elf::R_X86_64_PLT32.0, true, 4),
             K::Abs64 => (object::elf::R_X86_64_64.0, false, 8),
             K::Abs32 => (object::elf::R_X86_64_32.0, false, 4),
+            K::Abs32S => (object::elf::R_X86_64_32S.0, false, 4),
             _ => panic!("glcc native backend: x86-64 cannot emit {kind:?} relocation fields"),
         }
     }

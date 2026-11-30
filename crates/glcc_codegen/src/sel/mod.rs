@@ -367,6 +367,18 @@ impl<'a> FuncSel<'a> {
         self.note_slot(v, slot);
     }
 
+    /// The slot homing `v`, allocated if it has none yet. Aggregate
+    /// results are preassigned slots before selection, so a use in an
+    /// earlier-laid-out block and the def site agree on the location.
+    pub fn ensure_slot(&mut self, v: Value, size: u32, align: u32) -> u32 {
+        if let Some(ValLoc::Slot(slot)) = self.locs.get(&v) {
+            return *slot;
+        }
+        let slot = self.slot(size, align);
+        self.set_slot(v, slot);
+        slot
+    }
+
     /// Record a MIR value's debug home without changing where selection
     /// keeps its value. Alloca addresses live in a vreg, but debug
     /// records name the frame slot the address points at.
@@ -499,11 +511,28 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     // aggregates), which simply retires the preassigned vreg.
     for (v, data) in mir.values.iter_enumerated() {
         if matches!(data.def, Def::Inst(_)) {
-            let vr = sel.alloc_vreg_class(FuncSel::value_class(&data.ty));
-            sel.locs.insert(v, ValLoc::Reg(vr));
+            if data.ty.is_aggregate() {
+                // Aggregate values are addresses of backing storage.
+                // Home them now: a use selected before the defining
+                // block must already know where the def will write.
+                let size = data.ty.size_bytes().next_multiple_of(8).max(1) as u32;
+                let align = glcc_mir::ty::ty_align(&data.ty).max(8) as u32;
+                let slot = sel.slot(size, align);
+                sel.set_slot(v, slot);
+            } else {
+                let vr = sel.alloc_vreg_class(FuncSel::value_class(&data.ty));
+                sel.locs.insert(v, ValLoc::Reg(vr));
+            }
         }
     }
 
+    if std::env::var_os("GLCC_SELMAP").is_some() {
+        for (v, loc) in &sel.locs {
+            if let ValLoc::Reg(vr) = loc {
+                eprintln!("SELMAP {} value {} -> vreg {}", mir.name, v.index(), vr.0);
+            }
+        }
+    }
     isa.select_custom(&mut sel, mir, crate::isa::SelItem::Entry);
     // Only after the entry hook has moved the ABI arguments out of
     // their incoming registers: the slot initialization below is

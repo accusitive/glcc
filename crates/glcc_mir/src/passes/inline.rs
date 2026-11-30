@@ -65,6 +65,21 @@ impl ModulePass for Inline {
     }
 
     fn run(&mut self, module: &mut Module) -> bool {
+        // Inlining a callee can introduce its own call sites into the
+        // caller; sweep again until no call can be inlined. Without
+        // this, a `force_inline` helper reached only through another
+        // callee's body survives, and its standalone copy must then
+        // compile (kernel headers rely on such helpers never existing).
+        let mut any = false;
+        while self.run_once(module) {
+            any = true;
+        }
+        any
+    }
+}
+
+impl Inline {
+    fn run_once(&mut self, module: &mut Module) -> bool {
         let mut changed = false;
         let mut call_counts = vec![0usize; module.funcs.len()];
         for func in module.funcs.iter() {

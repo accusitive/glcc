@@ -29,8 +29,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             }
             let sig_fe = sig_params.get(i);
             let param_ty = match sig_fe {
-                Some(ty) => lower_ty(ty, self.sema, self.interner),
-                None => lower_ty(&param_binding.ty, self.sema, self.interner),
+                Some(ty) => self.lower_param_ty(ty),
+                None => self.lower_param_ty(&param_binding.ty),
             };
             let param = func.values.push(mir::ValueData {
                 ty: param_ty,

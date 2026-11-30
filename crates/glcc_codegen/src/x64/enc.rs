@@ -104,7 +104,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                         other => panic!("glcc native backend: asm operand {other:?} was not allocated"),
                     }
                 }
-                let (bytes, _, _) = crate::asm::blob_x86_64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i))
+                let (bytes, _, _, _) = crate::asm::blob_x86_64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i))
                     .unwrap_or_else(|reason| panic!("glcc native backend: inline asm encoding failed: {reason}"));
                 out.bytes.extend_from_slice(&bytes);
                 for (rel, symop) in &blob.sym_relocs {
@@ -113,10 +113,12 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                         size: rel.size,
                         pcrel: rel.pcrel,
                         addend: rel.addend,
+                        local: rel.local.clone(),
                         sym: symop.clone(),
                     });
                 }
                 out.sides = blob.side_sections.clone();
+                out.text_symbols = blob.text_symbols.clone();
             }
             other => panic!("glcc native backend: cannot encode pseudo op {other:?}"),
         };
@@ -158,10 +160,12 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             emit_rm(f, inst, out, &[pick(inst.width, opc, opc8)], digit, rm_slot);
         }
         Enc::ShiftI { digit, rm_slot, imm_slot } => {
-            let imm = ops_imm(inst, imm_slot);
-            if !(0..=255).contains(&imm) {
-                panic!("glcc native backend: shift amount {imm} out of imm8 range");
-            }
+            // x86 masks immediate shift counts to 5 bits (6 for 64-bit
+            // operands). C leaves out-of-range counts undefined, and
+            // kernel headers rely on the hardware masking when a
+            // disabled-config helper folds to a negative count.
+            let mask = if inst.width == Width::W64 { 0x3f } else { 0x1f };
+            let imm = ops_imm(inst, imm_slot) & mask;
             emit_rm(f, inst, out, &[pick(inst.width, 0xC1, 0xC0)], digit, rm_slot);
             emit_imm(out, imm, 1);
         }
@@ -248,7 +252,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 Some(Operand::Sym(s)) => s.clone(),
                 other => panic!("glcc native backend: call without symbol {other:?}"),
             };
-            out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel: true, addend: -4, sym });
+            out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel: true, addend: -4, local: None, sym });
         }
         Enc::CallRm => {
             let callee = inst
@@ -465,7 +469,7 @@ fn emit_sym_disp(out: &mut EncOut, m: &crate::machine::MemOperand) {
             // AArch64-only field shapes never reach the x86-64 encoder.
             _ => panic!("glcc native backend: {kind:?} field on x86-64", kind = sym.reloc),
         };
-        out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel, addend: -4, sym: sym.clone() });
+        out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel, addend: -4, local: None, sym: sym.clone() });
     }
 }
 

@@ -147,6 +147,9 @@ pub enum RelocKind {
     /// 32-bit absolute field (`.long sym - .` without pcrel... plain
     /// `R_X86_64_32` data references).
     Abs32,
+    /// 32-bit absolute field sign-extended to 64 bits (`R_X86_64_32S`;
+    /// x86-64 `push $label` and similar code immediates).
+    Abs32S,
     /// 32-bit RIP-relative field (x86-64 `lea`, direct calls want
     /// [`RelocKind::Plt32`]).
     PcRel32,
@@ -321,6 +324,15 @@ pub struct AsmSideSection {
     pub nobits: bool,
     pub data: Vec<u8>,
     pub relocs: Vec<(AsmSymReloc, SymOperand)>,
+    pub symbols: Vec<AsmSideSymbol>,
+}
+
+#[derive(Clone, Debug)]
+pub struct AsmSideSymbol {
+    pub name: String,
+    pub value: i64,
+    pub global: bool,
+    pub weak: bool,
 }
 
 pub struct AsmBlob {
@@ -342,6 +354,8 @@ pub struct AsmBlob {
     pub sym_relocs: Vec<(AsmSymReloc, SymOperand)>,
     /// Side sections the fragment's `.pushsection` wrote.
     pub side_sections: Vec<AsmSideSection>,
+    /// Symbols the fragment defines in `.text` (inline asm labels).
+    pub text_symbols: Vec<AsmSideSymbol>,
     /// The enclosing function's name: fragment-local label relocations
     /// retarget to it (the fragment's text lands inside its body).
     pub func_name: String,
@@ -359,6 +373,7 @@ impl Clone for AsmBlob {
             is_goto: self.is_goto,
             sym_relocs: self.sym_relocs.clone(),
             side_sections: self.side_sections.clone(),
+            text_symbols: self.text_symbols.clone(),
             func_name: self.func_name.clone(),
         }
     }

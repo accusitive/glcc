@@ -24,13 +24,13 @@ impl<'a> Sema<'a> {
                 }
                 // The legacy `__sync` atomics (GCC §7.9.2), which the
                 // docs define in terms of the `__atomic` builtins.
-                if text.starts_with("__sync_") {
-                    return match self.check_sync(text, args, interner, span) {
-                        Some(result) => result,
-                        None => {
-                            Err(CompileError::new(format!("unsupported builtin `{text}`"), span).with_code(DiagCode::UnsupportedAtomicBuiltin))
-                        }
-                    };
+                if text.starts_with("__sync_")
+                    && let Some(result) = self.check_sync(text, args, interner, span)
+                {
+                    return result;
+                    // Otherwise this is an ordinary function whose
+                    // name merely starts with `__sync_` (the RCU tree
+                    // has one).
                 }
                 // Everything the builtin catalog knows: the compiler
                 // builtins it checks inline, the x86 intrinsic table,
@@ -81,7 +81,20 @@ impl<'a> Sema<'a> {
             for (i, arg) in args.iter().enumerate() {
                 let arg = self.check_expr(arg, interner)?;
                 if let Some(param) = params.get(i) {
-                    checked.push(self.convert_for_assignment(param, arg, interner)?);
+                    // A transparent-union parameter accepts any member
+                    // type; the call carries the first member's ABI, so
+                    // convert the argument to that member type.
+                    let target = match param.unqualified() {
+                        Ty::Struct(id) if self.structs[id.0 as usize].transparent_union => {
+                            self.structs[id.0 as usize]
+                                .members
+                                .first()
+                                .map(|member| member.ty.clone())
+                                .unwrap_or_else(|| param.clone())
+                        }
+                        _ => param.clone(),
+                    };
+                    checked.push(self.convert_for_assignment(&target, arg, interner)?);
                 } else {
                     checked.push(self.default_arg_promote(arg));
                 }

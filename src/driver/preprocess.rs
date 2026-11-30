@@ -348,9 +348,21 @@ pub(crate) fn do_preprocess(ctx: &Ctx, job: &Job) -> Outcome<()> {
         }
     }
     match &job.output {
-        Some(o) => emit_output(o, &combined),
-        None => emit_stdout(&combined),
+        Some(o) => emit_output(o, &combined)?,
+        None => emit_stdout(&combined)?,
     }
+    if job.depgen.is_some() {
+        let units: Vec<(OsString, Option<OsString>)> = job
+            .order
+            .iter()
+            .filter_map(|item| match item {
+                OrderItem::Input(i) => Some((job.inputs[*i].path.clone(), None)),
+                OrderItem::LinkArg(_) => None,
+            })
+            .collect();
+        run_depgen(ctx, job, &units)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn do_deps(ctx: &Ctx, job: &Job) -> Outcome<()> {

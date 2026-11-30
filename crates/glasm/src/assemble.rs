@@ -407,11 +407,20 @@ fn run_pass(
                         s.value = off;
                     }
                     Ok(RValue::ExternRef { sym, .. }) | Ok(RValue::RelDiffExtern { sym, .. }) => {
-                        let name = symbols[sym].name.clone();
-                        errors.push(AsmError {
-                            line: *line,
-                            msg: format!("cannot set `{name}' to an external symbol"),
-                        });
+                        // `.set alias, external` is an alias for a symbol
+                        // defined in another object (the kernel's weak
+                        // `compat_sys_* = sys_ni_syscall`). Emit the
+                        // alias spelling as another undefined reference
+                        // to the target name; the linker unifies them.
+                        let target = symbols[sym].name.clone();
+                        let i = intern(symbols, name);
+                        let s = &mut symbols[i];
+                        s.name = target;
+                        s.defined = false;
+                        s.seen = true;
+                        s.extern_ = true;
+                        s.sect = None;
+                        s.value = 0;
                     }
                     // Cross-section differences (`.set size_sym, .-sym`
                     // written while a side section is active) have no

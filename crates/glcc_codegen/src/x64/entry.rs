@@ -8,6 +8,10 @@ use super::mem::copy_bytes;
 use super::regs;
 use super::tables::{Op, op_id};
 
+fn no_sse() -> bool {
+    std::env::var_os("GLCC_NO_SSE").is_some_and(|v| v == "1")
+}
+
 pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // SysV variadic definitions spill every register-passed named
     // argument into a 176-byte save area (GP at +0, stride 8; FP at
@@ -101,7 +105,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                         gp += 1;
                     }
                     crate::machine::RegClass::Vec => {
-                        if mir.sig.variadic {
+                        if mir.sig.variadic && !no_sse() {
                             fp_save.push((fp_off, vr));
                         }
                         fp_off += 16;
@@ -160,7 +164,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             ));
             tail_gp.push((k, vr));
         }
-        for k in ((fp_off - 48) / 16) as usize..regs::VEC_ARG_REGS.len() {
+        for k in if no_sse() { 0 } else { ((fp_off - 48) / 16) as usize }..if no_sse() { 0 } else { regs::VEC_ARG_REGS.len() } {
             let vr = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
             sel.emit(MInst::new(
                 OpId::MOVE,
@@ -237,7 +241,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         for (k, vr) in tail_gp.iter() {
             spill_save_area(sel, save_slot, (*k * 8) as i64, *vr, false);
         }
-        for (disp, vr) in fp_save.iter() {
+        for (disp, vr) in fp_save.iter().filter(|_| !no_sse()) {
             spill_save_area(sel, save_slot, *disp, *vr, true);
         }
         for (k, vr) in tail_fp.iter() {

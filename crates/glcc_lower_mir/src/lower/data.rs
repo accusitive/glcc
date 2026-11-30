@@ -111,7 +111,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         let mir_ty = lower_ty(&binding.ty, self.sema, self.interner);
         let gid = module.module.push_global(name, mir_ty, None);
         let global = &mut module.module.globals[gid];
-        global.local = local;
+        // GCC global register variables are spelled with an asm label
+        // naming the register. The stack pointer is declared in every
+        // kernel TU; keep each TU's placeholder local so they do not
+        // multiply-define `rsp` at link (the register itself is not
+        // modeled yet).
+        let register_stack_pointer = binding.asm_label.is_some_and(|sym| self.interner.resolve(sym) == Some("rsp"));
+        global.local = local || register_stack_pointer;
         global.weak = binding.weak;
         global.tls = binding.tls;
         // An object's `aligned` attribute sets its alignment, raising
@@ -281,12 +287,21 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::parse::Initializer::List { items, .. } => {
                 let mut end = 0u64;
                 let mut cursor = 0usize;
-                for (i, item) in items.iter().enumerate() {
+                let mut array_cursor = 0u64;
+                for item in items.iter() {
                     let (at, elem_ty, stride) = match fe_ty.unqualified() {
                         fe::parse::Ty::Array { elem, bound: None, .. } => {
                             let elem_size = self.sema.type_size(elem, self.interner).unwrap_or(0);
-                            let at = if item.designators.is_empty() { i as u64 * elem_size } else { 0 };
-                            (at, elem.as_ref(), elem_size)
+                            let index = match item.designators.first() {
+                                Some(fe::parse::Designator::Index { index, .. }) => match fe::eval::eval_const(index, self.sema, self.interner) {
+                                    Some(fe::eval::Value::Int(k)) => k.max(0) as u64,
+                                    _ => return 0,
+                                },
+                                Some(_) => return 0,
+                                None => array_cursor,
+                            };
+                            array_cursor = index + 1;
+                            (index * elem_size, elem.as_ref(), elem_size)
                         }
                         fe::parse::Ty::Struct(id) => {
                             let def = &self.sema.structs[id.0 as usize];
@@ -409,12 +424,18 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     let len = lower_ty(&t.unit_ty, self.sema, self.interner).size_bytes() as usize;
                     let unit_bits = len as u32 * 8;
                     let mask: u128 = if t.width >= unit_bits { u128::MAX } else { (1u128 << t.width) - 1 };
+                    // A bit-field's covering unit may reach past the
+                    // object (the final member's unit is not padded to
+                    // its full width). Missing bytes read as zero and
+                    // only in-object bytes are written back.
+                    let start = base as usize;
+                    let visible = image.len().saturating_sub(start).min(len);
                     let mut buf = [0u8; 16];
-                    buf[..len].copy_from_slice(&image[base as usize..base as usize + len]);
+                    buf[..visible].copy_from_slice(&image[start..start + visible]);
                     let mut unit = u128::from_le_bytes(buf);
                     unit = (unit & !(mask << t.bit)) | (((n as u128) & mask) << t.bit);
                     buf = unit.to_le_bytes();
-                    image[base as usize..base as usize + len].copy_from_slice(&buf[..len]);
+                    image[start..start + visible].copy_from_slice(&buf[..visible]);
                     return;
                 }
                 // String into a character array: raw bytes, NUL-padded
@@ -544,26 +565,12 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 // type (its MIR form is a pointer): initializing one
                 // extends the object, so elements fold by element
                 // stride past the struct.
-                (fe::parse::Ty::Array { elem, bound: None, .. }, mir::Ty::Ptr { .. }) => {
-                    let elem_mir = lower_ty(elem, self.sema, self.interner);
-                    let elem_size = elem_mir.size_bytes();
-                    for (i, item) in items.iter().enumerate() {
-                        if !item.designators.is_empty() {
-                            panic!("designator into flexible array member");
-                        }
-                        self.fold_global_bytes(
-                            module,
-                            image,
-                            base + i as u64 * elem_size,
-                            elem.as_ref(),
-                            &elem_mir,
-                            item.init,
-                            None,
-                            funcs,
-                            externs,
-                            globals,
-                            relocs,
-                        );
+                (fe::parse::Ty::Array { bound: None, .. }, mir::Ty::Ptr { .. }) => {
+                    let mut cursor = 0u64;
+                    for item in *items {
+                        let (off, elem_fe, elem_mir, next, bf) = self.global_designated(base, fe_ty, mir_ty, item.designators, cursor);
+                        cursor = next;
+                        self.fold_global_bytes(module, image, off, &elem_fe, &elem_mir, item.init, bf, funcs, externs, globals, relocs);
                     }
                 }
                 (fe::parse::Ty::Array { .. }, mir::Ty::Array { .. }) => {
@@ -738,10 +745,21 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     }
                 }
             }
+            fe::check::CheckedExprKind::Ternary { cond, then, els } => {
+                let Some(arm) = self.ternary_arm(cond, then, els) else {
+                    panic!("non-constant global initializer");
+                };
+                self.reloc_global_addr(module, funcs, externs, globals, relocs, off, arm, bits);
+            }
+            // A member or subscript of array type is its own address.
+            fe::check::CheckedExprKind::Member { .. } | fe::check::CheckedExprKind::Subscript { .. } => {
+                self.reloc_global_pointed(module, funcs, externs, globals, relocs, off, e, 0, bits);
+            }
             fe::check::CheckedExprKind::Binary(op, lhs, rhs) => {
                 // `&x + c` / `&x - c` (and decayed equivalents): one
                 // side is an address, the other a folded integer.
                 let (addr_side, const_side, neg) = match op {
+                    fe::parse::BinaryOp::Add if !self.is_global_address(lhs) && self.is_global_address(rhs) => (*rhs, *lhs, false),
                     fe::parse::BinaryOp::Add => (*lhs, *rhs, false),
                     fe::parse::BinaryOp::Sub => (*lhs, *rhs, true),
                     _ => panic!("non-constant global initializer"),
@@ -760,8 +778,33 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 // are looked through there.
                 self.reloc_global_pointed(module, funcs, externs, globals, relocs, off, addr_side, addend as i64, bits);
             }
-            _ => panic!("non-constant global initializer"),
+            _ => {
+                let text = format!("{:?}", e.kind);
+                eprintln!("non-constant global address expr: {}", &text[..text.len().min(600)]);
+                panic!("non-constant global initializer")
+            }
         }
+    }
+
+    /// Pick the arm of a constant ternary. An integer condition folds
+    /// directly; otherwise both arms must denote the same address
+    /// constant. Kernel headers use the latter to spell an expression
+    /// like `(fn == NULL) ? fn : fn` while forcing `fn` to be retained.
+    fn ternary_arm<'a>(
+        &self,
+        cond: &fe::check::CheckedExpr<'a>,
+        then: &'a fe::check::CheckedExpr<'a>,
+        els: &'a fe::check::CheckedExpr<'a>,
+    ) -> Option<&'a fe::check::CheckedExpr<'a>> {
+        if let Some(fe::eval::Value::Int(n)) = fe::eval::eval_const(cond, self.sema, self.interner) {
+            return Some(if n != 0 { then } else { els });
+        }
+        if !self.is_global_address(then) || !self.is_global_address(els) {
+            return None;
+        }
+        let (then_root, then_off) = self.global_ptr_root(then);
+        let (else_root, else_off) = self.global_ptr_root(els);
+        (then_off == else_off && same_root(&then_root, &else_root)).then_some(then)
     }
 
     /// The pointer *value* of a constant pointer expression: the root
@@ -780,9 +823,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::CheckedExprKind::CompoundLiteral { ty, init, .. } => (AddrRoot::Compound(ty, init), 0),
             fe::check::CheckedExprKind::Cast { expr, .. } | fe::check::CheckedExprKind::Convert { expr, .. } => self.global_ptr_root(expr),
             fe::check::CheckedExprKind::Unary(op, inner) if matches!(op, fe::parse::UnaryOp::AddrOf) => self.global_pointed_root(inner, 0),
+            fe::check::CheckedExprKind::Ternary { cond, then, els } => {
+                let Some(arm) = self.ternary_arm(cond, then, els) else {
+                    panic!("non-constant global initializer");
+                };
+                self.global_ptr_root(arm)
+            }
             fe::check::CheckedExprKind::Binary(op, lhs, rhs) if matches!(op, fe::parse::BinaryOp::Add | fe::parse::BinaryOp::Sub) => {
                 let neg = matches!(op, fe::parse::BinaryOp::Sub);
-                let (ptr, int) = if matches!(lhs.ty.unqualified(), fe::parse::Ty::Pointer { .. }) {
+                let lhs_addr = matches!(lhs.ty.unqualified(), fe::parse::Ty::Pointer { .. }) || self.is_global_address(lhs);
+                let (ptr, int) = if lhs_addr || matches!(op, fe::parse::BinaryOp::Sub) {
                     (*lhs, *rhs)
                 } else {
                     (*rhs, *lhs)
@@ -791,7 +841,11 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     Some(fe::eval::Value::Int(n)) => n,
                     _ => panic!("non-constant global initializer"),
                 };
-                let stride = self.ptr_stride(&ptr.ty);
+                let stride = if matches!(ptr.ty.unqualified(), fe::parse::Ty::Pointer { .. } | fe::parse::Ty::Array { .. }) {
+                    self.ptr_stride(&ptr.ty)
+                } else {
+                    1
+                };
                 let (root, disp) = self.global_ptr_root(ptr);
                 let addend = if neg { -k * stride } else { k * stride };
                 (root, disp + addend as i64)
@@ -809,7 +863,18 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let (root, disp) = self.global_ptr_root(base);
                 (root, disp + (i * stride) as i64)
             }
-            _ => panic!("non-constant global initializer"),
+            _ if matches!(expr.ty.unqualified(), fe::parse::Ty::Array { .. })
+                || matches!(&expr.kind, fe::check::CheckedExprKind::Member { decl_ty, .. } if matches!(decl_ty.unqualified(), fe::parse::Ty::Array { .. })) =>
+            {
+                // An array-valued lvalue (member or element) decays to
+                // its own address in an initializer.
+                self.global_pointed_root(expr, 0)
+            }
+            _ => {
+                let text = format!("{:?}", expr.kind);
+                eprintln!("non-constant global value expr: {}", &text[..text.len().min(600)]);
+                panic!("non-constant global initializer")
+            }
         }
     }
 
@@ -882,6 +947,12 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::CheckedExprKind::CompoundLiteral { ty, init, .. } => (AddrRoot::Compound(ty, init), extra),
             fe::check::CheckedExprKind::Cast { expr, .. } | fe::check::CheckedExprKind::Convert { expr, .. } => self.global_pointed_root(expr, extra),
             fe::check::CheckedExprKind::Unary(op, inner) if matches!(op, fe::parse::UnaryOp::AddrOf) => self.global_pointed_root(inner, extra),
+            fe::check::CheckedExprKind::Ternary { cond, then, els } => {
+                let Some(arm) = self.ternary_arm(cond, then, els) else {
+                    panic!("non-constant global initializer");
+                };
+                self.global_pointed_root(arm, extra)
+            }
             fe::check::CheckedExprKind::Member { base, offset, arrow, .. } => {
                 // `&(p->m)`: the base is a pointer value, so walk it as
                 // one; a plain `s.m` recurses into the object.
@@ -892,6 +963,29 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     self.global_pointed_root(base, extra)
                 };
                 (root, inner + *offset as i64)
+            }
+            fe::check::CheckedExprKind::Binary(op, lhs, rhs) if matches!(op, fe::parse::BinaryOp::Add | fe::parse::BinaryOp::Sub) => {
+                let neg = matches!(op, fe::parse::BinaryOp::Sub);
+                let lhs_addr = matches!(lhs.ty.unqualified(), fe::parse::Ty::Pointer { .. }) || self.is_global_address(lhs);
+                let (ptr, int) = if lhs_addr || matches!(op, fe::parse::BinaryOp::Sub) { (*lhs, *rhs) } else { (*rhs, *lhs) };
+                let k = match fe::eval::eval_const(int, self.sema, self.interner) {
+                    Some(fe::eval::Value::Int(n)) => n,
+                    _ => {
+                        let text = format!("{:?}", int.kind);
+                        eprintln!("non-constant pointer offset: ty={:?} expr={}", int.ty, &text[..text.len().min(500)]);
+                        panic!("non-constant global initializer")
+                    }
+                };
+                let stride = if matches!(ptr.ty.unqualified(), fe::parse::Ty::Pointer { .. } | fe::parse::Ty::Array { .. }) {
+                    self.ptr_stride(&ptr.ty)
+                } else {
+                    // An integer-typed address (`(unsigned long)&x`)
+                    // adds in bytes.
+                    1
+                };
+                let (root, inner) = self.global_ptr_root(ptr);
+                let delta = if neg { -(k * stride) } else { k * stride };
+                (root, inner + delta as i64 + extra)
             }
             fe::check::CheckedExprKind::Subscript { base, index } => {
                 // `&arr[i]`: the address is constant only for a static
@@ -913,7 +1007,11 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 };
                 (root, inner + (i * stride) as i64)
             }
-            _ => panic!("non-constant global initializer"),
+            _ => {
+                let text = format!("{:?}", pointed.kind);
+                eprintln!("non-constant global pointed expr: {}", &text[..text.len().min(600)]);
+                panic!("non-constant global initializer")
+            }
         }
     }
 
@@ -934,6 +1032,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::CheckedExprKind::Binary(op, _, _) => {
                 matches!(op, fe::parse::BinaryOp::Add | fe::parse::BinaryOp::Sub)
             }
+            fe::check::CheckedExprKind::Ternary { then, els, .. } => self.is_global_address(then) && self.is_global_address(els),
             fe::check::CheckedExprKind::Subscript { .. } | fe::check::CheckedExprKind::Member { .. } | fe::check::CheckedExprKind::Str(_) => true,
             fe::check::CheckedExprKind::CompoundLiteral { ty, .. } => {
                 matches!(ty.unqualified(), fe::parse::Ty::Array { .. })
@@ -1046,6 +1145,12 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     let elem_size = self.sema.type_size(elem, self.interner).expect("sized array element");
                     (base + cursor * elem_size, elem.as_ref().clone(), mir_elem.as_ref().clone(), cursor + 1, None)
                 }
+                // Flexible array members lower to a pointer but their
+                // elements still stride from the member's base.
+                (fe::parse::Ty::Array { elem, .. }, mir::Ty::Ptr { pointee, .. }) => {
+                    let elem_size = self.sema.type_size(elem, self.interner).expect("sized array element");
+                    (base + cursor * elem_size, elem.as_ref().clone(), pointee.as_ref().clone(), cursor + 1, None)
+                }
                 // Bit-field structs address by layout bytes; the flag
                 // marks bit-field targets for read-modify-write.
                 (fe::parse::Ty::Struct(id), _) if self.sema.structs[id.0 as usize].members.iter().any(|m| m.bitfield.is_some()) && !self.sema.structs[id.0 as usize].is_union => {
@@ -1080,7 +1185,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     let member_mir = lower_ty(&member_fe, self.sema, self.interner);
                     (base, member_fe, member_mir, slot as u64 + 1, self.bitfield_target_of(*id, slot))
                 }
-                _ => panic!("positional initializer into scalar"),
+                _ => panic!("positional initializer into scalar (fe={fe_ty:?}, mir={mir_ty:?})"),
             };
         }
         let mut off = base;
@@ -1167,4 +1272,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         (off, fe, mi, next, bf)
     }
 
+}
+
+fn same_root(a: &AddrRoot<'_>, b: &AddrRoot<'_>) -> bool {
+    match (a, b) {
+        (AddrRoot::Decl(x), AddrRoot::Decl(y)) => x == y,
+        (AddrRoot::Str(x), AddrRoot::Str(y)) => std::ptr::eq(*x, *y),
+        (AddrRoot::Compound(ax, ai), AddrRoot::Compound(bx, bi)) => std::ptr::eq(*ax, *bx) && std::ptr::eq(*ai, *bi),
+        _ => false,
+    }
 }

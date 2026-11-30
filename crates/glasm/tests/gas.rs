@@ -479,22 +479,60 @@ fn gas_set_conditionals_and_purgem() {
 .text
 .macro extable_type_reg type:req reg:req
 .set .Lfound, 0
-.irp rs,rax,rcx
+.set .Lregnr, 0
+.irp rs,rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8,r9,r10,r11,r12,r13,r14,r15
 .ifc \reg, %\rs
 .set .Lfound, .Lfound+1
-.long \type
+.long \type + (.Lregnr << 8)
 .endif
+.set .Lregnr, .Lregnr+1
+.endr
+.set .Lregnr, 0
+.irp rs,eax,ecx,edx,ebx,esp,ebp,esi,edi,r8d,r9d,r10d,r11d,r12d,r13d,r14d,r15d
+.ifc \reg, %\rs
+.set .Lfound, .Lfound+1
+.long \type + (.Lregnr << 8)
+.endif
+.set .Lregnr, .Lregnr+1
 .endr
 .if (.Lfound != 1)
 .error "bad register argument"
 .endif
 .endm
-extable_type_reg reg=%rax, type=11
+extable_type_reg reg=%r11d, type=(17 | ((-14) << 16)) | ((1) << 12)
 .purgem extable_type_reg
 "#;
     match glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64) {
         Ok(_) => {}
         Err(errs) => panic!("`.set`/`.purgem` macro failed: {errs:?}"),
+    }
+}
+
+#[test]
+fn gas_macro_args_mix_whitespace_and_commas() {
+    // The kernel's UACCESS macro takes the opcode and source as
+    // whitespace-separated words before the comma-separated destination.
+    let src = r#"
+.text
+.macro UACCESS op src dst
+.ifc \op,movzbl
+.else
+.error "op split wrong"
+.endif
+.ifc \src,(%rax)
+.else
+.error "src split wrong"
+.endif
+.ifc \dst,%edx
+.else
+.error "dst split wrong"
+.endif
+.endm
+UACCESS movzbl (%rax),%edx
+"#;
+    match glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64) {
+        Ok(_) => {}
+        Err(errs) => panic!("mixed macro arguments failed: {errs:?}"),
     }
 }
 
@@ -508,6 +546,10 @@ popcntq %rax, %rbx
 popcntl %eax, %ebx
 lzcntq %rcx, %rdx
 xsetbv
+rep movsl
+insl
+mov %rax, %db7
+ljmpl *(%r11)
 "#;
     match glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64) {
         Ok(_) => {}

@@ -231,11 +231,15 @@ pub fn naked_asm_text(sema: &fe::sema::Sema, interner: &fe::lexer::Interner, tu:
 ///   spell every intrinsic `extern __inline` this way) provides no
 ///   external definition at all under GCC semantics — emitting each
 ///   body would both bloat every TU and collide across them.
-fn skips_extern_inline(sema: &fe::sema::Sema, binding: &fe::sema::Binding) -> bool {
+fn skips_extern_inline(sema: &fe::sema::Sema, id: fe::sema::DeclId, binding: &fe::sema::Binding) -> bool {
     if binding.inline && binding.linkage == fe::sema::Linkage::Internal {
-        return true;
+        // An alias target must exist as a symbol even when it is a
+        // header `static inline` with no ordinary call sites.
+        return !sema.decls.iter().any(|candidate| candidate.alias == Some(id));
     }
-    binding.inline && binding.linkage == fe::sema::Linkage::External && (sema.target.os == fe::target::Os::Windows || binding.gnu_inline)
+    binding.inline
+        && binding.linkage == fe::sema::Linkage::External
+        && (sema.target.os == fe::target::Os::Windows || (binding.gnu_inline && sema.extern_inline_defs.borrow().contains(&id)))
 }
 
 /// Lower a whole checked translation unit to a MIR module.
@@ -276,7 +280,7 @@ pub fn lower_translation_unit(sema: &fe::sema::Sema, interner: &fe::lexer::Inter
                     // dropped and calls resolve to the CRT exports.
                     // Referenced wrappers are revived after lowering
                     // (see the revival pass below).
-                    if skips_extern_inline(sema, binding) {
+                    if skips_extern_inline(sema, *id, binding) {
                         if !externs.contains_key(id) {
                             let sig = lx.func_sig(binding);
                             let name = lx.symbol_name(binding, *id);
@@ -431,7 +435,7 @@ pub fn lower_translation_unit(sema: &fe::sema::Sema, interner: &fe::lexer::Inter
             // (see `skips_msvc_extern_inline`); referenced ones are
             // revived after this loop, with the import standing in for
             // the rest.
-            if sema.bodies.contains_key(id) && skips_extern_inline(sema, &sema.decls[id.0 as usize]) {
+            if sema.bodies.contains_key(id) && skips_extern_inline(sema, *id, &sema.decls[id.0 as usize]) {
                 continue;
             }
             // Duplicate entries (prototype plus definition) lower once.
@@ -491,7 +495,7 @@ pub fn lower_translation_unit(sema: &fe::sema::Sema, interner: &fe::lexer::Inter
         // `HashMap` with no order of its own.
         let mut pending: Vec<(fe::sema::DeclId, mir::Extern)> = Vec::new();
         for (id, eid) in &externs {
-            if used.contains(eid) && !revived.contains(eid) && sema.bodies.contains_key(id) && skips_extern_inline(sema, &sema.decls[id.0 as usize]) {
+            if used.contains(eid) && !revived.contains(eid) && sema.bodies.contains_key(id) && skips_extern_inline(sema, *id, &sema.decls[id.0 as usize]) {
                 pending.push((*id, *eid));
             }
         }
@@ -540,6 +544,48 @@ pub fn lower_translation_unit(sema: &fe::sema::Sema, interner: &fe::lexer::Inter
             revived.insert(extern_id);
         }
     }
+    // Emit a forwarding body for function aliases. Uses inside this
+    // TU already resolve to the target, but the alias spelling is part
+    // of the external ABI (the kernel's weak `blake2s_compress` alias).
+    for (i, binding) in sema.decls.iter().enumerate() {
+        let Some(target) = binding.alias else { continue };
+        if binding.kind != fe::sema::BindingKind::Func {
+            continue;
+        }
+        let Some(&target_fid) = funcs.get(&target) else { continue };
+        let sig = module.module.funcs[target_fid].sig.clone();
+        if sig.variadic {
+            continue;
+        }
+        let id = fe::sema::DeclId(i as u32);
+        let name = lx.symbol_name(binding, id);
+        if module.module.funcs.iter().any(|f| f.name == name) {
+            continue;
+        }
+        let (mut func, entry) = mir::Function::new(&name, sig.clone());
+        func.local = binding.linkage == fe::sema::Linkage::Internal;
+        func.weak = binding.weak;
+        let params: Vec<mir::Value> = sig
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| func.values.push(mir::ValueData { ty: ty.clone(), def: mir::Def::Param(entry, index as u32) }))
+            .collect();
+        func.blocks[entry].params = params.clone();
+        let mut builder = mir::FunctionBuilder::new(&mut func, entry);
+        let result = builder.call(target_fid, params, sig.ret.clone());
+        builder.ret(result);
+        module.module.push_func(func);
+    }
+    // File-scope asm can name functions and globals that no MIR
+    // instruction references (the kernel's `.initcall` tables).
+    for (text, _) in &sema.toplevel_asm {
+        for token in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '$')) {
+            if !token.is_empty() {
+                module.module.asm_roots.insert(token.to_string());
+            }
+        }
+    }
     // One `.init_array`/`.fini_array` per TU collecting the defined
     // constructor/destructor functions, now that every body exists.
     lx.emit_init_fini_arrays(&mut module, &funcs);
@@ -582,6 +628,26 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         ret
     }
 
+    /// A parameter's MIR type. Array-typed `va_list` parameters decay
+    /// to a pointer to the caller's tag object, exactly as C's array
+    /// parameter adjustment does.
+    pub(crate) fn lower_param_ty(&self, ty: &fe::parse::Ty) -> mir::Ty {
+        if self.va_list_is_array() && matches!(ty.unqualified(), fe::parse::Ty::BuiltinVaList) {
+            return mir::Ty::ptr(lower_ty(ty, self.sema, self.interner));
+        }
+        // Transparent-union parameters pass as their first member
+        // (GCC's ABI for `__attribute__((transparent_union))`).
+        if let fe::parse::Ty::Struct(id) = ty.unqualified() {
+            let def = &self.sema.structs[id.0 as usize];
+            if def.transparent_union
+                && let Some(member) = def.members.first()
+            {
+                return lower_ty(&member.ty, self.sema, self.interner);
+            }
+        }
+        lower_ty(ty, self.sema, self.interner)
+    }
+
     pub(crate) fn func_sig(&self, binding: &fe::sema::Binding) -> mir::Signature {
         let fe::parse::Ty::Func { params, variadic, prototyped, .. } = binding.ty.unqualified() else {
             panic!("function binding without a Func type");
@@ -599,7 +665,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         } else {
             lower_ty(self.declared_ret(binding), self.sema, self.interner)
         };
-        let mut sig = mir::Signature::new(params.iter().map(|p| lower_ty(p, self.sema, self.interner)).collect(), ret);
+        let mut sig = mir::Signature::new(params.iter().map(|p| self.lower_param_ty(p)).collect(), ret);
         // Unprototyped declarations (`int f()`, C89 implicit
         // `extern int f()`) fix no parameter list: callers supply any
         // arguments, default-promoted, so their signature takes the

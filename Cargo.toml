@@ -32,6 +32,7 @@ glcc_mir = { path = "crates/glcc_mir" }
 glcc_lower_mir = { path = "crates/glcc_lower_mir" }
 glcc_prism = { path = "crates/glcc_prism" }
 glcc_codegen = { path = "crates/glcc_codegen", optional = true }
+object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "coff", "std"] }
 
 [build-dependencies]
 # clang / `lib.exe` discovery for the Win64 runtime staging in build.rs.
@@ -40,7 +41,6 @@ glcc_toolchain = { path = "crates/glcc_toolchain" }
 [dev-dependencies]
 # DWARF read-back in driver tests (`-g` object contents).
 gimli = { version = "0.33.0", default-features = false, features = ["read"] }
-object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "coff", "std"] }
 
 [profile.release]
 # debug = true       # Tells the compiler to include debug symbols
