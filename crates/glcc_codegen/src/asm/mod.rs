@@ -597,7 +597,19 @@ pub fn plan_x86_64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mo
         let mut imm = None;
         let mut sym_imm = None;
         match kind {
-            Kind::Imm if is_int_const(func, operand.value) => imm = Some(const_int(func, operand.value)),
+            Kind::Imm if is_int_const(func, operand.value) => {
+                let value = const_int(func, operand.value);
+                // "Ir" means the I range (0..31) or a register, like
+                // GCC. The register spelling is not just a fallback for
+                // large values: bts/bt with an immediate indexes within
+                // the addressed word, so a bit number past 31 must be
+                // in a register for the CPU to select the right word.
+                if constraint.reg_alt && !(0..=31).contains(&value) {
+                    kind = Kind::Reg;
+                } else {
+                    imm = Some(value);
+                }
+            }
             Kind::Imm if constraint.reg_alt => kind = Kind::Reg,
             Kind::Imm if constraint.mem_alt => kind = Kind::Mem,
             // GCC's "i" also accepts relocatable constants: a global
@@ -1158,6 +1170,18 @@ mod tests {
         op.ty = mir::Ty::Int { bits: 32 };
         let plan = plan_x86_64(&block("", vec![op], 0, &[]), &f, &mir::Module::new());
         assert!(matches!(plan.slots[0].kind, AsmSlotKind::Imm(42)));
+    }
+
+    #[test]
+    fn wide_ir_immediate_falls_back_to_a_register() {
+        let (mut f, val) = func_with_const(117);
+        let op = mir::AsmOperand { value: val, constraint: "Ir".to_string(), ty: mir::Ty::Int { bits: 64 }, tie: None, name: None };
+        let plan = plan_x86_64(&block("bt %1, (%0)", vec![reg_operand("r"), op], 0, &[]), &f, &mir::Module::new());
+        assert!(matches!(plan.slots[1].kind, AsmSlotKind::Reg), "bit 117 needs the register form to select the right word");
+        let (mut f, val) = func_with_const(31);
+        let op = mir::AsmOperand { value: val, constraint: "Ir".to_string(), ty: mir::Ty::Int { bits: 64 }, tie: None, name: None };
+        let plan = plan_x86_64(&block("bt %1, (%0)", vec![reg_operand("r"), op], 0, &[]), &f, &mir::Module::new());
+        assert!(matches!(plan.slots[1].kind, AsmSlotKind::Imm(31)));
     }
 
     #[test]
