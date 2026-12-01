@@ -605,8 +605,25 @@ impl ModulePass for DeadModuleItems {
             }
         }
 
-        let mut live_funcs: Vec<bool> = module.funcs.iter().map(|func| !func.local || func.weak).collect();
-        let mut live_globals: Vec<bool> = module.globals.iter().map(|global| !global.local || global.external || global.weak).collect();
+        let mut live_funcs: Vec<bool> = module
+            .funcs
+            .iter()
+            .map(|func| !func.local || func.weak || module.asm_roots.contains(&func.name))
+            .collect();
+        // A local object in an explicit section can be referenced by a
+        // linker-script-collected table (`.initcall*.init`, jump tables,
+        // alternative metadata), so it is a root even without a MIR use.
+        let mut live_globals: Vec<bool> = module
+            .globals
+            .iter()
+            .map(|global| {
+                !global.local
+                    || global.external
+                    || global.weak
+                    || global.section.is_some()
+                    || module.asm_roots.contains(&global.name)
+            })
+            .collect();
         // Constructors run from `.init_array` without any MIR-level
         // reference: they are roots.
         for func in &module.init_funcs {

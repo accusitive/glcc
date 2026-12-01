@@ -1,7 +1,7 @@
 //! GAS/AT&T frontend tests: semantic link-and-run checks against the
 //! system assembler's behavior, plus the asm glcc's own driver emits.
 
-use object::read::{Object, ObjectSymbol};
+use object::read::{Object, ObjectSection, ObjectSymbol};
 use std::process::Command;
 
 fn assemble(src: &str, obj: &std::path::Path) -> Result<(), String> {
@@ -171,6 +171,71 @@ caller:
         }
     }
     assert!(saw_weak, "wrapper missing from symbol table");
+}
+
+#[test]
+fn alternative_entry_uses_section_relative_target() {
+    // A cross-section `label - .` is a PC-relative relocation against
+    // the target's section, with the label offset in the addend. Naming
+    // the label as the relocation target counts its value twice and
+    // makes ALTERNATIVE patch one byte past the old instruction.
+    let src = r#"
+.text
+.globl foo
+foo:
+	jmp .Lentry
+.Lyes:
+	nop
+	jmp .Ldone
+.Lno:
+	nop
+	jmp .Ldone
+.Lentry:
+771:
+	# nested ALTERNATIVE_2 oldinstr
+771:
+	jmp 6f
+772:
+	.skip -(((775f-774f)-(772b-771b)) > 0) * ((775f-774f)-(772b-771b)),0x90
+773:
+.pushsection .altinstructions,"a"
+	.long 771b - .
+	.long 774f - .
+	.4byte 0x75
+	.byte 773b-771b
+	.byte 775f-774f
+.popsection
+.pushsection .altinstr_replacement,"ax"
+774:
+	jmp .Lyes
+775:
+.popsection
+.pushsection .altinstr_aux,"ax"
+6:
+	jmp .Lno
+.popsection
+.Ldone:
+	ret
+"#;
+    let bytes = glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let alt = obj.section_by_name(".altinstructions").expect(".altinstructions");
+    let (_, rel) = alt.relocations().next().expect("instr relocation");
+    assert_eq!(rel.addend(), 8, "label offset must not be counted twice");
+    let target = match rel.target() {
+        object::RelocationTarget::Section(i) => obj.section_by_index(i).unwrap().name().unwrap().to_string(),
+        object::RelocationTarget::Symbol(i) => {
+            let sym = obj.symbol_by_index(i).unwrap();
+            if sym.kind() == object::SymbolKind::Section {
+                let si = sym.section_index().expect("section symbol");
+                obj.section_by_index(si).unwrap().name().unwrap_or("").to_string()
+            } else {
+                sym.name().unwrap_or("").to_string()
+            }
+        }
+        _ => String::new(),
+    };
+    assert_eq!(target, ".text", "the offset belongs in the addend, not a named label");
 }
 
 #[test]
@@ -468,5 +533,130 @@ fn gas_kernel_macros() {
     match glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64) {
         Ok(_) => {}
         Err(errs) => panic!("macro expansion failed: {errs:?}"),
+    }
+}
+
+#[test]
+fn gas_set_conditionals_and_purgem() {
+    // arch/x86 asm.h defines an extable macro whose `.set` counters are
+    // read by a later `.if`; `.purgem` drops the definition again.
+    let src = r#"
+.text
+.macro extable_type_reg type:req reg:req
+.set .Lfound, 0
+.set .Lregnr, 0
+.irp rs,rax,rcx,rdx,rbx,rsp,rbp,rsi,rdi,r8,r9,r10,r11,r12,r13,r14,r15
+.ifc \reg, %\rs
+.set .Lfound, .Lfound+1
+.long \type + (.Lregnr << 8)
+.endif
+.set .Lregnr, .Lregnr+1
+.endr
+.set .Lregnr, 0
+.irp rs,eax,ecx,edx,ebx,esp,ebp,esi,edi,r8d,r9d,r10d,r11d,r12d,r13d,r14d,r15d
+.ifc \reg, %\rs
+.set .Lfound, .Lfound+1
+.long \type + (.Lregnr << 8)
+.endif
+.set .Lregnr, .Lregnr+1
+.endr
+.if (.Lfound != 1)
+.error "bad register argument"
+.endif
+.endm
+extable_type_reg reg=%r11d, type=(17 | ((-14) << 16)) | ((1) << 12)
+.purgem extable_type_reg
+"#;
+    match glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64) {
+        Ok(_) => {}
+        Err(errs) => panic!("`.set`/`.purgem` macro failed: {errs:?}"),
+    }
+}
+
+#[test]
+fn gas_macro_args_mix_whitespace_and_commas() {
+    // The kernel's UACCESS macro takes the opcode and source as
+    // whitespace-separated words before the comma-separated destination.
+    let src = r#"
+.text
+.macro UACCESS op src dst
+.ifc \op,movzbl
+.else
+.error "op split wrong"
+.endif
+.ifc \src,(%rax)
+.else
+.error "src split wrong"
+.endif
+.ifc \dst,%edx
+.else
+.error "dst split wrong"
+.endif
+.endm
+UACCESS movzbl (%rax),%edx
+"#;
+    match glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64) {
+        Ok(_) => {}
+        Err(errs) => panic!("mixed macro arguments failed: {errs:?}"),
+    }
+}
+
+#[test]
+fn iret_and_far_return_keep_their_operand_size() {
+    let dir = std::env::temp_dir();
+    let path = dir.join("glasm-gas-sized-returns.o");
+    assemble(".text\niretq\nretfq\niretw\n", &path).expect("assemble");
+    let bytes = std::fs::read(&path).expect("read object");
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let text = obj.section_by_name(".text").expect(".text");
+    assert_eq!(text.data().expect("text data"), &[0x48, 0xCF, 0x48, 0xCB, 0x66, 0xCF]);
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn sysretq_encodes_rex_w() {
+    // `sysretl` returns to 32-bit compatibility mode; the kernel's
+    // 64-bit fast path needs `48 0f 07`, not plain `0f 07`.
+    let bytes = glasm::gas::assemble_to_elf("sysretq\nsysretl\nsysret\n", glasm::Arch::X86_64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let text = obj.section_by_name(".text").expect(".text");
+    assert_eq!(text.data().expect("text"), &[0x48, 0x0f, 0x07, 0x0f, 0x07, 0x0f, 0x07]);
+}
+
+#[test]
+fn gas_comparisons_are_minus_one_for_skip_padding() {
+    // The kernel's ALTERNATIVE padding guard is `.skip -((rlen - slen) >
+    // 0) * (rlen - slen)`; GNU as yields -1 for true so the product is
+    // positive.
+    let dir = std::env::temp_dir();
+    let path = dir.join("glasm-gas-skip-padding.o");
+    assemble(".text\na:\n.skip -(((8)-(0)) > 0) * ((8)-(0)),0x90\nb:\n.byte b-a\n", &path).expect("assemble");
+    let bytes = std::fs::read(&path).expect("read object");
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let text = obj.section_by_name(".text").expect(".text");
+    let mut want = vec![0x90; 8];
+    want.push(8);
+    assert_eq!(text.data().expect("text data"), want.as_slice());
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn gas_assembles_feature_gated_instructions() {
+    // The kernel's ALTERNATIVE alternatives are assembled even when
+    // the feature bit is off, so feature-gated encodings must work.
+    let src = r#"
+.text
+popcntq %rax, %rbx
+popcntl %eax, %ebx
+lzcntq %rcx, %rdx
+xsetbv
+rep movsl
+insl
+mov %rax, %db7
+ljmpl *(%r11)
+"#;
+    match glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64) {
+        Ok(_) => {}
+        Err(errs) => panic!("feature-gated instruction failed: {errs:?}"),
     }
 }

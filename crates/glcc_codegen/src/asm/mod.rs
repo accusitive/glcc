@@ -269,6 +269,8 @@ fn sym_imm_of(module: &mir::Module, func: &mir::Function, value: mir::Value) -> 
         mir::InstKind::PtrToInt(v) | mir::InstKind::IntToPtr(v) | mir::InstKind::Bitcast(v) => sym_imm_of(module, func, *v),
         mir::InstKind::Sext(v) | mir::InstKind::Zext(v) | mir::InstKind::Trunc(v) => sym_imm_of(module, func, *v),
         mir::InstKind::GlobalAddr { global } => Some((Some(module.globals[*global].name.clone()), 0)),
+        mir::InstKind::FuncAddr { func } => Some((Some(module.funcs[*func].name.clone()), 0)),
+        mir::InstKind::ExternAddr { target } => Some((Some(module.externs[*target].name.clone()), 0)),
         mir::InstKind::Add(a, b) => {
             let (sa, va) = sym_imm_of(module, func, *a)?;
             let (sb, vb) = sym_imm_of(module, func, *b)?;
@@ -370,6 +372,15 @@ fn mentions_token(text: &str, name: &str) -> bool {
 /// The scan works over a copy with `%`-escapes blanked, so `%%` opens a
 /// literal token while `%N`/`%[name]`/`%l[name]` are operand references.
 fn mentioned_regs(template: &str) -> Vec<&'static str> {
+    // Register names in assembler directives are arguments, not uses:
+    // the extable macro lists every GPR in `.irp rs,rax,rcx,...`, and
+    // treating those as clobbers leaves the allocator no registers.
+    let instructions: String = template
+        .lines()
+        .map(|line| if line.trim_start().starts_with('.') { "" } else { line })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let template = &instructions;
     let mut literal = String::with_capacity(template.len());
     let mut chars = template.chars().peekable();
     while let Some(c) = chars.next() {
@@ -395,6 +406,10 @@ fn mentioned_regs(template: &str) -> Vec<&'static str> {
                         if c == ']' {
                             break;
                         }
+                    }
+                } else {
+                    while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        chars.next();
                     }
                 }
             }
@@ -528,7 +543,20 @@ pub fn plan_x86_64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mo
     let mut abcd_ops: Vec<usize> = Vec::new();
 
     for (i, operand) in block.operands.iter().enumerate() {
-        let constraint = parse_constraint(&operand.constraint);
+        // A bracketed constraint names another operand: `[sum]` is the
+        // named spelling of a matching `"0"`-style tie.
+        let constraint_text = if operand.constraint.starts_with('[') && operand.constraint.ends_with(']') {
+            let name = &operand.constraint[1..operand.constraint.len() - 1];
+            let target = block
+                .operands
+                .iter()
+                .position(|op| op.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("glcc native backend: asm constraint names unknown operand [{name}]"));
+            target.to_string()
+        } else {
+            operand.constraint.clone()
+        };
+        let constraint = parse_constraint(&constraint_text);
         let is_output = i < outputs;
         if is_output && constraint.tie.is_some() {
             panic!("glcc native backend: asm output cannot be a matching constraint");
@@ -569,7 +597,19 @@ pub fn plan_x86_64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mo
         let mut imm = None;
         let mut sym_imm = None;
         match kind {
-            Kind::Imm if is_int_const(func, operand.value) => imm = Some(const_int(func, operand.value)),
+            Kind::Imm if is_int_const(func, operand.value) => {
+                let value = const_int(func, operand.value);
+                // "Ir" means the I range (0..31) or a register, like
+                // GCC. The register spelling is not just a fallback for
+                // large values: bts/bt with an immediate indexes within
+                // the addressed word, so a bit number past 31 must be
+                // in a register for the CPU to select the right word.
+                if constraint.reg_alt && !(0..=31).contains(&value) {
+                    kind = Kind::Reg;
+                } else {
+                    imm = Some(value);
+                }
+            }
             Kind::Imm if constraint.reg_alt => kind = Kind::Reg,
             Kind::Imm if constraint.mem_alt => kind = Kind::Mem,
             // GCC's "i" also accepts relocatable constants: a global
@@ -585,7 +625,12 @@ pub fn plan_x86_64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mo
                     });
                     sym_imm = Some(AsmSlotKind::SymImm { sym, addend });
                 }
-                None => panic!("glcc native backend: asm operand constraint requires an integer constant"),
+                None => panic!(
+                    "glcc native backend: asm operand constraint requires an integer constant in {} (operand {i}, constraint {:?}, value {:?})
+TEMPLATE:
+{}",
+                    func.name, operand.constraint, operand.value, block.template
+                ),
             },
             _ => {}
         }
@@ -760,14 +805,39 @@ pub fn render_x86_64(template: &str, cx: &RenderCx) -> String {
             }
             Some('l') => {
                 chars.next();
-                if chars.next() != Some('[') {
-                    panic!("expected '[' after %l in asm template");
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    let name = bracket_name(&mut chars);
+                    let Some(index) = cx.labels.iter().position(|label| *label == name) else {
+                        panic!("glcc native backend: asm template references unknown label [{name}]");
+                    };
+                    out.push_str(&format!(".Lasm{}_{index}", cx.unique));
+                } else {
+                    // `%lN` numbers labels in the operand space, after
+                    // the C operands (the goto selector is not one).
+                    let mut digits = String::new();
+                    while let Some(c) = chars.peek() {
+                        if c.is_ascii_digit() {
+                            digits.push(*c);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    let Ok(number) = digits.parse::<usize>() else {
+                        panic!(
+                            "expected label number or '[' after %l in asm template
+TEMPLATE:
+{}",
+                            template
+                        );
+                    };
+                    let operands = cx.slots.len() - usize::from(matches!(cx.slots.last(), Some(AsmSlot { kind: AsmSlotKind::Sel, .. })));
+                    let Some(index) = number.checked_sub(operands).filter(|index| *index < cx.labels.len()) else {
+                        panic!("glcc native backend: asm template references unknown label %l{number}");
+                    };
+                    out.push_str(&format!(".Lasm{}_{index}", cx.unique));
                 }
-                let name = bracket_name(&mut chars);
-                let Some(index) = cx.labels.iter().position(|label| *label == name) else {
-                    panic!("glcc native backend: asm template references unknown label [{name}]");
-                };
-                out.push_str(&format!(".Lasm{}_{index}", cx.unique));
             }
             Some('[') => {
                 chars.next();
@@ -877,12 +947,24 @@ pub struct FragmentSection {
     pub nobits: bool,
     pub data: Vec<u8>,
     pub relocs: Vec<FragmentReloc>,
+    /// Symbols defined by the fragment in this section (the kernel's
+    /// `__SCT__*` static-call trampolines are global labels emitted
+    /// into `.static_call.text` by inline asm).
+    pub symbols: Vec<FragmentSymbol>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FragmentSymbol {
+    pub name: String,
+    pub value: i64,
+    pub global: bool,
+    pub weak: bool,
 }
 
 /// Assemble AT&T x86-64 text into `.text` bytes, its symbol
 /// relocations, and any side sections the fragment created (the caller
 /// resolves relocation names).
-pub fn assemble_x86_64(text: &str) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>), String> {
+pub fn assemble_x86_64(text: &str) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
     let stmts = glasm::gas::parse_module(text, GArch::X86_64)
         .map_err(|errs| errs.iter().map(|e| format!("line {}: {}", e.line, e.msg)).collect::<Vec<_>>().join("; "))?;
     let module = glasm::assemble::assemble_with(&stmts, GArch::X86_64, false)
@@ -927,7 +1009,7 @@ pub fn assemble_x86_64(text: &str) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<F
             let sect = &module.sections[r.section];
             match sides.iter_mut().find(|s| s.name == sect.name) {
                 Some(side) => side.relocs.push(rel),
-                None => sides.push(FragmentSection { name: sect.name.clone(), write: false, exec: false, nobits: false, data: Vec::new(), relocs: vec![rel] }),
+                None => sides.push(FragmentSection { name: sect.name.clone(), write: false, exec: false, nobits: false, data: Vec::new(), relocs: vec![rel], symbols: Vec::new() }),
             }
         }
     }
@@ -954,10 +1036,29 @@ pub fn assemble_x86_64(text: &str) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<F
                 side.exec = exec;
                 side.nobits = nobits;
             }
-            None => sides.push(FragmentSection { name: section.name.clone(), write, exec, nobits, data: section.data.clone(), relocs: Vec::new() }),
+            None => sides.push(FragmentSection { name: section.name.clone(), write, exec, nobits, data: section.data.clone(), relocs: Vec::new(), symbols: Vec::new() }),
         }
     }
-    Ok((code, relocs, sides))
+    let mut text_symbols = Vec::new();
+    for sym in &module.symbols {
+        if !sym.defined || sym.extern_ {
+            continue;
+        }
+        let Some(sect) = sym.sect else { continue };
+        let section = &module.sections[sect];
+        let symbol = FragmentSymbol {
+            name: sym.name.clone(),
+            value: sym.value,
+            global: sym.global,
+            weak: sym.weak,
+        };
+        if section.name == ".text" {
+            text_symbols.push(symbol);
+        } else if let Some(side) = sides.iter_mut().find(|s| s.name == section.name) {
+            side.symbols.push(symbol);
+        }
+    }
+    Ok((code, relocs, sides, text_symbols))
 }
 
 /// The complete assembled blob for one block: rendered template plus,
@@ -971,7 +1072,7 @@ pub fn blob_x86_64(
     is_goto: bool,
     unique: u32,
     preg_of: &dyn Fn(usize) -> PReg,
-) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>), String> {
+) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
     let cx = RenderCx { slots, preg_of, labels, unique };
     let selector = if is_goto {
         let slot = slots.iter().position(|slot| matches!(slot.kind, AsmSlotKind::Sel)).expect("goto block without a selector slot");
@@ -1000,6 +1101,12 @@ pub fn blob_x86_64(
     }
     if let Some(sel) = selector {
         text.push_str(&format!("\txorl %{sel}, %{sel}\n\t.Lasm{unique}_merge:\n"));
+    }
+    if let Some(path) = std::env::var_os("GLCC_ASM_TEXT_DUMP") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "--- asm {unique} ---\n{text}");
+        }
     }
     assemble_x86_64(&text)
 }
@@ -1066,6 +1173,18 @@ mod tests {
     }
 
     #[test]
+    fn wide_ir_immediate_falls_back_to_a_register() {
+        let (mut f, val) = func_with_const(117);
+        let op = mir::AsmOperand { value: val, constraint: "Ir".to_string(), ty: mir::Ty::Int { bits: 64 }, tie: None, name: None };
+        let plan = plan_x86_64(&block("bt %1, (%0)", vec![reg_operand("r"), op], 0, &[]), &f, &mir::Module::new());
+        assert!(matches!(plan.slots[1].kind, AsmSlotKind::Reg), "bit 117 needs the register form to select the right word");
+        let (mut f, val) = func_with_const(31);
+        let op = mir::AsmOperand { value: val, constraint: "Ir".to_string(), ty: mir::Ty::Int { bits: 64 }, tie: None, name: None };
+        let plan = plan_x86_64(&block("bt %1, (%0)", vec![reg_operand("r"), op], 0, &[]), &f, &mir::Module::new());
+        assert!(matches!(plan.slots[1].kind, AsmSlotKind::Imm(31)));
+    }
+
+    #[test]
     fn tied_input_rides_its_output() {
         let (mut f, _) = Function::new("t", Signature::new(vec![], mir::Ty::Void));
         let val = f.push_const(mir::Const::Int { value: 7, bits: 64 });
@@ -1096,7 +1215,7 @@ mod tests {
             AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: true, is_def: true, early: false, pin: None, rides: None, name: None },
             AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None },
         ];
-        let (bytes, relocs, sides) = blob_x86_64("movq %1, %0\n\tincq %0", &slots, &[], false, false, 0, &|_| PReg::gpr(11)).expect("assembles");
+        let (bytes, relocs, sides, _) = blob_x86_64("movq %1, %0\n\tincq %0", &slots, &[], false, false, 0, &|_| PReg::gpr(11)).expect("assembles");
         assert!(!bytes.is_empty());
         assert!(relocs.is_empty() && sides.is_empty());
     }
@@ -1109,7 +1228,7 @@ mod tests {
         ];
         // The stub and merge labels resolve inside the blob; the stub
         // writes 1 and the fallthrough clears the selector.
-        let (bytes, _, _) = blob_x86_64("jmp %l[done]", &slots, &["done".to_string()], false, true, 7, &|_| PReg::gpr(11)).expect("goto stubs assemble");
+        let (bytes, _, _, _) = blob_x86_64("jmp %l[done]", &slots, &["done".to_string()], false, true, 7, &|_| PReg::gpr(11)).expect("goto stubs assemble");
         assert!(!bytes.is_empty());
     }
 

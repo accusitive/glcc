@@ -1996,10 +1996,7 @@ fn push_reloc(relocs: &mut Vec<Reloc>, symbols: &[Symbol], f: &Fixup, val: &RVal
             (Target::Symbol(*i), *off - base)
         }
         RValue::SectVal { sect, off, sym: None } => (Target::Section(*sect), *off),
-        RValue::RelDiff { sect, off, sym } => (match sym {
-            Some(i) => Target::Symbol(*i),
-            None => Target::Section(*sect),
-        }, *off),
+        RValue::RelDiff { sect, off, .. } => (Target::Section(*sect), *off),
         RValue::RelDiffExtern { sym, off } => (Target::Symbol(*sym), *off),
         RValue::Const(_) => return 0,
     };

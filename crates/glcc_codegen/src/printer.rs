@@ -22,7 +22,8 @@ impl Printer {
         self.out.push_str(&format!("{}{}:\n", if f.local { "" } else { ".globl placeholder " }, f.name));
         let reginfo = isa.reginfo();
         for (bi, block) in f.blocks.iter().enumerate() {
-            self.out.push_str(&format!(".L{}_{bi}:\n", f.name));
+            let params = block.params.iter().map(|v| format!("v{}", v.0)).collect::<Vec<_>>().join(", ");
+            self.out.push_str(&format!(".L{}_{bi}{}:\n", f.name, if params.is_empty() { String::new() } else { format!("({params})") }));
             for inst in &block.insts {
                 let name = if inst.op.is_pseudo() {
                     match inst.op {
@@ -57,7 +58,18 @@ impl Printer {
                 let mut branch_text = inst
                     .branch
                     .as_ref()
-                    .map(|br| format!("   ; -> {:?}", br.targets.iter().map(|t| format!(".L{t}")).collect::<Vec<_>>()))
+                    .map(|br| {
+                        let edges = br
+                            .targets
+                            .iter()
+                            .zip(&br.args)
+                            .map(|(t, args)| {
+                                let args = args.iter().map(|v| format!("v{}", v.0)).collect::<Vec<_>>().join(", ");
+                                format!(".L{t}({args})")
+                            })
+                            .collect::<Vec<_>>();
+                        format!("   ; -> {edges:?}")
+                    })
                     .unwrap_or_default();
                 if let Some(table) = &inst.jump_table {
                     branch_text.push_str(&format!(

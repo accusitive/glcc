@@ -55,8 +55,7 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     let addr = sel.alloc_vreg();
     sel.emit(MInst::new(op_id(Op::Cmov), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Reg(Reg::V(ovf)), Operand::Reg(Reg::V(reg_addr)), Operand::Imm(0x6)]));
     // Home the bytes.
-    let slot = sel.slot(size.max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
-    sel.set_slot(res, slot);
+    let slot = sel.ensure_slot(res, size.max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
     let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
     let src = crate::machine::MemOperand { base: Some(Reg::V(addr)), index: None, scale: 0, disp: 0, sym: None };
     copy_bytes(sel, &dst, &src, size, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);

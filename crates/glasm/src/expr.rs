@@ -233,21 +233,23 @@ impl Expr {
             Expr::Cmp { op, l, r } => {
                 let (a, b) = (l.eval(ctx)?, r.eval(ctx)?);
                 match (a, b) {
-                    (RValue::Const(x), RValue::Const(y)) => Ok(RValue::Const(i64::from(op.apply(x, y)))),
+                    // GNU as booleans are -1/0, not 1/0; kernel padding guards
+                    // (`.skip -((rlen - slen) > 0) * ...`) depend on it.
+                    (RValue::Const(x), RValue::Const(y)) => Ok(RValue::Const(if op.apply(x, y) { -1 } else { 0 })),
                     _ => Err("comparison needs constant operands".into()),
                 }
             }
             Expr::LogAnd(a, b) => {
                 let (x, y) = (a.eval(ctx)?, b.eval(ctx)?);
                 match (x, y) {
-                    (RValue::Const(x), RValue::Const(y)) => Ok(RValue::Const(i64::from(x != 0 && y != 0))),
+                    (RValue::Const(x), RValue::Const(y)) => Ok(RValue::Const(if x != 0 && y != 0 { -1 } else { 0 })),
                     _ => Err("&& needs constant operands".into()),
                 }
             }
             Expr::LogOr(a, b) => {
                 let (x, y) = (a.eval(ctx)?, b.eval(ctx)?);
                 match (x, y) {
-                    (RValue::Const(x), RValue::Const(y)) => Ok(RValue::Const(i64::from(x != 0 || y != 0))),
+                    (RValue::Const(x), RValue::Const(y)) => Ok(RValue::Const(if x != 0 || y != 0 { -1 } else { 0 })),
                     _ => Err("|| needs constant operands".into()),
                 }
             }

@@ -123,6 +123,8 @@ pub struct EncOut {
     /// Non-`.text` sections the instruction's inline-asm fragment
     /// wrote, relocations resolved against the module tables.
     pub sides: Vec<crate::machine::AsmSideSection>,
+    /// Symbols the inline-asm fragment defines in its text.
+    pub text_symbols: Vec<crate::machine::AsmSideSymbol>,
 }
 
 impl EncOut {
@@ -134,6 +136,7 @@ impl EncOut {
             table_base: None,
             table_refs: Vec::new(),
             sides: Vec::new(),
+            text_symbols: Vec::new(),
         }
     }
 }
@@ -156,6 +159,8 @@ pub struct RelocReq {
     /// Link-time addend of the relocation (`-4` for a rel32 field, so
     /// the resolved value measures from the field's end).
     pub addend: i64,
+    /// Inline-asm fragment-local target `(section, offset)`, if any.
+    pub local: Option<(String, i64)>,
     pub sym: crate::machine::SymOperand,
 }
 

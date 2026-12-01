@@ -217,7 +217,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             panic!("indirect call to non-function");
         };
         let mut sig = mir::Signature::new(
-            params.iter().map(|p| lower_ty(p, self.sema, self.interner)).collect(),
+            params.iter().map(|p| self.lower_param_ty(p)).collect(),
             lower_ty(ret, self.sema, self.interner),
         );
         sig.variadic = *variadic || !*prototyped;

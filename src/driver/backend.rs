@@ -106,6 +106,7 @@ pub(crate) fn emit_object(
     target: Target,
     debug: bool,
     pic: bool,
+    kernel_code_model: bool,
     opt_level: OptLevel,
     backend: Backend,
 ) -> std::result::Result<(Vec<u8>, String), ()> {
@@ -127,8 +128,11 @@ pub(crate) fn emit_object(
             return Err(());
         }
     }
-    let options = EmitOptions { target, debug, pic, opt_level };
-    let mut asm = if mir_backend.takes_asm_prefix() { asm_text } else { String::new() };
+    let options = EmitOptions { target, debug, pic, kernel_code_model, opt_level };
+    // File-scope and naked asm is per-TU GAS text for the driver's
+    // assembler step. Backends that consume it as a prefix still get
+    // it here; the native backend leaves it untouched for the driver.
+    let mut asm = asm_text;
     match mir_backend.emit(&mir_module, &options) {
         Ok(Emitted { object, asm: generated }) => {
             asm.push_str(&generated);

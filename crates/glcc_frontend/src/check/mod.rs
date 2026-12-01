@@ -41,7 +41,7 @@ use crate::{
 };
 
 mod atomic;
-mod builtins;
+pub(crate) mod builtins;
 mod convert;
 mod expr;
 mod gnu;

@@ -263,6 +263,20 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             let raw = self.emit(func, frame, mir::InstKind::Sub(leading, one), operand_mir.clone());
             return self.convert(func, frame, raw, &arg.ty, fe_ty);
         }
+        // `ffs(x)`: one plus the least-significant set bit, or zero.
+        if matches!(builtin, ScalarKind::Ffs) {
+            let arg = &args[0];
+            let operand_mir = lower_ty(&arg.ty, self.sema, self.interner);
+            let value = self.expr_value(module, func, frame, funcs, externs, globals, arg);
+            let bits = (operand_mir.size_bytes() * 8) as u32;
+            let ctz = self.emit(func, frame, mir::InstKind::Ctz(value), operand_mir.clone());
+            let zero = self.iconst(func, bits, 0);
+            let one = self.iconst(func, bits, 1);
+            let is_zero = self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Eq, lhs: value, rhs: zero }, mir::Ty::Bool);
+            let plus_one = self.emit(func, frame, mir::InstKind::Add(ctz, one), operand_mir.clone());
+            let raw = self.emit(func, frame, mir::InstKind::Select { cond: is_zero, then_val: zero, else_val: plus_one }, operand_mir.clone());
+            return self.convert(func, frame, raw, &arg.ty, fe_ty);
+        }
         // `parity(x)`: `int` 0/1 of the low bit of the popcount.
         if matches!(builtin, ScalarKind::Parity) {
             let arg = &args[0];
@@ -331,7 +345,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             ScalarKind::Bswap => mir::InstKind::Bswap(value),
             ScalarKind::Ceil => mir::InstKind::Ceil(value),
             ScalarKind::Floor => mir::InstKind::Floor(value),
-            ScalarKind::Trap | ScalarKind::Sync | ScalarKind::Abs | ScalarKind::Clrsb | ScalarKind::Parity | ScalarKind::Copysign
+            ScalarKind::Trap | ScalarKind::Sync | ScalarKind::Abs | ScalarKind::Clrsb | ScalarKind::Ffs | ScalarKind::Parity | ScalarKind::Copysign
             | ScalarKind::Min | ScalarKind::Max | ScalarKind::Sqrt => {
                 unreachable!("handled above")
             }

@@ -114,24 +114,17 @@ impl X86Backend {
                 });
                 Ok(())
             }
-            // Cross-section `sym - .`: PC-relative against the target,
-            // so the place address stands in for the subtracted `.`.
-            RValue::RelDiff { sect, off, sym } => {
-                // A defined in-module target (a local label of the same
-                // text) relocates against its section with the label's
-                // offset as addend, like GNU as; only external targets
-                // name a symbol.
-                let target = match sym {
-                    Some(i) => Target::Symbol(*i),
-                    None => Target::Section(*sect),
-                };
+            // Cross-section `sym - .`: PC-relative against the target's
+            // section, with the target offset in the addend, like GNU as.
+            // Naming the symbol here would count its value twice.
+            RValue::RelDiff { sect, off, .. } => {
                 relocs.push(Reloc {
                     section: f.section,
                     offset: f.offset,
                     size: f.size,
                     pcrel: true,
                     addend: *off,
-                    target,
+                    target: Target::Section(*sect),
                     r_type: 0,
                 });
                 Ok(())

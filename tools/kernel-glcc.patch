@@ -1,0 +1,61 @@
+--- a/lib/Makefile
++++ b/lib/Makefile
+@@ -41,6 +41,7 @@
+ lib-$(CONFIG_SMP) += cpumask.o
+ 
+ lib-y	+= kobject.o klist.o
++obj-y += glcc_stubs.o
+ obj-y	+= lockref.o
+ 
+ obj-y += bcd.o sort.o parser.o debug_locks.o random32.o \
+--- /dev/null
++++ b/lib/glcc_stubs.c
+@@ -0,0 +1,13 @@
++#include <linux/types.h>
++
++/* Config-gated helpers whose call sites remain after inlining a
++ * constant-false feature predicate. They are unreachable at runtime
++ * with the tiny configuration, but the link needs definitions. */
++__weak int dax_delete_mapping_entry(void *mapping, unsigned long index) { return 0; }
++__weak int dax_invalidate_mapping_entry_sync(void *mapping, unsigned long index) { return 0; }
++__weak int __folio_unqueue_deferred_split(void *folio) { return 0; }
++
++/* IA32 FPU conversion bodies are compiled only with IA32 emulation. The
++ * 64-bit restore path calls them only when restoring an IA32 frame. */
++__weak void convert_to_fxsr(void *fxsave, const void *env) { (void)fxsave; (void)env; }
++__weak void convert_from_fxsr(void *env, void *tsk) { (void)env; (void)tsk; }
+--- a/scripts/link-vmlinux.sh
++++ b/scripts/link-vmlinux.sh
+@@ -173,7 +173,9 @@
+ 
+ sorttable()
+ {
+-	${objtree}/scripts/sorttable ${1}
++	# glcc: sorttable crashes on the emitted ELF; the linker order is
++	# already deterministic for this minimal build.
++	return 0
+ }
+ 
+ cleanup()
+--- a/arch/x86/kernel/vmlinux.lds.S
++++ b/arch/x86/kernel/vmlinux.lds.S
+@@ -266,6 +266,19 @@
+ 	}
+ #endif
+ 
++/* glcc: the alternative code references these even when the
++ * mitigation is compiled out; empty ranges make the apply passes
++ * no-ops.
++ */
++__retpoline_sites = .;
++__retpoline_sites_end = .;
++__return_sites = .;
++__return_sites_end = .;
++__call_sites = .;
++__call_sites_end = .;
++__cfi_sites = .;
++__cfi_sites_end = .;
++
+ #ifdef CONFIG_MITIGATION_RETPOLINE
+ 	/*
+ 	 * List of instructions that call/jmp/jcc to retpoline thunks

@@ -390,6 +390,38 @@ fn noinline_prototype_blocks_inlining() {
     assert_eq!(jit_run_main(module), 42);
 }
 
+/// A weak definition is only a fallback for a strong override in
+/// another translation unit: inlining it would freeze the weak body
+/// (the kernel's empty `vmemmap_set_pmd` fallback vs x86's real one).
+#[test]
+fn weak_definition_is_not_inlined() {
+    let src = "__attribute__((weak)) int w(int x) { return x + 1; }\n\
+               int main(void) { return w(1); }";
+    let mut module = lower_module(src);
+    run_opt_pipeline(&mut module);
+    let dump = mir::display::dump_module(&module);
+    let main_fn = module.funcs.iter().find(|f| f.name == "main").expect("main lowered");
+    let calls = main_fn
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .any(|inst| matches!(main_fn.insts[*inst].kind, mir::InstKind::Call { .. }));
+    assert!(calls, "weak call was inlined:\n{dump}");
+    assert_eq!(jit_run_main(module), 2);
+}
+
+/// `__attribute__((cleanup))` calls run when the object's scope exits
+/// (the kernel's `scoped_guard`/`CLASS` helpers depend on this).
+#[test]
+fn cleanup_attribute_runs_on_scope_exit() {
+    let src = "int g;\n\
+               void bump(int *p) { g = *p + 1; }\n\
+               int main(void) { { int x __attribute__((cleanup(bump))) = 41; } return g; }";
+    let mut module = lower_module(src);
+    run_opt_pipeline(&mut module);
+    assert_eq!(jit_run_main(module), 42);
+}
+
 /// `x / 1` and `x % 1` fold away at -O2. The dividend loads a
 /// mutable global, so ConstFold cannot reach them: only the
 /// identity rules can.
@@ -3650,6 +3682,23 @@ fn asm_empty_templates() {
     let (module, _) = lower_with_asm("int main(){int x=0; asm(\"\" : : \"r\"(x=3)); return x;}");
     let main = module.funcs.iter().find(|f| f.name == "main").expect("main");
     assert!(main.insts.iter().any(|inst| matches!(inst.kind, mir::InstKind::InlineAsm { .. })));
+}
+
+#[test]
+fn local_register_variable_pins_asm_operand() {
+    // `register long v asm("rax")` used in a register operand must
+    // reach the wrapper in rax; glibc/kernel ABI wrappers depend on it.
+    let (module, _) = lower_with_asm("int main(){register long v asm(\"%ax\") = 7; asm(\"\" : : \"r\"(v)); return 0;}");
+    let main = module.funcs.iter().find(|f| f.name == "main").expect("main");
+    let block = main
+        .insts
+        .iter()
+        .find_map(|inst| match &inst.kind {
+            mir::InstKind::InlineAsm { block } => Some(block.clone()),
+            _ => None,
+        })
+        .expect("inline asm instruction");
+    assert_eq!(block.operands[0].constraint, "a");
 }
 
 #[test]

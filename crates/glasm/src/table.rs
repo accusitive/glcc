@@ -42,11 +42,6 @@ const IF_ARMASK: u32 = (1 << 10) - (1 << 5); // IF_AR0 .. IF_AR4
 const IF_SMMASK: u32 = (1 << 5) - 1; // IF_SM0 .. IF_SM4
 const IFM_OSIZE: u32 = 1 << if_::OSIZE;
 const IFM_ASIZE: u32 = 1 << if_::ASIZE;
-/// CPU-level field mask: everything up to IF_ANY.
-const CPU_LEVEL_MASK: u32 = (1 << (if_::ANY & 31)) - 1;
-/// x86-64 baseline CPU level (CPU field).
-const CPU_LEVEL_X86_64: u32 = 1 << (if_::X86_64 & 31);
-
 fn itemp_has(t: &Template, bit: u32) -> bool {
     t.f[(bit >> 5) as usize] & (1 << (bit & 31)) != 0
 }
@@ -287,7 +282,6 @@ const MERR_OPSIZEINVAL: i32 = 1;
 const MERR_OPSIZEMISSING: i32 = 2;
 #[allow(dead_code)]
 const MERR_OPSIZEMISMATCH: i32 = 3;
-const MERR_BADCPU: i32 = 12;
 const MERR_BADMODE: i32 = 13;
 #[allow(dead_code)]
 const MERR_ENCMISMATCH: i32 = 15;
@@ -474,7 +468,9 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
     if s == 0 {
         i = -1;
     }
-    let known = !input.off.unknown && input.off.segment.is_none();
+    // An external symbol is not an absolute displacement: it needs a
+    // relocation even when it has a base register (`sym(%rdx)').
+    let known = !input.off.unknown && input.off.segment.is_none() && input.off.extern_sym.is_none();
     let o = input.off.value;
 
     let (mut it, mut ix) = if is_register(i) {
@@ -1366,10 +1362,9 @@ fn matches(temp: &Template, ins: &InsState) -> i32 {
         return MERR_OPSIZEMISSING;
     }
 
-    // CPU level check (baseline x86-64).
-    if temp.f[6] & CPU_LEVEL_MASK > CPU_LEVEL_X86_64 {
-        return MERR_BADCPU;
-    }
+    // nasm gates templates on the selected CPU generation; the
+    // integrated assembler has no `-cpu` option, so assemble any
+    // encoding the table knows (GNU as does the same by default).
 
     // Long-mode flags.
     if itemp_has(temp, if_::NOLONG) {

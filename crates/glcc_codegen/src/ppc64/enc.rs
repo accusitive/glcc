@@ -52,6 +52,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                     size: 2,
                     pcrel: false,
                     addend: m.disp,
+                    local: None,
                     sym: hi,
                 });
                 let mut lo = sym.clone();
@@ -61,6 +62,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                     size: 2,
                     pcrel: false,
                     addend: m.disp,
+                    local: None,
                     sym: lo,
                 });
                 return;
@@ -271,6 +273,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 size: 4,
                 pcrel: true,
                 addend: 0,
+                local: None,
                 sym: s,
             });
         }

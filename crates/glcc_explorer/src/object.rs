@@ -20,6 +20,7 @@ pub(crate) fn emit(module: &glcc_mir::Module, target: FrontendTarget, opt: glcc_
         debug: false,
         pic: true,
         opt_level: opt,
+        kernel_code_model: false,
     };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| CraneliftBackend::new().emit(module, &options)));
     match outcome {

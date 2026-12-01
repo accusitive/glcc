@@ -1193,6 +1193,7 @@ fn try_declare_var(sema: &mut Sema, intern: &mut Interner, name: &str, ty: Ty) -
             inline: false,
             forceinline: false,
             align: None,
+            cleanup: None,
             naked: false,
             noinline: false,
             gnu_inline: false,
@@ -1258,6 +1259,7 @@ fn sema_inner_scope_shadows() {
                 inline: false,
                 forceinline: false,
                 align: None,
+                cleanup: None,
                 naked: false,
                 noinline: false,
                 gnu_inline: false,
@@ -6724,6 +6726,27 @@ fn builtin_classify_type_folds() {
 }
 
 #[test]
+fn builtin_object_size_unknown_matches_gcc() {
+    use crate::eval::{Value, eval_const};
+    // Sizes are not tracked yet; the unknown value follows the type
+    // selector: -1 for 0/1 and 0 for 2/3. A zero for type 0 would make
+    // check_copy_size() reject every copy_to_user().
+    for (ty, want) in [(0, -1), (1, -1), (2, 0), (3, 0)] {
+        let mut sema = Sema::leak_for_tests();
+        let mut interner = Interner::new();
+        let src = format!("__builtin_object_size((void *)0, {ty})");
+        let mut parser = test_parser(&src, &mut sema, &mut interner);
+        let expr = parser.parse_expression();
+        let checked = parser.sema.check_expr(&expr, &parser.intern).expect("check failed");
+        assert_eq!(
+            eval_const(&checked, parser.sema, &parser.intern),
+            Some(Value::Int(want)),
+            "type {ty}"
+        );
+    }
+}
+
+#[test]
 fn builtin_prefetch_is_a_void_hint() {
     // A hint: the address still evaluates (through a `void` cast), and
     // the access/locality arguments are checked and dropped.
@@ -8542,6 +8565,7 @@ fn block_extern_reuses_file_entity() {
                 inline: false,
                 forceinline: false,
                 align: None,
+                cleanup: None,
                 naked: false,
                 noinline: false,
                 gnu_inline: false,
@@ -8572,6 +8596,7 @@ fn block_extern_reuses_file_entity() {
                 inline: false,
                 forceinline: false,
                 align: None,
+                cleanup: None,
                 naked: false,
                 noinline: false,
                 gnu_inline: false,
@@ -8611,6 +8636,7 @@ fn block_extern_after_local_reports() {
             inline: false,
             forceinline: false,
             align: None,
+            cleanup: None,
             naked: false,
             noinline: false,
             gnu_inline: false,
@@ -8640,6 +8666,7 @@ fn block_extern_after_local_reports() {
                 inline: false,
                 forceinline: false,
                 align: None,
+                cleanup: None,
                 naked: false,
                 noinline: false,
                 gnu_inline: false,
@@ -8875,6 +8902,7 @@ fn conflicting_redeclaration_renders_both_sites() {
             inline: false,
             forceinline: false,
             align: None,
+            cleanup: None,
             naked: false,
             noinline: false,
             gnu_inline: false,
@@ -8905,6 +8933,7 @@ fn conflicting_redeclaration_renders_both_sites() {
                 inline: false,
                 forceinline: false,
                 align: None,
+                cleanup: None,
                 naked: false,
                 noinline: false,
                 gnu_inline: false,

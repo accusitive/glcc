@@ -29,8 +29,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             }
             let sig_fe = sig_params.get(i);
             let param_ty = match sig_fe {
-                Some(ty) => lower_ty(ty, self.sema, self.interner),
-                None => lower_ty(&param_binding.ty, self.sema, self.interner),
+                Some(ty) => self.lower_param_ty(ty),
+                None => self.lower_param_ty(&param_binding.ty),
             };
             let param = func.values.push(mir::ValueData {
                 ty: param_ty,
@@ -119,6 +119,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         globals: &HashMap<fe::sema::DeclId, mir::Global>,
         compound: &fe::parse::Compound,
     ) {
+        frame.cleanup_scopes.push(Vec::new());
         for item in compound.items {
             match item {
                 fe::parse::BlockItem::Decl { ids, .. } => {
@@ -129,6 +130,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 fe::parse::BlockItem::Stmt(stmt) => self.lower_stmt(module, func, frame, funcs, externs, globals, stmt),
             }
         }
+        let scope = frame.cleanup_scopes.pop().expect("compound scope");
+        self.emit_cleanups(module, func, frame, funcs, externs, globals, scope);
     }
 
     pub(crate) fn lower_local(
@@ -180,6 +183,59 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         if let Some(init) = self.sema.inits.get(&id) {
             self.lower_init(module, func, frame, funcs, externs, globals, slot, &binding.ty, init);
         }
+        if let Some(cleanup) = binding.cleanup {
+            frame
+                .cleanup_scopes
+                .last_mut()
+                .expect("cleanup object outside a cleanup scope")
+                .push((id, cleanup));
+        }
+    }
+
+    /// Emit the `cleanup(fn)` calls for one scope, last declaration first.
+    fn emit_cleanups(
+        &self,
+        module: &mut mir::ModuleBuilder,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        funcs: &HashMap<fe::sema::DeclId, mir::Func>,
+        externs: &HashMap<fe::sema::DeclId, mir::Extern>,
+        globals: &HashMap<fe::sema::DeclId, mir::Global>,
+        scope: Vec<(fe::sema::DeclId, fe::sema::DeclId)>,
+    ) {
+        if frame.current.is_none() {
+            return;
+        }
+        for (var, cleanup) in scope.into_iter().rev() {
+            let addr = self.place_of_var(func, frame, globals, var);
+            let kind = if let Some(&callee) = funcs.get(&cleanup) {
+                mir::InstKind::Call { callee, args: [addr].into_iter().collect() }
+            } else if let Some(&target) = externs.get(&cleanup) {
+                mir::InstKind::CallExtern { target, args: [addr].into_iter().collect() }
+            } else {
+                continue;
+            };
+            self.emit(func, frame, kind, mir::Ty::Void);
+        }
+    }
+
+    /// The x86 register constraint letter for a local register
+    /// variable used by an inline-asm operand.
+    fn asm_register_pin(&self, expr: &fe::check::CheckedExpr) -> Option<&'static str> {
+        let fe::check::CheckedExprKind::Ident(id) = expr.kind else {
+            return None;
+        };
+        let binding = &self.sema.decls[id.0 as usize];
+        let name = self.interner.resolve(binding.asm_label?)?.trim_start_matches('%');
+        Some(match name {
+            "rax" | "eax" | "ax" | "al" => "a",
+            "rbx" | "ebx" | "bx" | "bl" => "b",
+            "rcx" | "ecx" | "cx" | "cl" => "c",
+            "rdx" | "edx" | "dx" | "dl" => "d",
+            "rsi" | "esi" | "si" | "sil" => "S",
+            "rdi" | "edi" | "di" | "dil" => "D",
+            _ => return None,
+        })
     }
 
     /// Lower one `asm` statement into a [`mir::InstKind::InlineAsm`]
@@ -320,9 +376,19 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             // An aggregate in a register constraint crosses as its
             // address, like an array operand in GCC.
             let ty = if aggregate && !memory { mir::Ty::ptr(mir::Ty::Void) } else { mir_ty };
+            // A local `register ... asm("reg")` variable used in a
+            // register operand must be pinned to that register. The
+            // kernel's uaccess wrapper picks its ABI registers this
+            // way (`__val_pu` is rax); without the pin the value lands
+            // in an allocator-chosen register and the wrapper writes
+            // the wrong word.
+            let constraint = match self.asm_register_pin(&input.expr) {
+                Some(pin) if input.tie().is_none() && !memory && !fe::check::has_immediate_constraint(&input.constraint, self.sema.target.arch) => pin.to_string(),
+                _ => input.constraint.clone(),
+            };
             operands.push(mir::AsmOperand {
                 value,
-                constraint: input.constraint.clone(),
+                constraint,
                 ty,
                 tie: input.tie().map(|n| n as u32),
                 name,
@@ -473,6 +539,10 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                         self.undef_value(func, result_ty)
                     }))
                 };
+                let scopes = frame.cleanup_scopes.clone();
+                for scope in scopes.into_iter().rev() {
+                    self.emit_cleanups(module, func, frame, funcs, externs, globals, scope);
+                }
                 self.terminate(func, frame, mir::Terminator::Return { val });
             }
             fe::parse::Stmt::Compound(inner) => self.lower_compound(module, func, frame, funcs, externs, globals, inner),
@@ -579,6 +649,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             }
             fe::parse::Stmt::For { init, cond, step, body, .. } => {
                 let labels = core::mem::take(&mut frame.pending_loop_labels);
+                frame.cleanup_scopes.push(Vec::new());
                 match init {
                     fe::parse::ForInit::Decl(ids) => {
                         for id in *ids {
@@ -637,6 +708,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     self.branch(func, frame, header, vec![]);
                 }
                 frame.current = Some(exit);
+                let scope = frame.cleanup_scopes.pop().expect("for scope");
+                self.emit_cleanups(module, func, frame, funcs, externs, globals, scope);
             }
             fe::parse::Stmt::Break { label, .. } => {
                 // Loops and `switch`es share one stack so `break`

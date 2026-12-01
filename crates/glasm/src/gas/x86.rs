@@ -43,22 +43,19 @@ pub(crate) fn parse_ljmp(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Nu
     };
     let off_size = ljmp_off_size(word).unwrap();
     let mut t = GToks { g: &g[1..], pos: 0 };
-    // `ljmpl *sym(%rip)`: indirect far jump through memory, `FF /5`
-    // with a rip-relative disp32.
+    // `ljmpl *operand`: indirect far jump through memory or a register.
+    // Reuse the ordinary `jmp` operand parser and select the far form
+    // through the operand's FAR flag (`FF /5`).
     if matches!(t.g.get(t.pos), Some(GTok::Star)) {
-        t.bump();
-        let disp = t.expr_ex(lineno, numlabels, false)?;
-        if !matches!(t.g.get(t.pos), Some(GTok::Punct("(")))
-            || t.g.get(t.pos + 1) != Some(&GTok::Reg(regs::RIP.to_string()))
-            || t.g.get(t.pos + 2) != Some(&GTok::Punct(")"))
-        {
-            return Err("indirect ljmp only supports `*sym(%rip)'".into());
+        let mut toks = vec![GTok::Ident("jmp".to_string())];
+        toks.extend_from_slice(&g[1..]);
+        let mut stmt = parse_x86_insn(&toks, line_no, lineno, numlabels, &RegAliases::new())?;
+        if let Stmt::Insn(crate::arch::Insn::X86(insn)) = &mut stmt {
+            for operand in &mut insn.operands {
+                operand.ty |= op::FAR;
+            }
         }
-        t.bump();
-        t.bump();
-        t.bump();
-        let d = |size, e| Stmt::Data { size, items: vec![DataItem::Expr(e)], line: line_no };
-        return Ok(vec![d(1, Expr::Int(0xff)), d(1, Expr::Int(0x1d)), d(4, disp)]);
+        return Ok(vec![stmt]);
     }
     if matches!(t.g.get(t.pos), Some(GTok::Imm)) {
         t.bump();
@@ -117,11 +114,37 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
             return insn("movsx", Some(dst), Some(src), false);
         }
     }
-    const SPECIAL: &[(&str, &str)] = &[("movslq", "movsxd"), ("cltq", "cdqe"), ("cltd", "cdq"), ("cqto", "cqo"), ("cwtl", "cwde"), ("cbtw", "cbw"), ("lret", "retf"), ("lretw", "retfw"), ("lretl", "retfd"), ("lretq", "retfq")];
+    const SPECIAL: &[(&str, &str)] = &[
+        ("movslq", "movsxd"),
+        ("cltq", "cdqe"),
+        ("cltd", "cdq"),
+        ("cqto", "cqo"),
+        ("cwtl", "cwde"),
+        ("cbtw", "cbw"),
+        ("lret", "retf"),
+        ("lretw", "retfw"),
+        ("lretl", "retfd"),
+        ("lretq", "retfq"),
+        // GAS spells 32-bit string instructions with `l`, nasm with `d`.
+        ("movsl", "movsd"),
+        ("insl", "insd"),
+        ("outsl", "outsd"),
+        ("stosl", "stosd"),
+        ("lodsl", "lodsd"),
+        ("cmpsl", "cmpsd"),
+        ("scasl", "scasd"),
+    ];
     for (gas, intel) in SPECIAL {
         if mn == *gas {
             return insn(intel, None, None, false);
         }
+    }
+    // Far returns and interrupts have no operands, so their operand-size
+    // suffix is part of the mnemonic (iretq/retfq need the table's REX.W);
+    // stripping it would turn `iretq` into plain `iret`.
+    const SIZED_NO_OPERAND: &[&str] = &["iret", "iretw", "iretd", "iretq", "retf", "retfw", "retfd", "retfq"];
+    if SIZED_NO_OPERAND.contains(&mn) && crate::parse::opcode_index(mn).is_some() {
+        return insn(leak(mn), None, None, false);
     }
     // Integer forms take precedence over same-named SSE mnemonics
     // (movq the SSE move vs movq the integer alias).
@@ -198,6 +221,19 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         return Err(format!("expected instruction, got {:?}", g.get(idx)));
     };
     let mn = mn.to_ascii_lowercase();
+    // `sysretq` differs from `sysretl` only by REX.W, which the NASM
+    // table does not model for a no-operand instruction. Emit it
+    // directly so a 64-bit syscall returns to 64-bit user mode.
+    if mn == "sysretq" {
+        if !prefixes.is_empty() || g.len() != idx + 1 {
+            return Err("`sysretq' takes no operands or prefixes".into());
+        }
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(vec![0x48, 0x0f, 0x07])],
+            line: line_no,
+        });
+    }
     let Some(gas_insn) = translate_mnemonic(&mn) else {
         return Err(format!("unknown or unsupported instruction `{mn}'"));
     };

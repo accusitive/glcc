@@ -115,6 +115,8 @@ pub struct Job {
     /// `-fno-pie` select direct addressing; the PIC/PIE spelling
     /// variants share one switch, last wins.
     pub pic: bool,
+    /// `-mcmodel=kernel`: 32-bit sign-extended absolute global addresses.
+    pub kernel_code_model: bool,
     /// `-fintegrated-as` / `-integrated-as`: assemble raw `.s` inputs and
     /// generated asm text with the built-in glasm assembler instead of
     /// spawning `as` (x86-64 ELF targets only). Default off like gcc.
@@ -282,6 +284,7 @@ impl Default for Job {
             debug: true,
             opt_level: OptLevel::None,
             pic: true,
+            kernel_code_model: false,
             integrated_as: false,
             backend: Backend::Native,
             backend_explicit: false,

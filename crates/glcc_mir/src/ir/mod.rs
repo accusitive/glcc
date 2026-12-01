@@ -1468,6 +1468,10 @@ pub struct Module {
     pub files: Vec<File>,
     /// Shared debug type table; [`crate::debug::DebugTypeId`] indexes it.
     pub debug_types: Vec<DebugType>,
+    /// Names mentioned by file-scope assembler text. Those references
+    /// are invisible to MIR liveness (the kernel's initcall tables are
+    /// emitted as asm), so keep matching functions and globals.
+    pub asm_roots: std::collections::HashSet<String>,
 }
 
 impl Module {

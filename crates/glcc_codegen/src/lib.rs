@@ -57,8 +57,13 @@ pub fn emit_module(mir: &glcc_mir::Module, arch: Arch) -> Result<CodegenOutput, 
 /// Full pipeline over one MIR module. With `debug`, the object also
 /// carries `.debug_info`/`.debug_line` and the rest of the DWARF set.
 pub fn emit_module_with_debug(mir: &glcc_mir::Module, arch: Arch, debug: bool) -> Result<CodegenOutput, String> {
+    emit_module_with_options(mir, arch, debug, false)
+}
+
+/// Full pipeline with target code-model options.
+pub fn emit_module_with_options(mir: &glcc_mir::Module, arch: Arch, debug: bool, kernel_code_model: bool) -> Result<CodegenOutput, String> {
     let isa = arch.isa();
-    let emitted = object::emit(mir, isa, debug)?;
+    let emitted = object::emit(mir, isa, debug, kernel_code_model)?;
     Ok(CodegenOutput {
         object: emitted.object,
         asm: emitted.asm,

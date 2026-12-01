@@ -1131,7 +1131,7 @@ fn eval_const_in(expr: &CheckedExpr, sema: &Sema, interner: &Interner, addr_cond
             }
             Some(Value::Int(swapped as i128))
         }
-        CheckedExprKind::ObjectSize(zero) => Some(Value::Int(if *zero { 0 } else { -1 })),
+        CheckedExprKind::ObjectSize(types_0_1) => Some(Value::Int(if *types_0_1 { -1 } else { 0 })),
         CheckedExprKind::Call { func, args } => eval_bitcount_call(func, args, sema, interner, addr_conds),
         CheckedExprKind::Clz { ctz, arg, fallback } => {
             let (v, width) = eval_const_in(arg, sema, interner, addr_conds).and_then(|v| unsigned_width(arg, sema, &v))?;

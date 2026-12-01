@@ -134,10 +134,12 @@ pub struct FuncSel<'a> {
     /// Source position of the MIR instruction currently being selected;
     /// appended instructions inherit it.
     cur_loc: Option<glcc_mir::Location>,
+    /// `-mcmodel=kernel`: use 32-bit absolute symbol addresses.
+    pub kernel_code_model: bool,
 }
 
 impl<'a> FuncSel<'a> {
-    fn new(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function) -> Self {
+    fn new(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool) -> Self {
         let mut f = MFunction {
             name: mir.name.clone(),
             local: mir.local,
@@ -173,6 +175,7 @@ impl<'a> FuncSel<'a> {
             sret_loc: None,
             fused: std::collections::HashSet::new(),
             cur_loc: None,
+            kernel_code_model,
         }
     }
 
@@ -291,9 +294,13 @@ impl<'a> FuncSel<'a> {
             return;
         }
         let value = match &mir.values[v].def {
-            Def::Const(Const::Int { value, .. }) => i64::try_from(*value).unwrap_or_else(|_| {
-                panic!("glcc native backend: 65+-bit constant not yet supported")
-            }),
+            Def::Const(Const::Int { value, .. }) => match *value {
+                v if v >= i64::MIN as i128 && v <= i64::MAX as i128 => v as i64,
+                // Unsigned constants above i64::MAX are still one
+                // machine word; encode their two's-complement bits.
+                v if v >= 0 && v <= u64::MAX as i128 => v as u64 as i64,
+                _ => panic!("glcc native backend: 65+-bit constant not yet supported"),
+            },
             // Undef and Null are both zero: an undef read is allowed
             // to yield any value of the type.
             Def::Const(Const::Null) | Def::Const(Const::Undef) => 0,
@@ -372,6 +379,18 @@ impl<'a> FuncSel<'a> {
     pub fn set_slot(&mut self, v: Value, slot: u32) {
         self.locs.insert(v, ValLoc::Slot(slot));
         self.note_slot(v, slot);
+    }
+
+    /// The slot homing `v`, allocated if it has none yet. Aggregate
+    /// results are preassigned slots before selection, so a use in an
+    /// earlier-laid-out block and the def site agree on the location.
+    pub fn ensure_slot(&mut self, v: Value, size: u32, align: u32) -> u32 {
+        if let Some(ValLoc::Slot(slot)) = self.locs.get(&v) {
+            return *slot;
+        }
+        let slot = self.slot(size, align);
+        self.set_slot(v, slot);
+        slot
     }
 
     /// Record a MIR value's debug home without changing where selection
@@ -495,8 +514,8 @@ impl<'a> FuncSel<'a> {
 }
 
 /// Select a whole MIR function into machine IR.
-pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function) -> MFunction {
-    let mut sel = FuncSel::new(isa, module, func_id, mir);
+pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool) -> MFunction {
+    let mut sel = FuncSel::new(isa, module, func_id, mir, kernel_code_model);
 
     // Block parameters: every MIR block param gets a vreg up front, so
     // uses never depend on block walk order. Entry params are excluded:
@@ -523,12 +542,29 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     // aggregates), which simply retires the preassigned vreg.
     for (v, data) in mir.values.iter_enumerated() {
         if matches!(data.def, Def::Inst(_)) {
-            let vr = sel.alloc_vreg_class(FuncSel::value_class(&data.ty));
-            sel.locs.insert(v, ValLoc::Reg(vr));
+            if data.ty.is_aggregate() {
+                // Aggregate values are addresses of backing storage.
+                // Home them now: a use selected before the defining
+                // block must already know where the def will write.
+                let size = data.ty.size_bytes().next_multiple_of(8).max(1) as u32;
+                let align = glcc_mir::ty::ty_align(&data.ty).max(8) as u32;
+                let slot = sel.slot(size, align);
+                sel.set_slot(v, slot);
+            } else {
+                let vr = sel.alloc_vreg_class(FuncSel::value_class(&data.ty));
+                sel.locs.insert(v, ValLoc::Reg(vr));
+            }
         }
     }
 
     preassign_aliases(&mut sel, mir);
+    if std::env::var_os("GLCC_SELMAP").is_some() {
+        for (v, loc) in &sel.locs {
+            if let ValLoc::Reg(vr) = loc {
+                eprintln!("SELMAP {} value {} -> vreg {}", mir.name, v.index(), vr.0);
+            }
+        }
+    }
     isa.select_custom(&mut sel, mir, crate::isa::SelItem::Entry);
     // Only after the entry hook has moved the ABI arguments out of
     // their incoming registers: the slot initialization below is

@@ -499,6 +499,17 @@ impl<'a> Sema<'a> {
 
     /// `void __builtin_prefetch(addr[, rw[, locality]])`: a hint, so
     /// only the address is kept (evaluated and dropped through a
+    /// `__builtin_extract_return_addr`: x86 has no return-address
+    /// signing, so the value passes through unchanged.
+    pub(super) fn check_extract_return_addr(&self, args: &[Expr<'a>], interner: &Interner, span: Span) -> Result<CheckedExpr<'a>, CompileError> {
+        let [arg] = args else {
+            return Err(CompileError::new("`__builtin_extract_return_addr` takes one argument", span));
+        };
+        let arg = self.check_expr(arg, interner)?;
+        let ty = arg.ty.clone();
+        Ok(CheckedExpr { ty, span, kind: arg.kind })
+    }
+
     /// `void` cast); the access/locality arguments are checked and
     /// discarded, like GCC's constant-only ones.
     pub(super) fn check_prefetch(&self, args: &[Expr<'a>], interner: &Interner, span: Span) -> Result<CheckedExpr<'a>, CompileError> {

@@ -28,6 +28,11 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
         eprintln!("TRACE: regalloc2::run {}", f.name);
     }
+    if let Some(path) = std::env::var_os("GLCC_RA_DUMP") {
+        let mut printer = crate::printer::Printer::new();
+        printer.function(f, isa);
+        let _ = std::fs::write(&path, printer.finish());
+    }
     let out = {
         let ra = Adapter::new(f, isa);
         let mut options = RegallocOptions::default();
@@ -88,6 +93,20 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
             }
         }
     }
+    // Reserve the allocator's spill slots now, plus a few save slots
+    // for reloads that need more scratch registers than the fixed
+    // non-allocatable set provides (multi-operand inline asm, heavy
+    // instructions). The spare slots are addressed by appending them
+    // past the regular spill range.
+    let spare_spill_base = out.num_spillslots as u32;
+    let spare_count: u32 = if out.num_spillslots > 0 { 8 } else { 0 };
+    f.frame.spill_start = f.frame.slots.len() as u32;
+    for _ in 0..out.num_spillslots {
+        f.frame.slots.push(crate::machine::Slot { size: 8, align: 8, offset: 0 });
+    }
+    for _ in 0..spare_count {
+        f.frame.slots.push(crate::machine::Slot { size: 8, align: 8, offset: 0 });
+    }
     let mut plans: Vec<Vec<MInst>> = {
         let ra = Adapter::new(f, isa);
         f.blocks
@@ -111,6 +130,107 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                             let (mb, mi) = ra.inst_loc[i.index()];
                             let mut inst = f.blocks[mb as usize].insts[mi].clone();
                             apply_allocs(&mut inst, out.inst_allocs(i), &resolve);
+                            let mut post_insts: Vec<MInst> = Vec::new();
+                            // Register-only encodings cannot name a
+                            // spill slot: reload each spilled value
+                            // into a reserved scratch register before
+                            // the instruction and write it back after.
+                            // (Defs that were not read reload dead
+                            // bytes; the store side is what matters.)
+                            if inst.op != OpId::MOVE && inst.op != OpId::ASM {
+                                struct Group {
+                                    slot: u32,
+                                    regs: Vec<usize>,
+                                    mems: Vec<(usize, bool)>,
+                                }
+                                let mut groups: Vec<Group> = Vec::new();
+                                let mut add = |slot: u32, idx: usize, mem: Option<bool>| {
+                                    let group = match groups.iter_mut().find(|g| g.slot == slot) {
+                                        Some(g) => g,
+                                        None => {
+                                            groups.push(Group { slot, regs: Vec::new(), mems: Vec::new() });
+                                            groups.last_mut().unwrap()
+                                        }
+                                    };
+                                    match mem {
+                                        Some(index) => group.mems.push((idx, index)),
+                                        None => group.regs.push(idx),
+                                    }
+                                };
+                                for (idx, op) in inst.ops.iter().enumerate() {
+                                    match op {
+                                        Operand::Reg(Reg::Spill(s)) | Operand::FixedReg(Reg::Spill(s), _) => add(*s, idx, None),
+                                        Operand::Mem(m) => {
+                                            if let Some(Reg::Spill(s)) = m.base {
+                                                add(s, idx, Some(false));
+                                            }
+                                            if let Some(Reg::Spill(s)) = m.index {
+                                                add(s, idx, Some(true));
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if !groups.is_empty() {
+                                    let mut used: Vec<PReg> = Vec::new();
+                                    for op in &inst.ops {
+                                        match op {
+                                            Operand::Reg(Reg::P(p)) | Operand::FixedReg(Reg::P(p), _) => used.push(*p),
+                                            Operand::Mem(m) => {
+                                                for r in [m.base, m.index] {
+                                                    if let Some(Reg::P(p)) = r {
+                                                        used.push(p);
+                                                    }
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    let scratches = scratch_registers(reginfo, &used, groups.len(), spare_spill_base, spare_count);
+                                    if scratches.len() < groups.len() {
+                                        panic!("glcc native backend: too many spilled operands in one instruction");
+                                    }
+                                    for (group, (scratch, save)) in groups.iter().zip(scratches.iter()) {
+                                        let spill = Reg::Spill(group.slot);
+                                        if let Some(save) = save {
+                                            insts.push(MInst::new(
+                                                OpId::MOVE,
+                                                crate::machine::Width::W64,
+                                                smallvec::smallvec![Operand::Reg(Reg::Spill(*save)), Operand::Reg(Reg::P(*scratch))],
+                                            ));
+                                        }
+                                        insts.push(MInst::new(
+                                            OpId::MOVE,
+                                            crate::machine::Width::W64,
+                                            smallvec::smallvec![Operand::Reg(Reg::P(*scratch)), Operand::Reg(spill)],
+                                        ));
+                                        for &idx in &group.regs {
+                                            inst.ops[idx] = Operand::Reg(Reg::P(*scratch));
+                                        }
+                                        for &(idx, is_index) in &group.mems {
+                                            if let Operand::Mem(m) = &mut inst.ops[idx] {
+                                                if is_index {
+                                                    m.index = Some(Reg::P(*scratch));
+                                                } else {
+                                                    m.base = Some(Reg::P(*scratch));
+                                                }
+                                            }
+                                        }
+                                        post_insts.push(MInst::new(
+                                            OpId::MOVE,
+                                            crate::machine::Width::W64,
+                                            smallvec::smallvec![Operand::Reg(spill), Operand::Reg(Reg::P(*scratch))],
+                                        ));
+                                        if let Some(save) = save {
+                                            post_insts.push(MInst::new(
+                                                OpId::MOVE,
+                                                crate::machine::Width::W64,
+                                                smallvec::smallvec![Operand::Reg(Reg::P(*scratch)), Operand::Reg(Reg::Spill(*save))],
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
                             // The asm pseudo-instruction renders its
                             // operands as register names, so an operand
                             // the allocator sent to a spill slot must
@@ -120,56 +240,97 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                             if inst.op == OpId::ASM
                                 && let Some(blob) = inst.asm.clone()
                             {
-                                let mut spills = Vec::new();
+                                struct SpillGroup {
+                                    slot: u32,
+                                    is_use: bool,
+                                    is_def: bool,
+                                    ops: Vec<usize>,
+                                }
+                                let mut groups: Vec<SpillGroup> = Vec::new();
                                 let mut cursor = 0usize;
-                                for (si, slot) in blob.slots.iter().enumerate() {
+                                for slot in blob.slots.iter() {
                                     let nops = blob.ops_of(slot);
                                     for k in 0..nops {
-                                        let spilled = matches!(
-                                            inst.ops[cursor + k],
-                                            Operand::Reg(Reg::Spill(_))
-                                        );
-                                        if spilled {
-                                            spills.push((si, cursor + k, slot.is_use, slot.is_def));
+                                        let spill = match inst.ops[cursor + k] {
+                                            Operand::Reg(Reg::Spill(s)) | Operand::FixedReg(Reg::Spill(s), _) => Some(s),
+                                            _ => None,
+                                        };
+                                        let Some(spill) = spill else { continue };
+                                        let (is_use, is_def) = if slot.is_use && slot.is_def {
+                                            (k == 0, k == 1)
+                                        } else {
+                                            (slot.is_use, slot.is_def)
+                                        };
+                                        let idx = cursor + k;
+                                        match groups.iter_mut().find(|g| g.slot == spill) {
+                                            Some(group) => {
+                                                group.is_use |= is_use;
+                                                group.is_def |= is_def;
+                                                group.ops.push(idx);
+                                            }
+                                            None => groups.push(SpillGroup { slot: spill, is_use, is_def, ops: vec![idx] }),
                                         }
                                     }
                                     cursor += nops;
                                 }
-                                if spills.len() > 1 {
+                                let mut used: Vec<PReg> = blob.clobbers.iter().copied().chain(blob.slots.iter().filter_map(|s| s.pin)).collect();
+                                for op in &inst.ops {
+                                    match op {
+                                        Operand::Reg(Reg::P(p)) | Operand::FixedReg(Reg::P(p), _) => used.push(*p),
+                                        Operand::Mem(m) => {
+                                            for r in [m.base, m.index] {
+                                                if let Some(Reg::P(p)) = r {
+                                                    used.push(p);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                let scratches = scratch_registers(reginfo, &used, groups.len(), spare_spill_base, spare_count);
+                                if scratches.len() < groups.len() {
                                     panic!("glcc native backend: more than one spilled inline-asm operand needs two scratch registers");
                                 }
-                                for (_, idx, is_use, is_def) in spills {
-                                    let scratch = reginfo.scratch[crate::machine::RegClass::Gpr as usize]
-                                        .expect("gpr scratch for asm spill");
-                                    let spill = match inst.ops[idx] {
-                                        Operand::Reg(r) => r,
-                                        Operand::FixedReg(r, _) => r,
-                                        _ => unreachable!("asm spill check matched a non-register operand"),
-                                    };
-                                    let Reg::Spill(_) = spill else {
-                                        unreachable!("asm spill check matched a non-spill register");
-                                    };
-                                    if is_use {
+                                for (group, (scratch, save)) in groups.iter().zip(scratches.iter()) {
+                                    let spill = Reg::Spill(group.slot);
+                                    if let Some(save) = save {
                                         insts.push(MInst::new(
                                             OpId::MOVE,
                                             crate::machine::Width::W64,
-                                            smallvec::smallvec![Operand::Reg(Reg::P(scratch)), Operand::Reg(spill)],
+                                            smallvec::smallvec![Operand::Reg(Reg::Spill(*save)), Operand::Reg(Reg::P(*scratch))],
                                         ));
                                     }
-                                    inst.ops[idx] = match inst.ops[idx] {
-                                        Operand::FixedReg(_, pin) => Operand::FixedReg(Reg::P(scratch), pin),
-                                        _ => Operand::Reg(Reg::P(scratch)),
-                                    };
-                                    if is_def {
+                                    if group.is_use {
                                         insts.push(MInst::new(
                                             OpId::MOVE,
                                             crate::machine::Width::W64,
-                                            smallvec::smallvec![Operand::Reg(spill), Operand::Reg(Reg::P(scratch))],
+                                            smallvec::smallvec![Operand::Reg(Reg::P(*scratch)), Operand::Reg(spill)],
+                                        ));
+                                    }
+                                    for &idx in &group.ops {
+                                        inst.ops[idx] = match inst.ops[idx] {
+                                            Operand::FixedReg(_, pin) => Operand::FixedReg(Reg::P(*scratch), pin),
+                                            _ => Operand::Reg(Reg::P(*scratch)),
+                                        };
+                                    }
+                                    if group.is_def {
+                                        post_insts.push(MInst::new(
+                                            OpId::MOVE,
+                                            crate::machine::Width::W64,
+                                            smallvec::smallvec![Operand::Reg(spill), Operand::Reg(Reg::P(*scratch))],
+                                        ));
+                                    }
+                                    if let Some(save) = save {
+                                        post_insts.push(MInst::new(
+                                            OpId::MOVE,
+                                            crate::machine::Width::W64,
+                                            smallvec::smallvec![Operand::Reg(Reg::P(*scratch)), Operand::Reg(Reg::Spill(*save))],
                                         ));
                                     }
                                 }
                             }
                             insts.push(inst);
+                            insts.extend(post_insts);
                         }
                         regalloc2::InstOrEdit::Edit(Edit::Move { from, to }) => {
                             insts.push(MInst::new(
@@ -285,14 +446,61 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
         eprintln!("TRACE: spillslots {} = {}", f.name, out.num_spillslots);
     }
-    f.frame.spill_start = f.frame.slots.len() as u32;
-    for _ in 0..out.num_spillslots {
-        f.frame.slots.push(crate::machine::Slot { size: 8, align: 8, offset: 0 });
-    }
-
     if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
         eprintln!("TRACE: writeback done {}", f.name);
     }
+}
+
+/// Pick scratch registers for spill reloads. Non-allocatable registers
+/// are preferred; if more are needed, allocatable GPRs are borrowed and
+/// their previous values saved in the spare spill slots (the second
+/// element is that slot). `used` lists registers the instruction itself
+/// pins or clobbers.
+fn scratch_registers(
+    reginfo: &crate::isa::RegInfo,
+    used: &[PReg],
+    count: usize,
+    spare_base: u32,
+    spare_count: u32,
+) -> Vec<(PReg, Option<u32>)> {
+    let mut out: Vec<(PReg, Option<u32>)> = Vec::new();
+    fn claim(out: &mut Vec<(PReg, Option<u32>)>, used: &[PReg], preg: PReg, save: Option<u32>) {
+        if !used.contains(&preg) && !out.iter().any(|(p, _)| *p == preg) {
+            out.push((preg, save));
+        }
+    }
+    let mut fixed: Vec<PReg> = reginfo
+        .pregs
+        .iter()
+        .filter(|p| p.preg.class == crate::machine::RegClass::Gpr && !p.allocatable && p.preg != reginfo.stack_ptr && p.preg != reginfo.frame_ptr)
+        .map(|p| p.preg)
+        .collect();
+    if let Some(scratch) = reginfo.scratch[crate::machine::RegClass::Gpr as usize]
+        && let Some(pos) = fixed.iter().position(|p| *p == scratch)
+    {
+        fixed.swap(0, pos);
+    }
+    for preg in fixed {
+        claim(&mut out, used, preg, None);
+        if out.len() >= count {
+            return out;
+        }
+    }
+    let mut spare = 0u32;
+    for preg in reginfo.pregs.iter().filter(|p| p.preg.class == crate::machine::RegClass::Gpr && p.allocatable).map(|p| p.preg) {
+        if spare >= spare_count {
+            break;
+        }
+        let before = out.len();
+        claim(&mut out, used, preg, Some(spare_base + spare));
+        if out.len() != before {
+            spare += 1;
+        }
+        if out.len() >= count {
+            break;
+        }
+    }
+    out
 }
 
 /// Resolve a parallel move set into an ordered list. A move whose
@@ -575,7 +783,7 @@ impl<'a> Adapter<'a> {
             for (ri, chunk) in a.op_offsets.iter().enumerate() {
                 let end = a.op_offsets.get(ri + 1).copied().unwrap_or(a.operands.len() as u32) as usize;
                 let (bi, ii) = a.inst_loc[ri];
-                eprintln!("RA2: inst {ri} (b{bi}.{ii}) op {:?}", f.blocks[bi as usize].insts[ii].op);
+                eprintln!("RA2: {} inst {ri} (b{bi}.{ii}) op {:?}", f.name, f.blocks[bi as usize].insts[ii].op);
                 for op in &a.operands[*chunk as usize..end] {
                     eprintln!("      {:?} v{} c{:?}", op.kind(), op.vreg().vreg(), op.constraint());
                 }
@@ -719,9 +927,42 @@ impl<'a> Adapter<'a> {
                 // with `Reuse` so the template sees one register, the
                 // way two-address opcodes do.
                 let blob = inst.asm.as_ref().expect("ASM inst without a blob");
+                // Operand indices are needed to tie a pinned output to
+                // a pinned input. regalloc2 allows only one fixed def
+                // and fixed use of a register at an instruction when
+                // they are tied; separate constraints conflict (and
+                // any `Reuse` operand forces the other inputs to the
+                // late point, where they meet the fixed def).
+                let mut slot_base = Vec::with_capacity(blob.slots.len());
+                let mut total = 0usize;
+                for slot in &blob.slots {
+                    slot_base.push(total);
+                    total += blob.ops_of(slot);
+                }
+                let pinned_inputs: Vec<(PReg, usize)> = blob
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| slot.is_use && !slot.is_def && !slot.early)
+                    .filter_map(|(i, slot)| slot.pin.map(|preg| (preg, slot_base[i])))
+                    .collect();
+                // CPUIID is the one early-boot template with matching
+                // inputs on multiple pinned outputs (`"0"`/`"2"`); keep
+                // the general Reuse path for everything else until
+                // regalloc2 can encode that shape directly.
+                let cpuid = blob.template.contains("cpuid");
+                let tied_targets: Vec<bool> = {
+                    let mut v = vec![false; blob.slots.len()];
+                    for slot in &blob.slots {
+                        if let Some(target) = slot.rides {
+                            v[target] = true;
+                        }
+                    }
+                    v
+                };
                 let mut next = 0usize;
                 let mut ra_index = 0usize;
-                for slot in &blob.slots {
+                for (slot_index, slot) in blob.slots.iter().enumerate() {
                     let count = blob.ops_of(slot);
                     for k in 0..count {
                         let (v, pin) = match &inst.ops[next + k] {
@@ -729,16 +970,41 @@ impl<'a> Adapter<'a> {
                             Operand::FixedReg(Reg::V(v), preg) => (*v, Some(*preg)),
                             other => panic!("glcc native backend: asm operand {other:?}"),
                         };
-                        let constraint = match (pin, slot.is_use && slot.is_def && k == 1) {
-                            (Some(preg), _) => OperandConstraint::FixedReg(RaPReg::new(preg.hw as usize, ra_class(preg.class))),
-                            // The def side of a read-modify-write pair
-                            // reuses the pair's use operand (pushed
-                            // just before it).
-                            (None, true) => OperandConstraint::Reuse(ra_index - 1),
-                            (None, false) => OperandConstraint::Any,
+                        // The def side of a read-modify-write pair reuses
+                        // the pair's use operand (pushed just before it).
+                        // A plain pinned output ties to a pinned input of
+                        // the same register when there is one, giving the
+                        // allocator a single fixed range.
+                        let constraint = if slot.is_use && slot.is_def && k == 1 {
+                            // A matching input gives regalloc2 a fixed use
+                            // and a def in the same register; pinning the
+                            // def too is the only way it keeps them
+                            // together. Plain `+` inouts reuse the use.
+                            match pin {
+                                Some(preg) if cpuid && tied_targets[slot_index] => {
+                                    OperandConstraint::FixedReg(RaPReg::new(preg.hw as usize, ra_class(preg.class)))
+                                }
+                                Some(_) | None => OperandConstraint::Reuse(ra_index - 1),
+                            }
+                        } else if let Some(preg) = pin {
+                            let tied = (!slot.early && slot.is_def && !slot.is_use)
+                                .then(|| pinned_inputs.iter().find(|(p, _)| *p == preg).map(|(_, index)| *index))
+                                .flatten();
+                            match tied {
+                                Some(index) => OperandConstraint::Reuse(index),
+                                None => OperandConstraint::FixedReg(RaPReg::new(preg.hw as usize, ra_class(preg.class))),
+                            }
+                        } else {
+                            OperandConstraint::Any
                         };
                         let is_def = slot.is_def && (!slot.is_use || k == 1);
-                        let (kind, pos) = match (is_def, slot.early) {
+                        // A tied read-write pair is expressed by `Reuse`
+                        // on a late def, which regalloc2 requires; the
+                        // reuse also forces the other inputs late, so
+                        // `&` isolation is preserved without an early
+                        // def, which the allocator cannot express with
+                        // a matching constraint.
+                        let (kind, pos) = match (is_def, slot.early && !(slot.is_use && slot.is_def)) {
                             (true, true) => (OperandKind::Def, OperandPos::Early),
                             (true, false) => (OperandKind::Def, OperandPos::Late),
                             (false, _) => (OperandKind::Use, OperandPos::Early),
@@ -798,6 +1064,21 @@ impl<'a> Adapter<'a> {
             }
             return;
         }
+        // Table constraints index slots, but regalloc2 indexes the
+        // instruction's operand list, which omits memory and immediate
+        // slots. Resolve each reusing def through the operand index its
+        // source slot actually got.
+        let operand_base = self.operands.len();
+        let mut slot_operand: Vec<Option<usize>> = Vec::with_capacity(spec.slots.len());
+        let mut next_operand = operand_base;
+        for (slot, op) in spec.slots.iter().zip(&inst.ops) {
+            if matches!((slot.kind, op), (SlotKind::Reg(_), Operand::Reg(Reg::V(_)))) {
+                slot_operand.push(Some(next_operand));
+                next_operand += 1;
+            } else {
+                slot_operand.push(None);
+            }
+        }
         for (slot, op) in spec.slots.iter().zip(&inst.ops) {
             match (slot.kind, op) {
                 (SlotKind::Reg(_), Operand::Reg(Reg::V(v))) => {
@@ -805,7 +1086,10 @@ impl<'a> Adapter<'a> {
                         Constraint::Any => OperandConstraint::Any,
                         Constraint::Reg => OperandConstraint::Reg,
                         Constraint::Fixed(p) => OperandConstraint::FixedReg(RaPReg::new(p.hw as usize, ra_class(p.class))),
-                        Constraint::Reuse(n) => OperandConstraint::Reuse(n as usize),
+                        Constraint::Reuse(n) => match slot_operand.get(n as usize).copied().flatten() {
+                            Some(index) => OperandConstraint::Reuse(index - operand_base),
+                            None => OperandConstraint::Any,
+                        },
                         Constraint::ImmRange(..) => unreachable!("imm range on register slot"),
                     };
                     // Reuse defs land late (regalloc2 requires it);

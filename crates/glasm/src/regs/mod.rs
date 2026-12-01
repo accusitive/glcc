@@ -9,6 +9,14 @@ pub const NONE: i32 = -1;
 
 /// Exact-name lookup (nasm register names are lowercase).
 pub fn lookup(name: &str) -> Option<RegId> {
+    if let Some(digit) = name.strip_prefix("db")
+        && digit.len() == 1
+        && digit.as_bytes()[0].is_ascii_digit()
+    {
+        // GNU as spells debug registers `%db0`..`%db7`; nasm calls
+        // them `dr0`..`dr7`.
+        return lookup(&format!("dr{digit}"));
+    }
     REGS.binary_search_by(|r: &RegInfo| r.name.cmp(name)).ok()
 }
 

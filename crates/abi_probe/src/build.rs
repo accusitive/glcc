@@ -22,6 +22,7 @@ pub fn build_module_object(src: &str, target: Target, object_path: &Path) -> Res
         debug: false,
         pic: true,
         opt_level: OptLevel::None,
+        kernel_code_model: false,
     };
     let emitted = CraneliftBackend::new().emit(&module, &options)?;
     if !emitted.asm.is_empty() {

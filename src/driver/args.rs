@@ -366,6 +366,10 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     if flavor == Flavor::C {
                         job.cpp.push(arg.clone());
                     }
+                } else if s == "-mcmodel=kernel" {
+                    job.kernel_code_model = true;
+                } else if s.starts_with("-mcmodel=") {
+                    job.kernel_code_model = false;
                 } else if s == "-O0" {
                     job.opt_level = OptLevel::None;
                 } else if s == "-Os" || s == "-Oz" {

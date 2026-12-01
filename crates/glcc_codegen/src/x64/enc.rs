@@ -45,6 +45,8 @@ pub enum Enc {
     PlusR2 { opc: u8, reg_slot: u8 },
     /// `opcode +r` followed by an immediate (mov reg, imm64).
     PlusRI { opc: u8, reg_slot: u8, imm_slot: u8 },
+    /// Group opcode with a 32-bit absolute symbol immediate (C7 /0).
+    GrpSym32S { opc: u8, digit: u8, rm_slot: u8, sym_slot: u8 },
     /// Conditional branch: 0F 80+cc rel32, cc from the imm slot,
     /// target from the branch info.
     Jcc,
@@ -108,19 +110,76 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                         other => panic!("glcc native backend: asm operand {other:?} was not allocated"),
                     }
                 }
-                let (bytes, _, _) = crate::asm::blob_x86_64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i))
+                let (bytes, relocs, sides, text_symbols) = crate::asm::blob_x86_64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i))
                     .unwrap_or_else(|reason| panic!("glcc native backend: inline asm encoding failed: {reason}"));
                 out.bytes.extend_from_slice(&bytes);
-                for (rel, symop) in &blob.sym_relocs {
+                // The probe at selection time used stand-in registers,
+                // whose encodings can differ in length from the
+                // allocated ones; re-pair the fresh offsets with the
+                // symbols resolved during selection.
+                assert_eq!(relocs.len(), blob.sym_relocs.len());
+                for (rel, (resolved, symop)) in relocs.iter().zip(&blob.sym_relocs) {
                     out.relocs.push(RelocReq {
                         at: rel.offset,
                         size: rel.size,
                         pcrel: rel.pcrel,
                         addend: rel.addend,
+                        local: resolved.local.clone(),
                         sym: symop.clone(),
                     });
                 }
-                out.sides = blob.side_sections.clone();
+                assert_eq!(sides.len(), blob.side_sections.len());
+                out.sides = sides
+                    .into_iter()
+                    .zip(blob.side_sections.iter())
+                    .map(|(side, resolved)| {
+                        assert_eq!(side.relocs.len(), resolved.relocs.len());
+                        crate::machine::AsmSideSection {
+                            name: side.name,
+                            write: side.write,
+                            exec: side.exec,
+                            nobits: side.nobits,
+                            data: side.data,
+                            relocs: side
+                                .relocs
+                                .into_iter()
+                                .zip(resolved.relocs.iter())
+                                .map(|(rel, (resolved, symop))| {
+                                    (
+                                        crate::machine::AsmSymReloc {
+                                            offset: rel.offset,
+                                            size: rel.size,
+                                            pcrel: rel.pcrel,
+                                            addend: rel.addend,
+                                            local: resolved.local.clone(),
+                                            sym: resolved.sym.clone(),
+                                        },
+                                        symop.clone(),
+                                    )
+                                })
+                                .collect(),
+                            symbols: side
+                                .symbols
+                                .into_iter()
+                                .map(|sym| crate::machine::AsmSideSymbol {
+                                    name: sym.name,
+                                    value: sym.value,
+                                    global: sym.global,
+                                    weak: sym.weak,
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect();
+                out.text_symbols = text_symbols
+                    .into_iter()
+                    .map(|sym| crate::machine::AsmSideSymbol {
+                        name: sym.name,
+                        value: sym.value,
+                        global: sym.global,
+                        weak: sym.weak,
+                    })
+                    .collect();
             }
             other => panic!("glcc native backend: cannot encode pseudo op {other:?}"),
         };
@@ -166,10 +225,12 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             emit_rm(f, inst, out, &[pick(inst.width, opc, opc8)], digit, rm_slot);
         }
         Enc::ShiftI { digit, rm_slot, imm_slot } => {
-            let imm = ops_imm(inst, imm_slot);
-            if !(0..=255).contains(&imm) {
-                panic!("glcc native backend: shift amount {imm} out of imm8 range");
-            }
+            // x86 masks immediate shift counts to 5 bits (6 for 64-bit
+            // operands). C leaves out-of-range counts undefined, and
+            // kernel headers rely on the hardware masking when a
+            // disabled-config helper folds to a negative count.
+            let mask = if inst.width == Width::W64 { 0x3f } else { 0x1f };
+            let imm = ops_imm(inst, imm_slot) & mask;
             emit_rm(f, inst, out, &[pick(inst.width, 0xC1, 0xC0)], digit, rm_slot);
             emit_imm(out, imm, 1);
         }
@@ -192,6 +253,22 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             emit_rex_f(out, inst.width == Width::W64, false, false, rex_bit(hw), false);
             out.bytes.push(0x0F);
             out.bytes.push(opc + (hw & 7));
+        }
+        Enc::GrpSym32S { opc, digit, rm_slot, sym_slot } => {
+            let hw = ops_reg(inst, rm_slot);
+            if inst.width == Width::W16 {
+                out.bytes.push(0x66);
+            }
+            emit_rex_f(out, inst.width == Width::W64, false, false, rex_bit(hw), false);
+            out.bytes.push(opc);
+            out.bytes.push(modrm(digit, 0b11, hw & 7));
+            let at = out.bytes.len() as u32;
+            out.bytes.extend_from_slice(&[0, 0, 0, 0]);
+            let sym = match &inst.ops[sym_slot as usize] {
+                Operand::Sym(s) => s.clone(),
+                other => panic!("glcc native backend: symbol immediate slot has {other:?} at encode time"),
+            };
+            out.relocs.push(RelocReq { at, size: 4, pcrel: false, addend: 0, local: None, sym });
         }
         Enc::PlusRI { opc, reg_slot, imm_slot } => {
             let hw = ops_reg(inst, reg_slot);
@@ -262,7 +339,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 Some(Operand::Sym(s)) => s.clone(),
                 other => panic!("glcc native backend: call without symbol {other:?}"),
             };
-            out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel: true, addend: -4, sym });
+            out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel: true, addend: -4, local: None, sym });
         }
         Enc::CallRm => {
             let callee = inst
@@ -518,7 +595,7 @@ fn emit_sym_disp(out: &mut EncOut, m: &crate::machine::MemOperand) {
             // AArch64-only field shapes never reach the x86-64 encoder.
             _ => panic!("glcc native backend: {kind:?} field on x86-64", kind = sym.reloc),
         };
-        out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel, addend: -4, sym: sym.clone() });
+        out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel, addend: -4, local: None, sym: sym.clone() });
     }
 }
 
