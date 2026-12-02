@@ -2932,6 +2932,37 @@ fn aggregate_argument_passed_by_address_loads_pieces() {
     assert_eq!(run_i64_0(&jit, &ids, 1), 9, "second register piece comes from the address");
 }
 
+// Same module, lowered for Win64 and executed through a Windows-ISA
+// JIT: on Win64 the 16-byte aggregate crosses by reference, so the
+// caller must pass the alloca address itself, not spill a copy of the
+// pointer and pass that copy's address. The host-native test above
+// cannot catch that (SysV passes the aggregate in two registers),
+// which is how this regressed only on Windows CI. The 0-argument
+// caller and i64-in-RAX return are identical under both conventions,
+// so executing Windows-compiled JIT code from this test is sound.
+#[test]
+fn aggregate_argument_passed_by_address_loads_pieces_win64() {
+    use cranelift_codegen::settings::Configurable;
+    let module = glcc_mir::parse_module(AGGREGATE_ADDRESS_ARG_MIR).expect("aggregate-address module parses");
+    let mut flag_builder = cranelift_codegen::settings::builder();
+    flag_builder.set("opt_level", "none").expect("flag");
+    flag_builder.set("is_pic", "true").expect("flag");
+    let flags = cranelift_codegen::settings::Flags::new(flag_builder);
+    let isa = cranelift_codegen::isa::lookup("x86_64-pc-windows-msvc".parse().expect("triple"))
+        .expect("isa")
+        .finish(flags)
+        .expect("isa flags");
+    let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
+    let mut jit = JITModule::new(builder);
+    let ids = lower_module(&module, &mut jit, crate::abi::Target::WINDOWS_X86_64);
+    jit.finalize_definitions().expect("jit finalize");
+    assert_eq!(
+        run_i64_0(&jit, &ids, 1),
+        9,
+        "second register piece comes from the address (Win64 by-reference)"
+    );
+}
+
 #[test]
 fn division_by_constants_uses_magic_multipliers() {
     use glcc_mir::FunctionPass;

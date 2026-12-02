@@ -162,7 +162,18 @@ pub(crate) fn emit_call<M: Module>(
             abi::SlotKind::StackAddr { owner } | abi::SlotKind::RefAddr { owner } => {
                 let arg = args[owner];
                 let arg_ty = body.func.values[arg].ty.clone();
-                if arg_ty.is_aggregate() {
+                if arg_ty.is_aggregate() || matches!(arg_ty, mir::Ty::Ptr { .. }) {
+                    // Aggregate-typed values lower to their slot
+                    // address, and a pointer-typed actual already IS
+                    // the address of the aggregate: the bridge spells
+                    // an aggregate prvalue as `ptr(T)` at some call
+                    // sites. Pass it through directly. Spilling it
+                    // would pass the address of a copy of the pointer
+                    // instead, so the callee would read the aggregate
+                    // from the wrong address (on Win64 a 16-byte
+                    // aggregate crosses by reference, which is exactly
+                    // how this surfaced: the callee read its second
+                    // piece from beside the spilled pointer).
                     clif_args.push(body.operand(builder, arg));
                 } else {
                     // Scalar behind a stack slot (x86-64 `long
