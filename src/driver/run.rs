@@ -4,7 +4,7 @@
 use std::ffi::OsString;
 use std::process::Command;
 
-use glcc_frontend::target::Target;
+use glcc_frontend::target::{Env, Os, Target};
 
 use super::args::{expand_response_files, parse_args_flavor};
 use super::compile::{do_compile, do_emit_mir, do_emit_shader, do_syntax_only};
@@ -240,6 +240,24 @@ fn argv_target(argv: &[OsString]) -> Target {
     target
 }
 
+/// Make the mingw-w64 toolchain's `bin` visible to child processes. Windows
+/// resolves a process's DLLs through `PATH`, not beside the executable, so
+/// the cross driver's `cc1`/`as`/`ld` fail to start unless their directory
+/// is on it. Appended, not prepended: host tools keep their precedence for
+/// every other target. `PATH` is process-global and this runs before any
+/// child is spawned.
+fn ensure_mingw_path(target: &Target) {
+    if target.os != Os::Windows || target.env != Env::Gnu {
+        return;
+    }
+    if let Some(dirs) = glcc_toolchain::mingw_dirs(target.triple())
+        && let Some(path) = dirs.env_path()
+    {
+        // SAFETY: the driver spawns its children only after this point.
+        unsafe { std::env::set_var("PATH", path) };
+    }
+}
+
 /// Driver entry point: argument vector without `argv[0]`; returns the
 /// process exit code.
 pub fn run(argv: Vec<OsString>, flavor: Flavor) -> i32 {
@@ -280,7 +298,11 @@ fn run_inner(argv: Vec<OsString>, flavor: Flavor) -> i32 {
     if flavor == Flavor::Cpp && job.edg_root.is_none() {
         job.edg_root = resolve_edg_root();
     }
-    if flavor == Flavor::Cpp {
+    ensure_mingw_path(&job.target);
+    // EDG's `libC.a` is built for ELF only. MSVC gets its C++ runtime from
+    // the CRT `link.exe` links, and mingw-w64 from libstdc++/libsupc++,
+    // which implement the same Itanium ABI EDG targets.
+    if flavor == Flavor::Cpp && job.target.os == Os::Linux {
         // EDG's runtime provides exception handling, RTTI, and friends.
         // Append it after the default C++ libraries: libstdc++ also
         // implements the standard `__cxa_vec_*` array new/delete ABI

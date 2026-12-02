@@ -28,6 +28,7 @@ glasm = { path = "crates/glasm" }
 glcc_backend = { path = "crates/glcc_backend", default-features = false }
 glcc_frontend = { path = "crates/glcc_frontend" }
 glcc_pp = { path = "crates/glcc_pp" }
+glcc_toolchain = { path = "crates/glcc_toolchain" }
 glcc_mir = { path = "crates/glcc_mir" }
 glcc_lower_mir = { path = "crates/glcc_lower_mir" }
 glcc_prism = { path = "crates/glcc_prism" }

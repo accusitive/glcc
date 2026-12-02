@@ -1,12 +1,14 @@
-//! Host toolchain discovery: where clang and the Visual Studio / Windows
-//! SDK layout live on this machine.
+//! Host toolchain discovery: where clang, the Visual Studio / Windows SDK
+//! layout, and the mingw-w64 cross toolchain live on this machine.
 //!
 //! The preprocessor seeds its predefines and include paths from clang, the
 //! driver needs `link.exe`, `lib.exe`, and the MSVC library directories for
 //! Windows-target links, and the build script stages the Win64 runtime with
 //! them. None is on `PATH` outside a Developer Command Prompt, so callers
-//! look here instead of relying on the environment. Nothing here runs on
-//! ELF hosts beyond the `clang` probe.
+//! look here instead of relying on the environment. The mingw-w64 probe
+//! exists for `--target=x86_64-w64-mingw32`, whose headers, libraries and
+//! C++ runtime come from that toolchain rather than from MSVC. Nothing here
+//! runs on ELF hosts beyond the `clang` probe.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -57,6 +59,188 @@ fn clang_candidates(vs_roots: &[PathBuf], env: &Env) -> Vec<PathBuf> {
     for root in ["ProgramFiles", "ProgramFiles(x86)"] {
         if let Some(dir) = env.path(root) {
             out.push(dir.join(r"LLVM\bin\clang.exe"));
+        }
+    }
+    out
+}
+
+/// A mingw-w64 cross toolchain: the C compiler driver, the `bin` directory
+/// (Windows finds the driver's own DLLs through `PATH`, not next to the
+/// calling executable), the GNU version it reports, and the C and C++ system
+/// include search.
+#[derive(Debug, Clone)]
+pub struct MingwDirs {
+    pub gcc: PathBuf,
+    pub bin: PathBuf,
+    /// `MMmmpp` (GCC's `__GNUC__` encoding): `16.2.0` is `160200`.
+    pub gnu_version: String,
+    pub includes: Vec<PathBuf>,
+    pub cxx_includes: Vec<PathBuf>,
+}
+
+impl MingwDirs {
+    /// This process's environment with the toolchain's `bin` appended to
+    /// `PATH`. Appending rather than prepending keeps the host's `gcc`/`cc`
+    /// first for other targets while still letting the mingw driver's
+    /// subprocesses (and its headers, through `Command`) resolve.
+    pub fn env_path(&self) -> Option<std::ffi::OsString> {
+        append_path(std::env::var_os("PATH").as_deref(), &self.bin)
+    }
+}
+
+/// Locate the mingw-w64 toolchain for `triple` (e.g. `x86_64-w64-mingw32`):
+/// the `<triple>-gcc` driver on `PATH` or in a well-known install, plus the
+/// include paths that driver reports.
+pub fn mingw_dirs(triple: &str) -> Option<&'static MingwDirs> {
+    static CACHE: OnceLock<Option<(String, MingwDirs)>> = OnceLock::new();
+    let cached = CACHE.get_or_init(|| find_mingw_dirs(triple).map(|dirs| (triple.to_string(), dirs)));
+    let (cached_triple, dirs) = cached.as_ref()?;
+    (cached_triple == triple).then_some(dirs)
+}
+
+fn find_mingw_dirs(triple: &str) -> Option<MingwDirs> {
+    let driver = find_program(&format!("{triple}-gcc"))?;
+    let bin = driver.parent()?.to_path_buf();
+    let path = append_path(std::env::var_os("PATH").as_deref(), &bin);
+    let search = |lang: &str| gcc_include_dirs(&driver, path.as_deref(), lang);
+    Some(MingwDirs {
+        includes: search("c"),
+        cxx_includes: search("c++"),
+        gnu_version: gcc_gnu_version(&driver, path.as_deref()),
+        gcc: driver,
+        bin,
+    })
+}
+
+/// `--gnu_version` for EDG: `16.2.0` becomes GCC's `160200` encoding. An
+/// unparseable version falls back to the 13.2 the Linux configuration
+/// assumes.
+fn gcc_gnu_version(gcc: &Path, path: Option<&std::ffi::OsStr>) -> String {
+    const FALLBACK: &str = "130200";
+    let mut cmd = Command::new(gcc);
+    cmd.arg("-dumpfullversion");
+    if let Some(path) = path {
+        cmd.env("PATH", path);
+    }
+    let Ok(output) = cmd.output() else {
+        return FALLBACK.to_string();
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut parts = text.trim().split('.');
+    let mut num = |fallback: u32| parts.next().and_then(|p| p.parse().ok()).unwrap_or(fallback);
+    format!("{:02}{:02}{:02}", num(13), num(2), num(0))
+}
+
+/// The executable named `name` for the current host: every `PATH` entry in
+/// order, then — on Windows — the mingw-w64 installs MSYS2 and the usual
+/// standalone distributions use.
+fn find_program(name: &str) -> Option<PathBuf> {
+    let exe = if cfg!(windows) { format!("{name}.exe") } else { String::from(name) };
+    let from_path = || {
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|dir| dir.join(&exe))
+            .find(|candidate| candidate.is_file())
+    };
+    if let Some(found) = from_path() {
+        return Some(found);
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    // A `ucrt64`/`clang64` install puts its own `gcc.exe` on `PATH` but
+    // keeps the triple-prefixed driver beside it.
+    let host_path = std::env::var_os("PATH")?;
+    let dirs = std::env::split_paths(&host_path)
+        .filter(|dir| dir.join("gcc.exe").is_file() || dir.join("cc.exe").is_file());
+    let mut candidates: Vec<PathBuf> = dirs.collect();
+    candidates.extend(mingw_prefixes().into_iter().map(|prefix| prefix.join("bin")));
+    candidates.into_iter().map(|dir| dir.join(&exe)).find(|candidate| candidate.is_file())
+}
+
+/// Configured (`GLCC_MINGW_BIN`) and default mingw-w64 install prefixes.
+#[cfg(windows)]
+fn mingw_prefixes() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(bin) = std::env::var_os("GLCC_MINGW_BIN")
+        && !bin.is_empty() {
+            let bin = PathBuf::from(bin);
+            out.push(bin.parent().map_or_else(|| bin.clone(), Path::to_path_buf));
+        }
+    let drive = std::env::var_os("SystemDrive").map_or_else(|| String::from("C:"), |v| v.to_string_lossy().into_owned());
+    let root = PathBuf::from(format!("{drive}\\"));
+    for name in ["mingw64", "ucrt64", "clang64", "clangarm64"] {
+        out.push(root.join("msys64").join(name));
+    }
+    out.push(root.join("mingw64"));
+    if let Some(programdata) = std::env::var_os("ProgramData") {
+        out.push(PathBuf::from(programdata).join("mingw64"));
+    }
+    for root in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(dir) = std::env::var_os(root).filter(|v| !v.is_empty()) {
+            out.push(PathBuf::from(dir).join("mingw64"));
+        }
+    }
+    out
+}
+
+#[cfg(not(windows))]
+fn mingw_prefixes() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+/// The `#include <...>` search of `gcc` for `lang` (`c` or `c++`), parsed
+/// from its `-v` preamble. Empty when the driver does not run.
+fn gcc_include_dirs(gcc: &Path, path: Option<&std::ffi::OsStr>, lang: &str) -> Vec<PathBuf> {
+    let mut cmd = Command::new(gcc);
+    cmd.args(["-E", &format!("-x{lang}"), "-v", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+    if let Some(path) = path {
+        cmd.env("PATH", path);
+    }
+    let Ok(output) = cmd.output() else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    let mut in_list = false;
+    for line in String::from_utf8_lossy(&output.stderr).lines() {
+        if line.starts_with("#include <...> search starts here:") {
+            in_list = true;
+        } else if line.starts_with("End of search list.") {
+            break;
+        } else if in_list && !line.trim().is_empty() {
+            dirs.push(lexical_normalize(Path::new(line.trim())));
+        }
+    }
+    dirs.retain(|dir| dir.is_dir());
+    dirs
+}
+
+/// `path` with a `dir` appended, keeping any existing `PATH` order. `None`
+/// when the two cannot be joined (a non-Unicode path element).
+fn append_path(path: Option<&std::ffi::OsStr>, dir: &Path) -> Option<std::ffi::OsString> {
+    let mut entries: Vec<PathBuf> = match path {
+        Some(path) => std::env::split_paths(path).collect(),
+        None => Vec::new(),
+    };
+    if !entries.iter().any(|entry| entry == dir) {
+        entries.push(dir.to_path_buf());
+    }
+    std::env::join_paths(entries).ok()
+}
+
+/// Remove `.` components and resolve `..` lexically (the paths gcc prints
+/// mix `bin/../lib` with absolute prefixes); no filesystem access.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
         }
     }
     out

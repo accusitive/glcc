@@ -202,7 +202,6 @@ pub fn parse_args(args: &[OsString]) -> Result<Job, String> {
 pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, String> {
     let mut job = Job {
         flavor,
-        link_libs: default_link_libs(flavor),
         ..Job::default()
     };
     // `--edg-c` is position-independent (like `-o`'s last-wins, not
@@ -514,6 +513,10 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
     if !job.backend_explicit {
         job.backend = default_backend(&job.target);
     }
+    // The flavor's implicit runtime libraries depend on the target (MSVC
+    // supplies the C++ runtime itself), so they are added once the target
+    // is known, ahead of any user `-l`.
+    job.link_libs.splice(0..0, default_link_libs(job.flavor, job.target));
     if job.prism {
         // `prism.h` refuses to compile outside the dialect; both
         // preprocessor paths need the define (the clang path takes it

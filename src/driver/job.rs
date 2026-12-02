@@ -5,7 +5,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use glcc_frontend::lang::{LangOpts, Std};
-use glcc_frontend::target::Target;
+use glcc_frontend::target::{Env, Os, Target};
 use glcc_mir::OptLevel;
 
 use super::backend::Backend;
@@ -314,10 +314,17 @@ impl Default for Job {
 
 /// The extra runtime libraries a flavor always links when producing
 /// executables (on top of the user's `-l` list and system defaults).
-/// `Cpp` mirrors g++/clang++, which append `-lstdc++ -lm`.
-pub(crate) fn default_link_libs(flavor: Flavor) -> Vec<OsString> {
+/// `Cpp` mirrors g++/clang++, which append `-lstdc++ -lm`; the MSVC
+/// environment links `link.exe`, whose CRT already carries the C++ runtime.
+pub(crate) fn default_link_libs(flavor: Flavor, target: Target) -> Vec<OsString> {
     match flavor {
         Flavor::C => Vec::new(),
+        Flavor::Cpp if target.os == Os::Windows && target.env == Env::Msvc => Vec::new(),
+        // mingw's gcc specs already append `-lgcc -lgcc_eh -lmingwex
+        // -lmsvcrt` and `-lpthread`, and the math functions come from the
+        // CRT, so only the C++ runtime needs naming. An explicit `-lgcc_s`
+        // would force the shared libgcc and defeat `-static`/`-static-libgcc`.
+        Flavor::Cpp if target.os == Os::Windows && target.env == Env::Gnu => vec![OsString::from("-lstdc++")],
         Flavor::Cpp => vec![OsString::from("-lstdc++"), OsString::from("-lm"), OsString::from("-lgcc_s"), OsString::from("-lpthread")],
     }
 }

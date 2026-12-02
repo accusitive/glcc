@@ -40,6 +40,115 @@
 
 extern "C++" void c_gen_be_back_end(void);
 
+// EDG stores a floating-point constant's host representation in at most 16
+// bytes, so the emitters here carry the payload as one 128-bit block of bits.
+// GCC and clang spell that `unsigned __int128`; MSVC has no 128-bit integer
+// type, so it gets a small struct with the operations used below (whole-block
+// shift, and/or/not, truncation to 64 bits). Both spellings are bit-exact.
+#if defined(_MSC_VER)
+struct Bits128 {
+  unsigned long long lo;
+  unsigned long long hi;
+  Bits128() : lo(0), hi(0) {}
+  Bits128(unsigned long long low) : lo(low), hi(0) {}
+  // Explicit: an implicit conversion would make `bits >> 64` ambiguous with
+  // the built-in operator (viable via the conversion). Use `low64` below to
+  // reach the payload bits.
+  explicit operator unsigned long long() const { return lo; }
+};
+
+inline Bits128 operator<<(const Bits128 &a, unsigned n) {
+  Bits128 r;
+  if (n >= 128) return r;
+  if (n >= 64) {
+    r.hi = a.lo << (n - 64);
+  } else if (n > 0) {
+    r.hi = (a.hi << n) | (a.lo >> (64 - n));
+    r.lo = a.lo << n;
+  } else {
+    r = a;
+  }
+  return r;
+}
+
+inline Bits128 operator>>(const Bits128 &a, unsigned n) {
+  Bits128 r;
+  if (n >= 128) return r;
+  if (n >= 64) {
+    r.lo = a.hi >> (n - 64);
+  } else if (n > 0) {
+    r.lo = (a.lo >> n) | (a.hi << (64 - n));
+    r.hi = a.hi >> n;
+  } else {
+    r = a;
+  }
+  return r;
+}
+
+inline Bits128 operator|(const Bits128 &a, const Bits128 &b) {
+  Bits128 r;
+  r.lo = a.lo | b.lo;
+  r.hi = a.hi | b.hi;
+  return r;
+}
+
+inline Bits128 &operator|=(Bits128 &a, const Bits128 &b) {
+  a.lo |= b.lo;
+  a.hi |= b.hi;
+  return a;
+}
+
+inline Bits128 operator&(const Bits128 &a, const Bits128 &b) {
+  Bits128 r;
+  r.lo = a.lo & b.lo;
+  r.hi = a.hi & b.hi;
+  return r;
+}
+
+inline Bits128 operator~(const Bits128 &a) {
+  Bits128 r;
+  r.lo = ~a.lo;
+  r.hi = ~a.hi;
+  return r;
+}
+
+inline bool operator==(const Bits128 &a, const Bits128 &b) {
+  return a.lo == b.lo && a.hi == b.hi;
+}
+
+inline bool operator!=(const Bits128 &a, const Bits128 &b) {
+  return !(a == b);
+}
+
+// The low `n` bits set.
+inline Bits128 low_bits(unsigned n) {
+  Bits128 r;
+  if (n >= 128) return ~Bits128(0);
+  if (n >= 64) {
+    r.lo = ~0ULL;
+    if (n > 64) r.hi = (1ULL << (n - 64)) - 1;
+  } else if (n > 0) {
+    r.lo = (1ULL << n) - 1;
+  }
+  return r;
+}
+
+inline unsigned long long low64(const Bits128 &b) {
+  return (unsigned long long)b;
+}
+#else
+using Bits128 = unsigned __int128;
+
+// The low `n` bits set, as Bits128(1) << n - 1 without the wrap at 128.
+inline Bits128 low_bits(unsigned n) {
+  return n >= 128 ? ~Bits128(0) : (Bits128(1) << n) - 1;
+}
+
+inline unsigned long long low64(const Bits128 &b) {
+  return (unsigned long long)b;
+}
+#endif
+
 namespace {
 
 [[noreturn]] void unsupported(const char *what) {
@@ -510,7 +619,7 @@ std::string int_const_text(a_constant_ptr con) {
   return buf;
 }
 
-std::string float_bits_text(a_float_kind kind, unsigned __int128 bits) {
+std::string float_bits_text(a_float_kind kind, Bits128 bits) {
   int nbytes = float_kind_bytes(kind);
   char buf[48];
   std::snprintf(buf, sizeof(buf), "%s:0x%016" PRIx64 "%016" PRIx64,
@@ -538,7 +647,7 @@ std::string float_const_text(a_constant_ptr con) {
   // The internal float value holds the host representation, which on
   // x86-64 is the IEEE bit pattern for f32/f64 and the 16-byte x87
   // extended carrier for f80 -- exactly the MIR carrier.
-  unsigned __int128 bits = 0;
+  Bits128 bits = 0;
   std::memcpy(&bits, con->variant.float_value.bytes, (size_t)nbytes);
   return float_bits_text(kind, bits);
 }
@@ -694,11 +803,11 @@ std::string vector_const_text(a_constant_ptr con, a_type_ptr type) {
       }
     } else if (c->kind == (a_constant_repr_kind)ck_float) {
       a_float_kind fk = skip_typerefs(c->type)->variant.float_kind;
-      unsigned __int128 bits = 0;
+      Bits128 bits = 0;
       std::memcpy(&bits, c->variant.float_value.bytes,
                   (size_t)float_kind_bytes(fk));
       for (unsigned long long b = 0; b < elem_size; b++) {
-        image[(size_t)(base + b)] = (unsigned char)(bits >> (b * 8));
+        image[(size_t)(base + b)] = (unsigned char)low64(bits >> (b * 8));
       }
     } else {
       unsupported_f("vector element constant kind %d", (int)c->kind);
@@ -797,7 +906,7 @@ std::string aggregate_list_text(a_constant_ptr first, a_type_ptr type) {
       if (f->is_bit_field) {
         BitFieldUnit unit;
         bit_field_unit(&f, &unit);
-        unsigned __int128 merged = 0;
+        Bits128 merged = 0;
         for (a_field_ptr m = unit.run_begin; m != unit.run_end;
              m = m->next, elem_idx++) {
           a_constant_ptr c = elem_idx < slots.size()
@@ -807,12 +916,8 @@ std::string aggregate_list_text(a_constant_ptr first, a_type_ptr type) {
           if (c->kind != (a_constant_repr_kind)ck_integer) {
             unsupported("non-integer bit-field constant initializer");
           }
-          unsigned __int128 mask =
-              m->bit_size >= 64
-                  ? ~(unsigned __int128)0
-                  : (((unsigned __int128)1 << m->bit_size) - 1);
-          unsigned __int128 value =
-              (unsigned __int128)(unsigned long long)int_const_text_value(c);
+          Bits128 mask = low_bits(m->bit_size);
+          Bits128 value = Bits128((unsigned long long)int_const_text_value(c));
           merged |= (value & mask)
                     << ((m->offset - unit.off) * 8 + m->offset_bit_remainder);
         }
@@ -998,6 +1103,58 @@ BEGIN_EDG_NAMESPACE
 namespace {
 
 FILE *f_out = NULL;
+
+// A memory-backed stream for buffering one function body, which the
+// emitter must hold until it knows whether an `invoke` (and therefore a
+// personality) was emitted. `open_memstream` is POSIX; MSVC gets the same
+// interface backed by a temporary file.
+class BodyBuffer {
+ public:
+  FILE *open() {
+#ifdef _MSC_VER
+    spill = std::tmpfile();
+    f = spill;
+#else
+    f = ::open_memstream(&data, &size);
+#endif
+    return f;
+  }
+
+  void close() {
+#ifdef _MSC_VER
+    if (spill != NULL) {
+      std::fflush(spill);
+      std::fseek(spill, 0, SEEK_END);
+      long n = std::ftell(spill);
+      std::fseek(spill, 0, SEEK_SET);
+      size = n > 0 ? (size_t)n : 0;
+      if (size != 0) {
+        data = (char *)std::malloc(size + 1);
+        if (data == NULL || std::fread(data, 1, size, spill) != size) {
+          size = 0;
+        }
+      }
+      std::fclose(spill);
+      spill = NULL;
+    }
+#else
+    if (f != NULL) std::fclose(f);
+#endif
+    f = NULL;
+  }
+
+  ~BodyBuffer() { std::free(data); }
+
+  FILE *f = NULL;
+  char *data = NULL;
+  size_t size = 0;
+
+ private:
+#ifdef _MSC_VER
+  FILE *spill = NULL;
+#endif
+};
+
 int anon_counter = 0;
 // Entity being emitted, for diagnostics that lack a source position.
 // String literal constants referenced from function bodies, mapped to
@@ -1316,7 +1473,7 @@ struct Val {
   // constant instructions); they carry their payload until printed.
   enum ConstKind { NotConst, IntC, FloatC, MiscC } const_kind = NotConst;
   long long int_val = 0;
-  unsigned __int128 float_bits = 0;
+  Bits128 float_bits = 0;
   const char *misc = NULL; // "undef" / "zeroinit" / "null"
 };
 
@@ -1733,7 +1890,7 @@ struct FuncEmitter {
 
   Val undef_val(a_type_ptr ty) { return const_misc_val(ty, "undef"); }
 
-  Val float_const_bits(a_float_kind kind, unsigned __int128 bits) {
+  Val float_const_bits(a_float_kind kind, Bits128 bits) {
     Val v;
     v.ty = static_float_il_type(kind);
     v.const_kind = Val::FloatC;
@@ -1837,11 +1994,11 @@ struct FuncEmitter {
         emit("%%%d:i64 = ashr %%%d, %u", m, n, sh);
         v = val(m, &i64t);
       } else {
-        unsigned __int128 mask = (((unsigned __int128)1 << bf.width) - 1);
+        Bits128 mask = low_bits(bf.width);
         ensure_open();
         int n = new_value();
         emit("%%%d:i64 = and %s, %lld", n, opnd(v).c_str(),
-             (long long)mask);
+             (long long)low64(mask));
         v = val(n, &i64t);
       }
     }
@@ -1851,22 +2008,20 @@ struct FuncEmitter {
   // Replaces the field's bits with `value` (read-modify-write).
   void bitfield_store(const BitRef &bf, Val value, a_type_ptr value_ty) {
     a_type i64t = synth_int_type(64, TRUE);
-    unsigned __int128 mask =
-        bf.width >= 64 ? ~(unsigned __int128)0
-                       : (((unsigned __int128)1 << bf.width) - 1);
+    Bits128 mask = low_bits(bf.width);
     Val old = convert(load(bf.unit, bf.unit_ty), bf.unit_ty, &i64t);
     Val v = convert(value, value_ty, &i64t);
     if (bf.width < 64) {
       ensure_open();
       int n = new_value();
-      emit("%%%d:i64 = and %s, %lld", n, opnd(v).c_str(), (long long)mask);
+      emit("%%%d:i64 = and %s, %lld", n, opnd(v).c_str(), (long long)low64(mask));
       v = val(n, &i64t);
     }
-    unsigned __int128 field_mask = mask << bf.bit;
+    Bits128 field_mask = mask << bf.bit;
     ensure_open();
     int c = new_value();
     emit("%%%d:i64 = and %s, %lld", c, opnd(old).c_str(),
-         (long long)~field_mask);
+         (long long)low64(~field_mask));
     if (bf.bit > 0) {
       ensure_open();
       int n = new_value();
@@ -2392,17 +2547,17 @@ Val FuncEmitter::convert_const(Val v, a_type_ptr from, a_type_ptr to) {
     }
     if (tb == 4) {
       float f = (float)ld;
-      unsigned __int128 bits = 0;
+      Bits128 bits = 0;
       std::memcpy(&bits, &f, 4);
       return float_const_bits(to->variant.float_kind, bits);
     }
     if (tb == 8) {
       double d = (double)ld;
-      unsigned __int128 bits = 0;
+      Bits128 bits = 0;
       std::memcpy(&bits, &d, 8);
       return float_const_bits(to->variant.float_kind, bits);
     }
-    unsigned __int128 bits = 0;
+    Bits128 bits = 0;
     std::memcpy(&bits, &ld, 16);
     return float_const_bits(to->variant.float_kind, bits);
   }
@@ -2430,7 +2585,7 @@ Val FuncEmitter::convert_const(Val v, a_type_ptr from, a_type_ptr to) {
 
 Val FuncEmitter::double_const_to(a_type_ptr to, double d) {
   a_float_kind kind = skip_typerefs(to)->variant.float_kind;
-  unsigned __int128 bits = 0;
+  Bits128 bits = 0;
   if (kind == (a_float_kind)fk_float ||
       kind == (a_float_kind)fk_std_float32) {
     float f = (float)d;
@@ -3395,7 +3550,7 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
           }
           return const_int_val(int_const_value(con), con->type);
         case ck_float: {
-          unsigned __int128 bits = 0;
+          Bits128 bits = 0;
           std::memcpy(&bits, con->variant.float_value.bytes,
                       (size_t)float_kind_bytes(
                           skip_typerefs(con->type)->variant.float_kind));
@@ -4896,7 +5051,7 @@ void FuncEmitter::store_const_into(Val addr, a_constant_ptr con,
       store(addr, const_int_val(int_const_value(con), con->type));
       return;
     case ck_float: {
-      unsigned __int128 bits = 0;
+      Bits128 bits = 0;
       std::memcpy(&bits, con->variant.float_value.bytes,
                   (size_t)float_kind_bytes(
                       skip_typerefs(con->type)->variant.float_kind));
@@ -5789,9 +5944,10 @@ void FuncEmitter::emit_destruction_call(Val addr, a_routine_ptr dtor) {
   std::string name = routine_symbol_name(dtor);
   ensure_open();
   ++invoke_suppress;
-  int result = new_value();
-  emit("%%%d:ptr(void) = %s @%s ptr(void) %%%d", result,
-       defined ? "call" : "call.ext", name.c_str(), addr.n);
+  // Destructors return void: a result value here would be rejected by the
+  // MIR parser.
+  emit("%s @%s ptr(void) %%%d", defined ? "call" : "call.ext", name.c_str(),
+       addr.n);
   --invoke_suppress;
 }
 
@@ -7104,9 +7260,8 @@ void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
   // chain can hide try regions the statement scan never visits).
   // Buffer the body, then print the header with the right attribute.
   FILE *outer_out = f_out;
-  char *body = NULL;
-  size_t body_len = 0;
-  f_out = open_memstream(&body, &body_len);
+  BodyBuffer body;
+  f_out = body.open();
   if (f_out == NULL) {
     f_out = outer_out;
     unsupported("cannot buffer function body");
@@ -7146,15 +7301,14 @@ void emit_func_def(a_routine_ptr rout, a_scope_ptr scope) {
       em.emit("ret undef");
     }
   }
-  std::fclose(f_out);
+  body.close();
   f_out = outer_out;
   bool eh = em.saw_try || em.emitted_invoke;
   std::fprintf(f_out, ".func @%s%s %s%s\n",
                global_name_for_routine(rout).c_str(),
                attrs.c_str(), sig.c_str(),
                eh ? " personality=@__gxx_personality_v0" : "");
-  if (body_len != 0) std::fwrite(body, 1, body_len, f_out);
-  std::free(body);
+  if (body.size != 0) std::fwrite(body.data, 1, body.size, f_out);
 }
 
 void flush_pending_strings() {

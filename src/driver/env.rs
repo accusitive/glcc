@@ -25,6 +25,12 @@ pub(crate) fn link_driver(target: &Target) -> OsString {
             return cc;
         }
     if matches!(target.os, Os::Windows) && target.env == Env::Gnu {
+        // Prefer the discovered install's absolute path: a native MSYS2
+        // toolchain is rarely on `PATH`, and Windows DLL resolution for
+        // its subprocesses goes through the `bin` directory we append.
+        if let Some(dirs) = glcc_toolchain::mingw_dirs(target.triple()) {
+            return dirs.gcc.clone().into_os_string();
+        }
         // binutils' canonical triple names the installed cross tools
         return OsString::from(format!("{}-gcc", target.triple()));
     }

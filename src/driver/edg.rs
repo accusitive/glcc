@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use glcc_frontend::decode_source;
-use glcc_frontend::target::{Arch, LongDoubleKind, Os, Target};
+use glcc_frontend::target::{Arch, Env, LongDoubleKind, Os, Target};
 
 use super::env::home_dir;
 use super::job::{Action, Input, Job, Lang};
@@ -38,7 +38,7 @@ fn cpfe_argv(
     extra: &[OsString],
 ) -> Outcome<Vec<OsString>> {
     let root = job.edg_root.as_ref().ok_or_else(|| fail("edg root not configured (set GLCPP_EDG)"))?;
-    let scrape = edg_scrape(root).ok_or_else(|| fail(format!("cannot scrape gcc for EDG at {}", root.display())))?;
+    let platform = edg_platform(root, job.target);
     let mut fe: Vec<OsString> = vec![OsString::from("cpfe")];
     let includes = match mode {
         EdgMode::Cxx => {
@@ -49,22 +49,27 @@ fn cpfe_argv(
             fe.extend(cxx_feature_args(job));
             let predefs = write_cxx_predef_fixups(scratch, job)?;
             fe.push(OsString::from(format!("--preinclude_macros={}", predefs.display())));
-            &scrape.cxx_includes
+            &platform.cxx_includes
         }
         // `-tused` is C++-only (template instantiation); C mode
         // translates straight through.
         EdgMode::C => {
             fe.push(OsString::from("--c"));
-            &scrape.c_includes
+            &platform.c_includes
         }
     };
-    fe.push(OsString::from(format!("--gnu_version={}", scrape.version)));
+    fe.push(OsString::from(format!("--gnu_version={}", platform.version)));
     // EDG's macro/ABI configuration: the build default is the legacy
     // x86_64 Linux target, which predefines __x86_64__ even on an
     // aarch64 host (and selects x86-specific header branches). Map the
     // driver's target to EDG's configuration name.
     if let Some(name) = edg_target_name(job.target) {
         fe.push(OsString::from(format!("--target={name}")));
+    }
+    if job.target.os == Os::Windows {
+        fe.extend(MINGW_PREDEFINES.iter().map(OsString::from));
+    } else {
+        fe.push(OsString::from("-D_POSIX_SOURCE"));
     }
     if job.target.long_double == LongDoubleKind::F128 {
         // EDG's aarch64/riscv64 predefined macros carry x87-derived long
@@ -81,9 +86,15 @@ fn cpfe_argv(
     }
     fe.push(OsString::from("-D_POSIX_SOURCE"));
     fe.push(OsString::from("-D__CHAR_BIT__=8"));
-    for d in includes.split(':') {
-        if !d.is_empty() {
-            fe.push(OsString::from(format!("--sys_include={d}")));
+    // EDG finds its predefined-macro tables under `$EDG_BASE`, but the
+    // in-process front end cannot rely on the environment: Windows'
+    // `SetEnvironmentVariable` does not update the CRT copy `getenv` reads,
+    // so a variable set by this process is invisible to EDG's statically
+    // linked C runtime. The command-line option is authoritative.
+    fe.push(OsString::from(format!("--edg_base_dir={}", edg_base(root).display())));
+    for d in includes {
+        if !d.as_os_str().is_empty() {
+            fe.push(OsString::from(format!("--sys_include={}", d.display())));
         }
     }
     fe.extend(extra.iter().cloned());
@@ -92,8 +103,202 @@ fn cpfe_argv(
         .canonicalize()
         .map_err(|e| fail(format!("cannot locate '{}': {e}", Path::new(input_path).display())))?;
     fe.push(canon.into_os_string());
-    set_edg_env(root, &scrape);
     Ok(fe)
+}
+
+/// EDG's macro tables live in the checkout's `EDG_BASE` tree.
+fn edg_base(root: &Path) -> PathBuf {
+    root.join("bases/docker/dev-env/gcc")
+}
+
+/// The platform macros mingw-w64's headers and libstdc++ expect from gcc,
+/// which EDG's `win64` configuration does not define: its Windows macros
+/// belong to the Microsoft emulation mode (`--microsoft`), which a mingw
+/// target is not. `g++ -dM -E` on the same target lists them with these
+/// values; the `__*_TYPE__` spellings are what libstdc++'s `<bits/c++config.h>`
+/// and mingw-w64's `<corecrt.h>` typedef their own names from.
+const MINGW_PREDEFINES: &[&str] = &[
+    "-D_WIN32",
+    "-D_WIN64",
+    "-D__WIN32__",
+    "-D__WINNT__",
+    "-D__WINNT",
+    "-DWINNT",
+    "-D__MINGW32__",
+    "-D__MINGW64__",
+    "-D__MSVCRT__",
+    "-D_REENTRANT",
+    "-D__WCHAR_MAX__=0xffff",
+    "-D__WCHAR_UNSIGNED__",
+    // `_mingw.h` otherwise falls back to `typedef int __int128`, which EDG
+    // rejects (it has no `int __int128` spelling).
+    "-D__SIZEOF_INT128__=16",
+    "-D__SIZE_TYPE__=long long unsigned int",
+    "-D__PTRDIFF_TYPE__=long long int",
+    "-D__INTPTR_TYPE__=long long int",
+    "-D__UINTPTR_TYPE__=long long unsigned int",
+    "-D__INTMAX_TYPE__=long long int",
+    "-D__UINTMAX_TYPE__=long long unsigned int",
+    "-D__SIG_ATOMIC_TYPE__=int",
+    "-D__WCHAR_TYPE__=short unsigned int",
+    "-D__WINT_TYPE__=short unsigned int",
+    "-D__CHAR8_TYPE__=unsigned char",
+    "-D__CHAR32_TYPE__=unsigned int",
+    "-D__INT8_TYPE__=signed char",
+    "-D__INT16_TYPE__=short int",
+    "-D__INT32_TYPE__=int",
+    "-D__INT64_TYPE__=long long int",
+    "-D__UINT8_TYPE__=unsigned char",
+    "-D__UINT16_TYPE__=short unsigned int",
+    "-D__UINT32_TYPE__=unsigned int",
+    "-D__UINT64_TYPE__=long long unsigned int",
+    "-D__INT_LEAST8_TYPE__=signed char",
+    "-D__INT_LEAST16_TYPE__=short int",
+    "-D__INT_LEAST32_TYPE__=int",
+    "-D__INT_LEAST64_TYPE__=long long int",
+    "-D__UINT_LEAST8_TYPE__=unsigned char",
+    "-D__UINT_LEAST16_TYPE__=short unsigned int",
+    "-D__UINT_LEAST32_TYPE__=unsigned int",
+    "-D__UINT_LEAST64_TYPE__=long long unsigned int",
+    "-D__INT_FAST8_TYPE__=signed char",
+    "-D__INT_FAST16_TYPE__=short int",
+    "-D__INT_FAST32_TYPE__=int",
+    "-D__INT_FAST64_TYPE__=long long int",
+    "-D__UINT_FAST8_TYPE__=unsigned char",
+    "-D__UINT_FAST16_TYPE__=short unsigned int",
+    "-D__UINT_FAST32_TYPE__=unsigned int",
+    "-D__UINT_FAST64_TYPE__=long long unsigned int",
+    // EDG's `win64` configuration ships no GNU-mode predefined-macro table
+    // (only the Microsoft one), so gcc's limit/size/atomic-constant macros
+    // are absent. libstdc++ reads them from `<limits>`, `<bits/atomicity.h>`,
+    // `<bits/ios_base.h>`, and friends. Values are `g++ -dM` on this target
+    // (LLP64), except `long double`, which glcc models as `double` here.
+    "-D__SIZEOF_SHORT__=2",
+    "-D__SIZEOF_INT__=4",
+    "-D__SIZEOF_LONG__=4",
+    "-D__SIZEOF_LONG_LONG__=8",
+    "-D__SIZEOF_POINTER__=8",
+    "-D__SIZEOF_SIZE_T__=8",
+    "-D__SIZEOF_PTRDIFF_T__=8",
+    "-D__SIZEOF_WCHAR_T__=2",
+    "-D__SIZEOF_WINT_T__=2",
+    "-D__SIZEOF_FLOAT__=4",
+    "-D__SIZEOF_DOUBLE__=8",
+    "-D__SIZEOF_LONG_DOUBLE__=8",
+    "-D__SCHAR_MAX__=0x7f",
+    "-D__SHRT_MAX__=0x7fff",
+    "-D__INT_MAX__=0x7fffffff",
+    "-D__LONG_MAX__=0x7fffffffL",
+    "-D__LONG_LONG_MAX__=0x7fffffffffffffffLL",
+    "-D__WINT_MAX__=0xffff",
+    "-D__SIZE_MAX__=0xffffffffffffffffULL",
+    "-D__PTRDIFF_MAX__=0x7fffffffffffffffLL",
+    "-D__INTMAX_MAX__=0x7fffffffffffffffLL",
+    "-D__UINTMAX_MAX__=0xffffffffffffffffULL",
+    "-D__INTPTR_MAX__=0x7fffffffffffffffLL",
+    "-D__UINTPTR_MAX__=0xffffffffffffffffULL",
+    "-D__SIG_ATOMIC_MAX__=0x7fffffff",
+    "-D__SIG_ATOMIC_MIN__=(-__SIG_ATOMIC_MAX__ - 1)",
+    "-D__ATOMIC_RELAXED=0",
+    "-D__ATOMIC_CONSUME=1",
+    "-D__ATOMIC_ACQUIRE=2",
+    "-D__ATOMIC_RELEASE=3",
+    "-D__ATOMIC_ACQ_REL=4",
+    "-D__ATOMIC_SEQ_CST=5",
+    "-D__GCC_ATOMIC_TEST_AND_SET_TRUEVAL=1",
+    "-D__GCC_ATOMIC_BOOL_LOCK_FREE=2",
+    "-D__GCC_ATOMIC_CHAR_LOCK_FREE=2",
+    "-D__GCC_ATOMIC_CHAR8_T_LOCK_FREE=2",
+    "-D__GCC_ATOMIC_CHAR16_T_LOCK_FREE=2",
+    "-D__GCC_ATOMIC_CHAR32_T_LOCK_FREE=2",
+    "-D__GCC_ATOMIC_WCHAR_T_LOCK_FREE=2",
+    "-D__GCC_ATOMIC_SHORT_LOCK_FREE=2",
+    "-D__GCC_ATOMIC_INT_LOCK_FREE=2",
+    "-D__GCC_ATOMIC_LONG_LOCK_FREE=2",
+    "-D__GCC_ATOMIC_LLONG_LOCK_FREE=2",
+    "-D__GCC_ATOMIC_POINTER_LOCK_FREE=2",
+    "-D__GCC_HAVE_SYNC_COMPARE_AND_SWAP_1=1",
+    "-D__GCC_HAVE_SYNC_COMPARE_AND_SWAP_2=1",
+    "-D__GCC_HAVE_SYNC_COMPARE_AND_SWAP_4=1",
+    "-D__GCC_HAVE_SYNC_COMPARE_AND_SWAP_8=1",
+    "-D__GCC_HAVE_SYNC_COMPARE_AND_SWAP_16=1",
+    // EDG's `win64` configuration ships no GNU-mode predefined-macro table
+    // (only the Microsoft one), so the `__FLT_*__`/`__DBL_*__`/`__LDBL_*__`
+    // limits that libstdc++ computes `<limits>` from are absent. These are
+    // g++'s x86-64 values; `long double` is `double` on this target, so the
+    // `__LDBL_*__` set repeats the `__DBL_*__` one.
+    "-D__FLT_RADIX__=2",
+    "-D__FLT_EVAL_METHOD__=0",
+    "-D__DECIMAL_DIG__=17",
+    "-D__FLT_MANT_DIG__=24",
+    "-D__FLT_DIG__=6",
+    "-D__FLT_MIN_EXP__=(-125)",
+    "-D__FLT_MAX_EXP__=128",
+    "-D__FLT_MIN_10_EXP__=(-37)",
+    "-D__FLT_MAX_10_EXP__=38",
+    "-D__FLT_MAX__=3.40282346638528859811704183484516925e+38F",
+    "-D__FLT_MIN__=1.17549435082228750796873653722224568e-38F",
+    "-D__FLT_EPSILON__=1.19209289550781250000000000000000000e-7F",
+    "-D__FLT_DENORM_MIN__=1.40129846432481707092372958328991613e-45F",
+    "-D__FLT_HAS_DENORM__=1",
+    "-D__FLT_HAS_INFINITY__=1",
+    "-D__FLT_HAS_QUIET_NAN__=1",
+    "-D__DBL_MANT_DIG__=53",
+    "-D__DBL_DIG__=15",
+    "-D__DBL_MIN_EXP__=(-1021)",
+    "-D__DBL_MAX_EXP__=1024",
+    "-D__DBL_MIN_10_EXP__=(-307)",
+    "-D__DBL_MAX_10_EXP__=308",
+    "-D__DBL_MAX__=1.79769313486231570814527423731704357e+308",
+    "-D__DBL_MIN__=2.22507385850720138309023271733240406e-308",
+    "-D__DBL_EPSILON__=2.22044604925031308084726333618164062e-16",
+    "-D__DBL_DENORM_MIN__=4.94065645841246544176568792868221372e-324",
+    "-D__DBL_HAS_DENORM__=1",
+    "-D__DBL_HAS_INFINITY__=1",
+    "-D__DBL_HAS_QUIET_NAN__=1",
+    "-D__LDBL_MANT_DIG__=53",
+    "-D__LDBL_DIG__=15",
+    "-D__LDBL_MIN_EXP__=(-1021)",
+    "-D__LDBL_MAX_EXP__=1024",
+    "-D__LDBL_MIN_10_EXP__=(-307)",
+    "-D__LDBL_MAX_10_EXP__=308",
+    "-D__LDBL_MAX__=1.79769313486231570814527423731704357e+308L",
+    "-D__LDBL_MIN__=2.22507385850720138309023271733240406e-308L",
+    "-D__LDBL_EPSILON__=2.22044604925031308084726333618164062e-16L",
+    "-D__LDBL_DENORM_MIN__=4.94065645841246544176568792868221372e-324L",
+    "-D__LDBL_HAS_DENORM__=1",
+    "-D__LDBL_HAS_INFINITY__=1",
+    "-D__LDBL_HAS_QUIET_NAN__=1",
+    // x86-64 has one calling convention: gcc's `__cdecl`/`__stdcall`
+    // keywords have no effect, and EDG's GNU mode does not lex them.
+    "-D__cdecl=",
+    "-D__stdcall=",
+    "-D__fastcall=",
+    "-D__thiscall=",
+    "-D__vectorcall=",
+    // mingw-w64 marks imported declarations `__declspec(dllimport)`, which
+    // EDG only lexes in Microsoft mode; the attribute is meaningless for a
+    // statically linked program.
+    "-D__declspec(x)=",
+];
+
+/// `edg-scrape-compiler` joins directories with `:`, which also separates a
+/// Windows drive from its path (`C:\...`), so a lone drive letter is glued
+/// back onto the fragment that follows it.
+fn include_dirs(list: &str) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    for part in list.split(':') {
+        if let Some(last) = dirs.last_mut()
+            && last.len() == 1
+            && last.as_bytes()[0].is_ascii_alphabetic()
+        {
+            last.push(':');
+            last.push_str(part);
+        } else {
+            dirs.push(part.to_string());
+        }
+    }
+    dirs
 }
 
 const PREDEFS_FILE: &str = "glcc-cxx-predefs.h";
@@ -286,11 +491,66 @@ pub(crate) fn fe_translate(ctx: &Ctx, job: &Job, input: &Input, idx: usize, scra
     Ok(gen_c)
 }
 
+/// The platform EDG should mimic for a target: the GNU version that drives
+/// its `--gnu_version` predefines, and the `#include <...>` search. mingw-w64
+/// answers both from its own cross compiler; other targets take the host
+/// gcc/clang scrape.
+struct EdgPlatform {
+    version: String,
+    cxx_includes: Vec<PathBuf>,
+    c_includes: Vec<PathBuf>,
+}
+
+fn edg_platform(root: &Path, target: Target) -> EdgPlatform {
+    if target.os == Os::Windows
+        && target.env == Env::Gnu
+        && let Some(dirs) = glcc_toolchain::mingw_dirs(target.triple())
+    {
+        return EdgPlatform {
+            version: dirs.gnu_version.clone(),
+            cxx_includes: dirs.cxx_includes.clone(),
+            c_includes: dirs.includes.clone(),
+        };
+    }
+    let scrape = edg_scrape(root);
+    EdgPlatform {
+        version: scrape.version.clone(),
+        cxx_includes: include_dirs(&scrape.cxx_includes).into_iter().map(PathBuf::from).collect(),
+        c_includes: include_dirs(&scrape.c_includes).into_iter().map(PathBuf::from).collect(),
+    }
+}
+
 #[derive(Clone)]
 struct EdpScrape {
     version: String,
     cxx_includes: String,
     c_includes: String,
+}
+
+/// A Python 3 interpreter for EDG's build tools: `$PYTHON`, then the usual
+/// spellings, ending with the Windows launcher.
+fn python_command() -> Option<(OsString, Vec<OsString>)> {
+    fn works(exe: &OsStr, prefix: &[&str]) -> bool {
+        Command::new(exe)
+            .args(prefix)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    if let Some(exe) = std::env::var_os("PYTHON")
+        && works(&exe, &[])
+    {
+        return Some((exe, Vec::new()));
+    }
+    for (exe, prefix) in [("python3", &[][..]), ("python", &[]), ("py", &["-3"])] {
+        if works(OsStr::new(exe), prefix) {
+            return Some((OsString::from(exe), prefix.iter().map(OsString::from).collect()));
+        }
+    }
+    None
 }
 
 /// EDG front-end entry points glcpp installs at startup. GLCC never
@@ -323,38 +583,50 @@ pub(crate) fn edg_frontend_capture(args: &[OsString]) -> Outcome<(i32, Vec<u8>)>
     Ok((edg_ops()?.frontend_capture)(args))
 }
 
-fn edg_scrape(root: &Path) -> Option<EdpScrape> {
-    static CACHE: OnceLock<Option<EdpScrape>> = OnceLock::new();
+/// Standard-library include directories, as reported by the host compiler
+/// EDG is configured to mimic. Both `gcc` and `clang` print the search list,
+/// so either serves; `$GLCPP_HOST_CC` names the executable. When no such
+/// compiler is installed (a Windows host without one), the list is empty and
+/// only the target's own predefines are visible -- enough to compile code
+/// that does not include the C++ standard library.
+fn edg_scrape(root: &Path) -> EdpScrape {
+    static CACHE: OnceLock<EdpScrape> = OnceLock::new();
     CACHE
         .get_or_init(|| {
-            fn run(root: &Path, lang: &str) -> Option<String> {
-                let out = Command::new("python3")
-                    .arg(root.join("dev_tools/bin/edg-scrape-compiler"))
-                    .arg("gcc")
-                    .arg("--lang")
-                    .arg(lang)
-                    .arg("includes")
-                    .output()
-                    .ok()?;
-                if out.status.success() { String::from_utf8(out.stdout).ok() } else { None }
+            let tool = root.join("dev_tools/bin/edg-scrape-compiler");
+            let host_cc = std::env::var_os("GLCPP_HOST_CC");
+            let run = |lang: &str, sub: &str| -> Option<String> {
+                let (python, prefix) = python_command()?;
+                let mut cmd = Command::new(python);
+                cmd.args(prefix).arg(&tool).arg("gcc");
+                if let Some(cc) = &host_cc {
+                    cmd.arg("--compiler-path").arg(cc);
+                }
+                let out = cmd.arg("--lang").arg(lang).arg(sub).output().ok()?;
+                if out.status.success() {
+                    String::from_utf8(out.stdout).ok()
+                } else {
+                    None
+                }
+            };
+            let cxx = run("c++", "includes");
+            let c = run("c", "includes");
+            let version = run("c++", "version");
+            if cxx.is_none() || c.is_none() || version.is_none() {
+                eprintln!(
+                    "glcpp: warning: cannot scrape a host gcc/clang for EDG system includes; \
+                     the C++ standard headers will not be found (set GLCPP_HOST_CC)"
+                );
             }
-            let cxx = run(root, "c++")?;
-            let c = run(root, "c")?;
-            let version = Command::new("python3")
-                .arg(root.join("dev_tools/bin/edg-scrape-compiler"))
-                .arg("gcc")
-                .arg("version")
-                .output()
-                .ok()
-                .and_then(|o| String::from_utf8(o.stdout).ok())?;
-            Some(EdpScrape {
-                version: version.trim().to_string(),
-                cxx_includes: cxx.trim().to_string(),
-                c_includes: c.trim().to_string(),
-            })
+            // gcc 13.2 is the dialect EDG's linux-gcc configuration defaults
+            // to; the version only feeds `--gnu_version` predefines.
+            EdpScrape {
+                version: version.map(|v| v.trim().to_string()).unwrap_or_else(|| "130200".to_string()),
+                cxx_includes: cxx.map(|v| v.trim().to_string()).unwrap_or_default(),
+                c_includes: c.map(|v| v.trim().to_string()).unwrap_or_default(),
+            }
         })
-        .as_ref()
-        .cloned()
+        .clone()
 }
 
 pub(crate) fn resolve_edg_root() -> Option<PathBuf> {
@@ -390,19 +662,6 @@ pub(crate) fn resolve_libc_dir() -> Option<PathBuf> {
         }
     }
     None
-}
-
-fn set_edg_env(root: &Path, scrape: &EdpScrape) {
-    // EDG sniffs its runtime environment around cpfe: base includes and
-    // the scraped includes of the host compiler pick the standard library
-    // header locations. Single-threaded driver -> unsafe set_var is sound.
-    unsafe {
-        std::env::set_var("EDG_BASE", root.join("bases/docker/dev-env/gcc"));
-        std::env::set_var("EDG_USE_SYSTEM_HEADERS", "1");
-        std::env::set_var("EDG_GCC_INCL_SCRAPE", &scrape.cxx_includes);
-        std::env::set_var("EDG_GCC_CINCL_SCRAPE", &scrape.c_includes);
-        std::env::set_var("EDG_GCC_VER_SCRAPE", &scrape.version);
-    }
 }
 
 /// `glcpp -E`: route EDG inputs through the EDG front end, not clang.

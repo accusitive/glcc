@@ -194,30 +194,42 @@ fn stage_windows(root: &Path) {
     run(&lib_exe, &args, "lib.exe combining the Win64 runtime");
 }
 
-/// The mingw-w64 runtime for cross compiles (`--target=\
-/// x86_64-w64-mingw32`): the same objects as the Win64 library —
-/// rt/glccrt.c's `_WIN32` setjmp block plus the soft-float subset —
-/// assembled by clang and archived by the cross binutils. Skipped
-/// silently when the cross tools are absent (most ELF hosts do not
-/// have mingw-w64 installed); the driver warns at link time if a
-/// mingw job needs the runtime and it is missing.
+/// The mingw-w64 runtime for `--target=x86_64-w64-mingw32`: rt/glccrt.c's
+/// `_WIN32` setjmp block plus the soft-float subset, archived with the
+/// cross binutils. Everything comes from the discovered mingw-w64 install;
+/// the staging is skipped silently when it is absent (most hosts have no
+/// mingw-w64), and the driver warns at link time if a mingw job needs the
+/// runtime and it is missing.
 fn stage_mingw(root: &Path) {
     // Only Cranelift emits COFF, so a native-only build cannot stage this
-    // cross runtime; skip like the missing-cross-tools case.
+    // cross runtime; skip like the missing-toolchain case.
     if !cranelift_enabled() {
         return;
     }
     let out = home_dir().join(".local/lib/glcc/glccrt-mingw.a");
-    let Some(clang) = glcc_toolchain::find_clang() else {
+    let Some(dirs) = glcc_toolchain::mingw_dirs("x86_64-w64-mingw32") else {
         return;
     };
+    // The mingw tools locate their DLLs, `as`, and `ld` through `PATH`
+    // (Windows does not search a tool's own directory for its children's
+    // dependencies); the build script is a standalone process, so setting
+    // it here only affects the tools staged below.
+    if let Some(path) = dirs.env_path() {
+        // SAFETY: the build script is single-threaded at this point.
+        unsafe { std::env::set_var("PATH", path) };
+    }
     let Some(glcc) = find_glcc(root) else {
         return;
     };
-    let Some(ar) = find_tool("", "x86_64-w64-mingw32-ar") else {
+    // MSYS2 ships the gcc wrapper `ar.exe` (and `ar.exe`), a POSIX cross
+    // install the triple-named one.
+    let Some(ar) = ["x86_64-w64-mingw32-ar", "x86_64-w64-mingw32-gcc-ar", "ar"]
+        .into_iter()
+        .map(|name| dirs.bin.join(format!("{name}.exe")))
+        .find(|candidate| candidate.is_file())
+    else {
         return;
     };
-    let ar = PathBuf::from(ar);
     if is_fresh(&out, root) {
         return;
     }
@@ -237,7 +249,7 @@ fn stage_mingw(root: &Path) {
         "-o".into(),
         rt_obj.clone().into(),
     ];
-    run(&clang, &args, "clang assembly of the mingw rt/glccrt.c");
+    run(&glcc, &args, "glcc compile of rt/glccrt.c for mingw");
 
     // Same subset and renames as the Win64 library (see stage_windows;
     // the predefine note there applies here too).

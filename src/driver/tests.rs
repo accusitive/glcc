@@ -1365,14 +1365,29 @@ fn link_command_adds_libm_for_quad_runtime() {
 fn mingw_link_drives_the_cross_gcc() {
     let job = parse(&["--target=x86_64-w64-mingw32", "a.c"]);
     assert!(link_driver_implies_target(&job.target));
-    assert_eq!(link_driver(&job.target), OsString::from("x86_64-w64-mingw32-gcc"));
+    // The driver may be a bare name or the discovered install's absolute
+    // path; only the tool's own name is fixed.
+    let driver_stem = |s: &std::ffi::OsStr| Path::new(s).file_stem().map(|stem| stem.to_string_lossy().into_owned());
+    assert_eq!(driver_stem(&link_driver(&job.target)).as_deref(), Some("x86_64-w64-mingw32-gcc"));
     let (prog, args) = link_command(&job, &|_| OsString::from("a.o"), OsStr::new("hello.exe"), false, None, &[]);
-    assert_eq!(prog, OsString::from("x86_64-w64-mingw32-gcc"));
+    assert_eq!(driver_stem(&prog).as_deref(), Some("x86_64-w64-mingw32-gcc"));
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     assert_eq!(s, ["-o", "hello.exe", "a.o"]);
     // GLCC_CC still overrides, and forwards nothing target-ish.
     // (The environment-sensitive override itself is exercised by
     // the link_driver call above through its absence.)
+}
+
+/// mingw's gcc specs already supply libgcc/mingw runtime/pthread and the
+/// CRT supplies libm, so the C++ flavor names only the C++ runtime. An
+/// explicit `-lgcc_s` would force the shared libgcc and defeat
+/// `-static`/`-static-libgcc` (g++'s spec does add it; gcc's does not).
+#[test]
+fn mingw_cpp_links_only_the_cpp_runtime() {
+    let job = parse_cpp(&["--target=x86_64-w64-mingw32", "a.cpp"]);
+    assert_eq!(job.link_libs, vec![OsString::from("-lstdc++")]);
+    let native = parse_cpp(&["--target=x86_64-linux-gnu", "a.cpp"]);
+    assert!(native.link_libs.iter().any(|lib| lib == "-lgcc_s"), "native C++ keeps g++'s library set: {:?}", native.link_libs);
 }
 
 /// The MSVC link path spells gcc-shaped flags in `link.exe` terms:

@@ -12,15 +12,24 @@
 //     (cpfe compiles its own runtime), staging `libC.a` into OUT_DIR and
 //     publishing `cargo:libc_dir` metadata for glcpp.
 //
+// The host C++ compiler comes from the `cc` crate (cl on MSVC, g++/clang++
+// elsewhere), so the build works with whatever toolchain cargo is already
+// using. The macro configuration stays the `linux-gcc` one on every host: it
+// is the configuration the rest of glcpp is tuned for, and the runtime
+// `--target=<name>` switch (see `driver::edg`) picks the actual target's
+// type sizes. Only the few knobs that describe the *host compiler* are
+// re-pointed below when that compiler is MSVC.
+//
 // Generated files are written only when their content changes, and the
 // cmake build reruns only when `edg/lib_src` is newer than the staged
 // archive, so warm `cargo build` runs relink in seconds.
 
 use std::collections::BTreeMap;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn run(cmd: &mut Command) {
     let status = cmd.status().expect("failed to spawn command");
@@ -41,9 +50,51 @@ fn mtime(path: &Path) -> Option<std::time::SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-fn cmakedef_values(macro_root: &Path, tool: &str, target: &str) -> BTreeMap<String, Option<String>> {
-    let out = Command::new("python3")
-        .arg(tool)
+/// A Python 3 interpreter for EDG's build tools (`edg-cmakedef`).
+/// `PYTHON` wins; otherwise probe the usual spellings, ending with the
+/// Windows launcher (`py -3`), which is the only one present in many
+/// Windows environments.
+struct Python {
+    exe: OsString,
+    prefix: Vec<OsString>,
+}
+
+impl Python {
+    fn find() -> Python {
+        if let Some(exe) = env::var_os("PYTHON") {
+            let py = Python { exe, prefix: Vec::new() };
+            assert!(py.works(), "$PYTHON ({}) is not a working Python 3", py.exe.to_string_lossy());
+            return py;
+        }
+        let candidates: [(&str, &[&str]); 3] = [("python3", &[]), ("python", &[]), ("py", &["-3"])];
+        for (exe, prefix) in candidates {
+            let py = Python {
+                exe: OsString::from(exe),
+                prefix: prefix.iter().map(OsString::from).collect(),
+            };
+            if py.works() {
+                return py;
+            }
+        }
+        panic!("no Python 3 interpreter found (tried python3, python, py -3; set PYTHON)");
+    }
+
+    fn works(&self) -> bool {
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(&self.prefix).arg("--version").stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        cmd.status().is_ok_and(|s| s.success())
+    }
+
+    fn command(&self, script: &Path) -> Command {
+        let mut cmd = Command::new(&self.exe);
+        cmd.args(&self.prefix).arg(script);
+        cmd
+    }
+}
+
+fn cmakedef_values(python: &Python, macro_root: &Path, tool: &Path, target: &str) -> BTreeMap<String, Option<String>> {
+    let out = python
+        .command(tool)
         .arg(macro_root)
         .arg(target)
         .arg("print-values")
@@ -64,6 +115,37 @@ fn cmakedef_values(macro_root: &Path, tool: &str, target: &str) -> BTreeMap<Stri
         }
     }
     map
+}
+
+/// The EDG sources are ordinary C++14 with GCC-style flags in EDG's own
+/// build. Map the switches that select the same configuration onto their
+/// MSVC spellings; `/bigobj` is required by `sys_predef.c`, whose nibble
+/// tables alone exceed MSVC's default section count.
+fn configure(build: &mut cc::Build, msvc: bool) -> &mut cc::Build {
+    build.cpp(true).std("c++14").opt_level(2).debug(false).warnings(false);
+    if msvc {
+        // EDG's sources are `.c` files holding C++ (`-x c++` upstream); cl
+        // would otherwise compile them as C. `/TP` is a translation-unit-wide
+        // switch, which is exactly what every TU needs here.
+        build.flag("/TP").flag("/GR-").flag("/EHs-c-").flag("/bigobj");
+    } else {
+        build.flag("-fno-exceptions").flag("-fno-rtti").flag("-fno-unwind-tables");
+    }
+    build
+}
+
+/// The cmake define set is also written to `cmake_defines.h`, which EDG's
+/// `defines.h` includes under `#ifndef` guards. Passing the ~1300 of them on
+/// the command line is convenient for GNU-style tools, but MSVC's command
+/// line caps out at 32k characters, so there the header alone supplies them
+/// (and any extra `/D` below still wins over it).
+fn apply_definitions(build: &mut cc::Build, defs: &BTreeMap<String, Option<String>>, msvc: bool) {
+    if msvc {
+        return;
+    }
+    for (k, v) in defs {
+        build.define(k, Some(v.as_deref().unwrap_or("1")));
+    }
 }
 
 fn main() {
@@ -95,11 +177,21 @@ fn main() {
     println!("cargo:rerun-if-changed={}", macro_root.display());
     println!("cargo:rerun-if-changed={}", workspace_root.join("edg/util/mk_errinfo.c").display());
 
+    // The host C++ compiler decides the defines: EDG's source is compiled
+    // by it, so its dialect features (128-bit floats, C++/CLI metadata
+    // headers) must match what the macro configuration claims.
+    let msvc = {
+        let mut probe = cc::Build::new();
+        probe.cpp(true);
+        probe.get_compiler().is_like_msvc()
+    };
+    let python = Python::find();
+
     // ---- 1. Macro defines -------------------------------------------------
-    let tool = workspace_root.join("edg/dev_tools/bin/edg-cmakedef").to_string_lossy().into_owned();
+    let tool = workspace_root.join("edg/dev_tools/bin/edg-cmakedef");
     let mut defs = BTreeMap::<String, Option<String>>::new();
-    defs.extend(cmakedef_values(&macro_root, &tool, "linux-gcc/base.cmakedef"));
-    defs.extend(cmakedef_values(&macro_root, &tool, "linux-gcc/cpfe.cmakedef"));
+    defs.extend(cmakedef_values(&python, &macro_root, &tool, "linux-gcc/base.cmakedef"));
+    defs.extend(cmakedef_values(&python, &macro_root, &tool, "linux-gcc/cpfe.cmakedef"));
 
     // libquadmath only ships with gcc on x86. Everywhere else turn it off
     // and emulate the float128 conversions instead (APPROXIMATE_QUADMATH;
@@ -136,6 +228,31 @@ fn main() {
                 Some("113".to_string()),
             );
         }
+    }
+
+    // MSVC is the odd host compiler: no __float128, no libquadmath, no
+    // C++/CLI metadata headers, and `long double` is a 64-bit double. The
+    // linux-gcc chain assumes gcc in all four respects, so re-point exactly
+    // those knobs. (The win64 target -- what glcpp builds on Windows --
+    // also uses a 64-bit long double, so a double host value is exact.)
+    if msvc {
+        defs.insert("USE_FLOAT128_FOR_HOST_FP_VALUE".to_string(), Some("0".to_string()));
+        defs.insert("USE_QUADMATH_LIBRARY".to_string(), Some("0".to_string()));
+        defs.insert("APPROXIMATE_QUADMATH".to_string(), Some("0".to_string()));
+        // Without a 128-bit host float __float128 cannot be represented, so
+        // the target type has to stay switched off.
+        defs.insert("FLOAT128_ENABLING_POSSIBLE".to_string(), Some("0".to_string()));
+        // EDG's documented flag for hosts whose long double has the same
+        // size as double (it names the Microsoft compiler): fixed-point
+        // folding beyond 53 mantissa bits becomes inexact.
+        defs.insert("ALLOW_HOST_FP_TOO_SMALL_FOR_LARGEST_FIXED_POINT_TYPE".to_string(), Some("1".to_string()));
+        // C++/CLI needs <metahost.h>, EDG's ms_metadata tables, and the
+        // MSIL reading/lowering paths that this build does not enable.
+        defs.insert("CPPCLI_ENABLING_POSSIBLE".to_string(), Some("0".to_string()));
+        defs.insert("CPPCX_ENABLING_POSSIBLE".to_string(), Some("0".to_string()));
+        defs.insert("READ_CPPCLI_PORTABLE_ASSEMBLIES".to_string(), Some("0".to_string()));
+        defs.insert("WRITE_CPPCLI_PORTABLE_ASSEMBLIES".to_string(), Some("0".to_string()));
+        defs.insert("ALLOW_CPPCLI_AND_CPPCX_WITH_LOWERING".to_string(), Some("0".to_string()));
     }
 
     //In-process front end: EDG_MAIN returns the status and cleans up IL
@@ -193,15 +310,7 @@ fn main() {
         }
     };
     if regen_needed {
-        let bin_dir = out_dir.join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
-        let mk_errinfo = bin_dir.join("mk_errinfo");
-        run(Command::new("g++")
-            .args(["-std=c++14", "-x", "c++", "-O1", "-o"])
-            .arg(&mk_errinfo)
-            .arg(workspace_root.join("edg/util/mk_errinfo.c"))
-            .arg("-I")
-            .arg(&compiler_src));
+        let mk_errinfo = build_mk_errinfo(&out_dir, &compiler_src, msvc, &defs);
         let tmp_codes = out_dir.join("err_codes.h.tmp");
         let tmp_data = out_dir.join("err_data.h.tmp");
         run(Command::new(&mk_errinfo)
@@ -296,34 +405,14 @@ fn main() {
         "unicode_name_fsm.c",
     ];
 
+    // EDG itself runs at -O2 without debuginfo regardless of the cargo
+    // profile: it is third-party code (nobody debugs EDG internals through
+    // our build), it runs on every glcpp invocation, and `-g` on 70+ TUs is
+    // what ballooned the binary (~190MB, almost all `.debug_*` sections).
     let mut build = cc::Build::new();
-    build
-        .cpp(true)
-        .std("c++14")
-        // Always optimized without debuginfo, regardless of the cargo
-        // profile: this is third-party code (nobody debugs EDG internals
-        // through our build), it runs on every glcpp invocation so -O2
-        // pays off, and `-g` on 70+ TUs is what ballooned the binary
-        // (~190MB, almost all `.debug_*` sections).
-        .opt_level(2)
-        .debug(false)
-        .warnings(false)
-        .flag("-fno-exceptions")
-        .flag("-fno-rtti")
-        .flag("-fno-unwind-tables")
-        .include(&compiler_src)
-        .include(&out_dir)
-        .define("USE_CMAKE_DEFINES", None);
-    for (k, v) in &defs {
-        match v {
-            Some(val) => {
-                build.define(k, Some(val.as_str()));
-            }
-            None => {
-                build.define(k, Some("1"));
-            }
-        }
-    }
+    configure(&mut build, msvc);
+    apply_definitions(&mut build, &defs, msvc);
+    build.include(&compiler_src).include(&out_dir).define("USE_CMAKE_DEFINES", None);
     for f in core {
         let p = compiler_src.join(f);
         assert!(p.exists(), "missing EDG source: {}", p.display());
@@ -347,19 +436,8 @@ fn main() {
     // mode, which c_gen_be does not accept; the cgen path is therefore
     // not functional until a second portable-mode front end exists.
     let mut cgen_build = cc::Build::new();
-    cgen_build
-        .cpp(true)
-        .std("c++14")
-        .opt_level(2)
-        .debug(false)
-        .warnings(false)
-        .flag("-fno-exceptions")
-        .flag("-fno-rtti")
-        .flag("-fno-unwind-tables")
-        .include(&compiler_src)
-        .include(&out_dir)
-        .define("USE_CMAKE_DEFINES", None)
-        .define("back_end", Some("c_gen_be_back_end"));
+    configure(&mut cgen_build, msvc);
+    cgen_build.include(&compiler_src).include(&out_dir).define("USE_CMAKE_DEFINES", None).define("back_end", Some("c_gen_be_back_end"));
     for (k, v) in &defs {
         // The C-generating back end requires the portable setjmp lowering
         // (`c_gen_be.c` has a #error otherwise) and its own inliner;
@@ -367,13 +445,8 @@ fn main() {
         if k == "DO_FULL_PORTABLE_EH_LOWERING" || k == "MINIMAL_INLINING" {
             continue;
         }
-        match v {
-            Some(val) => {
-                cgen_build.define(k, Some(val.as_str()));
-            }
-            None => {
-                cgen_build.define(k, Some("1"));
-            }
+        if !msvc {
+            cgen_build.define(k, Some(v.as_deref().unwrap_or("1")));
         }
     }
     cgen_build.define("DO_FULL_PORTABLE_EH_LOWERING", Some("TRUE"));
@@ -389,7 +462,9 @@ fn main() {
     // to every downstream link automatically.
     let lib_src = workspace_root.join("edg/lib_src");
     println!("cargo:rerun-if-changed={}", lib_src.display());
-    if matches!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64") | Ok("x86")) {
+    let x86_linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && matches!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64") | Ok("x86"));
+    if x86_linux {
         // cpfe self-hosts its runtime (EDG compiles lib_src with itself),
         // so drive EDG's cmake target: configure once with the same preset
         // the checkout documents, then build only the host runtime.
@@ -421,30 +496,72 @@ fn main() {
                 .arg(jobs));
             fs::copy(&built, &staged).unwrap_or_else(|e| panic!("copy {} -> {}: {e}", built.display(), staged.display()));
         }
+        println!("cargo:libc_dir={}", out_dir.display());
+    } else if msvc {
+        // EDG's runtime is Itanium-ABI C++ built against EDG's own headers;
+        // its Windows counterpart is the MSVC C++ runtime linked into the
+        // driver below. glcpp's C++ link lines therefore have no `libC` to
+        // append (see `driver::run`), and exception handling in compiled C++
+        // programs is left to the MSVC runtime.
     } else {
-        // Outside x86, cpfe's own runtime build emits generated C with the
-        // GNU `__float80`/`__float128` keywords (gcc has those only on
+        // Outside x86 Linux, cpfe's own runtime build emits generated C with
+        // the GNU `__float80`/`__float128` keywords (gcc has those only on
         // x86), so compile the same lib_src sources with the host C++
         // compiler instead. lib_src is ordinary C++ -- the pieces that
         // clash with the libstdc++ headers glcpp links anyway (placement
         // new/delete, std::exception/-bad_alloc/-type_info) are skipped;
         // c99_complex.c needs the complex f80/f128 helpers those keywords
         // buy and is skipped for the same reason.
-        build_runtime_with_host_cc(&out_dir, &lib_src, &workspace_root);
+        build_runtime_with_host_cc(&out_dir, &lib_src, &workspace_root, msvc);
+        println!("cargo:libc_dir={}", out_dir.display());
     }
 
     println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:libc_dir={}", out_dir.display());
     println!("cargo:rustc-link-lib=static=edg_frontend");
     println!("cargo:rustc-link-lib=static=edg_c_gen_be");
-    println!("cargo:rustc-link-lib=stdc++");
+    // The C++ bridge (std::string/std::vector) needs the host C++ runtime;
+    // on MSVC that is `msvcprt`, the dynamic CRT flavour cargo's own objects
+    // are compiled against.
+    println!("cargo:rustc-link-lib={}", if msvc { "msvcprt" } else { "stdc++" });
+}
+
+/// Compile `edg/util/mk_errinfo.c` into a host executable. `cc` has no
+/// "build me a program" entry point, so compile the one TU to an object and
+/// link it with the same compiler it selected.
+fn build_mk_errinfo(out_dir: &Path, compiler_src: &Path, msvc: bool, defs: &BTreeMap<String, Option<String>>) -> PathBuf {
+    let mut build = cc::Build::new();
+    configure(&mut build, msvc);
+    apply_definitions(&mut build, defs, msvc);
+    build.include(compiler_src).include(out_dir).define("USE_CMAKE_DEFINES", None);
+    build.file(compiler_src.parent().unwrap().join("util/mk_errinfo.c"));
+    let objects = build.compile_intermediates();
+
+    let bin_dir = out_dir.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let exe = bin_dir.join(if msvc { "mk_errinfo.exe" } else { "mk_errinfo" });
+
+    // Link with a bare compiler invocation: the compile flags (notably `/TP`,
+    // which would make cl read the object as C++ source) do not belong here.
+    let mut linker = cc::Build::new();
+    linker.cpp(true);
+    let mut cmd = linker.get_compiler().to_command();
+    for object in &objects {
+        cmd.arg(object);
+    }
+    if msvc {
+        cmd.arg(format!("/Fe:{}", exe.display()));
+    } else {
+        cmd.arg("-o").arg(&exe);
+    }
+    run(&mut cmd);
+    exe
 }
 
 /// Compile `edg/lib_src` with the host C++ compiler into `libC.a`.
 /// The `-D` set mirrors what cpfe predefines for a `--building_runtime`
 /// compile (captured via `cpfe --list_macros` against the cmake_defines
 /// this script generates); keep in sync with the EDG checkout.
-fn build_runtime_with_host_cc(out_dir: &Path, lib_src: &Path, workspace_root: &Path) {
+fn build_runtime_with_host_cc(out_dir: &Path, lib_src: &Path, workspace_root: &Path, msvc: bool) {
     const SOURCES: &[&str] = &[
         "array_del", "array_del_aligned", "array_new", "array_new_aligned",
         "array_nodel", "array_nodel_aligned", "array_nonew", "array_nonew_aligned",
@@ -495,13 +612,11 @@ fn build_runtime_with_host_cc(out_dir: &Path, lib_src: &Path, workspace_root: &P
         ("__EDG_BFLOAT16_ENABLING_POSSIBLE", "0"),
     ];
     let mut build = cc::Build::new();
+    configure(&mut build, msvc);
+    if !msvc {
+        build.flag("-fPIC");
+    }
     build
-        .cpp(true)
-        .std("c++14")
-        .opt_level(2)
-        .debug(false)
-        .warnings(false)
-        .flag("-fPIC")
         .include(lib_src)
         .include(workspace_root.join("edg/include_c++"))
         .include(workspace_root.join("edg/include_c99"))
