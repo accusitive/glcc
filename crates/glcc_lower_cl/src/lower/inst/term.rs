@@ -152,6 +152,15 @@ impl<'m> Body<'m> {
                 }
             }
             mir::Terminator::Resume { exn, .. } => {
+                if !self.target.call_conv().supports_exceptions() {
+                    // No invoke can reach a landing pad on this target, so
+                    // this block is unreachable; do not reference the Itanium
+                    // unwinder, which Windows linkers do not have.
+                    let _ = exn;
+                    builder.ins().trap(TrapCode::user(1).expect("nonzero trap code"));
+                    self.current = None;
+                    return;
+                }
                 // `_Unwind_Resume` never returns; keep the selector unreferenced.
                 let exn_clif = self.operand(builder, exn);
                 let mut sig = cranelift_codegen::ir::Signature::new(self.target.call_conv());
@@ -189,6 +198,39 @@ impl<'m> Body<'m> {
                 let extra_args: Vec<ClifValue> =
                     normal_args.iter().map(|a| self.operand(builder, *a)).collect();
                 let result_val = mir_ret.as_ref().map(|_| self.func.blocks[normal].params[0]);
+                if !self.target.call_conv().supports_exceptions() {
+                    // This calling convention (Windows fastcall) has no
+                    // exceptional return edge, so a cleanup path cannot be a
+                    // `try_call`. Call normally and jump to the normal edge;
+                    // the unwind block stays unreachable, exactly as it does
+                    // in the native backend, which has no EH support at all.
+                    let mapped = emit_call(
+                        self,
+                        builder,
+                        clif,
+                        func_ids,
+                        extern_ids,
+                        &HashMap::new(),
+                        rt,
+                        layouts,
+                        extern_layouts,
+                        target,
+                        &callee_layout,
+                        &args,
+                        &mir_ret,
+                        result_val,
+                        None,
+                        None,
+                    );
+                    let mut jump_args = Vec::new();
+                    if let Some(v) = mapped {
+                        jump_args.push(BlockArg::Value(v));
+                    }
+                    jump_args.extend(extra_args.iter().map(|v| BlockArg::Value(*v)));
+                    builder.ins().jump(normal_target, &jump_args);
+                    self.current = None;
+                    return;
+                }
                 // try_call's normal edge carries the raw ABI return pieces.
                 // The MIR destination wants either a scalar of the declared
                 // width (`bool` returns in the platform's 32-bit slot on

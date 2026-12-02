@@ -36,7 +36,7 @@ pub mod ty;
 
 pub use abi::{Arch, Env, Os, Target};
 pub use ehframe::{emit_unwind, FuncEh};
-pub use initarray::emit_init_array;
+pub use initarray::{InitTable, emit_init_table};
 pub use lower::{NarrowReloc, NarrowTarget, WinUnwindEntry, lower_module, lower_module_collecting, lower_module_collecting_with_ids, lower_module_selected, lower_module_with_debug};
 pub use ty::{LoweredSig, clif_ty, lower_sig};
 

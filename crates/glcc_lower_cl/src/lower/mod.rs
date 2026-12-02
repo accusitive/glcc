@@ -121,7 +121,7 @@ pub fn lower_module_collecting<M: Module>(mir_module: &mir::Module, clif: &mut M
 /// [`lower_module_collecting`], also returning the Clif id of every MIR
 /// function: the object driver needs the ids of the module's
 /// constructors ([`mir::Module::init_funcs`]) to emit `.init_array`
-/// (see [`crate::initarray::emit_init_array`]).
+/// (see [`crate::initarray::emit_init_table`]).
 pub fn lower_module_collecting_with_ids<M: Module>(
     mir_module: &mir::Module,
     clif: &mut M,
@@ -217,7 +217,12 @@ pub(crate) fn lower_module_impl<M: Module>(
                     used_externs.insert(*target);
                 }
         }
-        if let Some(personality) = func.personality {
+        // The Itanium personality is meaningless where the calling
+        // convention has no exceptional return edge (Windows fastcall):
+        // referring to it would leave an undefined `__gxx_personality_v0`
+        // for the MSVC linker.
+        if let Some(personality) = func.personality
+            && target.call_conv().supports_exceptions() {
             used_externs.insert(personality);
         }
     }

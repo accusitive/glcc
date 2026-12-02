@@ -116,14 +116,14 @@ impl MirBackend for CraneliftBackend {
         let bytes = if options.debug {
             let (ids, lowered, narrow) = glcc_lower_cl::lower_module_with_debug(module, &mut obj, cl_target, &mut asm, &mut unwind, &mut eh);
             let mut product = obj.finish();
-            finish_product(&mut product, module, &ids, &unwind, &eh, &isa, &narrow);
+            finish_product(&mut product, module, &ids, &unwind, &eh, &isa, &narrow, target);
             let ObjectProduct { mut object, .. } = product;
             glcc_dwarf::emit_with_debug(&mut object, &lowered, module);
             object.write().expect("object write")
         } else {
             let (ids, narrow) = glcc_lower_cl::lower_module_collecting_with_ids(module, &mut obj, cl_target, &mut asm, &mut unwind, &mut eh);
             let mut product = obj.finish();
-            finish_product(&mut product, module, &ids, &unwind, &eh, &isa, &narrow);
+            finish_product(&mut product, module, &ids, &unwind, &eh, &isa, &narrow, target);
             product.emit().expect("object emit")
         };
         Ok(Emitted::new(bytes, asm))
@@ -142,19 +142,27 @@ fn finish_product(
     eh: &[glcc_lower_cl::FuncEh],
     isa: &cranelift_codegen::isa::OwnedTargetIsa,
     narrow: &[glcc_lower_cl::NarrowReloc],
+    target: Target,
 ) {
-    emit_init_array(product, module, ids);
+    emit_init_array(product, module, ids, target);
     if let Err(error) = winunwind::emit(product, unwind) {
         eprintln!("glcc: warning: {error}");
     }
-    emit_eh_frame(product, eh, isa);
+    emit_eh_frame(product, eh, isa, target);
     apply_narrow_relocs(product, narrow);
 }
 
 /// Append our own `.eh_frame` + `.gcc_except_table` for EH modules (the
-/// plain-CFI case keeps cranelift's section).
-fn emit_eh_frame(product: &mut ObjectProduct, eh: &[glcc_lower_cl::FuncEh], isa: &cranelift_codegen::isa::OwnedTargetIsa) {
+/// plain-CFI case keeps cranelift's section). Windows has no DWARF
+/// unwinder: its C++ runtime uses SEH tables, and Cranelift's Windows
+/// calling convention has no exceptional edges, so `invoke` lowers as a
+/// plain call there and a `throw` cannot be caught.
+fn emit_eh_frame(product: &mut ObjectProduct, eh: &[glcc_lower_cl::FuncEh], isa: &cranelift_codegen::isa::OwnedTargetIsa, target: Target) {
     if !eh.iter().any(|func| func.eh) {
+        return;
+    }
+    if target.os == Os::Windows {
+        eprintln!("glcc: warning: C++ exception handling is not implemented for Windows; throw will call std::terminate");
         return;
     }
     if let Err(error) = glcc_lower_cl::emit_unwind(product, eh, &[], &**isa) {
@@ -162,15 +170,24 @@ fn emit_eh_frame(product: &mut ObjectProduct, eh: &[glcc_lower_cl::FuncEh], isa:
     }
 }
 
-/// Append `.init_array` entries for the module's declared constructors.
+/// Append the constructor table for the module's declared constructors.
 /// The lowerings hand back the MIR Func → Cranelift FuncId map; a
-/// non-ELF target degrades to a warning, like winunwind.
-fn emit_init_array(product: &mut ObjectProduct, module: &Module, ids: &HashMap<glcc_mir::Func, cranelift_module::FuncId>) {
+/// target without an emitter (MSVC) degrades to a warning, like
+/// winunwind.
+fn emit_init_array(product: &mut ObjectProduct, module: &Module, ids: &HashMap<glcc_mir::Func, cranelift_module::FuncId>, target: Target) {
     if module.init_funcs.is_empty() {
         return;
     }
+    let table = match (target.os, target.env) {
+        (Os::Linux, _) => glcc_lower_cl::InitTable::InitArray,
+        (Os::Windows, Env::Gnu) => glcc_lower_cl::InitTable::Ctors,
+        (Os::Windows, Env::Msvc) => {
+            eprintln!("glcc: warning: cannot emit .init_array: no .CRT$XCU emission for MSVC objects");
+            return;
+        }
+    };
     let mapped: Vec<cranelift_module::FuncId> = module.init_funcs.iter().map(|func| ids[func]).collect();
-    if let Err(error) = glcc_lower_cl::emit_init_array(product, &mapped) {
+    if let Err(error) = glcc_lower_cl::emit_init_table(product, &mapped, table) {
         eprintln!("glcc: warning: cannot emit .init_array: {error}");
     }
 }
