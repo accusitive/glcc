@@ -10,7 +10,7 @@ use super::tables::{Op, op_id};
 pub(super) fn fusable_fcmp(sel: &mut FuncSel, mir: &Function, cond: Value) -> Option<(glcc_mir::FcmpPred, Value, Value)> {
     let Def::Inst(cmp_inst) = mir.values[cond].def else { return None };
     let InstKind::Fcmp { pred, .. } = mir.insts[cmp_inst].kind else { return None };
-    if mir.use_count(cond) != 1 {
+    if sel.use_count(cond) != 1 {
         return None;
     }
     sel.mark_fused(cond);

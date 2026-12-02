@@ -131,6 +131,13 @@ pub struct FuncSel<'a> {
     /// Values whose computation was folded into a consumer (compare +
     /// branch fusion).
     fused: std::collections::HashSet<Value>,
+    /// Use counts for every MIR value, computed once per function in
+    /// `FuncSel::new` with exactly `Function::use_count` semantics
+    /// (every arena instruction plus every block terminator, whether
+    /// or not the instruction is still resident in a block). Reading
+    /// a count is O(1); scanning the whole function per branch was
+    /// O(func) per call and quadratic in big functions.
+    use_counts: Vec<u32>,
     /// Source position of the MIR instruction currently being selected;
     /// appended instructions inherit it.
     cur_loc: Option<glcc_mir::Location>,
@@ -157,6 +164,16 @@ impl<'a> FuncSel<'a> {
                 succs: SmallVec::new(),
             });
         }
+        // One pass over the whole function; see the `use_counts` field.
+        let mut use_counts = vec![0u32; mir.values.len()];
+        for inst in mir.insts.iter() {
+            inst.kind.for_each_operand(&mut |o| use_counts[o.index()] += 1);
+        }
+        for block in mir.blocks.iter() {
+            if let Some(term) = &block.term {
+                term.for_each_operand(&mut |o| use_counts[o.index()] += 1);
+            }
+        }
         FuncSel {
             isa,
             module,
@@ -174,9 +191,17 @@ impl<'a> FuncSel<'a> {
             va_fp_off: 48,
             sret_loc: None,
             fused: std::collections::HashSet::new(),
+            use_counts,
             cur_loc: None,
             kernel_code_model,
         }
+    }
+
+    /// Precomputed use count for `v`: O(1) lookup into the table
+    /// built in `FuncSel::new`. Identical to `Function::use_count`
+    /// — same counts, same fusion decisions.
+    pub fn use_count(&self, v: Value) -> usize {
+        self.use_counts.get(v.index()).copied().unwrap_or(0) as usize
     }
 
     pub fn alloc_vreg(&mut self) -> VReg {

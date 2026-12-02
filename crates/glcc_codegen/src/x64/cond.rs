@@ -74,7 +74,7 @@ pub(super) fn emit_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glc
 pub(super) fn select_cc(sel: &mut FuncSel, mir: &Function, cond: Value) -> u8 {
     if let Def::Inst(cmp_inst) = mir.values[cond].def
         && let InstKind::Icmp { pred, .. } = mir.insts[cmp_inst].kind
-        && mir.use_count(cond) == 1
+        && sel.use_count(cond) == 1
     {
         sel.mark_fused(cond);
         return emit_icmp(sel, mir, cmp_inst, pred);

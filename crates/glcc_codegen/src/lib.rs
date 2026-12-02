@@ -57,13 +57,17 @@ pub fn emit_module(mir: &glcc_mir::Module, arch: Arch) -> Result<CodegenOutput, 
 /// Full pipeline over one MIR module. With `debug`, the object also
 /// carries `.debug_info`/`.debug_line` and the rest of the DWARF set.
 pub fn emit_module_with_debug(mir: &glcc_mir::Module, arch: Arch, debug: bool) -> Result<CodegenOutput, String> {
-    emit_module_with_options(mir, arch, debug, false)
+    emit_module_with_options(mir, arch, debug, false, true)
 }
 
-/// Full pipeline with target code-model options.
-pub fn emit_module_with_options(mir: &glcc_mir::Module, arch: Arch, debug: bool, kernel_code_model: bool) -> Result<CodegenOutput, String> {
+/// Full pipeline with target code-model options. With `want_asm`,
+/// the printer's disassembly listing is built and returned in
+/// `CodegenOutput.asm`; without it the listing is skipped entirely.
+/// The driver backend passes false (it discards the listing), while
+/// `emit_module` / tests that inspect the listing pass true.
+pub fn emit_module_with_options(mir: &glcc_mir::Module, arch: Arch, debug: bool, kernel_code_model: bool, want_asm: bool) -> Result<CodegenOutput, String> {
     let isa = arch.isa();
-    let emitted = object::emit(mir, isa, debug, kernel_code_model)?;
+    let emitted = object::emit(mir, isa, debug, kernel_code_model, want_asm)?;
     Ok(CodegenOutput {
         object: emitted.object,
         asm: emitted.asm,

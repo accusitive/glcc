@@ -69,7 +69,11 @@ impl TextBuilder {
     }
 }
 
-pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, kernel_code_model: bool) -> Result<Emitted, String> {
+pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, kernel_code_model: bool, want_asm: bool) -> Result<Emitted, String> {
+    // The printer's text is only wanted by humans (GLCC_NATIVE_DUMP)
+    // or by callers that asked for it; the driver path throws it away,
+    // so skip building ~11 MB of formatted text when nobody wants it.
+    let want_asm = want_asm || std::env::var_os("GLCC_NATIVE_DUMP").is_some();
     let mut asm = AsmModule {
         sections: vec![Section { name: ".text".into(), flags: SectionFlags::Text, align: 16, data: Vec::new() }],
         symbols: Vec::new(),
@@ -153,7 +157,9 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             define_function(&mut asm, sym, &f.name, start, descriptors, data_reloc64);
             continue;
         };
-        printer.function(&mf, isa);
+        if want_asm {
+            printer.function(&mf, isa);
+        }
         let sym = func_syms[fi.index()].expect("function symbol");
         let start = asm.sections[0].data.len() as u32;
         func_text_offset[fi.index()] = Some(start);
@@ -207,7 +213,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     }
 
     let object = write_module_elf(&asm, isa.asm_arch())?;
-    Ok(Emitted { object, asm: printer.finish() })
+    Ok(Emitted { object, asm: if want_asm { printer.finish() } else { String::new() } })
 }
 
 fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_mir::Func, f: &glcc_mir::Function, kernel_code_model: bool) -> MFunction {

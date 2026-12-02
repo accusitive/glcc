@@ -57,7 +57,7 @@ pub(super) fn cond_cc(sel: &mut FuncSel, mir: &Function, cond: Value) -> u8 {
     let InstKind::Icmp { pred, .. } = mir.insts[cmp_inst].kind else {
         return bool_test(sel, mir, cond);
     };
-    if mir.use_count(cond) != 1 {
+    if sel.use_count(cond) != 1 {
         return bool_test(sel, mir, cond);
     }
     sel.mark_fused(cond);
