@@ -272,7 +272,9 @@ External suites (shell-driven, not cargo):
   `GLCPP_EDG_STAGE2_DIR` (host C++ bridge, glcc-built front end); `all`
   runs the three compile modes. On Windows the stage2 objects use the Itanium
   C++ ABI, so the link needs the `x86_64-pc-windows-gnu` Rust target, not
-  the host MSVC one.
+  the host MSVC one. Pointing `GLCPP` at the resulting binary repeats the
+  `link` mode as stage3; stage2 and stage3 then agree object for object,
+  which is the bootstrap fixpoint check (`docs/edg-mir-backend.md`).
 
 Testing conventions:
 

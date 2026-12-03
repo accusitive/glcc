@@ -459,8 +459,11 @@ independent ways, all fixed in `crates/edg-sys/build.rs`:
   (libquadmath is x86-only) and `FP_LONG_DOUBLE_IS_80BIT_EXTENDED=1`.
   Non-x86 builds override the former to the software-emulation path
   (`APPROXIMATE_QUADMATH`) and the latter to `FP_LONG_DOUBLE_IS_BINARY128`
-  (aarch64/riscv64 `long double` is IEEE binary128); the MIR emitter
-  spells `fk_long_double` as `f128` under the same `#if`, and
+  (aarch64/riscv64 `long double` is IEEE binary128). The MIR emitter
+  cannot follow a build-time `#if` here: glcpp retargets EDG at runtime
+  and the same binary may be asked for Windows. It consults the target
+  table instead (`targ_ldbl_mant_dig`): 53 -> `f64` (Windows), 64 ->
+  `f80` (x86), 113 -> `f128` (aarch64/riscv64).
   `glcc_lower_cl` already lowers f128 arithmetic on non-x86 targets.
   aarch64 also overrides the unsuffixed `TARG_JMP_BUF_*` defaults: the
   cmakedef's x86-64 values (25 elements) beat `defines_linux.h`'s ARM64
@@ -542,9 +545,9 @@ Rust driver and the bridge come from the host C++ compiler, the front end
 comes from the glcc-built objects (`GLCPP_EDG_STAGE2_DIR`). On Windows the
 stage2 objects use the Itanium C++ ABI, so the link has to use the
 `x86_64-pc-windows-gnu` Rust target rather than the host MSVC one. The
-resulting `glcpp-stage2` compiles, links, and runs trivial programs (a
-return constant, a loop, functions with scalar arguments) and emits correct
-MIR for them. Real input initially faulted in EDG's constexpr interpreter —
+resulting `glcpp-stage2` compiles, links, and runs real C++ input (see the
+corpus result at the end of this section). Real input initially faulted in
+EDG's constexpr interpreter —
 passing a member selection as a call argument (`add(p.x, p.y)`) died inside
 `process_expr_work` — and the failure looked like truncated pointer state
 because it depended on address layout (it disappeared under gdb's default
@@ -624,11 +627,60 @@ Bugs the probe found and fixed:
   designator now yields the pointer itself, covering plain function
   pointers, C++ references, and the double-deref/decay spellings.
   Regression: `tests/cpp/fnptr_deref.cpp`.
+- **`long double` was typed as x87 `f80` on every target.** The bridge
+  chose `fk_long_double`'s MIR spelling from the *host* configuration
+  macro, but glcpp retargets EDG at runtime. On the Windows target
+  `sizeof(long double)` is 8 and EDG's constant folder keeps the value
+  in binary64, while locals and values were emitted as 16-byte `f80`.
+  The mismatch silently lost the sign of folded literals, so a
+  stage2-built EDG folded `-1.0` to `0` and miscompiled its own host
+  floating-point routines. The emitter now asks the target table
+  (`targ_ldbl_mant_dig`); that also removed the last stage1-vs-stage2
+  divergence in the bridge object (all 397 `mir_gen_be.o` function
+  bodies now match). Regression: `tests/cpp/negfloat_literals.cpp`.
 
 With these fixes the stage2 `glcpp` compiles and runs the whole
 `tests/cpp` corpus with the same results as stage1; the only output
 difference is the known `va_list` forwarding gap (`vprintf(fmt, ap)`
 prints uninitialized stack bytes in both builds).
+
+### Stage3: the bootstrap fixpoint
+
+Feeding the stage2 binary back into the same script compiles EDG with the
+self-hosted compiler and links a stage3 `glcpp`:
+
+```sh
+GLCPP=target/stage2/glcpp-stage2.exe STAGE2_OUT=target/stage3 \
+    bash tools/stage2.bash link
+```
+
+All 75 files compile, the linked binary runs, and the stage2-vs-stage3
+`tests/cpp` sweep matches exactly (60 ok; the same two known gaps:
+`fp_classify` does not compile, and `varargs` prints stack garbage in both).
+That is the fixpoint criterion, and the object comparison shows it
+holds at the byte level:
+
+- 73 of the 75 frontend objects are byte-identical between stage2 and
+  stage3.
+- In the other two, `fe_init.o` and `ifc_modules_templ.o`, every section
+  (`.text`, `.rdata`, `.rodata`, `.data`, `.pdata`, `.xdata`) and every
+  relocation entry is identical. The differences are compile-time inputs
+  only:
+  - `fe_init.o` embeds `__DATE__`/`__TIME__`; four bytes of `.rodata` hold
+    the timestamp.
+  - `ifc_modules_templ.o` names internal-linkage entities with EDG's
+    "module id" (`_INTERNAL_19_ifc_modules_templ_c_<crc>`, see
+    `make_module_id` in `host_envir.c`). The CRC covers the source file's
+    modification time or, when that is unavailable, the compilation time,
+    so the eight hex digits change on every run; the differing bytes all
+    live in the COFF string table. Stage1 is equally nondeterministic
+    here, so this is EDG's naming policy, not a stage2 defect.
+- The two executables are the same size and identical section for section,
+  except for the same four-byte timestamp string in `.rodata` (the module
+  ids do not reach the linked image).
+
+So stage2 and stage3 are the same compiler, which is what a completed
+bootstrap is supposed to show.
 
 Known gap: EDG's `win64` target configuration models the **SysV** va_list
 (`get_default_va_list_type` returns `struct __va_list_tag[1]` unless

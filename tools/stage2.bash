@@ -31,7 +31,9 @@
 #        AR           (default ar)
 #
 # `frontend`/`runtime`/`bridge`/`all` only compile. `link` performs the
-# stage2 bootstrap end to end.
+# stage2 bootstrap end to end; run it again with GLCPP pointing at the
+# stage2 binary for the stage3 fixpoint check (stage3 compiles EDG to the
+# same objects as stage2, modulo __DATE__/__TIME__ and EDG's module ids).
 set -u
 
 cd "$(dirname "$0")/.."

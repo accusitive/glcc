@@ -255,6 +255,27 @@ bool il_int_signed(a_type_ptr type) {
   return int_kind_is_signed[(int)type->variant.integer.int_kind] != 0;
 }
 
+// Long double is a property of the compilation target, and glcpp retargets
+// EDG at runtime, so consult the target table rather than the host compiler.
+// The mantissa width separates the shapes EDG models: 53-bit binary64
+// (Windows), 64-bit x87 extended (x86), 113-bit binary128 (aarch64,
+// riscv64).
+const char *long_double_kind_name() {
+  switch (targ_ldbl_mant_dig) {
+    case 53:
+      return "f64";
+    case 113:
+      return "f128";
+    case 64:
+      // EDG's linux_aarch64 table ships an x87-shaped 64-bit mantissa
+      // (build.rs patches it for an aarch64 host), so the architecture
+      // decides what a 64-bit mantissa means.
+      return target_is_x86_based() ? "f80" : "f128";
+    default:
+      return "f80";
+  }
+}
+
 const char *float_kind_name(a_float_kind kind) {
   switch (kind) {
     case fk_float:
@@ -264,14 +285,7 @@ const char *float_kind_name(a_float_kind kind) {
     case fk_std_float64:
       return "f64";
     case fk_long_double:
-      // Long double is x87 80-bit extended on x86 and IEEE binary128
-      // elsewhere (aarch64, riscv64); the configuration macro follows
-      // the same split the cc build uses.
-#if FP_LONG_DOUBLE_IS_BINARY128
-      return "f128";
-#else
-      return "f80";
-#endif
+      return long_double_kind_name();
     case fk_float80:
       return "f80";
     case fk_float128:
@@ -291,6 +305,7 @@ int float_kind_bytes(a_float_kind kind) {
     case fk_std_float64:
       return 8;
     case fk_long_double:
+      return targ_ldbl_mant_dig == 53 ? 8 : 16;
     case fk_float80:
     case fk_float128:
     case fk_std_float128:
@@ -653,7 +668,7 @@ std::string float_const_text(a_constant_ptr con) {
   a_type_ptr type = skip_typerefs(con->type);
   a_float_kind kind = type->variant.float_kind;
   int nbytes = float_kind_bytes(kind);
-  // The internal float value holds the host representation, which on
+  // The internal float value holds the target representation, which on
   // x86-64 is the IEEE bit pattern for f32/f64 and the 16-byte x87
   // extended carrier for f80 -- exactly the MIR carrier.
   Bits128 bits = 0;
@@ -4617,8 +4632,8 @@ Val FuncEmitter::emit_count_zeros(const std::string &name,
 // __builtin_isnan / isinf / isfinite / isnormal / signbit / fpclassify.
 // glibc exports the classification per float width (__isnan, __isnanf,
 // __isnanl, __fpclassify, ...), which keeps these out of the MIR text
-// and matches <math.h>'s own implementation. The long-double entry is
-// f80 on x86 and f128 elsewhere, like the C front end's long double.
+// and matches <math.h>'s own implementation. The long-double entry uses
+// the same target long-double kind as the type itself.
 Val FuncEmitter::emit_fp_class(const std::string &name, an_expr_node_ptr args,
                                a_type_ptr result_ty) {
   an_expr_node_ptr x_expr = args;
@@ -7164,11 +7179,7 @@ void emit_extern_routine(a_routine_ptr rout) {
 // Per-width floating-point classification entry points exported by
 // glibc (libm/libc), reached from libstdc++'s <cmath> builtins.
 void emit_fp_class_externs() {
-#if FP_LONG_DOUBLE_IS_BINARY128
-  const char *ld = "f128";
-#else
-  const char *ld = "f80";
-#endif
+  const char *ld = long_double_kind_name();
   struct Entry {
     const char *name;
     const char *ty;
