@@ -123,6 +123,14 @@ fn cmakedef_values(python: &Python, macro_root: &Path, tool: &Path, target: &str
 /// tables alone exceed MSVC's default section count.
 fn configure(build: &mut cc::Build, msvc: bool) -> &mut cc::Build {
     build.cpp(true).std("c++14").opt_level(2).debug(false).warnings(false);
+    // `lang_feat.h` derives `GNU_X86_ASM_EXTENSIONS_ALLOWED` from the *host*
+    // compiler's `__x86_64` macro, which MSVC spells `_M_X64`. Without it the
+    // front end rejects gcc's x86 asm constraint letters (`"c"`, `"a"`, ...)
+    // that mingw-w64 headers use, so a gcc host and an MSVC host would parse
+    // the same headers differently. Pin it to what a gcc host gets.
+    if matches!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64") | Ok("x86")) {
+        build.define("GNU_X86_ASM_EXTENSIONS_ALLOWED", "1");
+    }
     if msvc {
         // EDG's sources are `.c` files holding C++ (`-x c++` upstream); cl
         // would otherwise compile them as C. `/TP` is a translation-unit-wide

@@ -1,0 +1,207 @@
+#!/usr/bin/env bash
+# Stage2 bootstrap probe: compile EDG's own sources with glcpp instead of the
+# host C++ compiler, the way a gcc stage2 build recompiles the compiler with
+# the compiler.
+#
+# Two source sets:
+#   frontend  edg/src -- the EDG front end glcpp links against. This is the
+#             interesting one: every failure is a glcpp bug (or a gap in the
+#             C++/native backend).
+#   runtime   edg/lib_src -- EDG's C++ runtime. Those sources are written to
+#             be compiled by cpfe in `--building_runtime` mode against EDG's
+#             own headers; the host build excludes the files that redefine
+#             libstdc++ entities (see `build_runtime_with_host_cc` in
+#             crates/edg-sys/build.rs) and this mode mirrors that list.
+#
+# Usage: tools/stage2.bash [frontend|runtime|all] [file ...]
+# Env:   GLCPP       (default target/debug/glcpp)
+#        STAGE2_OUT  (default target/stage2)
+#        STAGE2_TARGET (default x86_64-w64-mingw32 on Windows hosts,
+#                       x86_64-unknown-linux-gnu elsewhere)
+#        STAGE2_BACKEND (default native)
+#        EDG_SYS_OUT  (default: the newest target/*/build/edg-sys/*/out)
+#
+# Only the compile step is attempted. Linking a real stage2 glcpp also needs
+# the Rust driver and the C++ bridge, which must be built for the same C++
+# ABI as the objects glcc produces.
+set -u
+
+cd "$(dirname "$0")/.."
+
+GLCPP=${GLCPP:-target/debug/glcpp}
+OUT=${STAGE2_OUT:-target/stage2}
+BACKEND=${STAGE2_BACKEND:-native}
+
+host_windows() {
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if host_windows; then
+  TARGET=${STAGE2_TARGET:-x86_64-w64-mingw32}
+else
+  TARGET=${STAGE2_TARGET:-x86_64-unknown-linux-gnu}
+fi
+
+# Windows paths for -I/-o: the tools are native Windows binaries and do not
+# understand the /c/... spellings msys bash hands them.
+winpath() {
+  if host_windows; then cygpath -w "$1" 2>/dev/null || printf '%s' "$1"; else printf '%s' "$1"; fi
+}
+
+find_edg_out() {
+  local newest=
+  local newest_time=0
+  for f in target/*/build/edg-sys/*/out/cmake_defines.h; do
+    [ -f "$f" ] || continue
+    local t
+    t=$(stat -c %Y "$f" 2>/dev/null || echo 0)
+    if [ "$t" -ge "$newest_time" ]; then
+      newest_time=$t
+      newest=$(dirname "$f")
+    fi
+  done
+  [ -n "$newest" ] || { echo "stage2: no edg-sys build output (build with --features cxx)" >&2; exit 2; }
+  printf '%s' "$newest"
+}
+
+# The EDG front end is compiled as the host C++ compiler sees it, so the
+# defines come from the generated cmake_defines.h rather than a command line.
+# Two host-only knobs are overridden because glcpp is not MSVC:
+#   * NATIVE_MULTIBYTE_CHARS_SUPPORTED_WITH_UNICODE -- host_envir.h requires
+#     _MSC_VER when EDG_WIN32 is set, which the mingw target is.
+#   * GNU_X86_ASM_EXTENSIONS_ALLOWED -- lang_feat.h derives it from the host
+#     compiler's __x86_64, which MSVC spells _M_X64; build.rs pins it for
+#     the same reason.
+FRONTEND_DEFINES=(
+  -DUSE_CMAKE_DEFINES
+  -DNATIVE_MULTIBYTE_CHARS_SUPPORTED_WITH_UNICODE=0
+  -DGNU_X86_ASM_EXTENSIONS_ALLOWED=1
+)
+
+# Mirrors build_runtime_with_host_cc: the files that clash with the libstdc++
+# headers glcpp links (placement new/delete, std::exception/-bad_alloc/
+# -type_info) and c99_complex (needs the host __float128 keyword) are not part
+# of the host runtime either.
+RUNTIME_SKIP=(
+  array_pdel array_pnew bad_alloc c99_complex eh_util exception
+  placedel placenew typeinfo
+)
+RUNTIME_PREDEFINES=(
+  -D__EDG_RUNTIME_USES_NAMESPACES=1
+  -D__EDG_IA64_ABI=1
+  -D__EDG_IA64_ABI_VARIANT_CTORS_AND_DTORS_RETURN_THIS=1
+  -D__EDG_IA64_ABI_USE_INT_STATIC_INIT_GUARD=1
+  -D__EDG_TYPE_TRAITS_ENABLED=1
+  -D__EDG_CONSTEXPR_ENABLED__=1
+  -D__EDG__=1
+  -D__EDG_VERSION__=700
+  -D__EDG_SIZE_TYPE__="unsigned long"
+  -D__EDG_PTRDIFF_TYPE__=long
+  -D__EDG_JMP_BUF_ELEMENT_TYPE="long long"
+  -D__EDG_JMP_BUF_NUM_ELEMENTS=39
+  -D__EDG_DELTA_TYPE=long
+  -D__EDG_IA64_VTABLE_ENTRY_TYPE=long
+  -D__EDG_VIRTUAL_FUNCTION_INDEX_TYPE=short
+  -D__EDG_VAR_HANDLE_TYPE="unsigned short"
+  -D__EDG_REGION_NUMBER_TYPE="unsigned short"
+  -D__EDG_ETS_FLAG_TYPE="unsigned int"
+  -D__EDG_NULL_EH_REGION_NUMBER=65535
+  -D__EDG_LOWER_VARIABLE_LENGTH_ARRAYS=0
+  -D__EDG_IA64_ABI_USE_VARIANT_ARRAY_COOKIES=1
+  -D__EDG_ABI_COMPATIBILITY_VERSION=99999
+  -D__EDG_ABI_CHANGES_FOR_RTTI=1
+  -D__EDG_ABI_CHANGES_FOR_ARRAY_NEW_AND_DELETE=1
+  -D__EDG_ABI_CHANGES_FOR_PLACEMENT_DELETE=1
+  -D__EDG_BSD=0
+  -D__EDG_SYSV=0
+  -D__EDG_ANSIC=1
+  -D__EDG_CPP11_IL_EXTENSIONS_SUPPORTED=1
+  -D__EDG_HOST_HAS_FLOAT16_TYPE=1
+  -D__EDG_FLOAT80_ENABLING_POSSIBLE=1
+  -D__EDG_FLOAT128_ENABLING_POSSIBLE=1
+  -D__EDG_INT128_EXTENSIONS_ALLOWED=1
+  -D__EDG_BFLOAT16_ENABLING_POSSIBLE=0
+  -DCHECKING=1
+  -DDEBUG=1
+)
+
+mkdir -p "$OUT"
+
+pass=0
+fail=0
+skipped=0
+failed=()
+skipped_names=()
+
+compile_one() {
+  local src=$1 log=$2
+  shift 2
+  if "$GLCPP" --target="$TARGET" -fbackend="$BACKEND" -c "$src" "$@" \
+      -o "$(winpath "$OUT/$(basename "${src%.c}").o")" >"$log" 2>&1; then
+    pass=$((pass + 1))
+  else
+    fail=$((fail + 1))
+    failed+=("$(basename "${src%.c}")")
+  fi
+}
+
+frontend_files() {
+  if [ $# -gt 0 ]; then printf '%s\n' "$@"; else printf '%s\n' edg/src/*.c; fi
+}
+
+runtime_files() {
+  local f base
+  for f in edg/lib_src/*.c; do
+    base=$(basename "$f" .c)
+    if printf '%s\n' "${RUNTIME_SKIP[@]}" | grep -qx "$base"; then
+      skipped=$((skipped + 1))
+      skipped_names+=("$base")
+      continue
+    fi
+    printf '%s\n' "$f"
+  done
+}
+
+run_frontend() {
+  local out_dir
+  out_dir=$(find_edg_out)
+  local includes=(-I "$(winpath edg/src)" -I "$(winpath "$out_dir")")
+  while IFS= read -r f; do
+    local extra=()
+    # build.rs compiles the legacy C-generating back end separately: it
+    # needs the portable EH lowering and inliner, and its `back_end` symbol
+    # is renamed so both back ends fit in one binary.
+    case "$(basename "${f%.c}")" in
+      c_gen_be) extra=(-DDO_FULL_PORTABLE_EH_LOWERING=TRUE -DMINIMAL_INLINING=TRUE -Dback_end=c_gen_be_back_end) ;;
+    esac
+    compile_one "$f" "$OUT/$(basename "${f%.c}").log" "${FRONTEND_DEFINES[@]}" "${extra[@]}" "${includes[@]}"
+  done < <(frontend_files "$@")
+}
+
+run_runtime() {
+  local includes=(-I "$(winpath edg/lib_src)" -I "$(winpath edg/include_c++)" -I "$(winpath edg/include_c99)")
+  while IFS= read -r f; do
+    compile_one "$f" "$OUT/$(basename "${f%.c}").log" "${RUNTIME_PREDEFINES[@]}" "${includes[@]}"
+  done < <(runtime_files)
+}
+
+mode=${1:-frontend}
+shift || true
+case "$mode" in
+  frontend) run_frontend "$@" ;;
+  runtime)  run_runtime ;;
+  all)      run_frontend "$@"; run_runtime ;;
+  *) echo "stage2: unknown mode '$mode' (frontend|runtime|all)" >&2; exit 2 ;;
+esac
+
+echo "stage2 ($mode, $TARGET): $pass passed, $fail failed, $skipped skipped"
+if [ ${#failed[@]} -gt 0 ]; then
+  echo "failed: ${failed[*]}"
+fi
+if [ ${#skipped_names[@]} -gt 0 ]; then
+  echo "skipped: ${skipped_names[*]}"
+fi
+[ "$fail" -eq 0 ]

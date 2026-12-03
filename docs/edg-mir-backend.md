@@ -509,12 +509,49 @@ with the libstdc++ header).
   (plus handling for aggregate-typed values in `byte_offset_addr`).
 - **Unsupported constructs** (clean `mir_gen_be` diagnostics):
   bit-fields, virtual inheritance (expression kind 20 in the probed
-  shape), non-char string literals (`L""`, `u8""`, `u""`, `U""`), VLA,
-  designated/repeat aggregate initializers, integer constants wider
-  than 64 bits.
+  shape), VLA, designated/repeat aggregate initializers, integer
+  constants wider than 64 bits.
 - **`wchar_t` signedness diverges from native g++** on aarch64
   (cpfe predefines `__WCHAR_TYPE__ int` from the x86-oriented
   predefined-macro file, gcc uses `unsigned int`). Fixing it requires
   patching `$EDG_BASE/lib/predefined_macros.txt` (the driver pins
   `EDG_BASE` to the submodule base).
+
+## Stage2 bootstrap probe (2026-12)
+
+`tools/stage2.bash` compiles EDG's own sources with `glcpp` instead of the
+host C++ compiler — the stage2 step of a self-hosting build. `frontend`
+mode (`edg/src/*.c`, 75 files) compiles completely on x86-64 Windows with
+`-fbackend=native`; `runtime` mode (`edg/lib_src`, minus the files
+`build_runtime_with_host_cc` also skips) passes 40 of 42. The two
+remaining failures are host-environment clashes, not codegen bugs:
+`thread_dtor.c` needs `USE_PTHREADS`, and `throw.c` is written against
+EDG's own ABI declarations, which contradict mingw's libstdc++ headers
+(`__cxa_guard`/`__cxa_cdtor_type`/`jmp_buf`); on Windows glcpp links
+libstdc++'s `__cxa_*`, so EDG's copy is not used.
+
+The probe only compiles. Linking a real stage2 glcpp also needs the Rust
+driver and the C++ bridge built for the same C++ ABI as the objects glcc
+produces.
+
+Bugs the probe found and fixed:
+
+- **Non-dominating reuse of a slot address.** `value_vreg` materialized
+  an alloca's or aggregate's address once and cached it for the rest of
+  the function, but MIR block order is not dominance order, so a cleanup
+  path could reuse a vreg defined in a block that does not dominate it
+  (regalloc2's SSA validation rejects the function). The address is now
+  rematerialized per block, and allocas are homed in their frame slot up
+  front. Regression: `crates/glcc_codegen/tests/alloca_addr.rs`.
+- **String-literal element sizes were the Linux values**, so `L"..."` on
+  the Windows target was rejected as "mis-sized" (2-byte `wchar_t`) and
+  `u"..."`/`U"..."` had the wrong element kind. They now come from
+  `targ_sizeof_wchar_t`/`targ_char16_t_int_kind` and friends.
+- **mingw-w64 headers need gcc's GNU arch predefines** (`__x86_64__`,
+  `__SSE2__`, ...) in the C++ predefined set; `<setjmp.h>` otherwise
+  errors with "Unknown platform". They were only on the C path.
+- **`GNU_X86_ASM_EXTENSIONS_ALLOWED` depended on the host compiler.**
+  `lang_feat.h` derives it from `__x86_64`, which MSVC spells `_M_X64`,
+  so an MSVC host built a front end that rejected the gcc asm constraint
+  letters mingw headers use. `edg-sys/build.rs` now pins it on x86.
 

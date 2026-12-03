@@ -19,29 +19,9 @@ use super::vaarg::{va_arg, va_start};
 pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     let kind = &mir.insts[inst].kind;
     match kind {
-        InstKind::Alloca { pointee, .. } => {
-            let res = mir.insts[inst].result.expect("alloca has a result");
-            let size = pointee.size_bytes().max(1) as u32;
-            let align = glcc_mir::ty::ty_align(pointee).max(1) as u32;
-            let slot = sel.slot(size, align);
-            sel.note_slot(res, slot);
-            // The address materializes here, at the alloca: the
-            // frontend places allocas in the entry block, so the
-            // definition dominates every use. (Lazy materialization at
-            // first use would not, in general.) Reuse the value's
-            // preassigned vreg: a use in a lower-index block may
-            // already have been selected against it.
-            let addr = sel.value_vreg(mir, res);
-            sel.emit(MInst::new(
-                sel.isa.lea_op(),
-                Width::W64,
-                smallvec::smallvec![
-                    Operand::Reg(Reg::V(addr)),
-                    Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None })
-                ],
-            ));
-            true
-        }
+        // The slot is preassigned in `FuncSel::new`; the address is
+        // rematerialized at each use by `value_vreg`.
+        InstKind::Alloca { .. } => true,
         InstKind::GetElementPtr { .. } => {
             gep(sel, mir, inst);
             true

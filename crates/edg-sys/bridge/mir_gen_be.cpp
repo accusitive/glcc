@@ -1373,10 +1373,16 @@ a_type_ptr string_array_il_type(a_constant_ptr con) {
   switch (con->character_kind) {
     case chk_char:
     case chk_char8_t: elem_kind = ik_char; elem_bytes = 1; break;
-    case chk_char16_t: elem_kind = ik_unsigned_short; elem_bytes = 2; break;
-    // wchar_t is signed int on the Linux targets, char32_t is uint32_t;
-    // both occupy four bytes and no target distinguishes them in layout.
-    case chk_wchar_t: elem_kind = ik_int; elem_bytes = 4; break;
+    case chk_char16_t:
+      elem_kind = targ_char16_t_int_kind;
+      elem_bytes = (unsigned)targ_sizeof_char16_t;
+      break;
+    // wchar_t is target-dependent (4 bytes on Linux, 2 on Windows);
+    // char32_t is always uint32_t.
+    case chk_wchar_t:
+      elem_kind = targ_wchar_t_int_kind;
+      elem_bytes = (unsigned)targ_sizeof_wchar_t;
+      break;
     case chk_char32_t: elem_kind = ik_unsigned_int; elem_bytes = 4; break;
     default: unsupported("string literal character kind");
   }

@@ -128,6 +128,22 @@ const MINGW_PREDEFINES: &[&str] = &[
     "-D__MINGW64__",
     "-D__MSVCRT__",
     "-D_REENTRANT",
+    // EDG's `win64` configuration only carries the Microsoft spellings
+    // (`_M_AMD64`). mingw-w64's headers branch on gcc's GNU ones instead:
+    // `<setjmp.h>` errors out with "Unknown platform" unless `__x86_64__`
+    // is defined. Same set the C preprocessor path predefines.
+    "-D__x86_64",
+    "-D__x86_64__",
+    "-D__amd64",
+    "-D__amd64__",
+    "-D__MMX__",
+    "-D__SSE__",
+    "-D__SSE2__",
+    "-D__SSE_MATH__",
+    "-D__SSE2_MATH__",
+    "-D__FXSR__",
+    "-D__SEG_FS",
+    "-D__SEG_GS",
     "-D__WCHAR_MAX__=0xffff",
     "-D__WCHAR_UNSIGNED__",
     // `_mingw.h` otherwise falls back to `typedef int __int128`, which EDG

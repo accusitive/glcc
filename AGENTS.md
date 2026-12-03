@@ -262,6 +262,10 @@ External suites (shell-driven, not cargo):
   (`gxx-testsuite-failures.txt` is generated, not committed).
 - `tests/sqlite/` — build SQLite amalgamation with glcc and run veryquick.
 - `tools/pp-diff.bash` — differential preprocessor test vs `clang -E`.
+- `tools/stage2.bash` — stage2 bootstrap probe: compiles EDG's own sources
+  (`edg/src`, plus `edg/lib_src` minus the files the host runtime build also
+  skips) with `glcpp` instead of the host C++ compiler. `frontend` mode is
+  the useful one: every failure there is a glcpp/C++/native-backend bug.
 
 Testing conventions:
 

@@ -117,6 +117,9 @@ pub struct FuncSel<'a> {
     mir_entry: BlockId,
     /// Constants already materialized in the current block, by value.
     block_consts: HashMap<Value, VReg>,
+    /// Slot addresses already materialized in the current block, by
+    /// value (see `value_vreg`).
+    block_slot_addrs: HashMap<Value, VReg>,
     /// Variadic definitions: frame slot of the 176-byte register save
     /// area (6*8 GP + 8*16 FP), set by the Entry hook.
     pub va_save_slot: Option<u32>,
@@ -219,6 +222,7 @@ impl<'a> FuncSel<'a> {
             cur: 0,
             mir_entry: mir.entry.index() as BlockId,
             block_consts: HashMap::new(),
+            block_slot_addrs: HashMap::new(),
             va_save_slot: None,
             va_overflow_disp: 0,
             va_gp_off: 0,
@@ -264,8 +268,15 @@ impl<'a> FuncSel<'a> {
         match self.value_loc(mir, v) {
             ValLoc::Reg(vr) => vr,
             ValLoc::Slot(slot) => {
-                // Materialize the slot's address once; later uses of
-                // the value reuse it.
+                // A slot's address is rematerializable, but its vreg is
+                // only valid in the block that defines it. MIR block
+                // order is not dominance order (an exit block can be
+                // selected before the loop body that first uses an
+                // aggregate), so cache the address for the rest of the
+                // block only, and globally just from the entry block.
+                if let Some(vr) = self.block_slot_addrs.get(&v) {
+                    return *vr;
+                }
                 let vr = self.alloc_vreg();
                 self.emit(MInst::new(
                     self.isa.lea_op(),
@@ -275,7 +286,11 @@ impl<'a> FuncSel<'a> {
                         Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None })
                     ],
                 ));
-                self.locs.insert(v, ValLoc::Reg(vr));
+                if self.cur == self.mir_entry {
+                    self.locs.insert(v, ValLoc::Reg(vr));
+                } else {
+                    self.block_slot_addrs.insert(v, vr);
+                }
                 vr
             }
         }
@@ -622,7 +637,18 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     // this with a slot for values that live in memory (allocas,
     // aggregates), which simply retires the preassigned vreg.
     for (v, data) in mir.values.iter_enumerated() {
-        if matches!(data.def, Def::Inst(_)) {
+        if let Def::Inst(inst) = data.def {
+            if let glcc_mir::InstKind::Alloca { pointee, count } = &mir.insts[inst].kind {
+                // An alloca's value is the address of its frame slot.
+                // Preassign the slot so a use in a block selected before
+                // the defining block still resolves; `value_vreg`
+                // materializes the address where it is needed.
+                let size = pointee.size_bytes().saturating_mul(*count).clamp(1, u32::MAX as u64) as u32;
+                let align = glcc_mir::ty::ty_align(pointee).max(1) as u32;
+                let slot = sel.slot(size, align);
+                sel.set_slot(v, slot);
+                continue;
+            }
             if data.ty.is_aggregate() {
                 // Aggregate values are addresses of backing storage.
                 // Home them now: a use selected before the defining
@@ -655,6 +681,7 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     for (b, data) in mir.blocks.iter_enumerated() {
         sel.cur = b.index() as BlockId;
         sel.block_consts.clear();
+        sel.block_slot_addrs.clear();
         isa.block_start(&mut sel, mir, b);
         for &inst in &data.insts {
             // Fused-away instructions (compare folded into a branch)
