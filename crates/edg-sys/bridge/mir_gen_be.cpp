@@ -202,20 +202,8 @@ bool type_is_bool(a_type_ptr type) {
          type->variant.integer.bool_type;
 }
 
-bool int_kind_is_signed(an_integer_kind kind) {
-  switch (kind) {
-    case ik_signed_char:
-    case ik_short:
-    case ik_int:
-    case ik_long:
-    case ik_long_long:
-    case ik_int128:
-      return TRUE;
-    default:
-      return FALSE;
-  }
-}
-
+// Width of a synthesized scalar type the IL does not carry (see
+// synth_int_type): those have no size, so the kind is all there is.
 unsigned int_prim_bits(an_integer_kind kind) {
   switch (kind) {
     case ik_char:
@@ -241,10 +229,14 @@ unsigned int_prim_bits(an_integer_kind kind) {
   }
 }
 
+// The IL's integer kinds are target-relative: `long` is 64 bits on
+// Linux but 32 on Windows, so the size EDG laid the type out with is
+// the only reliable width.
 unsigned int_bits(a_type_ptr type) {
   type = skip_typerefs(type);
   if (type->kind == (a_type_kind)tk_integer) {
     if (type->variant.integer.bool_type) return 8;
+    if (type->size > 0) return (unsigned)(type->size * 8);
     return int_prim_bits(type->variant.integer.int_kind);
   }
   unsupported_f("int bits of non-integer type kind %d (while emitting %s)",
@@ -257,7 +249,10 @@ bool il_int_signed(a_type_ptr type) {
     unsupported_f("signedness of non-integer type kind %d (while emitting %s)",
                 (int)type->kind, current_entity.c_str());
   }
-  return int_kind_is_signed(type->variant.integer.int_kind);
+  // EDG's table, not the kind alone: plain `char` is `ik_char`, whose
+  // signedness is target-relative (signed on x86, unsigned on aarch64)
+  // and filled in by target_init.
+  return int_kind_is_signed[(int)type->variant.integer.int_kind] != 0;
 }
 
 const char *float_kind_name(a_float_kind kind) {
@@ -381,15 +376,20 @@ void bit_field_unit(a_field_ptr *f, BitFieldUnit *out) {
 }
 
 // Bit-position of `field` (in a bit-field run) within its unit: the
-// caller walks from the list head, so this also locates the run.
+// caller walks from the list head, so this also locates the run. Run
+// membership is decided by walking the run's own `next` chain: EDG does
+// not allocate field nodes in declaration order, so pointer ordering
+// says nothing about which run a field belongs to.
 unsigned bit_field_pos(a_type_ptr cls, a_field_ptr field, BitFieldUnit *unit) {
   a_field_ptr f = cls->variant.class_struct_union.field_list;
   for (; f != NULL;) {
     if (f->is_bit_field) {
       bit_field_unit(&f, unit);
-      if (unit->run_end == NULL || field < unit->run_end) {
-        return (unsigned)((field->offset - unit->off) * 8 +
-                          field->offset_bit_remainder);
+      for (a_field_ptr g = unit->run_begin; g != unit->run_end; g = g->next) {
+        if (g == field) {
+          return (unsigned)((field->offset - unit->off) * 8 +
+                            field->offset_bit_remainder);
+        }
       }
     } else {
       if (f == field) {
@@ -419,7 +419,9 @@ unsigned bit_field_pos(a_type_ptr cls, a_field_ptr field, BitFieldUnit *unit) {
 }
 
 // Index of `field` in the MIR field list spelled by ty_name: one entry
-// per non-bit-field member, one per bit-field storage unit.
+// per non-bit-field member, one per bit-field storage unit. As in
+// bit_field_pos, membership in a run is an identity test against the
+// run's members, never a pointer comparison.
 int mir_field_index(a_type_ptr cls, a_field_ptr field) {
   int index = 0;
   a_field_ptr f = cls->variant.class_struct_union.field_list;
@@ -427,9 +429,8 @@ int mir_field_index(a_type_ptr cls, a_field_ptr field) {
     if (f->is_bit_field) {
       BitFieldUnit unit;
       bit_field_unit(&f, &unit);
-      if (field >= unit.run_begin &&
-          (unit.run_end == NULL || field < unit.run_end)) {
-        return index;
+      for (a_field_ptr g = unit.run_begin; g != unit.run_end; g = g->next) {
+        if (g == field) return index;
       }
     } else {
       if (f == field) return index;
@@ -449,7 +450,7 @@ std::string ty_name(a_type_ptr type) {
       return "void";
     case tk_integer:
       if (type->variant.integer.bool_type) return "bool";
-      return "i" + std::to_string(int_prim_bits(type->variant.integer.int_kind));
+      return "i" + std::to_string(int_bits(type));
     case tk_float:
       return float_kind_name(type->variant.float_kind);
     case tk_pointer:
@@ -1239,10 +1240,15 @@ std::string var_data_attrs(a_variable_ptr var, const std::string &name) {
   // Vague-linkage entities (vtables, typeinfo, inline static data) are
   // emitted in every TU that needs them and must be link-once.
   if (var->comdat_group != NULL) attrs += " weak";
-  if (var->alignment > 1) {
+  // `alignment_of_variable` prefers the variable's own `aligned`
+  // attribute and otherwise reports the type's alignment. The type
+  // alignment matters: mingw's jmp_buf is 16-byte aligned, and a
+  // misaligned buffer makes _setjmp's SSE stores fault.
+  a_targ_alignment align = alignment_of_variable(var);
+  if (align > 1) {
     char buf[32];
     std::snprintf(buf, sizeof(buf), " align=%llu",
-                  (unsigned long long)var->alignment);
+                  (unsigned long long)align);
     attrs += buf;
   }
   return attrs;

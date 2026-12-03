@@ -16,20 +16,52 @@
 #             headers and the EDG IL types come from edg/src, so this mode
 #             uses the frontend defines as well.
 #
-# Usage: tools/stage2.bash [frontend|runtime|bridge|all] [file ...]
+# Usage: tools/stage2.bash [frontend|runtime|bridge|link|all] [file ...]
+#   link      compile EDG's front end with the stage1 glcpp, archive it, and
+#             link a stage2 glcpp against that archive (needs a mingw Rust
+#             target on Windows hosts; the bridge is host-compiled).
 # Env:   GLCPP       (default target/debug/glcpp)
 #        STAGE2_OUT  (default target/stage2)
 #        STAGE2_TARGET (default x86_64-w64-mingw32 on Windows hosts,
 #                       x86_64-unknown-linux-gnu elsewhere)
 #        STAGE2_BACKEND (default native)
-#        EDG_SYS_OUT  (default: the newest target/*/build/edg-sys/*/out)
+#        STAGE2_RUST_TARGET (default x86_64-pc-windows-gnu on Windows,
+#                       STAGE2_TARGET elsewhere)
+#        EDG_SYS_OUT  (default: the newest host-target edg-sys out dir)
+#        AR           (default ar)
 #
-# Only the compile step is attempted. Linking a real stage2 glcpp also needs
-# the Rust driver and the C++ bridge objects, which must be built for the same
-# C++ ABI as the objects glcc produces.
+# `frontend`/`runtime`/`bridge`/`all` only compile. `link` performs the
+# stage2 bootstrap end to end.
 set -u
 
 cd "$(dirname "$0")/.."
+
+# The stage2 link needs the mingw toolchain (gcc as cargo's linker, ar for
+# the archive). A plain msys shell does not put it on PATH.
+MINGW_BIN=${MINGW_BIN:-/mingw64/bin}
+if [ -d "$MINGW_BIN" ]; then
+  PATH="$MINGW_BIN:$PATH"
+  export PATH
+fi
+# Likewise cargo lives under the Windows user profile, which a login msys
+# shell does not include.
+if ! command -v cargo >/dev/null 2>&1 && [ -n "${USERPROFILE:-}" ]; then
+  cargo_bin=$(cygpath -u "$USERPROFILE" 2>/dev/null)/.cargo/bin
+  if [ -d "$cargo_bin" ]; then
+    PATH="$cargo_bin:$PATH"
+    export PATH
+  fi
+fi
+# edg-sys runs edg-cmakedef, which needs Python 3.
+if ! command -v python3 >/dev/null 2>&1 && ! command -v python >/dev/null 2>&1 && ! command -v py >/dev/null 2>&1 && [ -n "${LOCALAPPDATA:-}" ]; then
+  localapp=$(cygpath -u "$LOCALAPPDATA" 2>/dev/null)
+  for d in "$localapp"/Programs/Python/Launcher "$localapp"/Programs/Python/Python*; do
+    if [ -d "$d" ]; then
+      PATH="$d:$PATH"
+    fi
+  done
+  export PATH
+fi
 
 GLCPP=${GLCPP:-target/debug/glcpp}
 OUT=${STAGE2_OUT:-target/stage2}
@@ -55,10 +87,28 @@ winpath() {
 }
 
 find_edg_out() {
+  if [ -n "${EDG_SYS_OUT:-}" ]; then
+    printf '%s' "$EDG_SYS_OUT"
+    return
+  fi
+  # The stage1 glcpp is the host build (`target/debug`), so prefer the
+  # defines it was built with over a cross-target build's out dir.
+  local host_matches=() any_matches=()
+  local f
+  for f in target/debug/build/edg-sys/*/out/cmake_defines.h target/release/build/edg-sys/*/out/cmake_defines.h; do
+    [ -f "$f" ] && host_matches+=("$f")
+  done
+  for f in target/*/build/edg-sys/*/out/cmake_defines.h; do
+    [ -f "$f" ] && any_matches+=("$f")
+  done
+  local candidates=("${host_matches[@]}")
+  if [ ${#candidates[@]} -eq 0 ]; then
+    candidates=("${any_matches[@]}")
+  fi
+  [ ${#candidates[@]} -gt 0 ] || { echo "stage2: no edg-sys build output (build with --features cxx)" >&2; exit 2; }
   local newest=
   local newest_time=0
-  for f in target/*/build/edg-sys/*/out/cmake_defines.h; do
-    [ -f "$f" ] || continue
+  for f in "${candidates[@]}"; do
     local t
     t=$(stat -c %Y "$f" 2>/dev/null || echo 0)
     if [ "$t" -ge "$newest_time" ]; then
@@ -66,7 +116,6 @@ find_edg_out() {
       newest=$(dirname "$f")
     fi
   done
-  [ -n "$newest" ] || { echo "stage2: no edg-sys build output (build with --features cxx)" >&2; exit 2; }
   printf '%s' "$newest"
 }
 
@@ -210,14 +259,90 @@ run_bridge() {
   done < <(bridge_files "$@")
 }
 
+# The stage2 archive is exactly the objects glcpp compiled for EDG's front
+# end (including c_gen_be.o). The bridge is compiled by edg-sys with the
+# host C++ compiler, and runtime objects would duplicate libstdc++ symbols.
+stage2_members() {
+  local f stem
+  for f in edg/src/*.c; do
+    stem=$(basename "$f")
+    stem=${stem%.c}
+    printf '%s\n' "$OUT/$stem.o"
+  done
+}
+
+run_link() {
+  local ar=${AR:-ar}
+  if ! command -v "$ar" >/dev/null 2>&1; then
+    echo "stage2: no ar found (set AR, or put the mingw toolchain on PATH)" >&2
+    return 2
+  fi
+  if [ "${STAGE2_SKIP_COMPILE:-0}" = 1 ]; then
+    echo "stage2: reusing objects in $OUT"
+  else
+    # Only the front end is stage2; the bridge is compiled by edg-sys with
+    # the host C++ compiler (see crates/edg-sys/build.rs).
+    run_frontend "$@"
+    if [ "$fail" -ne 0 ]; then
+      echo "stage2: not linking: $fail compile failure(s)" >&2
+      return 1
+    fi
+  fi
+
+  local archive="$OUT/libglcc_edg_stage2.a"
+  local members=() missing=0 f
+  while IFS= read -r f; do
+    if [ -f "$f" ]; then
+      members+=("$(winpath "$f")")
+    else
+      echo "stage2: missing object $f" >&2
+      missing=1
+    fi
+  done < <(stage2_members)
+  [ "$missing" -eq 0 ] || return 1
+  rm -f "$archive"
+  "$ar" rcs "$(winpath "$archive")" "${members[@]}" || return 1
+  echo "stage2: archived ${#members[@]} objects -> $archive"
+
+  local rust_target built exe
+  if host_windows; then
+    rust_target=${STAGE2_RUST_TARGET:-x86_64-pc-windows-gnu}
+    built="target/$rust_target/debug/glcpp.exe"
+    exe=glcpp-stage2.exe
+  else
+    rust_target=${STAGE2_RUST_TARGET:-$TARGET}
+    built="target/$rust_target/debug/glcpp"
+    exe=glcpp-stage2
+  fi
+  echo "stage2: linking glcpp for $rust_target"
+  local cargo=${CARGO:-cargo}
+  if ! command -v "$cargo" >/dev/null 2>&1; then
+    echo "stage2: no cargo found (set CARGO)" >&2
+    return 2
+  fi
+  GLCPP_EDG_STAGE2_DIR=$(winpath "$OUT") "$cargo" build -p glcc_cxx --features cxx --target "$rust_target" || return 1
+  cp "$built" "$OUT/$exe" || return 1
+  echo "stage2: wrote $OUT/$exe"
+  # `--version` does not touch EDG, but it catches a broken link or a
+  # missing runtime DLL on PATH before the slower end-to-end smoke test.
+  if "$OUT/$exe" --version >/dev/null 2>&1; then
+    echo "stage2: $exe runs"
+  else
+    echo "stage2: warning: $exe did not run (missing DLLs on PATH?)" >&2
+  fi
+}
+
 mode=${1:-frontend}
 shift || true
 case "$mode" in
   frontend) run_frontend "$@" ;;
   runtime)  run_runtime ;;
   bridge)   run_bridge "$@" ;;
+  # link has its own compile phase; a failure must reach the caller
+  # instead of being summarized as an empty compile run.
+  link)     run_link "$@" || exit $? ;;
   all)      run_frontend "$@"; run_runtime; run_bridge ;;
-  *) echo "stage2: unknown mode '$mode' (frontend|runtime|bridge|all)" >&2; exit 2 ;;
+  *) echo "stage2: unknown mode '$mode' (frontend|runtime|bridge|link|all)" >&2; exit 2 ;;
 esac
 
 echo "stage2 ($mode, $TARGET): $pass passed, $fail failed, $skipped skipped"

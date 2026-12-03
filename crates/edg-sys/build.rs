@@ -31,6 +31,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// C++/CLI and C++/CX need the MSVC metadata headers and EDG's MSIL
+/// machinery; they stay off on every host that cannot supply them.
+const CPPCLI_DEFINES: &[&str] = &[
+    "CPPCLI_ENABLING_POSSIBLE",
+    "CPPCX_ENABLING_POSSIBLE",
+    "READ_CPPCLI_PORTABLE_ASSEMBLIES",
+    "WRITE_CPPCLI_PORTABLE_ASSEMBLIES",
+    "ALLOW_CPPCLI_AND_CPPCX_WITH_LOWERING",
+];
+
 fn run(cmd: &mut Command) {
     let status = cmd.status().expect("failed to spawn command");
     assert!(status.success(), "command failed: {cmd:?}");
@@ -138,21 +148,35 @@ fn configure(build: &mut cc::Build, msvc: bool) -> &mut cc::Build {
         build.flag("/TP").flag("/GR-").flag("/EHs-c-").flag("/bigobj");
     } else {
         build.flag("-fno-exceptions").flag("-fno-rtti").flag("-fno-unwind-tables");
+        if cfg!(windows) {
+            // EDG's EDG_WIN32 branch assumes MSVC and never includes
+            // <math.h>; mingw-w64 needs it for the host float helpers.
+            build.flag("-include").flag("math.h");
+        }
     }
     build
 }
 
 /// The cmake define set is also written to `cmake_defines.h`, which EDG's
 /// `defines.h` includes under `#ifndef` guards. Passing the ~1300 of them on
-/// the command line is convenient for GNU-style tools, but MSVC's command
-/// line caps out at 32k characters, so there the header alone supplies them
-/// (and any extra `/D` below still wins over it).
-fn apply_definitions(build: &mut cc::Build, defs: &BTreeMap<String, Option<String>>, msvc: bool) {
-    if msvc {
-        return;
-    }
+/// the command line is convenient for GNU-style tools, but a Windows host
+/// caps the command line at 32k characters (MSVC and mingw alike), so there
+/// the header alone supplies them (and any explicit `-D` still wins over it).
+/// Defines that must reach the compiler command line even when the rest come
+/// from the generated header: cargo's `cc` fingerprint only tracks the command
+/// line, so a change confined to the header would leave stale objects behind.
+/// These three steer the win64 target configuration (see the override below).
+const CMDLINE_DEFINES: &[&str] = &[
+    "TARG_MICROSOFT_BIT_FIELD_ALLOCATION_win64",
+    "TARG_UNNAMED_BIT_FIELD_AFFECTS_STRUCT_ALIGNMENT_win64",
+    "TARG_ZERO_WIDTH_BIT_FIELD_ALIGNMENT_win64",
+];
+
+fn apply_definitions(build: &mut cc::Build, defs: &BTreeMap<String, Option<String>>, use_header: bool) {
     for (k, v) in defs {
-        build.define(k, Some(v.as_deref().unwrap_or("1")));
+        if !use_header || CMDLINE_DEFINES.contains(&k.as_str()) {
+            build.define(k, Some(v.as_deref().unwrap_or("1")));
+        }
     }
 }
 
@@ -193,6 +217,26 @@ fn main() {
         probe.cpp(true);
         probe.get_compiler().is_like_msvc()
     };
+    let windows_host = cfg!(windows);
+    let windows_target = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
+    // A Windows-hosted compiler cannot take EDG's ~1300 defines on the
+    // command line (32k character limit), so they come from the generated
+    // header instead. The same applies to a mingw-hosted build.
+    let use_header = msvc || windows_host;
+    // A stage2 build links the front end that a previous glcpp compiled
+    // (tools/stage2.bash) instead of compiling edg/src with the host C++
+    // compiler. The archive holds the front end and the C-generating back
+    // end; the bridge is still compiled here by the host compiler.
+    let stage2_dir = env::var_os("GLCPP_EDG_STAGE2_DIR").map(PathBuf::from);
+    if let Some(dir) = &stage2_dir {
+        println!("cargo:rerun-if-env-changed=GLCPP_EDG_STAGE2_DIR");
+        println!("cargo:rerun-if-changed={}", dir.join("libglcc_edg_stage2.a").display());
+        assert!(
+            !msvc,
+            "GLCPP_EDG_STAGE2_DIR={} needs a mingw target: glcpp compiles the stage2 objects with the Itanium C++ ABI",
+            dir.display()
+        );
+    }
     let python = Python::find();
 
     // ---- 1. Macro defines -------------------------------------------------
@@ -256,12 +300,33 @@ fn main() {
         defs.insert("ALLOW_HOST_FP_TOO_SMALL_FOR_LARGEST_FIXED_POINT_TYPE".to_string(), Some("1".to_string()));
         // C++/CLI needs <metahost.h>, EDG's ms_metadata tables, and the
         // MSIL reading/lowering paths that this build does not enable.
-        defs.insert("CPPCLI_ENABLING_POSSIBLE".to_string(), Some("0".to_string()));
-        defs.insert("CPPCX_ENABLING_POSSIBLE".to_string(), Some("0".to_string()));
-        defs.insert("READ_CPPCLI_PORTABLE_ASSEMBLIES".to_string(), Some("0".to_string()));
-        defs.insert("WRITE_CPPCLI_PORTABLE_ASSEMBLIES".to_string(), Some("0".to_string()));
-        defs.insert("ALLOW_CPPCLI_AND_CPPCX_WITH_LOWERING".to_string(), Some("0".to_string()));
+        for k in CPPCLI_DEFINES {
+            defs.insert((*k).to_string(), Some("0".to_string()));
+        }
     }
+    if windows_target && !msvc {
+        // mingw-w64 has no C++/CLI metadata headers either, and EDG's
+        // native multibyte path is written against the MSVC CRT.
+        for k in CPPCLI_DEFINES {
+            defs.insert((*k).to_string(), Some("0".to_string()));
+        }
+        defs.insert("NATIVE_MULTIBYTE_CHARS_SUPPORTED_WITH_UNICODE".to_string(), Some("0".to_string()));
+    }
+
+    // EDG's win64 target configuration carries the 32-bit Microsoft
+    // bit-field rules, but x64 (MSVC 19 and mingw's g++ agree) packs a run
+    // into a type-sized container that is padded out before the next
+    // member, lets unnamed widths affect the aggregate's alignment, and
+    // gives `:0` the declared type's alignment. The win32 configuration
+    // already has those values, and matching it also makes layouts of
+    // EDG's own IL structs agree between a glcpp-compiled front end and a
+    // host-compiled bridge (the stage2 bootstrap depends on that).
+    defs.insert("TARG_MICROSOFT_BIT_FIELD_ALLOCATION_win64".to_string(), Some("1".to_string()));
+    defs.insert(
+        "TARG_UNNAMED_BIT_FIELD_AFFECTS_STRUCT_ALIGNMENT_win64".to_string(),
+        Some("1".to_string()),
+    );
+    defs.insert("TARG_ZERO_WIDTH_BIT_FIELD_ALIGNMENT_win64".to_string(), Some("(-1)".to_string()));
 
     //In-process front end: EDG_MAIN returns the status and cleans up IL
     //instead of calling exit(). The C-gen back end, IL lowering, and
@@ -417,50 +482,63 @@ fn main() {
     // profile: it is third-party code (nobody debugs EDG internals through
     // our build), it runs on every glcpp invocation, and `-g` on 70+ TUs is
     // what ballooned the binary (~190MB, almost all `.debug_*` sections).
-    let mut build = cc::Build::new();
-    configure(&mut build, msvc);
-    apply_definitions(&mut build, &defs, msvc);
-    build.include(&compiler_src).include(&out_dir).define("USE_CMAKE_DEFINES", None);
-    for f in core {
-        let p = compiler_src.join(f);
-        assert!(p.exists(), "missing EDG source: {}", p.display());
-        build.file(p);
-    }
-    for f in optional {
-        let p = compiler_src.join(f);
-        if p.exists() {
+    if stage2_dir.is_none() {
+        let mut build = cc::Build::new();
+        configure(&mut build, msvc);
+        apply_definitions(&mut build, &defs, use_header);
+        build.include(&compiler_src).include(&out_dir).define("USE_CMAKE_DEFINES", None);
+        for f in core {
+            let p = compiler_src.join(f);
+            assert!(p.exists(), "missing EDG source: {}", p.display());
             build.file(p);
         }
-    }
-    build.file(bridge_dir.join("edg.cpp"));
-    build.file(bridge_dir.join("mir_gen_be.cpp"));
-    build.compile("edg_frontend");
+        for f in optional {
+            let p = compiler_src.join(f);
+            if p.exists() {
+                build.file(p);
+            }
+        }
+        build.file(bridge_dir.join("edg.cpp"));
+        build.file(bridge_dir.join("mir_gen_be.cpp"));
+        build.compile("edg_frontend");
 
-    // The legacy C-generating back end compiles separately with its
-    // `back_end` symbol renamed, so both back ends can link into one
-    // binary and a dispatcher (in mir_gen_be.cpp) picks between them
-    // at run time via GLCPP_EDG_BACKEND. It still builds, but the IL
-    // lowering it shares with the MIR path now runs in zero-cost EH
-    // mode, which c_gen_be does not accept; the cgen path is therefore
-    // not functional until a second portable-mode front end exists.
-    let mut cgen_build = cc::Build::new();
-    configure(&mut cgen_build, msvc);
-    cgen_build.include(&compiler_src).include(&out_dir).define("USE_CMAKE_DEFINES", None).define("back_end", Some("c_gen_be_back_end"));
-    for (k, v) in &defs {
-        // The C-generating back end requires the portable setjmp lowering
-        // (`c_gen_be.c` has a #error otherwise) and its own inliner;
-        // override the MIR-side flips.
-        if k == "DO_FULL_PORTABLE_EH_LOWERING" || k == "MINIMAL_INLINING" {
-            continue;
+        // The legacy C-generating back end compiles separately with its
+        // `back_end` symbol renamed, so both back ends can link into one
+        // binary and a dispatcher (in mir_gen_be.cpp) picks between them
+        // at run time via GLCPP_EDG_BACKEND. It still builds, but the IL
+        // lowering it shares with the MIR path now runs in zero-cost EH
+        // mode, which c_gen_be does not accept; the cgen path is therefore
+        // not functional until a second portable-mode front end exists.
+        let mut cgen_build = cc::Build::new();
+        configure(&mut cgen_build, msvc);
+        cgen_build.include(&compiler_src).include(&out_dir).define("USE_CMAKE_DEFINES", None).define("back_end", Some("c_gen_be_back_end"));
+        if !use_header {
+            for (k, v) in &defs {
+                // The C-generating back end requires the portable setjmp
+                // lowering (`c_gen_be.c` has a #error otherwise) and its
+                // own inliner; override the MIR-side flips.
+                if k == "DO_FULL_PORTABLE_EH_LOWERING" || k == "MINIMAL_INLINING" {
+                    continue;
+                }
+                cgen_build.define(k, Some(v.as_deref().unwrap_or("1")));
+            }
         }
-        if !msvc {
-            cgen_build.define(k, Some(v.as_deref().unwrap_or("1")));
-        }
+        cgen_build.define("DO_FULL_PORTABLE_EH_LOWERING", Some("TRUE"));
+        cgen_build.define("MINIMAL_INLINING", Some("TRUE"));
+        cgen_build.file(compiler_src.join("c_gen_be.c"));
+        cgen_build.compile("edg_c_gen_be");
+    } else {
+        // The stage2 archive supplies EDG itself; only the bridge is
+        // compiled here, by the host C++ compiler, so the C ABI the Rust
+        // driver calls into is the one this target expects.
+        let mut bridge = cc::Build::new();
+        configure(&mut bridge, msvc);
+        apply_definitions(&mut bridge, &defs, use_header);
+        bridge.include(&compiler_src).include(&out_dir).define("USE_CMAKE_DEFINES", None);
+        bridge.file(bridge_dir.join("edg.cpp"));
+        bridge.file(bridge_dir.join("mir_gen_be.cpp"));
+        bridge.compile("edg_bridge");
     }
-    cgen_build.define("DO_FULL_PORTABLE_EH_LOWERING", Some("TRUE"));
-    cgen_build.define("MINIMAL_INLINING", Some("TRUE"));
-    cgen_build.file(compiler_src.join("c_gen_be.c"));
-    cgen_build.compile("edg_c_gen_be");
 
     // ---- 4. EDG C++ runtime (libC.a) --------------------------------------
     // Exception handling, RTTI, `new`/`delete`, and friends live here
@@ -505,12 +583,11 @@ fn main() {
             fs::copy(&built, &staged).unwrap_or_else(|e| panic!("copy {} -> {}: {e}", built.display(), staged.display()));
         }
         println!("cargo:libc_dir={}", out_dir.display());
-    } else if msvc {
-        // EDG's runtime is Itanium-ABI C++ built against EDG's own headers;
-        // its Windows counterpart is the MSVC C++ runtime linked into the
-        // driver below. glcpp's C++ link lines therefore have no `libC` to
-        // append (see `driver::run`), and exception handling in compiled C++
-        // programs is left to the MSVC runtime.
+    } else if windows_target {
+        // EDG's runtime is Itanium-ABI C++ built against EDG's own headers
+        // and only the driver's Linux C++ link line appends it. On Windows
+        // compiled C++ programs use the MSVC runtime (MSVC host) or
+        // libstdc++/libsupc++ (mingw), which implement the same ABI.
     } else {
         // Outside x86 Linux, cpfe's own runtime build emits generated C with
         // the GNU `__float80`/`__float128` keywords (gcc has those only on
@@ -524,12 +601,20 @@ fn main() {
         println!("cargo:libc_dir={}", out_dir.display());
     }
 
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-lib=static=edg_frontend");
-    println!("cargo:rustc-link-lib=static=edg_c_gen_be");
+    if let Some(dir) = &stage2_dir {
+        // The archive holds EDG's front end and the C-generating back end,
+        // both compiled by an earlier glcpp; the bridge was built above.
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=static=glcc_edg_stage2");
+    } else {
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib=static=edg_frontend");
+        println!("cargo:rustc-link-lib=static=edg_c_gen_be");
+    }
     // The C++ bridge (std::string/std::vector) needs the host C++ runtime;
     // on MSVC that is `msvcprt`, the dynamic CRT flavour cargo's own objects
-    // are compiled against.
+    // are compiled against. A stage2 archive built by glcpp targets mingw
+    // and uses its libstdc++ even when the driver itself is MSVC.
     println!("cargo:rustc-link-lib={}", if msvc { "msvcprt" } else { "stdc++" });
 }
 
@@ -539,7 +624,7 @@ fn main() {
 fn build_mk_errinfo(out_dir: &Path, compiler_src: &Path, msvc: bool, defs: &BTreeMap<String, Option<String>>) -> PathBuf {
     let mut build = cc::Build::new();
     configure(&mut build, msvc);
-    apply_definitions(&mut build, defs, msvc);
+    apply_definitions(&mut build, defs, msvc || cfg!(windows));
     build.include(compiler_src).include(out_dir).define("USE_CMAKE_DEFINES", None);
     build.file(compiler_src.parent().unwrap().join("util/mk_errinfo.c"));
     let objects = build.compile_intermediates();

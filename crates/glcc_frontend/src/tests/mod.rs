@@ -4546,28 +4546,43 @@ fn layout_flexible_array_member() {
 
 #[test]
 fn layout_probed_bitfields() {
-    // Every shape below was verified against GCC 14 (sizes,
-    // alignments, and observable offsets).
+    // Every shape below was verified against GCC 14 and cl 19 (sizes,
+    // alignments, and observable offsets). A bit-field run occupies a
+    // type-sized container, so a member after the run starts past the
+    // whole container, never at the last used bit.
     let cases = [
-        ("struct A { char c; int : 0; };", "A", (4, 1)),
-        ("struct B { char c; int x : 3; int y : 5; char d; };", "B", (4, 4)),
-        ("struct C { int a : 3; char c; };", "C", (4, 4)),
+        ("struct A { char c; int : 0; };", "A", (1, 1)),
+        ("struct B { char c; int x : 3; int y : 5; char d; };", "B", (12, 4)),
+        ("struct C { int a : 3; char c; };", "C", (8, 4)),
         ("struct D { int f : 24; };", "D", (4, 4)),
         ("union U { int a : 3; char c; };", "U", (4, 4)),
-        ("struct H { char c; int x : 9; char d; };", "H", (4, 4)),
+        ("struct H { char c; int x : 9; char d; };", "H", (12, 4)),
         ("struct I { char c; int x : 32; char d; };", "I", (12, 4)),
-        ("struct J { char c; int : 5; };", "J", (2, 1)),
+        ("struct J { char c; int : 5; };", "J", (8, 4)),
         ("struct K { int x : 9; };", "K", (4, 4)),
-        ("struct L { char c; short s : 3; int i : 20; char d; };", "L", (8, 4)),
+        ("struct L { char c; short s : 3; int i : 20; char d; };", "L", (12, 4)),
         ("struct M { int a : 30; int b : 3; };", "M", (8, 4)),
         ("struct E {};", "E", (0, 1)),
+        // Mixed widths: a smaller or larger declared type opens a new
+        // container even when its bits would fit in the open one.
+        ("struct N { char a : 3; int b : 3; char c; };", "N", (12, 4)),
+        ("struct O { int a : 3; short b : 3; char c; };", "O", (8, 4)),
+        ("struct P { short a : 9; short b : 9; short c : 9; };", "P", (6, 2)),
+        // Same width and signedness difference still shares a container.
+        ("struct Q { int a : 3; unsigned int b : 3; char c; };", "Q", (8, 4)),
+        // `:0` closes the open container but does not move the cursor.
+        ("struct R { int a : 3; int : 0; int b : 3; };", "R", (8, 4)),
+        ("struct S { char c; int : 0; char d; };", "S", (2, 1)),
+        // Packing caps the container's alignment, not its width.
+        ("#pragma pack(1)\nstruct T { char c; int x : 9; char d; };", "T", (6, 1)),
+        ("union V { char c; int : 5; };", "V", (4, 4)),
     ];
     for (src, tag, expected) in cases {
         assert_eq!(struct_size_of(src, tag), expected, "{src}");
     }
     // Offsets and bits within the packed shape: a bit-field records
     // the storage unit holding it (so accesses never overhang the
-    // struct) and the bit index of its first bit within that unit.
+    // struct) and the bit index of its first bit within the unit.
     let mut sema = Sema::leak_for_tests();
     let mut interner = Interner::new();
     let mut parser = test_parser("struct B { char c; int x : 3; int y : 5; char d; };", &mut sema, &mut interner);
@@ -4577,7 +4592,7 @@ fn layout_probed_bitfields() {
     let layout = parser.sema.struct_layout(id, &parser.intern).unwrap();
     assert_eq!(
         layout_entries(&parser.intern, &layout),
-        [("c", 0, None), ("x", 0, Some(8)), ("y", 0, Some(11)), ("d", 2, None)]
+        [("c", 0, None), ("x", 4, Some(0)), ("y", 4, Some(3)), ("d", 8, None)]
     );
     let mut sema = Sema::leak_for_tests();
     let mut interner = Interner::new();
@@ -4586,7 +4601,16 @@ fn layout_probed_bitfields() {
     let h = parser.intern.get_or_intern("H");
     let id = parser.sema.lookup_tag(h).unwrap();
     let layout = parser.sema.struct_layout(id, &parser.intern).unwrap();
-    assert_eq!(layout_entries(&parser.intern, &layout), [("c", 0, None), ("x", 0, Some(8)), ("d", 3, None)]);
+    assert_eq!(layout_entries(&parser.intern, &layout), [("c", 0, None), ("x", 4, Some(0)), ("d", 8, None)]);
+    // A type change opens a fresh unit for the next field.
+    let mut sema = Sema::leak_for_tests();
+    let mut interner = Interner::new();
+    let mut parser = test_parser("struct N { char a : 3; int b : 3; char c; };", &mut sema, &mut interner);
+    parser.parse_translation_unit();
+    let n = parser.intern.get_or_intern("N");
+    let id = parser.sema.lookup_tag(n).unwrap();
+    let layout = parser.sema.struct_layout(id, &parser.intern).unwrap();
+    assert_eq!(layout_entries(&parser.intern, &layout), [("a", 0, Some(0)), ("b", 4, Some(0)), ("c", 8, None)]);
 }
 
 #[test]

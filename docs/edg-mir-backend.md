@@ -537,9 +537,42 @@ EDG's own ABI declarations, which contradict mingw's libstdc++ headers
 (`__cxa_guard`/`__cxa_cdtor_type`/`jmp_buf`); on Windows glcpp links
 libstdc++'s `__cxa_*`, so EDG's copy is not used.
 
-The probe only compiles. Linking a real stage2 glcpp also needs the Rust
-driver and the C++ bridge built for the same C++ ABI as the objects glcc
-produces.
+`link` mode archives those objects and links a real stage2 `glcpp`: the
+Rust driver and the bridge come from the host C++ compiler, the front end
+comes from the glcc-built objects (`GLCPP_EDG_STAGE2_DIR`). On Windows the
+stage2 objects use the Itanium C++ ABI, so the link has to use the
+`x86_64-pc-windows-gnu` Rust target rather than the host MSVC one. The
+resulting `glcpp-stage2` compiles, links, and runs trivial programs (a
+return constant, a loop, functions with scalar arguments) and emits correct
+MIR for them. Real input still trips a stage2-only crash in EDG's constexpr
+interpreter: passing a member selection as a call argument
+(`add(p.x, p.y)`) faults inside `process_expr_work` via
+`fold_constexpr_member_selection`, while the stage1 glcpp handles the same
+source. The fault depends on address layout — it disappears under gdb's
+default ASLR setting and reproduces with randomization disabled — which
+points at uninitialized or truncated pointer state in the self-compiled
+front end rather than a deterministic IL or bridge bug. Getting this far
+exposed two ABI bugs:
+
+- **EDG's `win64` configuration used 32-bit Microsoft bit-field rules.**
+  `edg/cmake/.../target/win64/base.cmakedef` sets
+  `TARG_MICROSOFT_BIT_FIELD_ALLOCATION` and friends for the 32-bit layout,
+  while the architecture is x86-64. glcpp therefore laid out EDG's own
+  structs differently from the bridge, which the host mingw/MSVC compiler
+  lays out with the x64 rules (`a_scope` 264 bytes from glcpp vs 272 from
+  the host). `mir_gen_be` then read past the end of every scope and saw no
+  routines (`primary_scope->routines == NULL`), producing an empty MIR
+  module. `crates/edg-sys/build.rs` now overrides the three knobs to the
+  x64 values on the compiler command line, so cargo's `cc` fingerprint also
+  notices when they change.
+- **glcc's own C bit-field layout was bit-granular** rather than the
+  GCC/MSVC x64 model (type-sized storage units aligned to the declared
+  type, a new unit when the declared type changes or the field does not
+  fit, `:0` closing the run). This was invisible while EDG and the C
+  front end were only used independently; a self-hosted build needs both
+  to agree with the host compiler field-for-field. `layout.rs` now follows
+  the container model, verified against GCC 14 and cl 19 on the shapes in
+  `layout_probed_bitfields`.
 
 Bugs the probe found and fixed:
 

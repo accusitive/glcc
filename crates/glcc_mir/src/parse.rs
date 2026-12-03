@@ -13,7 +13,7 @@ use smallvec::SmallVec;
 
 use crate::builder::ModuleBuilder;
 use crate::ir::{AsmBlock, AsmOperand, Block, Const, DataReloc, Def, Extern, FcmpPred, Func, Global, Inst, InstData, InstKind, IcmpPred, InvokeCallee, LpadClause, MemFlags, Module, Terminator, Value, ValueData};
-use crate::ty::{FloatKind, GepIndex, Signature, Ty};
+use crate::ty::{ty_align, FloatKind, GepIndex, Signature, Ty};
 
 /// Parse failure: the 1-based source line it was detected on plus a
 /// plain message. Never panics on malformed input.
@@ -799,7 +799,12 @@ fn parse_global_decl(builder: &mut ModuleBuilder, names: &mut Names, c: &mut Cur
     global.weak = weak;
     global.tls = tls;
     global.writable = writable;
-    global.align = align;
+    // Every definition needs a `set_align`; without an explicit
+    // `align=`, the type's natural alignment is the only sound choice
+    // (both backends otherwise default to byte alignment). Text
+    // producers use `align=` only to override, e.g. for an
+    // over-aligned object whose MIR type does not carry the attribute.
+    global.align = Some(align.unwrap_or_else(|| ty_align(&global.ty)));
     global.relocs = relocs;
     names.globals.insert(name.to_string(), id);
     Ok(())

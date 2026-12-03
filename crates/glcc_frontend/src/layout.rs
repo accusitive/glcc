@@ -5,18 +5,19 @@
 //! variable-length bounds, opaque builtins, recursive types — yields
 //! `None` rather than a guess.
 //!
-//! Bit-fields follow the x86-64 GCC model, verified field-by-field
-//! against GCC 14 (`offsetof` where observable, sizes and alignments
-//! throughout): a nonzero width packs into the remaining bits of the
-//! aligned type-sized block containing the bit position (crossing into
-//! the next block when it does not fit, whatever the neighboring
-//! fields' types); `:0` aligns the position to its type without
-//! contributing size or alignment; unnamed nonzero widths consume
-//! space but contribute no alignment; named bit-fields contribute
-//! their type's alignment. A full-width bit-field behaves like a
-//! regular member. Multi-byte-wide values never straddle oddly: the
-//! rules above hold across `short`/`int` type mixing and zero-width
-//! edge cases.
+//! Bit-fields follow the x86-64 GCC/MSVC model, verified field-by-field
+//! against GCC 14 and cl 19 (`offsetof` where observable, sizes and
+//! alignments throughout). A bit-field occupies a storage unit as wide
+//! as its declared type, aligned to that type's alignment; the unit
+//! starts at the first position past the previous member (or past the
+//! previous unit) that satisfies that alignment. Adjacent bit-fields
+//! share a unit only while their type shapes agree and the field fits;
+//! a type change or an overflow opens a fresh unit, so the member after
+//! the last bit-field starts past the whole unit, not at its last used
+//! bit. `:0` closes the open unit (it does not move the cursor on its
+//! own); every nonzero width, named or not, contributes its type's
+//! alignment to the aggregate. A full-width bit-field behaves like a
+//! regular member.
 
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -68,6 +69,19 @@ pub struct StructLayout {
     /// unnamed bit-fields, which get no `members` entry of their own).
     /// Used to walk designator paths that cross anonymous members.
     pub member_offsets: Vec<u64>,
+}
+
+/// An open run of same-shaped bit-fields sharing one type-sized
+/// storage unit.
+struct BitFieldRun {
+    /// Bit offset of the unit from the struct start.
+    start: u128,
+    /// Bits of the unit already handed out.
+    used: u128,
+    /// Unit width in bits (the declared type's size).
+    type_bits: u128,
+    /// Unit alignment in bits (the declared type's effective alignment).
+    align_bits: u128,
 }
 
 /// RAII guard for the layout recursion stack: recursive types (invalid
@@ -271,11 +285,17 @@ impl<'a> Sema<'a> {
         let mut struct_align: u64 = 1;
         let mut members = Vec::new();
         let mut member_offsets = Vec::new();
+        // Open bit-field unit: consecutive same-shaped fields pack into
+        // one type-sized block until it fills up.
+        let mut run: Option<BitFieldRun> = None;
         for member in &def.members {
             let (size, natural) = self.member_extent(member, interner)?;
             let align = Self::member_align(def.packed, def.pack, member, natural);
             match &member.bitfield {
                 None => {
+                    if let Some(open) = run.take() {
+                        pos = open.start.checked_add(open.type_bits)?;
+                    }
                     let at = align_up(u64::try_from(pos.div_ceil(8)).ok()?, align)?;
                     // Anonymous members reserve their nested type's
                     // full extent (alignment and tail padding included)
@@ -288,34 +308,38 @@ impl<'a> Sema<'a> {
                     struct_align = struct_align.max(align);
                 }
                 Some(width) => {
-                    let type_bits = size.checked_mul(8)?;
-                    let w = *width;
+                    let type_bits = u128::from(size.checked_mul(8)?);
+                    let align_bits = u128::from(align).checked_mul(8)?;
+                    let w = u128::from(*width);
                     if w == 0 {
-                        // `:0` (unnamed — named zero widths never parse):
-                        // align the position, contribute nothing else.
-                        pos = align_up_bits(pos, u128::from(type_bits))?;
+                        // `:0` only closes the open unit; a following
+                        // ordinary member aligns by its own rules.
+                        if let Some(open) = run.take() {
+                            pos = open.start.checked_add(open.type_bits)?;
+                        }
                         member_offsets.push(u64::try_from(pos.div_ceil(8)).ok()?);
                         continue;
                     }
-                    // The aligned type-sized block holding the position;
-                    // the field packs into its remainder, else the next
-                    // block — whatever the neighbors' types.
-                    let type_bits = u128::from(type_bits);
-                    let w = u128::from(w);
-                    let mut block = pos / type_bits * type_bits;
-                    if type_bits - (pos - block) < w {
-                        block = block.checked_add(type_bits)?;
-                    }
-                    let at = block.max(pos);
-                    // The field's storage unit is the type-sized block
-                    // containing it: accesses read-modify-write the
-                    // whole unit, so the unit must never overhang the
-                    // struct. A field starting mid-block shares the
-                    // block (and thus the unit) with its predecessors.
-                    let unit = at / type_bits * type_bits;
+                    let (unit, at) = match run {
+                        Some(open)
+                            if open.type_bits == type_bits
+                                && open.align_bits == align_bits
+                                && open.used + w <= type_bits =>
+                        {
+                            (open.start, open.start + open.used)
+                        }
+                        open => {
+                            let base = match open {
+                                Some(open) => open.start + open.type_bits,
+                                None => pos,
+                            };
+                            let unit = align_up_bits(base, align_bits)?;
+                            (unit, unit)
+                        }
+                    };
+                    run = Some(BitFieldRun { start: unit, used: at - unit + w, type_bits, align_bits });
                     // Only named widths get an entry; unnamed ones just
-                    // consume space (and, unlike named ones, no
-                    // alignment). Every slot records its unit offset
+                    // consume space. Every slot records its unit offset
                     // for designator walks.
                     member_offsets.push(u64::try_from(unit / 8).ok()?);
                     if let Some(name) = member.name {
@@ -332,11 +356,13 @@ impl<'a> Sema<'a> {
                             offset: u64::try_from(unit / 8).ok()?,
                             bit: Some(bit),
                         });
-                        struct_align = struct_align.max(align);
                     }
-                    pos = at.checked_add(w)?;
+                    struct_align = struct_align.max(align);
                 }
             }
+        }
+        if let Some(open) = run {
+            pos = open.start.checked_add(open.type_bits)?;
         }
         if let Some(n) = def.align_override {
             struct_align = struct_align.max(n);
@@ -378,9 +404,10 @@ impl<'a> Sema<'a> {
     }
 
     /// Union layout: every member starts at bit zero; the size covers
-    /// the largest member and the alignment is the largest member
-    /// alignment (named bit-fields count, `:0` and unnamed widths do
-    /// not). `packed`/`aligned` apply as in structs.
+    /// the largest member — a bit-field contributes its whole storage
+    /// unit, as in GCC — and the alignment is the largest member
+    /// alignment (every nonzero width counts, `:0` does not).
+    /// `packed`/`aligned` apply as in structs.
     fn union_layout(&self, def: &StructDef, interner: &Interner) -> Option<StructLayout> {
         let mut size: u64 = 0;
         let mut align: u64 = 1;
@@ -400,13 +427,12 @@ impl<'a> Sema<'a> {
                     }
                 }
                 Some(width) => {
-                    let w = *width;
-                    if w == 0 {
+                    if *width == 0 {
                         continue;
                     }
-                    size = size.max(w.div_ceil(8));
+                    size = size.max(msize);
+                    align = align.max(malign);
                     if let Some(name) = member.name {
-                        align = align.max(malign);
                         members.push(MemberLayout { name, offset: 0, bit: Some(0) });
                     }
                 }

@@ -267,7 +267,12 @@ External suites (shell-driven, not cargo):
   skips) with `glcpp` instead of the host C++ compiler. `frontend` mode is
   the useful one: every failure there is a glcpp/C++/native-backend bug.
   `bridge` mode compiles `crates/edg-sys/bridge/*.cpp`, the glue glcpp
-  itself is built from.
+  itself is built from. `runtime` compiles `edg/lib_src`, `link` archives the
+  stage2 front end and links a `glcpp-stage2` with
+  `GLCPP_EDG_STAGE2_DIR` (host C++ bridge, glcc-built front end); `all`
+  runs the three compile modes. On Windows the stage2 objects use the Itanium
+  C++ ABI, so the link needs the `x86_64-pc-windows-gnu` Rust target, not
+  the host MSVC one.
 
 Testing conventions:
 
