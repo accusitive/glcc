@@ -2455,6 +2455,7 @@ struct FuncEmitter {
   void note_eh_typeinfo(const std::string &name);
   void finalize_eh_types();
   std::string canonical_lpad_clauses();
+  std::string active_lpad_clauses();
   void emit_try_block(a_statement_ptr stmt);
   void emit_eh_dispatch(EhScope *scope);
   void emit_throw(an_expr_node_ptr expr);
@@ -4757,7 +4758,7 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
     bool canonical = canonical_lpad < 0;
     if (canonical) canonical_lpad = lpad;
     block_lpad_suffix[lpad] =
-        canonical ? canonical_lpad_clauses() : ".lpad [cleanup]";
+        canonical ? canonical_lpad_clauses() : active_lpad_clauses();
   };
   auto finish_invoke = [&]() {
     if (!eh_active) return;
@@ -5424,9 +5425,10 @@ void FuncEmitter::ensure_typeinfo_decl(a_variable_ptr typeinfo_var) {
 }
 
 // Register a catch type in the function-wide table. The table order is
-// the clause order the canonical landing pad spells; the `.lpad` clause
-// list of every other landing pad is `[cleanup]`, so the parser/ehframe
-// see each catch type exactly once.
+// the clause order the canonical landing pad spells; every other pad
+// spells only the handlers active at its call site, so its clause list
+// repeats types already in the table (backends index the first
+// occurrence, which is the canonical slot).
 void FuncEmitter::note_eh_typeinfo(const std::string &name) {
   if (name.empty()) {
     if (eh_catchall_selector == 0) {
@@ -5620,11 +5622,34 @@ void FuncEmitter::scan_eh_statement(a_statement_ptr stmt) {
   }
 }
 
+// Clause list of a landing pad reached from the call site being emitted:
+// the handlers of the scopes active there, innermost first, then a
+// cleanup action. A throw from a handler body must not re-enter that
+// handler, and the LSDA's per-site action chain is what keeps the
+// personality from selecting the frame again.
+std::string FuncEmitter::active_lpad_clauses() {
+  std::string out = ".lpad [";
+  bool first = true;
+  for (auto it = eh_scopes.rbegin(); it != eh_scopes.rend(); ++it) {
+    for (const CatchClause &clause : (*it)->catches) {
+      if (!first) out += ", ";
+      first = false;
+      if (clause.typeinfo.empty()) {
+        out += "catchall";
+      } else {
+        out += "catch @" + clause.typeinfo;
+      }
+    }
+  }
+  if (!first) out += ", ";
+  out += "cleanup]";
+  return out;
+}
+
 // Clause list of the canonical landing pad: every catch type in the
-// function, then catch-all (if any), then a cleanup action. The
-// personality enters that pad for any exception that reaches a call
-// site; per-site dispatch below decides whether a handler is actually
-// active at that invoke.
+// function, then catch-all (if any), then a cleanup action. This pad also
+// carries the function-wide type table (selectors index it), so it keeps
+// the full list even though its own call site has a narrower active set.
 std::string FuncEmitter::canonical_lpad_clauses() {
   std::string out = ".lpad [";
   bool first = true;
@@ -6075,7 +6100,7 @@ int FuncEmitter::new_invoke_lpad(int *exn, int *sel) {
   bool canonical = canonical_lpad < 0;
   if (canonical) canonical_lpad = lpad;
   block_lpad_suffix[lpad] =
-      canonical ? canonical_lpad_clauses() : ".lpad [cleanup]";
+      canonical ? canonical_lpad_clauses() : active_lpad_clauses();
   return lpad;
 }
 
