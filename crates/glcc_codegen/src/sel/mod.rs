@@ -147,6 +147,35 @@ pub struct FuncSel<'a> {
 
 impl<'a> FuncSel<'a> {
     fn new(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool) -> Self {
+        let mut eh_type_table = Vec::new();
+        for block in mir.blocks.iter() {
+            let Some(clauses) = &block.lpad else { continue };
+            for clause in clauses {
+                match clause {
+                    glcc_mir::LpadClause::Catch(global) => eh_type_table.push(Some(*global)),
+                    glcc_mir::LpadClause::CatchAll => eh_type_table.push(None),
+                    glcc_mir::LpadClause::Cleanup => {}
+                }
+            }
+        }
+        // A pad's LSDA action chain names type-table entries the same way
+        // `EhTypeId` derives selectors: the first entry for that type.
+        let type_index = |clause: &glcc_mir::LpadClause| -> u32 {
+            match clause {
+                glcc_mir::LpadClause::Cleanup => 0,
+                glcc_mir::LpadClause::Catch(global) => {
+                    eh_type_table.iter().position(|entry| entry.as_ref() == Some(global)).map_or(0, |i| i as u32 + 1)
+                }
+                glcc_mir::LpadClause::CatchAll => {
+                    eh_type_table.iter().position(Option::is_none).map_or(0, |i| i as u32 + 1)
+                }
+            }
+        };
+        let eh_chains: Vec<SmallVec<[u32; 4]>> = mir
+            .blocks
+            .iter()
+            .map(|block| block.lpad.as_ref().map(|clauses| clauses.iter().map(type_index).collect()).unwrap_or_default())
+            .collect();
         let mut f = MFunction {
             name: mir.name.clone(),
             local: mir.local,
@@ -156,12 +185,16 @@ impl<'a> FuncSel<'a> {
             num_vregs: 0,
             vreg_class: Vec::new(),
             value_slots: Vec::new(),
+            personality: mir.personality,
+            eh_type_table,
         };
-        for _ in mir.blocks.iter() {
+        for chain in eh_chains {
             f.blocks.push(MBlock {
                 params: Vec::new(),
                 insts: Vec::new(),
                 succs: SmallVec::new(),
+                unwind_succs: SmallVec::new(),
+                eh_filters: chain,
             });
         }
         // One pass over the whole function; see the `use_counts` field.
@@ -380,6 +413,17 @@ impl<'a> FuncSel<'a> {
         });
     }
 
+    /// Record an unwind-only edge from the current block. No branch
+    /// instruction carries it; the register allocator treats it as a CFG
+    /// successor so values used in the landing pad stay live (and thus
+    /// out of caller-saved registers) across the invoking call.
+    pub fn add_unwind_edge(&mut self, dest: BlockId) {
+        let b = self.cur as usize;
+        if !self.f.blocks[b].unwind_succs.contains(&dest) {
+            self.f.blocks[b].unwind_succs.push(dest);
+        }
+    }
+
     /// Debug: note direct alloc_vreg callers.
     pub fn alloc_vreg_note(&mut self, tag: &'static str) -> VReg {
         let v = self.alloc_vreg();
@@ -392,7 +436,13 @@ impl<'a> FuncSel<'a> {
     /// Append an empty block (used for synthesized control flow, e.g.
     /// switch chains); the caller emits into it with `set_cur`.
     pub fn new_block(&mut self) -> BlockId {
-        self.f.blocks.push(MBlock { params: Vec::new(), insts: Vec::new(), succs: SmallVec::new() });
+        self.f.blocks.push(MBlock {
+            params: Vec::new(),
+            insts: Vec::new(),
+            succs: SmallVec::new(),
+            unwind_succs: SmallVec::new(),
+            eh_filters: SmallVec::new(),
+        });
         (self.f.blocks.len() - 1) as BlockId
     }
 
@@ -545,7 +595,10 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     // Block parameters: every MIR block param gets a vreg up front, so
     // uses never depend on block walk order. Entry params are excluded:
     // regalloc2 forbids entry liveins, so the ABI moves (emitted by the
-    // target's Entry hook) are their only definitions.
+    // target's Entry hook) are their only definitions. Landing-pad params
+    // are excluded from the machine block's parameter list too: the
+    // unwinder delivers them in the payload registers, and the target's
+    // BlockStart hook moves them into the preassigned vregs.
     for (b, data) in mir.blocks.iter_enumerated() {
         if b == mir.entry {
             continue;
@@ -556,7 +609,9 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
                 eprintln!("SEL DEBUG: block param {p:?} of block {b:?} -> vreg 9");
             }
             sel.locs.insert(p, ValLoc::Reg(vr));
-            sel.f.blocks[b.index()].params.push(vr);
+            if data.lpad.is_none() {
+                sel.f.blocks[b.index()].params.push(vr);
+            }
         }
     }
     // Instruction results likewise: MIR index order is not dominance
@@ -599,6 +654,7 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     for (b, data) in mir.blocks.iter_enumerated() {
         sel.cur = b.index() as BlockId;
         sel.block_consts.clear();
+        isa.block_start(&mut sel, mir, b);
         for &inst in &data.insts {
             // Fused-away instructions (compare folded into a branch)
             // were already lowered by their consumer.
@@ -686,7 +742,7 @@ fn prune_dead_blocks(f: &mut MFunction) {
     remap[0] = 0;
     while let Some(b) = stack.pop() {
         order.push(b);
-        for &succ in &f.blocks[b as usize].succs {
+        for &succ in f.blocks[b as usize].succs.iter().chain(&f.blocks[b as usize].unwind_succs) {
             if remap[succ as usize] == u32::MAX {
                 remap[succ as usize] = 0;
                 stack.push(succ);
@@ -702,7 +758,7 @@ fn prune_dead_blocks(f: &mut MFunction) {
     let mut blocks = std::mem::take(&mut f.blocks);
     for &old in &order {
         let b = &mut blocks[old as usize];
-        for s in b.succs.iter_mut() {
+        for s in b.succs.iter_mut().chain(b.unwind_succs.iter_mut()) {
             *s = remap[*s as usize];
         }
         for inst in b.insts.iter_mut() {
@@ -710,6 +766,9 @@ fn prune_dead_blocks(f: &mut MFunction) {
                 for t in br.targets.iter_mut() {
                     *t = remap[*t as usize];
                 }
+            }
+            if let Some(target) = &mut inst.eh_unwind {
+                *target = remap[*target as usize];
             }
             if let Some(table) = &mut inst.jump_table {
                 for t in table.entries.iter_mut() {
@@ -946,7 +1005,7 @@ fn split_critical_edges(f: &mut MFunction) {
     let npreds: Vec<usize> = {
         let mut p = vec![0usize; f.blocks.len()];
         for b in &f.blocks {
-            for &s in &b.succs {
+            for &s in b.succs.iter().chain(&b.unwind_succs) {
                 p[s as usize] += 1;
             }
         }
@@ -954,7 +1013,9 @@ fn split_critical_edges(f: &mut MFunction) {
     };
     let original = f.blocks.len();
     for bi in 0..original {
-        if f.blocks[bi].succs.len() <= 1 {
+        // Unwind edges count as successors for the allocator's
+        // critical-edge rule even though no branch names them.
+        if f.blocks[bi].succs.len() + f.blocks[bi].unwind_succs.len() <= 1 {
             continue;
         }
         for edge in 0..f.blocks[bi].succs.len() {
@@ -979,6 +1040,8 @@ fn split_critical_edges(f: &mut MFunction) {
                 params: Vec::new(),
                 insts: vec![jmp],
                 succs: smallvec![succ],
+                unwind_succs: SmallVec::new(),
+                eh_filters: SmallVec::new(),
             });
             let last = f.blocks[bi].insts.last_mut().expect("multi-succ block ends in a branch");
             let br = last.branch.as_mut().expect("multi-succ block ends in a branch");

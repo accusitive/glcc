@@ -11,6 +11,7 @@ use isa::TargetIsa;
 pub mod aarch64;
 pub mod asm;
 mod debug;
+mod eh;
 mod endian;
 pub mod frame;
 pub mod isa;

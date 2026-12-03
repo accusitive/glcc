@@ -95,8 +95,30 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
             sel.emit(MInst::new(OpId::UNREACHABLE, Width::W64, smallvec::smallvec![]));
             true
         }
-        Terminator::Invoke { .. } | Terminator::Resume { .. } => {
-            panic!("glcc native backend: exception handling is not yet supported")
+        Terminator::Invoke { callee, args, sig, normal, normal_args, unwind } => {
+            super::call::invoke(sel, mir, callee, &args, &sig, normal, &normal_args, unwind);
+            true
+        }
+        Terminator::Resume { exn, .. } => {
+            // Leave the function with the in-flight exception:
+            // `_Unwind_Resume(exn)` never returns.
+            let exn = sel.value_vreg(mir, exn);
+            let mut call = MInst::new(
+                op_id(Op::Call),
+                Width::W64,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::V(exn)),
+                    Operand::Sym(crate::machine::SymOperand {
+                        target: crate::machine::SymTarget::Named("_Unwind_Resume".into()),
+                        reloc: crate::machine::RelocKind::Plt32,
+                        addend: 0,
+                    }),
+                ],
+            );
+            call.call_args = Some(smallvec::smallvec![crate::machine::PReg::gpr(super::regs::RDI)]);
+            sel.emit(call);
+            sel.emit(MInst::new(OpId::UNREACHABLE, Width::W64, smallvec::smallvec![]));
+            true
         }
     }
 }

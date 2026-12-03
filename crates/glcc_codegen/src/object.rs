@@ -9,7 +9,7 @@ use glasm::elf::write_module_elf;
 
 use crate::frame;
 use crate::isa::{EncOut, RelocReq, TargetIsa};
-use crate::machine::{MFunction, RelocKind, SymTarget};
+use crate::machine::{BlockId, MFunction, RelocKind, SymTarget};
 use crate::ra;
 use crate::sel;
 use crate::FRAG_LOCAL;
@@ -50,6 +50,13 @@ struct TextBuilder {
     /// (start, end, location) for each encoded instruction that came
     /// from source, function-relative.
     srclocs: Vec<(u32, u32, glcc_mir::Location)>,
+    /// `(return address, landing pad)` per call instruction, function-
+    /// relative once the blocks have all been encoded. A `None` landing pad
+    /// is a call that has none: the entry keeps the personality from
+    /// terminating on an IP it does not expect to throw.
+    eh_sites: Vec<(u32, Option<BlockId>)>,
+    /// End offset of each prologue instruction, function-relative.
+    prologue_ends: Vec<u32>,
 }
 
 impl TextBuilder {
@@ -65,6 +72,8 @@ impl TextBuilder {
             side_groups: Vec::new(),
             text_symbols: Vec::new(),
             srclocs: Vec::new(),
+            eh_sites: Vec::new(),
+            prologue_ends: Vec::new(),
         }
     }
 }
@@ -119,6 +128,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     // feature gaps a large input hits.
     let census = std::env::var("GLCC_NATIVE_CENSUS").is_ok_and(|v| v == "1");
     let mut census_tally: Vec<(String, u32)> = Vec::new();
+    let mut frames: Vec<crate::eh::FuncFrame> = Vec::new();
 
     for (fi, f) in mir.funcs.iter_enumerated() {
         let lowered = if census {
@@ -184,6 +194,32 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
         if let Some(debug) = &mut debug_info {
             crate::debug::collect_function(debug, f, &mf, mir, tb.text.len() as u32, &tb.srclocs);
         }
+        let sites: Vec<(u32, u32, Vec<u32>)> = tb
+            .eh_sites
+            .iter()
+            .map(|&(ret, pad)| match pad {
+                Some(b) => (ret, tb.block_offsets[b as usize], mf.blocks[b as usize].eh_filters.to_vec()),
+                None => (ret, 0, Vec::new()),
+            })
+            .collect();
+        let eh = mf.personality.map(|personality| {
+            let ext = &mir.externs[personality.index()];
+            let symbol = sym_index(&mut asm, &mut extern_syms, personality.index(), false, &ext.name, false, ext.weak, true);
+            crate::eh::FuncEh {
+                personality: symbol,
+                personality_name: ext.name.clone(),
+                type_table: mf.eh_type_table.clone(),
+                sites,
+                lsda: None,
+            }
+        });
+        frames.push(crate::eh::FuncFrame {
+            start,
+            len: tb.text.len() as u32,
+            saved: mf.frame.saved_regs.iter().map(|p| p.hw).collect(),
+            prologue_ends: tb.prologue_ends.clone(),
+            eh,
+        });
     }
 
     for (gi, g) in mir.globals.iter_enumerated() {
@@ -196,6 +232,8 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     }
 
     emit_init_array(&mut asm, mir, &func_syms, data_reloc64);
+
+    crate::eh::emit(&mut asm, isa, mir, &global_syms, &mut frames)?;
 
     if census {
         let lowered = mir.funcs.len() as u32 - census_tally.iter().map(|(_, n)| *n).sum::<u32>();
@@ -268,13 +306,20 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
 }
 
 fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuilder) {
-    for block in &f.blocks {
+    let prologue_len = f.frame.prologue_len as usize;
+    for (block_index, block) in f.blocks.iter().enumerate() {
         tb.block_offsets.push(tb.text.len() as u32);
-        for inst in &block.insts {
+        for (inst_index, inst) in block.insts.iter().enumerate() {
             let inst_start = tb.text.len() as u32;
             let mut out = EncOut::new();
             isa.encode_inst(f, inst, &mut out);
             tb.text.extend_from_slice(&out.bytes);
+            if block_index == 0 && inst_index < prologue_len {
+                tb.prologue_ends.push(tb.text.len() as u32);
+            }
+            if inst.call_args.is_some() {
+                tb.eh_sites.push((tb.text.len() as u32, inst.eh_unwind));
+            }
             if let Some(loc) = inst.loc {
                 let inst_end = tb.text.len() as u32;
                 if inst_end > inst_start {

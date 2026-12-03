@@ -699,6 +699,8 @@ mod tests {
             num_vregs: 0,
             vreg_class: Vec::new(),
             value_slots: Vec::new(),
+            personality: None,
+            eh_type_table: Vec::new(),
         }
     }
 

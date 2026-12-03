@@ -21,7 +21,7 @@ mod vaarg;
 use glcc_mir::Function;
 
 use crate::isa::{EncOut, SelItem, TargetIsa};
-use crate::machine::{AddrExpr, MFunction, MInst, OpId, Operand, Reg, Width};
+use crate::machine::{AddrExpr, MFunction, MInst, OpId, Operand, PReg, Reg, Width};
 use crate::sel::FuncSel;
 
 use tables::{Op, op_id, op_of};
@@ -78,6 +78,26 @@ impl TargetIsa for X64 {
             SelItem::Entry => entry::entry(sel, mir),
             SelItem::Inst(inst) => select::inst_hook(sel, mir, inst),
             SelItem::Term(block) => term::term_hook(sel, mir, block),
+        }
+    }
+
+    fn block_start(&self, sel: &mut FuncSel, mir: &Function, block: glcc_mir::Block) {
+        let data = &mir.blocks[block];
+        if data.lpad.is_none() {
+            return;
+        }
+        // The unwinder hands a landing pad (exception_object, selector)
+        // in rax/rdx. Move them into the params the block's uses were
+        // preassigned to; the pad is not reached through a branch, so
+        // these moves are its only definitions.
+        for (i, &param) in data.params.iter().enumerate().take(2) {
+            let dst = sel.value_vreg(mir, param);
+            let src = if i == 0 { regs::RAX } else { regs::RDX };
+            sel.emit(MInst::new(
+                OpId::MOVE,
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::P(PReg::gpr(src)))],
+            ));
         }
     }
 

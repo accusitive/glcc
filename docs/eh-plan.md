@@ -283,6 +283,13 @@ emit wrong code.
 - `.lpad` blocks lower as normal blocks (their two params are the payload
   block args); `Resume` → `call.ext @_Unwind_Resume(ptr %exn)` (noreturn) +
   `unreachable`; `EhTypeId` → the precomputed selector constant.
+- **Variadic calls inside an EH scope** (`Invoke` of a variadic extern or
+  an indirect variadic `Invoke`) still go through the `%al` trampoline.
+  The runtime declaration (`__glccrt_va_target` / `__glccrt_jmp_va`) is
+  decided by a module scan in `lower/rt.rs`, so that scan must consider
+  `Terminator::Invoke` as well as `CallExtern`/`CallIndirect`: a
+  personality turns every call in its function into an invoke, and
+  missing them makes `emit_call` panic on the undeclared slot.
 - Exception tables: one `Default(lpad)` entry per function (or per
   clause-set group) — catch-vs-cleanup dispatch happens in MIR via the
   selector, exactly like gcc-style lowering, so Cranelift's tag machinery
@@ -349,10 +356,56 @@ conversion, one merged landing pad per try block),
 `__cxa_begin_catch`/`__cxa_end_catch` around the handler body, the
 cleanup path reusing the existing object-lifetime walk, and `throw` via
 `__cxa_allocate_exception` + copy + `__cxa_throw`. Acceptance:
-`sh tests/cpp/run.sh` with `exceptions` still xfail and `std_vector`
-green without `__internal_rethrow`. The e2e shape to imitate is
+`sh tests/cpp/run.sh` with `exceptions*.cpp`, `eh_call_sites.cpp`, and
+`std_vector` green (no `__internal_rethrow`). The e2e shape to imitate is
 `crates/glcc_lower_cl/tests/eh_e2e.rs` (its MIR text is exactly what the
-emitter must produce, minus cleanup pads).
+emitter must produce, minus cleanup pads). Reached on 2026-12-02: the
+corpus is green on the default backend and, except for the native
+backend's F80 `longdouble` gap, on `-fbackend=native` too.
+
+## Native backend outcome (2026-12-02)
+
+The Cranelift-free backend emits the same Itanium metadata on x86-64
+Linux (`crates/glcc_codegen/src/eh.rs`): `.gcc_except_table` LSDAs with
+the call-site/action/type-table encoding above, GCC-style `DW.ref`
+indirect slots, and a hand-written `.eh_frame` (plain `zR` CIE plus a
+`zPLR` personality CIE) whose CFI advances through the pushes of the
+frame-pointer prologue. libstdc++ exceptions unwind through native
+frames, and a native `invoke`'s landing pad receives
+`(exception_object, selector)` in `rax`/`rdx` (`TargetIsa::block_start`).
+Functions without a personality get a plain FDE and no LSDA, so they cost
+nothing until the unwinder walks them. Every
+call in a function with a personality is listed in its LSDA: the
+personality calls `std::terminate` for an IP outside the table
+(`eh_personality.cc`, "If ip is not present in the table, call
+terminate"). Unwind edges ride `MBlock::unwind_succs`, so unwind entries
+survive dead-block pruning and register allocation without being CFG
+predecessors of the code the invoke branches to. Each invoke reaches its
+pad through a one-instruction forwarding block (`jmp pad`) that the
+unwinder enters directly: sharing a pad between invokes would otherwise
+make the unwind edge critical, which regalloc2 rejects, and the pad's
+payload happens to arrive in `rax`/`rdx`, so the forwarding block has no
+arguments to pass. Every call site's LSDA action chain is the chain of the
+pad it names (1-based type-table indexes, `0` for cleanup), not the
+function-wide list: a cleanup-only pad must not report a handler during the
+search phase, or the unwinder selects that frame as the handler and its
+`_Unwind_Resume` re-enters the pad forever. The EDG bridge spells the
+handlers active at each call site in the pad's `.lpad` list; the canonical
+pad keeps the function-wide table because both backends index selectors by
+its order (its own call site therefore still carries the full chain).
+An invoke's result is the normal edge's first block parameter, so the call
+writes a fresh vreg and the edge's parameter move is the parameter's only
+definition (`x64/call.rs`); defining the parameter vreg at the call would
+give it two definitions and regalloc2's SSA check rejects the function (a
+`try`-block call to a value-returning function is the common trigger).
+Proven by `crates/glcc_codegen/tests/eh_e2e.rs` (native catch, C++ catch of
+a native `throw`, transit through plain frames, declined type matches,
+cleanup + `_Unwind_Resume`, multi-entry type tables, catch-all, selector
+switches over shared pads, a throw from inside a catch handler, a
+value-returning invoke inside a landing pad, locals and 16-byte alignment
+inside a pad) and by `tests/cpp/exceptions*.cpp`, `eh_call_sites.cpp` and
+the rest of that corpus through `glcpp -fbackend=native` at `-O0` and
+`-O2`. AArch64 and PowerPC64 still reject EH.
 
 ## Phases
 

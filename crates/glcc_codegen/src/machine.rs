@@ -277,6 +277,12 @@ pub struct MInst {
     /// fall through to it. Encoders drop the edge's explicit jump.
     pub fallthrough: Option<BlockId>,
     pub branch: Option<BranchInfo>,
+    /// Unwind-entry block for this call: a forwarding block that jumps
+    /// to the landing pad (possibly shared). The object layer records
+    /// the call's return address and this block's address in the
+    /// function's LSDA; the unwinder enters the block directly, not
+    /// through a branch instruction.
+    pub eh_unwind: Option<BlockId>,
     /// Source position of the MIR instruction this came from. Clone and
     /// ordinary register moves carry it along; prologue/epilogue and
     /// allocator-inserted moves leave it empty.
@@ -443,6 +449,7 @@ impl MInst {
             asm: None,
             jump_table: None,
             fallthrough: None,
+            eh_unwind: None,
             loc: None,
         }
     }
@@ -457,6 +464,16 @@ pub struct MBlock {
     pub params: Vec<VReg>,
     pub insts: Vec<MInst>,
     pub succs: SmallVec<[BlockId; 2]>,
+    /// Unwind-only successors: forwarding blocks that lead to landing
+    /// pads. They are real CFG edges for liveness — a value used in a
+    /// landing pad is live across the call that can transfer there — but
+    /// no branch instruction encodes them.
+    pub unwind_succs: SmallVec<[BlockId; 2]>,
+    /// LSDA action chain for a landing-pad entry block: 1-based type-table
+    /// indexes (`0` is a cleanup action), innermost first. Empty for
+    /// ordinary blocks and for forwarding blocks that inherit a pad's
+    /// chain (the unwind trampoline is the entry the LSDA names).
+    pub eh_filters: SmallVec<[u32; 4]>,
 }
 
 /// One stack slot of the frame. Allocation-order indices are
@@ -479,6 +496,12 @@ pub struct FrameInfo {
     pub spill_start: u32,
     /// Callee-saved registers the prologue pushes (set by the ABI).
     pub saved_callee: u32,
+    /// The same registers in push order, for the unwind CFI. Set by the
+    /// target's prologue emission.
+    pub saved_regs: Vec<PReg>,
+    /// Number of instructions the prologue prepended to the entry block.
+    /// The object layer uses it to advance the CFI past each push.
+    pub prologue_len: u32,
 }
 
 /// A machine function: blocks of instructions with virtual registers.
@@ -499,4 +522,9 @@ pub struct MFunction {
     /// with the frame index selection assigned. Used to resolve debug
     /// variable locations after frame layout.
     pub value_slots: Vec<(glcc_mir::Value, u32)>,
+    /// Itanium personality, when the function has landing pads.
+    pub personality: Option<glcc_mir::Extern>,
+    /// Type table in landing-pad clause order: a `None` entry is a
+    /// catch-all slot. Cleanup clauses are not type-table entries.
+    pub eh_type_table: Vec<Option<glcc_mir::Global>>,
 }

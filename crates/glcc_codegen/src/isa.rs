@@ -192,6 +192,11 @@ pub trait TargetIsa: Sync {
     /// false to let the pattern table try.
     fn select_custom(&self, sel: &mut crate::sel::FuncSel, mir: &glcc_mir::Function, item: SelItem) -> bool;
 
+    /// Called before selecting a block's instructions. Landing pads use
+    /// it to move the unwinder's payload registers into the params the
+    /// block's uses were preassigned to.
+    fn block_start(&self, _sel: &mut crate::sel::FuncSel, _mir: &glcc_mir::Function, _block: glcc_mir::Block) {}
+
     /// Opcode that materializes an integer immediate into a register.
     /// The framework's constant handling emits through it; `value`
     /// lets targets pick a narrower form when possible.

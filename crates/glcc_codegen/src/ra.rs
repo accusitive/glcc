@@ -718,7 +718,11 @@ impl<'a> Adapter<'a> {
             op_offsets: Vec::new(),
             branch_args: Vec::new(),
             clobbers: Vec::new(),
-            succs: f.blocks.iter().map(|b| b.succs.iter().map(|s| regalloc2::Block::new(*s as usize)).collect()).collect(),
+            succs: f
+                .blocks
+                .iter()
+                .map(|b| b.succs.iter().chain(&b.unwind_succs).map(|s| regalloc2::Block::new(*s as usize)).collect())
+                .collect(),
             preds: vec![Vec::new(); f.blocks.len()],
             block_params: Vec::new(),
         };
@@ -728,7 +732,7 @@ impl<'a> Adapter<'a> {
             .map(|b| b.params.iter().map(|v| RaVReg::new(v.0 as usize, a.vclass(*v))).collect())
             .collect();
         for (bi, block) in f.blocks.iter().enumerate() {
-            for &s in &block.succs {
+            for &s in block.succs.iter().chain(&block.unwind_succs) {
                 a.preds[s as usize].push(regalloc2::Block::new(bi));
             }
         }
@@ -773,9 +777,19 @@ impl<'a> Adapter<'a> {
                     }
                 }
                 a.clobbers.push(clob);
-                a.branch_args.push(inst.branch.as_ref().map(|br| {
-                    br.args.iter().map(|edge| edge.iter().map(|v| RaVReg::new(v.0 as usize, a.vclass(*v))).collect()).collect()
-                }).unwrap_or_default());
+                let mut args: Vec<SmallVec<[RaVReg; 4]>> = inst
+                    .branch
+                    .as_ref()
+                    .map(|br| br.args.iter().map(|edge| edge.iter().map(|v| RaVReg::new(v.0 as usize, a.vclass(*v))).collect()).collect())
+                    .unwrap_or_default();
+                // Unwind edges carry no block arguments: the unwinder
+                // supplies the landing pad's payload values.
+                if ii + 1 == block.insts.len() {
+                    for _ in &block.unwind_succs {
+                        args.push(SmallVec::new());
+                    }
+                }
+                a.branch_args.push(args);
             }
         }
 

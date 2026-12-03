@@ -300,7 +300,37 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ));
             true
         }
-        InstKind::EhTypeId { .. } => panic!("glcc native backend: EH is not yet supported"),
+        InstKind::EhTypeId { typeinfo } => {
+            // The selector is the clause's 1-based position in the LSDA
+            // type table, which holds only catch and catch-all entries in
+            // landing-pad clause order (cleanups are actions, not types).
+            let mut index = 0u64;
+            let mut found = None;
+            'outer: for block in mir.blocks.iter() {
+                let Some(clauses) = &block.lpad else { continue };
+                for clause in clauses {
+                    match clause {
+                        glcc_mir::LpadClause::Catch(global) => {
+                            index += 1;
+                            if *global == *typeinfo {
+                                found = Some(index);
+                                break 'outer;
+                            }
+                        }
+                        glcc_mir::LpadClause::CatchAll => index += 1,
+                        glcc_mir::LpadClause::Cleanup => {}
+                    }
+                }
+            }
+            let selector = found.unwrap_or_else(|| panic!("eh.typeid for a typeinfo this function never catches"));
+            let dst = result_vreg(sel, mir, inst);
+            sel.emit(MInst::new(
+                sel.isa.const_move_op(selector as i64),
+                Width::W32,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(selector as i64)],
+            ));
+            true
+        }
         InstKind::Ceil(_) | InstKind::Floor(_) => {
             // Baseline x86-64 has no rounding instruction (SSE4.1's
             // roundss is not assumed), so these go through libm.

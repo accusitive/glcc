@@ -123,10 +123,6 @@ pub(crate) fn emit_object(
             eprintln!("glcc: error: the native backend only emits ELF{}", cranelift_hint());
             return Err(());
         }
-        if mir_module.funcs.iter().any(|func| func.personality.is_some()) {
-            eprintln!("glcc: error: the native backend does not yet support exception handling{}", cranelift_hint());
-            return Err(());
-        }
     }
     let options = EmitOptions { target, debug, pic, kernel_code_model, opt_level };
     // File-scope and naked asm is per-TU GAS text for the driver's

@@ -1,7 +1,7 @@
 use glcc_mir::{Function, Inst, Value};
 
 use crate::isa::{ParamLoc, RetLoc};
-use crate::machine::{MInst, OpId, Operand, PReg, Reg, SymOperand, SymTarget, Width};
+use crate::machine::{BlockId, MInst, OpId, Operand, PReg, Reg, SymOperand, SymTarget, Width};
 use crate::sel::{FuncSel, ValLoc, value_width};
 
 use super::mem::copy_bytes;
@@ -17,8 +17,15 @@ enum CallTarget {
 /// operands: the allocator inserts the argument moves itself and
 /// resolves overlaps between the fixed targets (sequential moves into
 /// argument registers can clobber an argument not yet moved).
-fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, target: CallTarget, args: &[Value], sig: &glcc_mir::Signature) {
+///
+/// `fresh` makes a register result land in a new vreg instead of the
+/// result value's own one, and returns that vreg. An invoke needs this:
+/// its result value is the normal block's parameter, so the parameter's
+/// vreg must be defined by the branch's argument move, not here.
+fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, target: CallTarget, args: &[Value], sig: &glcc_mir::Signature, fresh: bool) -> (usize, Option<crate::machine::VReg>) {
     let mut ops: smallvec::SmallVec<[Operand; 4]> = smallvec::SmallVec::new();
+    // Fresh register result vreg, when the caller asked for one.
+    let mut pin_out: Option<crate::machine::VReg> = None;
     // Aggregate returns: piece temps defined by the call, unpacked
     // into a fresh home slot afterwards.
     let mut ret_pieces: Option<(smallvec::SmallVec<[crate::machine::VReg; 2]>, u64)> = None;
@@ -37,14 +44,26 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 // block order is not dominance order), in which case
                 // it is reused rather than replaced: replacing it
                 // would orphan the earlier uses' vreg.
-                let pin = match sel.value_loc(mir, res) {
-                    ValLoc::Reg(vr) => vr,
-                    ValLoc::Slot(_) => sel.alloc_vreg_class(match preg.class {
-                        crate::machine::RegClass::Vec => crate::machine::RegClass::Vec,
-                        _ => crate::machine::RegClass::Gpr,
-                    }),
+                let pin = if fresh {
+                    sel.alloc_vreg_class(if preg.class == crate::machine::RegClass::Vec {
+                        crate::machine::RegClass::Vec
+                    } else {
+                        crate::machine::RegClass::Gpr
+                    })
+                } else {
+                    match sel.value_loc(mir, res) {
+                        ValLoc::Reg(vr) => vr,
+                        ValLoc::Slot(_) => sel.alloc_vreg_class(match preg.class {
+                            crate::machine::RegClass::Vec => crate::machine::RegClass::Vec,
+                            _ => crate::machine::RegClass::Gpr,
+                        }),
+                    }
                 };
-                sel.set_reg(res, pin);
+                if !fresh {
+                    sel.set_reg(res, pin);
+                } else {
+                    pin_out = Some(pin);
+                }
                 ops.push(Operand::FixedReg(Reg::V(pin), preg));
             }
             RetLoc::Regs(pregs, n) => {
@@ -227,6 +246,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     };
     let mut call_inst = MInst::new(op_id(op), Width::W64, ops);
     call_inst.call_args = Some(reg_args);
+    let call_index = sel.f.blocks[sel.cur_block() as usize].insts.len();
     sel.emit(call_inst);
     if let (Some(res), Some((temps, n))) = (result, ret_pieces) {
         // Unpack the returned pieces into the result's home slot,
@@ -259,19 +279,82 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             smallvec::smallvec![Operand::Reg(Reg::P(PReg::gpr(regs::RSP))), Operand::Reg(Reg::P(PReg::gpr(regs::RSP))), Operand::Imm(stack_bytes)],
         ));
     }
+    (call_index, pin_out)
 }
 
-pub(super) fn call(sel: &mut FuncSel, mir: &Function, inst: Inst, callee: glcc_mir::InvokeCallee, args: &[Value], sig: Option<glcc_mir::Signature>) {
-    let sig = match (&callee, sig) {
+fn call_signature(sel: &FuncSel, callee: glcc_mir::InvokeCallee, sig: Option<glcc_mir::Signature>) -> glcc_mir::Signature {
+    match (&callee, sig) {
         (glcc_mir::InvokeCallee::Func(f), _) => sel.module.funcs[*f].sig.clone(),
         (glcc_mir::InvokeCallee::Extern(e), _) => sel.module.externs[*e].sig.clone(),
         (glcc_mir::InvokeCallee::Indirect(_), Some(s)) => s,
         (glcc_mir::InvokeCallee::Indirect(_), None) => panic!("glcc native backend: indirect call without signature"),
-    };
-    let target = match callee {
+    }
+}
+
+fn call_target(callee: glcc_mir::InvokeCallee) -> CallTarget {
+    match callee {
         glcc_mir::InvokeCallee::Func(f) => CallTarget::Direct(SymTarget::Func(f)),
         glcc_mir::InvokeCallee::Extern(e) => CallTarget::Direct(SymTarget::Extern(e)),
         glcc_mir::InvokeCallee::Indirect(v) => CallTarget::Indirect(v),
-    };
-    emit_call_inst(sel, mir, mir.insts[inst].result, target, args, &sig);
+    }
+}
+
+pub(super) fn call(sel: &mut FuncSel, mir: &Function, inst: Inst, callee: glcc_mir::InvokeCallee, args: &[Value], sig: Option<glcc_mir::Signature>) {
+    let sig = call_signature(sel, callee, sig);
+    emit_call_inst(sel, mir, mir.insts[inst].result, call_target(callee), args, &sig, false);
+}
+
+/// Lower an invoke: the call itself, a branch to its normal edge, and an
+/// unwind-only edge to a trampoline that jumps to the landing pad. The
+/// unwinder enters the trampoline (its address is the LSDA call-site
+/// pad), so no branch instruction reaches it; the object layer records
+/// the call's return address in the function's LSDA.
+pub(super) fn invoke(
+    sel: &mut FuncSel,
+    mir: &Function,
+    callee: glcc_mir::InvokeCallee,
+    args: &[Value],
+    sig: &glcc_mir::Signature,
+    normal: glcc_mir::Block,
+    normal_args: &[Value],
+    unwind: glcc_mir::Block,
+) {
+    // The call's result is the normal block's first parameter (a MIR
+    // invoke carries no result value of its own), so the call must not
+    // define that parameter's vreg: the branch below does, through the
+    // parameter move. The call writes a fresh vreg it passes along.
+    let result = if sig.ret.is_void() { None } else { Some(mir.blocks[normal].params[0]) };
+    let (call_index, call_dest) = emit_call_inst(sel, mir, result, call_target(callee), args, sig, true);
+    let cur = sel.cur_block();
+    let mut branch_args: Vec<crate::machine::VReg> = Vec::with_capacity(1 + normal_args.len());
+    if let Some(result) = result {
+        branch_args.push(match call_dest {
+            Some(dest) => dest,
+            None => sel.value_vreg(mir, result),
+        });
+    }
+    for &arg in normal_args {
+        branch_args.push(sel.value_vreg(mir, arg));
+    }
+
+    // The unwinder jumps straight into the landing pad, which is not a
+    // CFG edge. Give each invoke its own forwarding block so the pad
+    // never has two predecessors reachable from a multi-successor
+    // block: the allocator rejects such a critical edge, and the pad
+    // itself has no branch arguments (the payload arrives in
+    // rax/rdx).
+    let pad = unwind.index() as BlockId;
+    let tramp = sel.new_block();
+    // The LSDA names the trampoline as the call site's landing pad, so it
+    // carries the pad's action chain rather than the pad block's own
+    // (never-encoded) entry.
+    sel.f.blocks[tramp as usize].eh_filters = sel.f.blocks[pad as usize].eh_filters.clone();
+    sel.set_cur(tramp);
+    sel.emit_branch(MInst::new(OpId::JMP, Width::W64, smallvec::smallvec![]), &[pad], &[&[]]);
+    sel.set_cur(cur);
+
+    sel.f.blocks[cur as usize].insts[call_index].eh_unwind = Some(tramp);
+    sel.add_unwind_edge(tramp);
+
+    sel.emit_branch(MInst::new(OpId::JMP, Width::W64, smallvec::smallvec![]), &[normal.index() as BlockId], &[&branch_args]);
 }

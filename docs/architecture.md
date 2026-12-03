@@ -27,7 +27,7 @@ backend that does not use Cranelift. The driver supports these targets:
 The C++ path needs the `edg/` submodule and the `cxx` feature. The native
 backend is the small default (no Cranelift dependency); Cranelift is the
 production backend and the only one that currently emits Windows, RISC-V,
-exception handling, and F80/F128 code. The native backend also emits
+and F80/F128 code. The native backend also emits
 big-endian PowerPC64 ELFv1 objects (PS3-era PowerPC 2.02 + AltiVec;
 integer division goes through the libgcc `__divdi3` family).
 
@@ -95,7 +95,7 @@ Notes:
 | Middle | `glcc_mir` | Language-agnostic SSA IR with aggregate types, the optimization pass suite, coroutine lowering, verifier, debug records, and text parse/print. |
 | Backends | `glcc_backend` | The `MirBackend` trait, `EmitOptions`, `Emitted`, and `Registry`; adapters for Cranelift and the native backend, plus Win64 unwind emission and a feature-gated `template` reference backend (integer-only x86-64). |
 | Backends | `glcc_lower_cl` | MIR → Cranelift CLIF. Owns the target/ABI logic (`abi/`), F80/F128 software support (`quad/`), inline asm, `.eh_frame`, and `.init_array`. |
-| Backends | `glcc_codegen` | The Cranelift-free native backend: MIR → machine IR → selection → regalloc2 → frame layout → encoding → ELF. x86-64, AArch64, and big-endian PowerPC64 Linux. |
+| Backends | `glcc_codegen` | The Cranelift-free native backend: MIR → machine IR → selection → regalloc2 → frame layout → encoding → ELF. x86-64, AArch64, and big-endian PowerPC64 Linux. Itanium zero-cost EH (`.eh_frame`, `.gcc_except_table`, `DW.ref` slots) on x86-64 Linux. |
 | Backends | `glcc_dwarf` | Backend-neutral DWARF emission from `LoweredDebug` records via gimli; used by both object backends. |
 | Backends | `glasm`, `glasm_data` | Native assembler ported from nasm. Full x86-64, hand-written AArch64 and RISC-V encoders, GAS/AT&T front end, ELF output (PowerPC64 ELF output only; its GAS frontend is not implemented). `glasm_data` holds the committed generated instruction table. |
 | Consumers | `glcc` (root) | The driver binary and its integration tests. `src/driver.rs` is a facade over `src/driver/{args,job,env,preprocess,compile,backend,asm,link,edg,process,run,tests}.rs`. |

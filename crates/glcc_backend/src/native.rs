@@ -56,8 +56,8 @@ impl MirBackend for NativeBackend {
         if !support::is_linux(&options.target) {
             return Err("only emits ELF objects (the target OS is not Linux)".into());
         }
-        if support::has_personality(module) {
-            return Err(support::unsupported("exception handling"));
+        if support::has_personality(module) && arch != glcc_codegen::Arch::X86_64 {
+            return Err(support::unsupported("exception handling on this target"));
         }
         // want_asm=false: the driver discards the printer's listing,
         // so object::emit skips building it. GLCC_NATIVE_DUMP still

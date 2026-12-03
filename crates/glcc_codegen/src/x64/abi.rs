@@ -152,6 +152,8 @@ impl AbiImpl for SysV {
                 ],
             ));
         }
+        f.frame.saved_regs = saved.clone();
+        f.frame.prologue_len = pre.len() as u32;
         entry.insts.splice(0..0, pre);
     }
 

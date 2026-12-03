@@ -1121,6 +1121,50 @@ fn native_extern_globals_stay_undefined() {
 
 #[cfg(feature = "native")]
 #[test]
+fn native_emits_exception_handling_metadata() {
+    if !Backend::Native.is_enabled() {
+        return;
+    }
+    const MIR: &str = r#"
+.extern @__cxa_allocate_exception sig=(i64) -> ptr(void)
+.extern @__cxa_throw sig=(ptr(void), ptr(void), ptr(void)) -> void
+.extern @__gxx_personality_v0 sig=() -> i32
+.dataextern @_ZTIi ty=ptr(void)
+.func @thrower sig=(i32) -> void
+.params %0:i32
+b0:
+  %1:ptr(void) = call.ext @__cxa_allocate_exception i64 4
+  store %1, %0
+  %2:ptr(void) = globaladdr @_ZTIi
+  call.ext @__cxa_throw ptr(void) %1, ptr(void) %2, ptr(void) null
+  unreachable
+.func @catcher sig=(i32) -> i32 personality=@__gxx_personality_v0
+.params %0:i32
+b0:
+  invoke @thrower sig=(i32) -> void, i32 %0 to b1 unwind b2
+b1():
+  ret -1
+b2(%3:ptr(void), %4:i64) .lpad [catch @_ZTIi]:
+  %5:i32 = eh.typeid @_ZTIi
+  ret %5
+"#;
+    let module = glcc_mir::parse_module(MIR).expect("EH MIR parses");
+    let (bytes, _) = emit_object(module, String::new(), Target::LP64, true, true, false, OptLevel::None, Backend::Native).expect("native EH emit");
+    assert_eq!(&bytes[..4], b"\x7fELF");
+    assert!(has_section(&bytes, b".eh_frame"), "missing .eh_frame");
+    assert!(has_section(&bytes, b".gcc_except_table"), "missing LSDA section");
+    assert!(has_section(&bytes, b".data.rel.local"), "missing DW.ref storage");
+    assert!(has_section(&bytes, b".debug_info"), "missing .debug_info with -g");
+
+    // Landpad metadata exists only for x86-64 so far; other native
+    // targets must fail loudly instead of emitting a frame the unwinder
+    // would misread.
+    let module = glcc_mir::parse_module(MIR).expect("EH MIR parses");
+    assert!(emit_object(module, String::new(), Target::AARCH64, false, true, false, OptLevel::None, Backend::Native).is_err());
+}
+
+#[cfg(feature = "native")]
+#[test]
 fn native_ppc64_emits_big_endian_elfv1_descriptors() {
     let src = "long add(long a, long b) { return a + b; }\n";
     let (bytes, _) = compile_source(src, Flavor::C, Target::PPC64, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)

@@ -256,8 +256,14 @@ mod native_adapter {
     }
 
     #[test]
-    fn rejects_exception_handling() {
-        let error = NativeBackend.emit(&eh_module(), &EmitOptions::new(Target::X86_64)).expect_err("EH is unsupported");
+    fn emits_exception_handling_on_x86_64() {
+        let emitted = NativeBackend.emit(&eh_module(), &EmitOptions::new(Target::X86_64)).expect("native EH emit");
+        assert!(elf_object(&emitted), "expected an ELF image");
+    }
+
+    #[test]
+    fn rejects_exception_handling_on_other_arches() {
+        let error = NativeBackend.emit(&eh_module(), &EmitOptions::new(Target::AARCH64)).expect_err("EH is unsupported on aarch64");
         assert!(error.contains("exception handling"), "{error}");
     }
 }
