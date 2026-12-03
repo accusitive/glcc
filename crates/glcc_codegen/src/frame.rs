@@ -21,7 +21,10 @@ pub fn layout(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         slot.offset = base + slot.size;
         cursor = base + slot.size;
     }
-    f.frame.frame_size = align_up(cursor, 16);
+    // Win64's shadow store is required at every call site, so the frame
+    // always reserves at least that much outgoing space.
+    let outgoing = f.frame.outgoing_args.max(isa.abi().shadow_space().max(0) as u32);
+    f.frame.frame_size = align_up(cursor + outgoing, 16);
 }
 
 /// Frame-index bases become frame-pointer-relative memory operands

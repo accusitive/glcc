@@ -27,6 +27,9 @@ pub(crate) struct FuncFrame {
     pub saved: Vec<u8>,
     /// End offset of each prologue instruction, function-relative.
     pub prologue_ends: Vec<u32>,
+    /// Bytes the prologue subtracts from rsp (after the callee-saved
+    /// pushes), for the SEH `ALLOC` unwind code.
+    pub stack_adjust: u32,
     pub eh: Option<FuncEh>,
 }
 
@@ -222,7 +225,7 @@ fn dwref_slot(
         sect: Some(section),
         value: offset as i64,
     });
-    let (r_type, pcrel, size) = isa.elf_reloc(RelocKind::Abs64);
+    let (r_type, pcrel, size) = isa.reloc(RelocKind::Abs64);
     asm.relocs.push(Reloc {
         section,
         offset: offset as i64,
@@ -244,7 +247,7 @@ fn align_to(data: &mut Vec<u8>, align: usize) {
 }
 
 fn pcrel32(isa: &'static dyn TargetIsa) -> (u32, bool, u8) {
-    isa.elf_reloc(RelocKind::PcRel32)
+    isa.reloc(RelocKind::PcRel32)
 }
 
 fn patch_length(data: &mut [u8], start: usize) {
@@ -311,6 +314,10 @@ pub(crate) fn emit(
 ) -> Result<(), String> {
     if isa.name() != "x86_64" || frames.is_empty() {
         return Ok(());
+    }
+    if isa.coff() {
+        // Windows uses SEH `.pdata`/`.xdata`, emitted below.
+        return emit_seh(asm, isa, mir, global_syms, frames);
     }
     let text_section = ensure_section(asm, ".text", SectionFlags::Text, 16);
     let lsda_section = ensure_section(asm, ".gcc_except_table", SectionFlags::Rodata, 4);
@@ -444,4 +451,173 @@ pub(crate) fn emit(
     asm.sections[eh_frame].data = data;
     asm.relocs.append(&mut relocs);
     Ok(())
+}
+
+/// Unwind opcodes (`UNWIND_CODE.UnwindOp`) used by the prologue shape
+/// the x86-64 ABI emits: pushes and one stack allocation.
+const UWOP_PUSH_NONVOL: u8 = 0;
+const UWOP_ALLOC_LARGE: u8 = 1;
+const UWOP_ALLOC_SMALL: u8 = 2;
+
+/// Windows x64 exception handling: a `RUNTIME_FUNCTION` in `.pdata` per
+/// function pointing at its `UNWIND_INFO` in `.xdata`. Functions with a
+/// personality carry `UNW_FLAG_EHANDLER|UHANDLER`, the mingw
+/// `__gxx_personality_seh0` dispatcher, and the same Itanium LSDA bytes
+/// the ELF path builds (libgcc's `_GCC_specific_handler` feeds them to
+/// `__gxx_personality_v0` unchanged).
+fn emit_seh(
+    asm: &mut AsmModule,
+    isa: &'static dyn TargetIsa,
+    mir: &glcc_mir::Module,
+    global_syms: &[Option<usize>],
+    frames: &mut [FuncFrame],
+) -> Result<(), String> {
+    let text_section = ensure_section(asm, ".text", SectionFlags::Text, 16);
+    let pdata_section = ensure_section(asm, ".pdata", SectionFlags::Rodata, 4);
+    let xdata_section = ensure_section(asm, ".xdata", SectionFlags::Rodata, 4);
+    let mut dwref_section: Option<usize> = None;
+    let mut dwref_cache: HashMap<String, usize> = HashMap::new();
+    let personality = seh_personality_symbol(asm);
+
+    let (rva_type, _, rva_size) = isa.reloc(RelocKind::Abs32NB);
+    let (pcrel_type, pcrel, pcrel_size) = isa.reloc(RelocKind::PcRel32);
+
+    let mut xdata: Vec<u8> = Vec::new();
+    let mut xrelocs: Vec<Reloc> = Vec::new();
+    let mut pdata: Vec<u8> = Vec::new();
+    let mut prelocs: Vec<Reloc> = Vec::new();
+
+    for frame in frames.iter_mut() {
+        let has_eh = frame.eh.as_ref().is_some_and(|eh| !eh.sites.is_empty());
+
+        // Unwind codes describe how to undo the prologue, ordered by
+        // descending prologue offset. rbp is an ordinary pushed
+        // nonvolatile here (the frame pointer is set from rsp, so no
+        // `SET_FPREG` is needed: undoing the pushes and the allocation
+        // reaches the caller's rsp).
+        let mut codes: Vec<(u16, u8, u8, Vec<u16>)> = Vec::new();
+        if let Some(&end) = frame.prologue_ends.first() {
+            codes.push((end as u16, UWOP_PUSH_NONVOL, 5, Vec::new()));
+        }
+        for (i, &reg) in frame.saved.iter().enumerate() {
+            if let Some(&end) = frame.prologue_ends.get(i + 2) {
+                codes.push((end as u16, UWOP_PUSH_NONVOL, reg, Vec::new()));
+            }
+        }
+        if frame.stack_adjust > 0 {
+            let end = frame.prologue_ends.last().copied().unwrap_or(0) as u16;
+            let n = frame.stack_adjust;
+            if n <= 128 && n % 8 == 0 {
+                codes.push((end, UWOP_ALLOC_SMALL, (n / 8 - 1) as u8, Vec::new()));
+            } else if n % 8 == 0 && n / 8 <= u16::MAX as u32 {
+                codes.push((end, UWOP_ALLOC_LARGE, 0, vec![(n / 8) as u16]));
+            } else {
+                codes.push((end, UWOP_ALLOC_LARGE, 1, vec![(n & 0xffff) as u16, (n >> 16) as u16]));
+            }
+        }
+        codes.sort_by(|a, b| b.0.cmp(&a.0));
+
+        let mut code_bytes: Vec<u8> = Vec::new();
+        // Slot count excludes the even-length padding: the unwinder
+        // walks exactly this many `UNWIND_CODE` entries.
+        let mut code_slots = 0usize;
+        for (offset, op, info, extra) in &codes {
+            code_bytes.push(*offset as u8);
+            code_bytes.push((op & 0xf) | (info << 4));
+            for slot in extra {
+                code_bytes.extend_from_slice(&slot.to_le_bytes());
+            }
+            code_slots += 1 + extra.len();
+        }
+        if code_bytes.len() % 4 != 0 {
+            code_bytes.extend_from_slice(&[0, 0]);
+        }
+
+        align_to(&mut xdata, 4);
+        let info_off = xdata.len();
+        let prologue_end = frame.prologue_ends.last().copied().unwrap_or(0).min(255) as u8;
+        let flags: u8 = if has_eh { 3 } else { 0 }; // EHANDLER | UHANDLER
+        xdata.push(1 | (flags << 3));
+        xdata.push(prologue_end);
+        xdata.push(code_slots as u8);
+        xdata.push(0); // FrameRegister = 0: no SET_FPREG
+        xdata.extend_from_slice(&code_bytes);
+
+        if let Some(eh) = frame.eh.as_mut().filter(|_| has_eh) {
+            let handler_off = xdata.len();
+            xdata.extend_from_slice(&[0u8; 4]);
+            xrelocs.push(Reloc {
+                section: xdata_section,
+                offset: handler_off as i64,
+                size: rva_size,
+                pcrel: false,
+                addend: 0,
+                target: RelocTarget::Symbol(personality),
+                r_type: rva_type,
+            });
+
+            let (bytes, slots) = build_lsda(&eh.sites, eh.type_table.len());
+            let lsda_off = xdata.len();
+            xdata.extend_from_slice(&bytes);
+            eh.lsda = Some(lsda_off as u32);
+            for (slot, entry) in slots.iter().zip(&eh.type_table) {
+                let Some(global) = entry else { continue };
+                let symbol = global_syms[global.index()].ok_or_else(|| format!("typeinfo {} has no symbol", mir.globals[*global].name))?;
+                let name = &mir.globals[*global].name;
+                let slot_symbol = dwref_slot(asm, &mut dwref_section, &mut dwref_cache, isa, name, symbol);
+                xrelocs.push(Reloc {
+                    section: xdata_section,
+                    offset: (lsda_off + slot) as i64,
+                    size: pcrel_size,
+                    pcrel,
+                    addend: 0,
+                    target: RelocTarget::Symbol(slot_symbol),
+                    r_type: pcrel_type,
+                });
+            }
+        }
+
+        let entry = pdata.len();
+        pdata.extend_from_slice(&[0u8; 12]);
+        for (field, target, addend) in [
+            (0, text_section, frame.start as i64),
+            (4, text_section, (frame.start + frame.len) as i64),
+            (8, xdata_section, info_off as i64),
+        ] {
+            prelocs.push(Reloc {
+                section: pdata_section,
+                offset: (entry + field) as i64,
+                size: rva_size,
+                pcrel: false,
+                addend,
+                target: RelocTarget::Section(target),
+                r_type: rva_type,
+            });
+        }
+    }
+
+    asm.sections[xdata_section].data = xdata;
+    asm.relocs.append(&mut xrelocs);
+    asm.sections[pdata_section].data = pdata;
+    asm.relocs.append(&mut prelocs);
+    Ok(())
+}
+
+/// The mingw C++ personality: libgcc's SEH dispatcher around
+/// `__gxx_personality_v0`.
+fn seh_personality_symbol(asm: &mut AsmModule) -> usize {
+    if let Some(index) = asm.symbols.iter().position(|s| s.name == "__gxx_personality_seh0") {
+        return index;
+    }
+    asm.symbols.push(Symbol {
+        name: "__gxx_personality_seh0".to_string(),
+        defined: false,
+        seen: true,
+        extern_: true,
+        global: true,
+        weak: false,
+        sect: None,
+        value: 0,
+    });
+    asm.symbols.len() - 1
 }

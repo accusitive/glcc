@@ -112,6 +112,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     // allocator sees a use, not a def).
     if let Some(res) = result {
         if matches!(sel.isa.abi().ret_loc(&sig.ret), RetLoc::Memory) {
+            let sret_reg = sel.isa.abi().sret_reg();
             let ty = mir.values[res].ty.clone();
             let slot = sel.ensure_slot(res, ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
             let addr = sel.alloc_vreg();
@@ -120,7 +121,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 Width::W64,
                 smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None })],
             ));
-            ops.push(Operand::FixedReg(Reg::V(addr), PReg::gpr(regs::RDI)));
+            ops.push(Operand::FixedReg(Reg::V(addr), sret_reg));
             gp = 1;
         }
     }
@@ -129,6 +130,31 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
         let ty = sig.params.get(idx).unwrap_or(&mir.values[*arg].ty).clone();
         idx += 1;
         match sel.isa.abi().param_loc(gp, fp, &ty) {
+            ParamLoc::Reg(preg) if sel.isa.abi().aggregate_by_ref(&ty) => {
+                // The convention passes this aggregate by reference: the
+                // caller's object is copied into a frame temporary and
+                // the argument register carries that copy's address
+                // (the callee may write through it, so it must not be
+                // the caller's own object).
+                let align = glcc_mir::ty::ty_align(&ty).max(1).max(8);
+                let src = sel.mem_of(mir, *arg);
+                let slot = sel.slot(ty.size_bytes().max(1) as u32, align as u32);
+                let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                copy_bytes(sel, &dst, &src, ty.size_bytes(), align);
+                let addr = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    op_id(Op::Lea),
+                    Width::W64,
+                    smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Mem(dst)],
+                ));
+                match preg.class {
+                    crate::machine::RegClass::Gpr => gp += 1,
+                    crate::machine::RegClass::Vec => fp += 1,
+                }
+                // A pinned operand: no post-RA argument move is needed,
+                // so it does not join `call_args`.
+                ops.push(Operand::FixedReg(Reg::V(addr), preg));
+            }
             ParamLoc::Reg(preg) => {
                 match preg.class {
                     crate::machine::RegClass::Gpr => gp += 1,
@@ -170,18 +196,27 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             ParamLoc::Stack => {
                 // Stack arguments consume no register slot; the
                 // parameter index advanced above.
-                let align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64;
+                let by_ref = sel.isa.abi().aggregate_by_ref(&ty);
+                let align = if by_ref { 8 } else { glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64 };
                 stack_off = (stack_off + align - 1) / align * align;
                 let slot = stack_off;
-                stack_off += ty.size_bytes().next_multiple_of(8) as i64;
+                stack_off += if by_ref { 8 } else { ty.size_bytes().next_multiple_of(8) as i64 };
                 stack.push((*arg, slot, ty.clone()));
             }
         }
     }
-    // Stack arguments: reserve (16-aligned) scratch below rsp, store
-    // each argument at [rsp + off] (first stack argument lowest), and
-    // pop it all after the call. The callee reads them at rbp+16+.
-    let stack_bytes = if stack.is_empty() {
+    // Win64 reserves a 32-byte shadow store below rsp on every call, and
+    // stack-passed arguments follow it. It keeps rsp fixed inside the
+    // body (the unwind metadata only describes the prologue), so that
+    // whole area is part of the frame and the prologue allocates it.
+    // SysV has no shadow, and reserves the outgoing area around each
+    // call instead.
+    let shadow = sel.isa.abi().shadow_space();
+    let stack_bytes = if shadow > 0 {
+        let total = ((shadow + stack_off) as u64).next_multiple_of(16) as u32;
+        sel.f.frame.outgoing_args = sel.f.frame.outgoing_args.max(total);
+        0
+    } else if stack.is_empty() {
         0
     } else {
         let total = (stack_off as u64).next_multiple_of(16) as i64;
@@ -190,7 +225,40 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             Width::W64,
             smallvec::smallvec![Operand::Reg(Reg::P(PReg::gpr(regs::RSP))), Operand::Reg(Reg::P(PReg::gpr(regs::RSP))), Operand::Imm(total)],
         ));
+        total
+    };
+    if shadow > 0 || !stack.is_empty() {
         for (arg, off, ty) in stack.iter() {
+            if sel.isa.abi().aggregate_by_ref(ty) {
+                // By-reference aggregate: the outgoing slot holds the
+                // address of a caller-made copy.
+                let align = glcc_mir::ty::ty_align(ty).max(1).max(8);
+                let src = sel.mem_of(mir, *arg);
+                let slot = sel.slot(ty.size_bytes().max(1) as u32, align as u32);
+                let tmp = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                copy_bytes(sel, &tmp, &src, ty.size_bytes(), align);
+                let addr = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    op_id(Op::Lea),
+                    Width::W64,
+                    smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Mem(tmp)],
+                ));
+                sel.emit(MInst::new(
+                    op_id(Op::Store),
+                    Width::W64,
+                    smallvec::smallvec![
+                        Operand::Reg(Reg::V(addr)),
+                        Operand::Mem(crate::machine::MemOperand {
+                            base: Some(Reg::P(PReg::gpr(regs::RSP))),
+                            index: None,
+                            scale: 0,
+                            disp: shadow + *off,
+                            sym: None,
+                        }),
+                    ],
+                ));
+                continue;
+            }
             if ty.is_aggregate() {
                 // By-value aggregate: copy the bytes into the slot.
                 let src = sel.mem_of(mir, *arg);
@@ -198,7 +266,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     base: Some(Reg::P(PReg::gpr(regs::RSP))),
                     index: None,
                     scale: 0,
-                    disp: *off,
+                    disp: shadow + *off,
                     sym: None,
                 };
                 copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(ty).max(1).max(8) as u64);
@@ -219,19 +287,18 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                         base: Some(Reg::P(PReg::gpr(regs::RSP))),
                         index: None,
                         scale: 0,
-                        disp: *off,
+                        disp: shadow + *off,
                         sym: None,
                     }),
                 ],
             ));
         }
-        total
-    };
-    if sig.variadic {
+    }
+    if sig.variadic && shadow == 0 {
         // SysV: %al holds the number of vector registers used. The
         // count is pinned in %rax for the call; a fixed early use
         // under a fixed late def of the same register is the
-        // combination regalloc2 supports.
+        // combination regalloc2 supports. Win64 passes no such count.
         let zero = sel.alloc_vreg();
         sel.emit(MInst::new(
             sel.isa.const_move_op(fp as i64),

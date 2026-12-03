@@ -115,7 +115,7 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
                     }),
                 ],
             );
-            call.call_args = Some(smallvec::smallvec![crate::machine::PReg::gpr(super::regs::RDI)]);
+            call.call_args = Some(smallvec::smallvec![sel.isa.abi().arg_regs()[0]]);
             sel.emit(call);
             sel.emit(MInst::new(OpId::UNREACHABLE, Width::W64, smallvec::smallvec![]));
             true

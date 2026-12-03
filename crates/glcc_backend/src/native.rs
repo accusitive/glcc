@@ -1,18 +1,18 @@
 //! Adapter for the in-repo machine-code backend (`glcc_codegen`).
 
-use glcc_frontend::target::Arch;
+use glcc_frontend::target::{Arch, Env, Os};
 use glcc_mir::Module;
 
 use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target, support};
 
-/// MIR → machine IR → regalloc2 → encoded ELF, without Cranelift.
+/// MIR → machine IR → regalloc2 → encoded object, without Cranelift.
 ///
 /// x86-64, AArch64, and big-endian PowerPC64 Linux, integer and F32/F64
-/// code; it has no Windows, RISC-V, exception-handling, or PIC mode yet.
-/// `pic` and
-/// `opt_level` are accepted but have no effect: register allocation and
-/// encoding are already position-independent where they can be, and MIR
-/// optimization happens before the backend runs.
+/// code, plus Windows x86-64 (Win64 calling convention, COFF objects,
+/// Itanium-style SEH for the mingw toolchain). RISC-V is not wired up.
+/// `pic` and `opt_level` are accepted but have no effect: register
+/// allocation and encoding are already position-independent where they
+/// can be, and MIR optimization happens before the backend runs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NativeBackend;
 
@@ -28,11 +28,12 @@ impl NativeBackend {
 /// one. `supports` and `emit` both go through this, so they cannot
 /// disagree about which targets exist.
 fn codegen_arch(target: &Target) -> Option<glcc_codegen::Arch> {
-    match target.arch {
-        Arch::X86_64 => Some(glcc_codegen::Arch::X86_64),
-        Arch::Aarch64 => Some(glcc_codegen::Arch::Aarch64),
-        Arch::Riscv64 => None,
-        Arch::Ppc64 => Some(glcc_codegen::Arch::Ppc64),
+    match (target.arch, target.os) {
+        (Arch::X86_64, Os::Windows) => Some(glcc_codegen::Arch::X86_64Win),
+        (Arch::X86_64, _) => Some(glcc_codegen::Arch::X86_64),
+        (Arch::Aarch64, _) => Some(glcc_codegen::Arch::Aarch64),
+        (Arch::Riscv64, _) => None,
+        (Arch::Ppc64, _) => Some(glcc_codegen::Arch::Ppc64),
     }
 }
 
@@ -42,7 +43,14 @@ impl MirBackend for NativeBackend {
     }
 
     fn supports(&self, target: &Target) -> bool {
-        support::is_linux(target) && codegen_arch(target).is_some()
+        let os_supported = match (target.os, target.arch) {
+            (Os::Linux, _) => true,
+            // Win64 codegen exists for x86-64 only, and the SEH
+            // personality is the mingw (Itanium-ABI) one.
+            (Os::Windows, Arch::X86_64) => target.env == Env::Gnu,
+            (Os::Windows, _) => false,
+        };
+        os_supported && codegen_arch(target).is_some()
     }
 
     fn emit(&self, module: &Module, options: &EmitOptions) -> Result<Emitted, BackendError> {
@@ -53,10 +61,10 @@ impl MirBackend for NativeBackend {
             }
         }
         let arch = codegen_arch(&options.target).ok_or_else(|| support::unsupported("this target"))?;
-        if !support::is_linux(&options.target) {
-            return Err("only emits ELF objects (the target OS is not Linux)".into());
+        if !self.supports(&options.target) {
+            return Err(support::unsupported("this target"));
         }
-        if support::has_personality(module) && arch != glcc_codegen::Arch::X86_64 {
+        if support::has_personality(module) && !matches!(arch, glcc_codegen::Arch::X86_64 | glcc_codegen::Arch::X86_64Win) {
             return Err(support::unsupported("exception handling on this target"));
         }
         // want_asm=false: the driver discards the printer's listing,

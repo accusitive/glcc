@@ -10,7 +10,7 @@
 use std::sync::OnceLock;
 
 use glcc_backend::{EmitOptions, Emitted, Registry};
-use glcc_frontend::target::{Os, Target};
+use glcc_frontend::target::Target;
 use glcc_mir::OptLevel;
 
 /// Which code generator lowers MIR to machine code.
@@ -117,12 +117,6 @@ pub(crate) fn emit_object(
     if !mir_backend.supports(&target) {
         eprintln!("glcc: error: the {} backend does not yet support this target{}", backend.name(), cranelift_hint());
         return Err(());
-    }
-    if backend == Backend::Native {
-        if target.os != Os::Linux {
-            eprintln!("glcc: error: the native backend only emits ELF{}", cranelift_hint());
-            return Err(());
-        }
     }
     let options = EmitOptions { target, debug, pic, kernel_code_model, opt_level };
     // File-scope and naked asm is per-TU GAS text for the driver's

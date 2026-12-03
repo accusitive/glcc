@@ -30,6 +30,9 @@ pub use x64::FRAG_LOCAL;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Arch {
     X86_64,
+    /// Windows x86-64: the same instruction set as [`Arch::X86_64`] with
+    /// the Win64 calling convention and COFF objects.
+    X86_64Win,
     Aarch64,
     /// 64-bit big-endian PowerPC (ELFv1, PS3-era PowerPC 2.02).
     Ppc64,
@@ -39,6 +42,7 @@ impl Arch {
     pub fn isa(self) -> &'static dyn TargetIsa {
         match self {
             Arch::X86_64 => &x64::X64_ISA,
+            Arch::X86_64Win => &x64::X64_WIN64_ISA,
             Arch::Aarch64 => &aarch64::A64_ISA,
             Arch::Ppc64 => &ppc64::PPC64_ISA,
         }

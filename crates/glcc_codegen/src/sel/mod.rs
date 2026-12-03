@@ -187,6 +187,7 @@ impl<'a> FuncSel<'a> {
             value_slots: Vec::new(),
             personality: mir.personality,
             eh_type_table,
+            refptrs: Vec::new(),
         };
         for chain in eh_chains {
             f.blocks.push(MBlock {

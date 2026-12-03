@@ -4,9 +4,9 @@
 //! checks whose meaning must not drift between a backend's `supports` and
 //! its `emit`, and the error wording the driver relies on.
 
-/// Whether `target` is a Linux target (the only OS the native and
-/// template adapters emit).
-#[cfg(any(feature = "native", feature = "template"))]
+/// Whether `target` is a Linux target (the only OS the template
+/// adapter emits).
+#[cfg(feature = "template")]
 pub(crate) fn is_linux(target: &crate::Target) -> bool {
     target.os == glcc_frontend::target::Os::Linux
 }

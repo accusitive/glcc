@@ -27,6 +27,37 @@ pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTar
         ));
         return;
     }
+    // PE objects: an external data symbol may be imported from a DLL,
+    // in which case the linker has no link-time address for it and
+    // rewrites a RIP-relative reference into a 32-bit absolute that the
+    // loader cannot widen. Route those through a local pointer slot the
+    // linker fills in (the `.refptr.X` trick MinGW GCC uses).
+    if sel.isa.coff() {
+        if let SymTarget::Global(g) = target {
+            if sel.module.globals[g].external {
+                let name = format!("__glcc_refptr_{}", sel.module.globals[g].name);
+                if !sel.f.refptrs.iter().any(|(n, _)| *n == name) {
+                    sel.f.refptrs.push((name.clone(), g));
+                }
+                let name: &'static str = Box::leak(name.into_boxed_str());
+                sel.emit(MInst::new(
+                    op_id(Op::Load),
+                    Width::W64,
+                    smallvec::smallvec![
+                        Operand::Reg(Reg::V(dst)),
+                        Operand::Mem(crate::machine::MemOperand {
+                            base: None,
+                            index: None,
+                            scale: 0,
+                            disp: 0,
+                            sym: Some(SymOperand { target: SymTarget::Named(name), reloc: crate::machine::RelocKind::PcRel32, addend: 0 }),
+                        })
+                    ],
+                ));
+                return;
+            }
+        }
+    }
     // Function addresses use PLT32 like direct calls do: under PIE a
     // plain PC32 against an undefined function symbol (the linker does
     // not create a PLT entry for it) fails to link. The linker resolves

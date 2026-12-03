@@ -21,6 +21,33 @@ pub const R15: u8 = 15;
 
 pub const CL: u8 = RCX;
 
+/// Win64 integer argument registers, in order. Unlike SysV every
+/// argument (integer or floating) takes the next slot, so these pair
+/// positionally with `WIN64_VEC_ARG_REGS`.
+pub const WIN64_ARG_REGS: &[PReg] = &[PReg::gpr(RCX), PReg::gpr(RDX), PReg::gpr(R8), PReg::gpr(R9)];
+
+/// Win64 floating-point argument registers, in argument order.
+pub const WIN64_VEC_ARG_REGS: &[PReg] = &[PReg::vec(0), PReg::vec(1), PReg::vec(2), PReg::vec(3)];
+
+/// Win64 volatile registers. `rdi`/`rsi` are callee-saved there, and
+/// `xmm6`-`xmm15` are never allocated, so the vector half stops at
+/// `xmm5`.
+pub const WIN64_CALLER_SAVED: &[PReg] = &[
+    PReg::gpr(RAX),
+    PReg::gpr(RCX),
+    PReg::gpr(RDX),
+    PReg::gpr(R8),
+    PReg::gpr(R9),
+    PReg::gpr(R10),
+    PReg::gpr(R11),
+    PReg::vec(0),
+    PReg::vec(1),
+    PReg::vec(2),
+    PReg::vec(3),
+    PReg::vec(4),
+    PReg::vec(5),
+];
+
 /// SysV integer argument registers, in order.
 pub const ARG_REGS: &[PReg] = &[PReg::gpr(RDI), PReg::gpr(RSI), PReg::gpr(RDX), PReg::gpr(RCX), PReg::gpr(R8), PReg::gpr(R9)];
 

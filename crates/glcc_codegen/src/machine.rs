@@ -150,6 +150,10 @@ pub enum RelocKind {
     /// 32-bit absolute field sign-extended to 64 bits (`R_X86_64_32S`;
     /// x86-64 `push $label` and similar code immediates).
     Abs32S,
+    /// 32-bit image-relative field (`IMAGE_REL_AMD64_ADDR32NB`): the
+    /// PE `.pdata`/`.xdata` metadata addresses frames by RVA, not VA.
+    /// Not representable in ELF, where it is only used on Windows.
+    Abs32NB,
     /// 32-bit RIP-relative field (x86-64 `lea`, direct calls want
     /// [`RelocKind::Plt32`]).
     PcRel32,
@@ -502,6 +506,15 @@ pub struct FrameInfo {
     /// Number of instructions the prologue prepended to the entry block.
     /// The object layer uses it to advance the CFI past each push.
     pub prologue_len: u32,
+    /// Bytes the prologue subtracts from the stack pointer beyond the
+    /// callee-saved pushes, including alignment padding. Windows SEH
+    /// unwind codes describe this as the frame's `ALLOC`.
+    pub stack_adjust: u32,
+    /// Outgoing argument area (shadow store plus stack-passed arguments)
+    /// reserved at the bottom of the frame. Win64 keeps `rsp` fixed
+    /// inside the body, so call sites cannot adjust it: the unwind
+    /// metadata only describes the prologue.
+    pub outgoing_args: u32,
 }
 
 /// A machine function: blocks of instructions with virtual registers.
@@ -527,4 +540,10 @@ pub struct MFunction {
     /// Type table in landing-pad clause order: a `None` entry is a
     /// catch-all slot. Cleanup clauses are not type-table entries.
     pub eh_type_table: Vec<Option<glcc_mir::Global>>,
+    /// External data symbols whose address this function materializes.
+    /// Windows objects reference them through a local pointer slot: a
+    /// DLL import has no link-time address, and COFF has no
+    /// pc-relative form for one. Each entry is the local slot's symbol
+    /// name plus the external global it points at.
+    pub refptrs: Vec<(String, glcc_mir::Global)>,
 }

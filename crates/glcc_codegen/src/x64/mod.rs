@@ -28,9 +28,15 @@ use tables::{Op, op_id, op_of};
 
 pub use asm::FRAG_LOCAL;
 
-pub struct X64;
+pub struct X64 {
+    /// Windows x64 (COFF) rather than SysV (ELF): selects the calling
+    /// convention and its register file.
+    win64: bool,
+}
 
-pub static X64_ISA: X64 = X64;
+pub static X64_ISA: X64 = X64 { win64: false };
+
+pub static X64_WIN64_ISA: X64 = X64 { win64: true };
 
 impl TargetIsa for X64 {
     fn name(&self) -> &'static str {
@@ -38,7 +44,11 @@ impl TargetIsa for X64 {
     }
 
     fn reginfo(&self) -> &'static crate::isa::RegInfo {
-        &tables::REGINFO
+        if self.win64 {
+            &tables::REGINFO_WIN64
+        } else {
+            &tables::REGINFO
+        }
     }
 
     fn opcodes(&self) -> &'static crate::isa::OpcodeTable {
@@ -50,7 +60,11 @@ impl TargetIsa for X64 {
     }
 
     fn abi(&self) -> &'static dyn crate::isa::AbiImpl {
-        &abi::SysV
+        if self.win64 {
+            &abi::Win64
+        } else {
+            &abi::SysV
+        }
     }
 
     fn const_move_op(&self, value: i64) -> OpId {
@@ -126,8 +140,20 @@ impl TargetIsa for X64 {
         enc::encode(f, inst, out);
     }
 
-    fn elf_reloc(&self, kind: crate::machine::RelocKind) -> (u32, bool, u8) {
+    fn reloc(&self, kind: crate::machine::RelocKind) -> (u32, bool, u8) {
         use crate::machine::RelocKind as K;
+        if self.win64 {
+            // PE `IMAGE_REL_AMD64_*`: COFF has no sign-extended absolute
+            // form, so `Abs32S` shares `ADDR32` (the backend never
+            // addresses above 2 GB).
+            return match kind {
+                K::PcRel32 | K::Plt32 => (object::pe::IMAGE_REL_AMD64_REL32.0.into(), true, 4),
+                K::Abs64 => (object::pe::IMAGE_REL_AMD64_ADDR64.0.into(), false, 8),
+                K::Abs32 | K::Abs32S => (object::pe::IMAGE_REL_AMD64_ADDR32.0.into(), false, 4),
+                K::Abs32NB => (object::pe::IMAGE_REL_AMD64_ADDR32NB.0.into(), false, 4),
+                _ => panic!("glcc native backend: x86-64 cannot emit {kind:?} relocation fields"),
+            };
+        }
         match kind {
             K::PcRel32 => (object::elf::R_X86_64_PC32.0, true, 4),
             K::Plt32 => (object::elf::R_X86_64_PLT32.0, true, 4),
@@ -138,8 +164,16 @@ impl TargetIsa for X64 {
         }
     }
 
-    fn elf_data_relocs(&self) -> (u32, u32) {
-        (object::elf::R_X86_64_64.0, object::elf::R_X86_64_32.0)
+    fn data_relocs(&self) -> (u32, u32) {
+        if self.win64 {
+            (object::pe::IMAGE_REL_AMD64_ADDR64.0.into(), object::pe::IMAGE_REL_AMD64_ADDR32.0.into())
+        } else {
+            (object::elf::R_X86_64_64.0, object::elf::R_X86_64_32.0)
+        }
+    }
+
+    fn coff(&self) -> bool {
+        self.win64
     }
 
     fn asm_arch(&self) -> glasm::Arch {

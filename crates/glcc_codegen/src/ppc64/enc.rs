@@ -744,6 +744,7 @@ mod tests {
             value_slots: Vec::new(),
             personality: None,
             eh_type_table: Vec::new(),
+            refptrs: Vec::new(),
         }
     }
 

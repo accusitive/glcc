@@ -236,15 +236,24 @@ pub trait TargetIsa: Sync {
         text[at..at + 4].copy_from_slice(&(delta as i32).to_le_bytes());
     }
 
-    /// ELF relocation parameters for a symbol field of `kind`:
-    /// (r_type, pcrel, field size in bytes).
-    fn elf_reloc(&self, kind: crate::machine::RelocKind) -> (u32, bool, u8);
+    /// Relocation parameters for a symbol field of `kind` in this
+    /// target's object format: (type, pcrel, field size in bytes). The
+    /// type is an ELF `r_type` for ELF and a PE `IMAGE_REL_*` value for
+    /// COFF.
+    fn reloc(&self, kind: crate::machine::RelocKind) -> (u32, bool, u8);
 
-    /// ELF relocation types for data images: (64-bit pointer, 32-bit
-    /// pointer).
-    fn elf_data_relocs(&self) -> (u32, u32);
+    /// Relocation types for data images: (64-bit pointer, 32-bit
+    /// pointer), in this target's object format.
+    fn data_relocs(&self) -> (u32, u32);
 
-    /// The glasm backend that writes this target's ELF.
+    /// Whether this target emits a COFF (Windows) object rather than
+    /// ELF. The object layer selects its writer and metadata layout
+    /// (.ctors/.pdata/.xdata vs .init_array/.eh_frame) from this.
+    fn coff(&self) -> bool {
+        false
+    }
+
+    /// The glasm backend that writes this target's object.
     fn asm_arch(&self) -> glasm::Arch;
 
     /// Byte order for instruction words and data images.
@@ -305,9 +314,43 @@ pub trait AbiImpl: Sync {
     fn emit_prologue(&self, f: &mut crate::machine::MFunction);
     /// Insert an epilogue before every return instruction.
     fn insert_epilogues(&self, f: &mut crate::machine::MFunction);
+
+    /// Bytes of outgoing argument space the caller reserves below `rsp`
+    /// before a call, ahead of any stack-passed arguments. Win64's
+    /// 32-byte shadow store; zero on SysV.
+    fn shadow_space(&self) -> i64 {
+        0
+    }
+
+    /// Register that carries a memory-class return's hidden out-pointer.
+    fn sret_reg(&self) -> PReg {
+        self.arg_regs()[0]
+    }
+
+    /// Offset from the frame pointer of the first stack-passed argument
+    /// inside a callee: the return address, plus any shadow space the
+    /// caller reserved.
+    fn incoming_stack_base(&self) -> i64 {
+        16
+    }
+
+    /// Whether a variadic definition spills the argument registers into
+    /// a windowed save area that `va_start` walks (SysV). Win64 instead
+    /// points `va_list` straight at the caller's argument area.
+    fn va_register_save_area(&self) -> bool {
+        true
+    }
+
+    /// Whether a by-value aggregate of this type travels as a pointer to
+    /// a caller-made copy rather than as its own bits. Win64 passes
+    /// aggregates wider than one eightbyte this way; they still consume
+    /// a single argument position.
+    fn aggregate_by_ref(&self, _ty: &glcc_mir::Ty) -> bool {
+        false
+    }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetLoc {
     Void,
     Reg(PReg),
@@ -319,7 +362,7 @@ pub enum RetLoc {
     Memory,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParamLoc {
     Reg(PReg),
     /// By-value aggregate pieces in argument order (class per piece

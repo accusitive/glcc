@@ -44,4 +44,4 @@ object = { version = "0.40.0", default-features = false, features = ["write", "s
 
 [dev-dependencies]
 # Read-back of emitted objects in the reference-backend tests.
-object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "std"] }
+object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "coff", "std"] }

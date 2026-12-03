@@ -103,7 +103,7 @@ impl TargetIsa for Ppc64 {
         text[at..at + 4].copy_from_slice(&w.to_be_bytes());
     }
 
-    fn elf_reloc(&self, kind: crate::machine::RelocKind) -> (u32, bool, u8) {
+    fn reloc(&self, kind: crate::machine::RelocKind) -> (u32, bool, u8) {
         use crate::machine::RelocKind as K;
         match kind {
             K::PcRel32 => (object::elf::R_PPC64_REL32.0, true, 4),
@@ -116,7 +116,7 @@ impl TargetIsa for Ppc64 {
         }
     }
 
-    fn elf_data_relocs(&self) -> (u32, u32) {
+    fn data_relocs(&self) -> (u32, u32) {
         (object::elf::R_PPC64_ADDR64.0, object::elf::R_PPC64_ADDR32.0)
     }
 

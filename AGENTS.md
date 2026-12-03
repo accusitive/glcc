@@ -118,12 +118,13 @@ glcc_lower_mir: CheckedExpr/Sema → glcc_mir (SSA IR with aggregate types)
 │      (Both backends feed the same writer; native adds the sections to
 │      its glasm module and anchors `DW_OP_fbreg` at the frame pointer.)
 │
-└─ BACKEND B (`-fbackend=native`, x86-64/aarch64/ppc64 Linux; the `native`
-     feature, on by default):
+└─ BACKEND B (`-fbackend=native`, x86-64 Linux + Windows mingw,
+     aarch64/ppc64 Linux; the `native` feature, on by default):
      glcc_codegen: MIR → machine IR (machine.rs) → instruction selection
        (sel/, declarative Pattern tables) → regalloc2 register allocation
        (ra.rs) → frame layout (frame.rs) → x86-64 encoding (x64/)
-       → ELF via glasm. No Cranelift involved; F80/F128 unsupported here.
+       → ELF (or COFF on Windows) via glasm. No Cranelift involved;
+       F80/F128 unsupported here.
        Inline asm lowers in place (asm/ planner + OpId::ASM pseudo-inst,
        template rendered post-RA and assembled by glasm; see
        docs/inline-asm.md).
@@ -160,10 +161,10 @@ caller out-pointer.
 | `glcc_mir` | The middle IR: SSA with aggregate types, `FunctionBuilder`, `PassManager`, the pass suite in `passes/` (Mem2Reg, Sroa, Sccp, InstCombine, Inline, LoopUnroll/Vec, Slp, Licm, ...), coroutine lowering (`LowerCoroutines`), text parse/print (round-trip), verifier, debug records. |
 | `glcc_lower_mir` | C → MIR lowering over `Sema`. `lower_translation_unit`; per-topic modules (expr, addr, data, init, atomic, complex, fp, vector, vla). Unimplemented features `todo!()` loudly. |
 | `glcc_lower_cl` | MIR → Cranelift (production backend). `lower_module*` entry points; `abi/mod.rs` is the target/ABI brain (Arch/Os/Env, SysV vs WindowsFastcall, eightbyte classification, per-target va_list); `quad/` F128/F80 support; `asm/` + `asm_native.rs` inline asm; `ehframe.rs`; `initarray.rs`. Targets: x86-64 Linux/Win, aarch64, riscv64. |
-| `glcc_codegen` | The native backend (Cranelift-free): MIR → machine IR → sel → regalloc2 → frame → encode → ELF. Targets: x86-64 SysV, aarch64 Linux (AAPCS64; integer + F32/F64, `src/aarch64/`), and big-endian ppc64 Linux (ELFv1 descriptors, PS3-era PowerPC 2.02; integer + F32/F64, `src/ppc64/`). Adding an x86-64 instruction = three table rows in `x64/tables.rs` (`Op`, `OPCODES`/`ENCODINGS`, `PATTERNS`); aarch64 is hook-driven (`aarch64/mod.rs`) with the opcode/slot table in `aarch64/tables.rs`. `-g` emits DWARF (`debug.rs`, shared `glcc_dwarf` writer) with frame-pointer-based variable homes. Itanium zero-cost EH (`.eh_frame`, `.gcc_except_table`, `DW.ref`) on x86-64 Linux (`eh.rs`); aarch64/ppc64 reject personalities. |
+| `glcc_codegen` | The native backend (Cranelift-free): MIR → machine IR → sel → regalloc2 → frame → encode → ELF (or COFF on Windows). Targets: x86-64 SysV, x86-64 Win64 (COFF, `-gnu` only; `x64/abi.rs` `Win64`), aarch64 Linux (AAPCS64; integer + F32/F64, `src/aarch64/`), and big-endian ppc64 Linux (ELFv1 descriptors, PS3-era PowerPC 2.02; integer + F32/F64, `src/ppc64/`). Adding an x86-64 instruction = three table rows in `x64/tables.rs` (`Op`, `OPCODES`/`ENCODINGS`, `PATTERNS`); aarch64 is hook-driven (`aarch64/mod.rs`) with the opcode/slot table in `aarch64/tables.rs`. `-g` emits DWARF (`debug.rs`, shared `glcc_dwarf` writer) with frame-pointer-based variable homes (ELF only; COFF drops it). Itanium zero-cost EH (`.eh_frame`, `.gcc_except_table`, `DW.ref`) on x86-64 Linux and SEH (`.pdata`/`.xdata` wrapping the same LSDA, `__gxx_personality_seh0`) on Windows x86-64 (`eh.rs`); aarch64/ppc64 reject personalities. |
 | `glcc_dwarf` | Backend-neutral DWARF emission from `LoweredDebug` records via gimli: `build_sections` returns section bytes plus by-name relocations; `emit_with_debug` appends them to an `object` product (Cranelift), while the native backend feeds them to glasm. |
 | `glcc_backend` | The backend interface: object-safe `MirBackend`, `EmitOptions`, `Emitted`, and `Registry`; adapters for Cranelift (`cranelift.rs`) and the native backend (`native.rs`), Win64 unwind emission (`winunwind.rs`), and the feature-gated `template` reference backend (`template.rs`, integer-only x86-64 SysV). The driver selects by name, so `-fbackend=<name>` is open to any registered backend; see `docs/backend-guide.md`. |
-| `glasm` + `glasm_data` | Native assembler ported from nasm (x86-64 full; hand-written RV32/64 and AArch64 core-integer encoders), GAS/AT&T frontend (`gas.rs`), ELF output via the `object` crate. `glasm_data` holds the generated ~26k-line instruction table (committed) so it recompiles rarely. The RISC-V and AArch64 backends are differential-tested against GNU as (`tests/riscv_diff.rs`, `tests/aarch64_diff.rs`); the aarch64 backend drives `-fintegrated-as` on native aarch64 builds. |
+| `glasm` + `glasm_data` | Native assembler ported from nasm (x86-64 full; hand-written RV32/64 and AArch64 core-integer encoders), GAS/AT&T frontend (`gas.rs`), ELF output via the `object` crate and Win64 COFF (`coff.rs`). `glasm_data` holds the generated ~26k-line instruction table (committed) so it recompiles rarely. The RISC-V and AArch64 backends are differential-tested against GNU as (`tests/riscv_diff.rs`, `tests/aarch64_diff.rs`); the aarch64 backend drives `-fintegrated-as` on native aarch64 builds. |
 | `glcc_toolchain` | Host tool discovery: `find_clang()`, MSVC/Windows SDK layout (cfg(windows) gated). |
 
 **Consumers / side projects**

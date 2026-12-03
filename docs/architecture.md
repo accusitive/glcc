@@ -19,16 +19,18 @@ backend that does not use Cranelift. The driver supports these targets:
 | Target | `--target=` spelling | ABI / data model | Cranelift | native |
 |---|---|---|---|---|
 | x86-64 Linux | `x86_64` | System V, LP64 | yes | yes |
-| x86-64 Windows | `x86_64-windows`, `x86_64-windows-gnu` | Microsoft x64, LLP64 | yes | no |
+| x86-64 Windows | `x86_64-windows`, `x86_64-windows-gnu` | Microsoft x64, LLP64 | yes | mingw (`-gnu`) |
 | AArch64 Linux | `aarch64` | AAPCS64, LP64 | yes | yes |
 | RISC-V 64 Linux | `riscv64` | LP64D (psABI) | yes | no |
 | PowerPC64 Linux | `ppc64` | ELFv1, big-endian, PS3-era 2.02 + AltiVec | no | yes |
 
 The C++ path needs the `edg/` submodule and the `cxx` feature. The native
 backend is the small default (no Cranelift dependency); Cranelift is the
-production backend and the only one that currently emits Windows, RISC-V,
-and F80/F128 code. The native backend also emits
-big-endian PowerPC64 ELFv1 objects (PS3-era PowerPC 2.02 + AltiVec;
+production backend and the only one that currently emits RISC-V and
+F80/F128 code. The native backend also emits Windows x86-64 COFF objects
+against the mingw-w64 toolchain (Win64 calling convention, Itanium-style
+SEH through `__gxx_personality_seh0`; the MSVC flavor stays Cranelift-only)
+and big-endian PowerPC64 ELFv1 objects (PS3-era PowerPC 2.02 + AltiVec;
 integer division goes through the libgcc `__divdi3` family).
 
 ## The pipeline
@@ -52,7 +54,7 @@ integer division goes through the libgcc `__divdi3` family).
  verified glcc_mir::Module
         ├─ glcc_backend::MirBackend
         │    ├─ CraneliftBackend → glcc_lower_cl → Cranelift → object
-        │    ├─ NativeBackend    → glcc_codegen → glasm → ELF
+        │    ├─ NativeBackend    → glcc_codegen → glasm → ELF / COFF
         │    └─ TemplateBackend  → glasm → ELF (x86-64 SysV subset)
         ├─ glcc_prism::emit → PrismIR → .isa / SPIR-V (RSX, Xenos planned)
         └─ direct consumers: glcc_explorer
@@ -205,7 +207,7 @@ Build the default (native) compiler, then optionally add Cranelift:
 
 ```sh
 cargo build
-cargo build --features cranelift       # production backend, Windows/RISC-V/EH
+cargo build --features cranelift       # production backend, RISC-V/EH
 ```
 
 The C++ front end is opt-in and needs the EDG submodule:

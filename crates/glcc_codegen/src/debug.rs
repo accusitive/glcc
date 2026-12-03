@@ -129,7 +129,7 @@ pub(crate) fn attach(asm: &mut AsmModule, debug: &LoweredDebug, module: &mir::Mo
         section_indices.insert(section.name, index);
     }
 
-    let (r_type64, r_type32) = isa.elf_data_relocs();
+    let (r_type64, r_type32) = isa.data_relocs();
     // ELFv1 function symbols name their `.opd` descriptor; DWARF wants
     // the code address, which is the local `.L<name>` symbol.
     let function_name = |name: &str| -> String {

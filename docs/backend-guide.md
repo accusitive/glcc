@@ -184,7 +184,7 @@ for at least:
 | Situation | Why |
 |---|---|
 | Target arch/OS not implemented | `supports` must be honest; `emit` must repeat the check. |
-| `Function::personality.is_some()` or landing pads/`invoke`/`resume` when EH is unsupported | Dropping unwind edges produces broken control flow. The native adapter accepts EH on x86-64 Linux and rejects it on its other arches. |
+| `Function::personality.is_some()` or landing pads/`invoke`/`resume` when EH is unsupported | Dropping unwind edges produces broken control flow. The native adapter accepts EH on x86-64 Linux (`.eh_frame`/LSDA) and Windows mingw (SEH `.pdata`/`.xdata`), and rejects it on its other arches. |
 | Non-empty `Module::init_funcs` when `.init_array` (or target equivalent) is unsupported | Constructors would silently never run. |
 | `InstKind::InlineAsm` when inline asm is unsupported | The asm would be lost. |
 | F80/F128 values when the backend has no representation | Returning a wrong-sized value is worse than an error. |

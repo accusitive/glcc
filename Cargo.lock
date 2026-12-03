@@ -390,6 +390,7 @@ dependencies = [
  "glasm",
  "glcc_dwarf",
  "glcc_mir",
+ "glcc_toolchain",
  "index_vec",
  "log",
  "object",

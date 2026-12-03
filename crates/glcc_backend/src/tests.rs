@@ -220,11 +220,12 @@ mod native_adapter {
     }
 
     #[test]
-    fn supports_linux_x86_64_aarch64_and_ppc64() {
+    fn supports_elf_targets_and_windows_x86_64() {
         let backend = NativeBackend;
         assert!(backend.supports(&Target::X86_64));
         assert!(backend.supports(&Target::AARCH64));
         assert!(backend.supports(&Target::PPC64));
+        assert!(backend.supports(&Target::WINDOWS_X86_64_GNU));
         assert!(!backend.supports(&Target::RISCV64));
         assert!(!backend.supports(&Target::WINDOWS_X86_64));
     }
@@ -234,6 +235,23 @@ mod native_adapter {
         let emitted = NativeBackend.emit(&trivial_module(), &EmitOptions::new(Target::X86_64)).expect("native emit");
         assert!(elf_object(&emitted), "expected an ELF image");
         assert!(emitted.asm.is_empty(), "printer output is not assembler text");
+    }
+
+    fn coff_sections(emitted: &Emitted) -> Vec<String> {
+        use object::{Object, ObjectSection};
+        let file = object::File::parse(emitted.object.as_slice()).expect("COFF object parses");
+        assert_eq!(file.format(), object::BinaryFormat::Coff);
+        file.sections().filter_map(|s| s.name().ok()).map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn emits_coff_object() {
+        let emitted = NativeBackend
+            .emit(&trivial_module(), &EmitOptions::new(Target::WINDOWS_X86_64_GNU))
+            .expect("native Windows emit");
+        let sections = coff_sections(&emitted);
+        assert!(sections.iter().any(|s| s == ".text"), "{sections:?}");
+        assert!(!sections.iter().any(|s| s == ".eh_frame"), "{sections:?}");
     }
 
     #[test]
@@ -249,8 +267,6 @@ mod native_adapter {
     #[test]
     fn rejects_unsupported_targets() {
         let module = trivial_module();
-        let error = NativeBackend.emit(&module, &EmitOptions::new(Target::WINDOWS_X86_64)).expect_err("Windows is unsupported");
-        assert!(error.contains("ELF"), "{error}");
         let error = NativeBackend.emit(&module, &EmitOptions::new(Target::RISCV64)).expect_err("RISC-V is unsupported");
         assert!(error.contains("target"), "{error}");
     }
@@ -259,6 +275,38 @@ mod native_adapter {
     fn emits_exception_handling_on_x86_64() {
         let emitted = NativeBackend.emit(&eh_module(), &EmitOptions::new(Target::X86_64)).expect("native EH emit");
         assert!(elf_object(&emitted), "expected an ELF image");
+    }
+
+    #[test]
+    fn emits_seh_unwind_tables_on_windows_x86_64() {
+        use object::{Object, ObjectSection};
+        let emitted = NativeBackend
+            .emit(&eh_module(), &EmitOptions::new(Target::WINDOWS_X86_64_GNU))
+            .expect("native Windows EH emit");
+        let sections = coff_sections(&emitted);
+        assert!(sections.iter().any(|s| s == ".pdata"), "{sections:?}");
+        assert!(sections.iter().any(|s| s == ".xdata"), "{sections:?}");
+        assert!(!sections.iter().any(|s| s == ".eh_frame"), "{sections:?}");
+
+        let file = object::File::parse(emitted.object.as_slice()).expect("COFF object parses");
+        // One RUNTIME_FUNCTION: BeginAddress, EndAddress, UnwindInfoAddress,
+        // all image-relative (ADDR32NB), never an absolute ADDR32.
+        let pdata = file.section_by_name(".pdata").expect(".pdata");
+        assert_eq!(pdata.size(), 12);
+        let rva = object::pe::IMAGE_REL_AMD64_ADDR32NB.0;
+        let types: Vec<u16> = pdata
+            .relocations()
+            .map(|(_, r)| match r.flags() {
+                object::RelocationFlags::Coff { typ } => typ.0,
+                other => panic!("unexpected .pdata relocation flags {other:?}"),
+            })
+            .collect();
+        assert_eq!(types, vec![rva; 3]);
+
+        // UNWIND_INFO starts with version 1 in the low three bits.
+        let xdata = file.section_by_name(".xdata").expect(".xdata");
+        let info = xdata.data().expect(".xdata data");
+        assert_eq!(info[0] & 0x7, 1, "UNWIND_INFO version");
     }
 
     #[test]

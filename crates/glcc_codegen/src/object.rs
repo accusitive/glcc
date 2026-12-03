@@ -5,7 +5,6 @@
 
 use glasm::assemble::{Module as AsmModule, Reloc, Section, Symbol, Target as RelocTarget};
 use glasm::insn::SectionFlags;
-use glasm::elf::write_module_elf;
 
 use crate::frame;
 use crate::isa::{EncOut, RelocReq, TargetIsa};
@@ -89,6 +88,10 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
         relocs: Vec::new(),
     };
     let mut printer = crate::printer::Printer::new();
+    // COFF debug sections need the paired SECTION/SECREL relocations
+    // the DWARF writer does not produce yet, so Windows objects drop
+    // `-g` metadata for now rather than emitting something unlinkable.
+    let debug = debug && !isa.coff();
     let mut debug_info = debug.then(|| {
         let mut lowered = glcc_dwarf::LoweredDebug::new();
         lowered.frame_base = glcc_dwarf::FrameBase::Register { register: crate::debug::frame_base_register(isa), offset: 0 };
@@ -101,7 +104,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     let mut extern_syms: Vec<Option<usize>> = vec![None; mir.externs.len()];
     let mut func_text_offset: Vec<Option<u32>> = vec![None; mir.funcs.len()];
     let mut named_syms: NamedSyms = NamedSyms::new();
-    let (data_reloc64, data_reloc32) = isa.elf_data_relocs();
+    let (data_reloc64, data_reloc32) = isa.data_relocs();
     let descriptors = isa.function_descriptors();
 
     // Pre-create every symbol row so functions can reference data
@@ -175,6 +178,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
         func_text_offset[fi.index()] = Some(start);
         let mut tb = TextBuilder::new();
         encode_function(isa, &mf, &mut tb);
+        emit_refptrs(&mut asm, &mut named_syms, &global_syms, &mf.refptrs, data_reloc64);
         resolve_function_refs(
             isa,
             &mut tb,
@@ -218,6 +222,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             len: tb.text.len() as u32,
             saved: mf.frame.saved_regs.iter().map(|p| p.hw).collect(),
             prologue_ends: tb.prologue_ends.clone(),
+            stack_adjust: mf.frame.stack_adjust,
             eh,
         });
     }
@@ -231,7 +236,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
         emit_global(&mut asm, &func_syms, &mut global_syms, &extern_syms, gi.index(), g, data_reloc64, data_reloc32, isa.big_endian())?;
     }
 
-    emit_init_array(&mut asm, mir, &func_syms, data_reloc64);
+    emit_init_array(&mut asm, isa, mir, &func_syms, data_reloc64);
 
     crate::eh::emit(&mut asm, isa, mir, &global_syms, &mut frames)?;
 
@@ -250,7 +255,11 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
         crate::debug::attach(&mut asm, debug, mir, isa)?;
     }
 
-    let object = write_module_elf(&asm, isa.asm_arch())?;
+    let object = if isa.coff() {
+        glasm::coff::write_module_coff(&asm, isa.asm_arch())?
+    } else {
+        glasm::elf::write_module_elf(&asm, isa.asm_arch())?
+    };
     Ok(Emitted { object, asm: if want_asm { printer.finish() } else { String::new() } })
 }
 
@@ -491,7 +500,7 @@ fn resolve_function_refs(
     }
     for (field_off, req, side_ref) in &tb.relocs {
         if let Some((section, label)) = &req.local {
-            let (r_type, pcrel, size) = isa.elf_reloc(req.sym.reloc);
+            let (r_type, pcrel, size) = isa.reloc(req.sym.reloc);
             // The field lives in the function's own `.text`.
             let (target_sect, addend) = if section == ".text" {
                 let inst_start = *field_off as i64 - req.at as i64;
@@ -552,7 +561,7 @@ fn resolve_function_refs(
                 sym_index(asm, extern_syms, e.index(), false, &ext.name, false, ext.weak, true)
             }
         };
-        let (r_type, pcrel, size) = isa.elf_reloc(req.sym.reloc);
+        let (r_type, pcrel, size) = isa.reloc(req.sym.reloc);
         tb.out_relocs.push(Reloc {
             section: 0,
             offset: (func_start + *field_off) as i64,
@@ -612,7 +621,7 @@ fn resolve_function_refs(
                 };
                 (RelocTarget::Symbol(sym), rel.addend)
             };
-            let (r_type, pcrel, size) = isa.elf_reloc(symop.reloc);
+            let (r_type, pcrel, size) = isa.reloc(symop.reloc);
             tb.out_relocs.push(Reloc {
                 section: *idx,
                 offset: base + rel.offset as i64,
@@ -788,6 +797,54 @@ fn ensure_section(asm: &mut AsmModule, name: &str, flags: SectionFlags) -> usize
     asm.sections.len() - 1
 }
 
+/// Local pointer slots standing in for the address of external data
+/// (see [`MFunction::refptrs`]). Each slot holds one pointer-sized
+/// relocation against the external symbol, which works whether the
+/// definition ends up in another object or in a DLL.
+fn emit_refptrs(
+    asm: &mut AsmModule,
+    named_syms: &mut NamedSyms,
+    global_syms: &[Option<usize>],
+    refptrs: &[(String, glcc_mir::Global)],
+    r_type64: u32,
+) {
+    if refptrs.is_empty() {
+        return;
+    }
+    let section = ensure_section(asm, ".rdata", SectionFlags::Rodata);
+    asm.sections[section].align = asm.sections[section].align.max(8);
+    for (name, g) in refptrs {
+        // Keyed by name, so a slot shared with an earlier function is
+        // already emitted and relocated.
+        if named_syms.contains_key(name) {
+            continue;
+        }
+        let Some(target) = global_syms[g.index()] else { continue };
+        let off = asm.sections[section].data.len();
+        asm.sections[section].data.extend_from_slice(&[0u8; 8]);
+        asm.symbols.push(Symbol {
+            name: name.clone(),
+            defined: true,
+            seen: true,
+            extern_: false,
+            global: false,
+            weak: false,
+            sect: Some(section),
+            value: off as i64,
+        });
+        named_syms.insert(name.clone(), asm.symbols.len() - 1);
+        asm.relocs.push(Reloc {
+            section,
+            offset: off as i64,
+            size: 8,
+            pcrel: false,
+            addend: 0,
+            target: RelocTarget::Symbol(target),
+            r_type: r_type64,
+        });
+    }
+}
+
 /// Scalar/aggregate constant image bytes; aggregate-level relocations
 /// ride separately in `GlobalData::relocs` over a zeroed image.
 fn const_bytes(c: &Const, size: usize, big_endian: bool) -> Vec<u8> {
@@ -817,11 +874,13 @@ fn const_bytes(c: &Const, size: usize, big_endian: bool) -> Vec<u8> {
     out
 }
 
-fn emit_init_array(asm: &mut AsmModule, mir: &glcc_mir::Module, func_syms: &[Option<usize>], r_type: u32) {
+fn emit_init_array(asm: &mut AsmModule, isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, func_syms: &[Option<usize>], r_type: u32) {
     if mir.init_funcs.is_empty() {
         return;
     }
-    let section = ensure_section(asm, ".init_array", SectionFlags::Data);
+    // MinGW's C runtime walks `.ctors`; ELF uses `.init_array`.
+    let name = if isa.coff() { ".ctors" } else { ".init_array" };
+    let section = ensure_section(asm, name, SectionFlags::Data);
     asm.sections[section].align = 8;
     for f in &mir.init_funcs {
         let at = asm.sections[section].data.len() as i64;

@@ -1,16 +1,26 @@
-//! SysV x86-64 calling convention: scalars in integer/XMM registers,
-//! by-value aggregates as one or two eightbyte pieces, stack for the
-//! rest, and the register-save-area `va_list` for variadic definitions.
+//! x86-64 calling conventions: SysV (Linux ELF) and Win64 (Windows
+//! COFF). Both are rbp-frame conventions; they differ in which registers
+//! carry arguments, how many stack slots precede the arguments, and
+//! which registers a call may destroy.
 
 use glcc_mir::Ty;
 
-use crate::isa::{AbiImpl, ParamLoc, RetLoc};
+use crate::isa::{AbiImpl, ParamLoc, RegInfo, RetLoc};
 use crate::machine::{MFunction, MInst, Operand, PReg, Reg, RegClass};
 
 use super::regs;
+use super::tables;
 use super::tables::{Op, op_id};
 
+/// SysV: scalars in integer/XMM registers, by-value aggregates as one
+/// or two eightbyte pieces, stack for the rest, and the register-save
+/// area `va_list` for variadic definitions.
 pub struct SysV;
+
+/// Win64: the first four arguments, whatever their class, take the next
+/// of rcx/rdx/r8/r9 (integer) or xmm0-3 (floating), the caller reserves
+/// a 32-byte shadow store, and everything after that rides the stack.
+pub struct Win64;
 
 impl AbiImpl for SysV {
     fn ret_loc(&self, ty: &Ty) -> RetLoc {
@@ -124,74 +134,179 @@ impl AbiImpl for SysV {
     }
 
     fn emit_prologue(&self, f: &mut MFunction) {
-        let saved = used_callee_saved(f);
-        let entry = &mut f.blocks[0];
-        let mut pre = Vec::new();
-        pre.push(MInst::new(op_id(Op::Push), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(PReg::gpr(regs::RBP)))]));
-        pre.push(MInst::new(
-            op_id(Op::MovRR),
-            crate::machine::Width::W64,
-            vec![Operand::Reg(Reg::P(PReg::gpr(regs::RBP))), Operand::Reg(Reg::P(PReg::gpr(regs::RSP)))],
-        ));
-        for p in &saved {
-            pre.push(MInst::new(op_id(Op::Push), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(*p))]));
-        }
-        // Keep rsp 16-aligned at call sites: an odd number of pushes
-        // (frame pointer + callee-saved) leaves it off by 8, so pad the
-        // frame subtraction to compensate.
-        let pad = if (8 * (1 + saved.len() as u64)) % 16 == 0 { 8 } else { 0 };
-        let sub = f.frame.frame_size as i64 + pad;
-        if sub > 0 {
-            pre.push(MInst::new(
-                op_id(Op::SubI),
-                crate::machine::Width::W64,
-                vec![
-                    Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
-                    Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
-                    Operand::Imm(sub),
-                ],
-            ));
-        }
-        f.frame.saved_regs = saved.clone();
-        f.frame.prologue_len = pre.len() as u32;
-        entry.insts.splice(0..0, pre);
+        prologue(f, &tables::REGINFO);
     }
 
     fn insert_epilogues(&self, f: &mut MFunction) {
-        let saved = used_callee_saved(f);
-        for block in &mut f.blocks {
-            for i in 0..block.insts.len() {
-                if block.insts[i].op == crate::machine::OpId::RET {
-                    // Restore rsp to the callee-saved pushes (they sit
-                    // directly below the frame pointer), pop them in
-                    // reverse push order, then leave.
-                    let mut restore: Vec<MInst> = Vec::new();
-                    if !saved.is_empty() {
-                        restore.push(MInst::new(
-                            op_id(Op::Lea),
-                            crate::machine::Width::W64,
-                            vec![
-                                Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
-                                Operand::Mem(crate::machine::MemOperand {
-                                    base: Some(Reg::P(PReg::gpr(regs::RBP))),
-                                    index: None,
-                                    scale: 0,
-                                    disp: -(8 * saved.len() as i64),
-                                    sym: None,
-                                }),
-                            ],
-                        ));
-                    }
-                    restore.extend(saved.iter().rev().map(|p| MInst::new(op_id(Op::Pop), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(*p))])));
+        epilogues(f, &tables::REGINFO);
+    }
+}
+
+impl AbiImpl for Win64 {
+    fn ret_loc(&self, ty: &Ty) -> RetLoc {
+        match ty {
+            Ty::Void => RetLoc::Void,
+            Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => RetLoc::Reg(PReg::gpr(regs::RAX)),
+            Ty::Bool => RetLoc::Reg(PReg::gpr(regs::RAX)),
+            Ty::Float(_) => RetLoc::Reg(PReg::vec(0)),
+            // Up to 8 bytes come back in rax; 16 bytes in rax:rdx. Bigger
+            // aggregates go through the caller's hidden pointer. Win64
+            // has no SSE return class, so a float-only aggregate still
+            // comes back in the integer register.
+            Ty::Struct { .. } if ty.size_bytes() <= 8 => {
+                RetLoc::Regs([PReg::gpr(regs::RAX); 4], 1)
+            }
+            Ty::Struct { .. } if ty.size_bytes() <= 16 => {
+                RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
+            }
+            Ty::Struct { .. } => RetLoc::Memory,
+            _ => panic!("glcc native backend: return type {ty:?} not yet supported"),
+        }
+    }
+
+    fn param_loc(&self, gp_used: usize, fp_used: usize, ty: &Ty) -> ParamLoc {
+        // Every argument, integer or floating, consumes one positional
+        // slot, so the two counters add up to the argument's index.
+        let position = gp_used + fp_used;
+        if position >= regs::WIN64_ARG_REGS.len() {
+            return ParamLoc::Stack;
+        }
+        match ty {
+            Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
+            Ty::Bool => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
+            Ty::Float(_) => ParamLoc::Reg(regs::WIN64_VEC_ARG_REGS[position]),
+            Ty::BuiltinVaList { .. } | Ty::Array { .. } => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
+            Ty::Struct { .. } if ty.size_bytes() <= 8 => {
+                ParamLoc::Regs([regs::WIN64_ARG_REGS[position]; 4], 1)
+            }
+            // Wider aggregates arrive as a pointer to a caller-made copy
+            // in this argument's slot (see `aggregate_by_ref`).
+            Ty::Struct { .. } => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
+            _ => panic!("glcc native backend: parameter type {ty:?} not yet supported"),
+        }
+    }
+
+    fn arg_regs(&self) -> &'static [PReg] {
+        regs::WIN64_ARG_REGS
+    }
+
+    fn vec_arg_regs(&self) -> &'static [PReg] {
+        regs::WIN64_VEC_ARG_REGS
+    }
+
+    fn ret_reg(&self) -> PReg {
+        PReg::gpr(regs::RAX)
+    }
+
+    fn vec_ret_reg(&self) -> PReg {
+        PReg::vec(0)
+    }
+
+    fn caller_saved(&self) -> &'static [PReg] {
+        regs::WIN64_CALLER_SAVED
+    }
+
+    fn emit_prologue(&self, f: &mut MFunction) {
+        prologue(f, &tables::REGINFO_WIN64);
+    }
+
+    fn insert_epilogues(&self, f: &mut MFunction) {
+        epilogues(f, &tables::REGINFO_WIN64);
+    }
+
+    fn shadow_space(&self) -> i64 {
+        32
+    }
+
+    fn incoming_stack_base(&self) -> i64 {
+        16 + 32
+    }
+
+    fn aggregate_by_ref(&self, ty: &Ty) -> bool {
+        matches!(ty, Ty::Struct { .. }) && ty.size_bytes() > 8
+    }
+
+    fn va_register_save_area(&self) -> bool {
+        // `va_list` reads the caller's argument area directly instead of
+        // a register save window.
+        false
+    }
+}
+
+/// Frame-pointer prologue shared by both conventions: save rbp, point it
+/// at the saved copy, push exactly the callee-saved registers the
+/// function uses, then make room for the frame.
+fn prologue(f: &mut MFunction, reginfo: &RegInfo) {
+    let saved = used_callee_saved(f, reginfo);
+    let entry = &mut f.blocks[0];
+    let mut pre = Vec::new();
+    pre.push(MInst::new(op_id(Op::Push), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(PReg::gpr(regs::RBP)))]));
+    pre.push(MInst::new(
+        op_id(Op::MovRR),
+        crate::machine::Width::W64,
+        vec![Operand::Reg(Reg::P(PReg::gpr(regs::RBP))), Operand::Reg(Reg::P(PReg::gpr(regs::RSP)))],
+    ));
+    for p in &saved {
+        pre.push(MInst::new(op_id(Op::Push), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(*p))]));
+    }
+    // Keep rsp 16-aligned at call sites: an odd number of pushes (frame
+    // pointer + callee-saved) leaves it off by 8, so pad the frame
+    // subtraction to compensate.
+    let pad = if (8 * (1 + saved.len() as u64)) % 16 == 0 { 8 } else { 0 };
+    let sub = f.frame.frame_size as i64 + pad;
+    f.frame.stack_adjust = sub as u32;
+    if sub > 0 {
+        pre.push(MInst::new(
+            op_id(Op::SubI),
+            crate::machine::Width::W64,
+            vec![
+                Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
+                Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
+                Operand::Imm(sub),
+            ],
+        ));
+    }
+    f.frame.saved_regs = saved.clone();
+    f.frame.prologue_len = pre.len() as u32;
+    entry.insts.splice(0..0, pre);
+}
+
+/// Epilogue shared by both conventions: drop the frame, pop the
+/// callee-saved registers in reverse push order, restore rbp.
+fn epilogues(f: &mut MFunction, reginfo: &RegInfo) {
+    let saved = used_callee_saved(f, reginfo);
+    for block in &mut f.blocks {
+        for i in 0..block.insts.len() {
+            if block.insts[i].op == crate::machine::OpId::RET {
+                // Restore rsp to the callee-saved pushes (they sit
+                // directly below the frame pointer), pop them in
+                // reverse push order, then leave.
+                let mut restore: Vec<MInst> = Vec::new();
+                if !saved.is_empty() {
                     restore.push(MInst::new(
-                        op_id(Op::MovRR),
+                        op_id(Op::Lea),
                         crate::machine::Width::W64,
-                        vec![Operand::Reg(Reg::P(PReg::gpr(regs::RSP))), Operand::Reg(Reg::P(PReg::gpr(regs::RBP)))],
+                        vec![
+                            Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
+                            Operand::Mem(crate::machine::MemOperand {
+                                base: Some(Reg::P(PReg::gpr(regs::RBP))),
+                                index: None,
+                                scale: 0,
+                                disp: -(8 * saved.len() as i64),
+                                sym: None,
+                            }),
+                        ],
                     ));
-                    restore.push(MInst::new(op_id(Op::Pop), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(PReg::gpr(regs::RBP)))]));
-                    block.insts.splice(i..i, restore);
-                    break;
                 }
+                restore.extend(saved.iter().rev().map(|p| MInst::new(op_id(Op::Pop), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(*p))])));
+                restore.push(MInst::new(
+                    op_id(Op::MovRR),
+                    crate::machine::Width::W64,
+                    vec![Operand::Reg(Reg::P(PReg::gpr(regs::RSP))), Operand::Reg(Reg::P(PReg::gpr(regs::RBP)))],
+                ));
+                restore.push(MInst::new(op_id(Op::Pop), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(PReg::gpr(regs::RBP)))]));
+                block.insts.splice(i..i, restore);
+                break;
             }
         }
     }
@@ -199,13 +314,13 @@ impl AbiImpl for SysV {
 
 /// The callee-saved registers this function actually uses (post-RA:
 /// every live reference is a physical register). The frame layout
-/// reserves space under the frame pointer for exactly these.
-fn used_callee_saved(f: &MFunction) -> Vec<PReg> {
-    let mut used = [false; 16];
+/// reserves space under the frame pointer for exactly these. Ordered by
+/// the register file so the prologue and epilogue agree.
+fn used_callee_saved(f: &MFunction, reginfo: &RegInfo) -> Vec<PReg> {
+    let mut used = [false; 32];
     let mut scan = |r: &Reg| {
         if let Reg::P(p) = r {
-            let info = super::tables::REGINFO.info(*p);
-            if info.callee_saved {
+            if reginfo.info(*p).callee_saved {
                 used[p.hw as usize] = true;
             }
         }
@@ -235,11 +350,101 @@ fn used_callee_saved(f: &MFunction) -> Vec<PReg> {
             }
         }
     }
-    [regs::RBX, regs::R12, regs::R13, regs::R14, regs::R15]
-        .into_iter()
-        .filter(|&hw| used[hw as usize])
-        .map(|hw| PReg::gpr(hw))
+    reginfo
+        .pregs
+        .iter()
+        .filter(|p| p.callee_saved && p.preg.class == RegClass::Gpr && used[p.preg.hw as usize])
+        .map(|p| p.preg)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isa::{AbiImpl, ParamLoc, RetLoc};
+    use crate::machine::RegClass;
+
+    fn aggregate(size: u64, fields: Vec<Ty>, offsets: Vec<u64>) -> Ty {
+        Ty::Struct { fields, offsets, size }
+    }
+
+    fn int(bits: u32) -> Ty {
+        Ty::Int { bits }
+    }
+
+    fn float(kind: glcc_mir::FloatKind) -> Ty {
+        Ty::Float(kind)
+    }
+
+    #[test]
+    fn win64_returns_aggregates_in_registers_up_to_sixteen_bytes() {
+        let win = Win64;
+        assert_eq!(win.ret_loc(&int(32)), RetLoc::Reg(PReg::gpr(regs::RAX)));
+        assert_eq!(win.ret_loc(&float(glcc_mir::FloatKind::F64)), RetLoc::Reg(PReg::vec(0)));
+
+        let one = aggregate(8, vec![int(64)], vec![0]);
+        assert_eq!(win.ret_loc(&one), RetLoc::Regs([PReg::gpr(regs::RAX); 4], 1));
+
+        // Win64 has no SSE aggregate return class: a float-only struct
+        // still comes back in the integer registers.
+        let two_floats = aggregate(16, vec![float(glcc_mir::FloatKind::F64); 2], vec![0, 8]);
+        assert_eq!(
+            win.ret_loc(&two_floats),
+            RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
+        );
+
+        assert_eq!(win.ret_loc(&aggregate(24, vec![int(64); 3], vec![0, 8, 16])), RetLoc::Memory);
+    }
+
+    #[test]
+    fn win64_assigns_one_positional_slot_per_argument() {
+        let win = Win64;
+        assert_eq!(win.param_loc(0, 0, &int(32)), ParamLoc::Reg(PReg::gpr(regs::RCX)));
+        // The second argument is the second slot whether it is integer
+        // or floating; the two counters sum to the argument index.
+        assert_eq!(win.param_loc(1, 0, &int(32)), ParamLoc::Reg(PReg::gpr(regs::RDX)));
+        assert_eq!(win.param_loc(1, 0, &float(glcc_mir::FloatKind::F64)), ParamLoc::Reg(PReg::vec(1)));
+        assert_eq!(win.param_loc(2, 1, &int(64)), ParamLoc::Reg(PReg::gpr(regs::R9)));
+        assert_eq!(win.param_loc(4, 0, &int(32)), ParamLoc::Stack);
+    }
+
+    #[test]
+    fn win64_passes_aggregates_by_reference_above_eight_bytes() {
+        let win = Win64;
+        let small = aggregate(8, vec![int(64)], vec![0]);
+        assert!(!win.aggregate_by_ref(&small));
+        assert_eq!(win.param_loc(0, 0, &small), ParamLoc::Regs([PReg::gpr(regs::RCX); 4], 1));
+
+        let wide = aggregate(16, vec![int(64); 2], vec![0, 8]);
+        assert!(win.aggregate_by_ref(&wide));
+        assert_eq!(win.param_loc(1, 0, &wide), ParamLoc::Reg(PReg::gpr(regs::RDX)));
+    }
+
+    #[test]
+    fn sysv_classifies_into_integer_and_sse_pieces() {
+        let sysv = SysV;
+        let floats = aggregate(16, vec![float(glcc_mir::FloatKind::F64); 2], vec![0, 8]);
+        assert_eq!(
+            sysv.ret_loc(&floats),
+            RetLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
+        );
+        let pieces = struct_pieces(&floats).expect("representable");
+        assert_eq!(pieces.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![RegClass::Vec, RegClass::Vec]);
+
+        // An integer overlapping an eightbyte makes it INTEGER.
+        let mixed = aggregate(16, vec![int(32), float(glcc_mir::FloatKind::F64)], vec![0, 8]);
+        let pieces = struct_pieces(&mixed).expect("representable");
+        assert_eq!(pieces.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![RegClass::Gpr, RegClass::Vec]);
+    }
+
+    #[test]
+    fn win64_register_file_keeps_xmm6_plus_for_the_callee() {
+        let info = &*tables::REGINFO_WIN64;
+        assert!(info.pregs.iter().any(|p| p.preg == PReg::gpr(regs::RDI) && p.callee_saved));
+        assert!(info.pregs.iter().any(|p| p.preg == PReg::gpr(regs::RSI) && p.callee_saved));
+        assert!(info.pregs.iter().any(|p| p.preg == PReg::vec(4) && p.allocatable));
+        assert!(info.pregs.iter().any(|p| p.preg == PReg::vec(5) && !p.allocatable));
+    }
 }
 
 /// SysV eightbyte classification of a small by-value struct: for each

@@ -289,7 +289,14 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
     OpcodeTable { ops }
 });
 
-pub static REGINFO: LazyLock<RegInfo> = LazyLock::new(|| {
+pub static REGINFO: LazyLock<RegInfo> = LazyLock::new(|| build_reginfo(|hw| matches!(hw, 3 | 12..=15), 15));
+
+/// Win64 register file: `rdi`/`rsi` are nonvolatile there, and `xmm6`-`xmm15`
+/// are callee-saved, so allocation stays inside `xmm0`-`xmm5` instead of
+/// teaching the prologue to spill vector state.
+pub static REGINFO_WIN64: LazyLock<RegInfo> = LazyLock::new(|| build_reginfo(|hw| matches!(hw, 3 | 6 | 7 | 12..=15), 5));
+
+fn build_reginfo(gpr_callee_saved: fn(u8) -> bool, vec_scratch: u8) -> RegInfo {
     let names = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
     let xmm_names = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"];
     let mut pregs: Vec<PRegInfo> = names
@@ -304,28 +311,27 @@ pub static REGINFO: LazyLock<RegInfo> = LazyLock::new(|| {
             // r11 is the allocator's move-cycle scratch; r10 pins the
             // indirect-call callee so argument moves cannot clobber it.
             allocatable: !matches!(hw, 4 | 5 | 10 | 11),
-            callee_saved: matches!(hw, 3 | 12..=15),
+            callee_saved: gpr_callee_saved(hw as u8),
         })
         .collect();
     pregs.extend((0..16).map(|hw| PRegInfo {
         preg: PReg::vec(hw),
         name: xmm_names[hw as usize],
-        // xmm15 is reserved as the vector-class allocator scratch;
-        // SysV has no callee-saved XMM set.
-        allocatable: hw != 15,
+        // The vector-class scratch is excluded from allocation.
+        allocatable: hw < vec_scratch,
         callee_saved: false,
     }));
     let allocatable: Vec<PReg> = pregs.iter().filter(|p| p.allocatable && p.preg.class == RegClass::Gpr).map(|p| p.preg).collect();
-    let vec_allocatable: Vec<PReg> = (0..15u8).map(PReg::vec).collect();
+    let vec_allocatable: Vec<PReg> = (0..vec_scratch).map(PReg::vec).collect();
     RegInfo {
         pregs,
         preferred: [allocatable.clone(), vec_allocatable],
         non_preferred: [Vec::new(), Vec::new()],
-        scratch: [Some(PReg::gpr(regs::R11)), Some(PReg::vec(15)), None],
+        scratch: [Some(PReg::gpr(regs::R11)), Some(PReg::vec(vec_scratch)), None],
         stack_ptr: PReg::gpr(regs::RSP),
         frame_ptr: PReg::gpr(regs::RBP),
     }
-});
+}
 
 // -- Selection patterns ---------------------------------------------------
 

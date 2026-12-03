@@ -23,6 +23,12 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     let mut fp_off = 48i64;
     let mut gp_save: Vec<(i64, crate::machine::VReg, bool)> = Vec::new();
     let mut fp_save: Vec<(i64, crate::machine::VReg)> = Vec::new();
+    let incoming = sel.isa.abi().incoming_stack_base();
+    if mir.sig.variadic && !sel.isa.abi().va_register_save_area() {
+        // Win64 va_list walks the caller's argument area; the register
+        // spill into a SysV-style save area has no equivalent yet.
+        panic!("glcc native backend: variadic function definitions are not yet supported on Win64");
+    }
     if mir.sig.variadic {
         save_slot = sel.slot(176, 16);
         sel.va_save_slot = Some(save_slot);
@@ -35,8 +41,9 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // Memory-class aggregate returns take a hidden out-pointer in the
     // first integer argument register.
     if matches!(sel.isa.abi().ret_loc(&mir.sig.ret), RetLoc::Memory) {
+        let sret_reg = sel.isa.abi().sret_reg();
         let vr = sel.alloc_vreg();
-        sel.emit(MInst::new(OpId::MOVE, Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(PReg::gpr(regs::RDI)))]));
+        sel.emit(MInst::new(OpId::MOVE, Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(sret_reg))]));
         sel.sret_loc = Some(vr);
         gp = 1;
     }
@@ -51,12 +58,15 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         let ty = mir.values[p].ty.clone();
         match sel.isa.abi().param_loc(gp, fp, &ty) {
             ParamLoc::Stack => {
-                let align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64;
+                // A by-value aggregate the convention passes by
+                // reference occupies a single pointer slot on the stack.
+                let by_ref = sel.isa.abi().aggregate_by_ref(&ty);
+                let align = if by_ref { 8 } else { glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64 };
                 stack_off = (stack_off + align - 1) / align * align;
                 if mir.sig.variadic {
                     sel.va_overflow_disp = 16 + stack_off + ty.size_bytes().next_multiple_of(8) as i64;
                 }
-                let rounded = ty.size_bytes().next_multiple_of(8) as i64;
+                let rounded = if by_ref { 8 } else { ty.size_bytes().next_multiple_of(8) as i64 };
                 stack_params.push((p, ty, stack_off));
                 stack_off += rounded;
             }
@@ -86,9 +96,28 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // ABI register would race with a later pin allocated into it
     // (physical operands are invisible to the register allocator).
     let mut piece_stores: Vec<(crate::machine::VReg, crate::machine::RegClass, u64, u32, i64)> = Vec::new();
+    // By-reference aggregate parameters: the pinned argument register
+    // holds the address of the caller's copy, which is copied into the
+    // parameter's home once every pin is in place.
+    let mut by_ref_stores: Vec<(crate::machine::VReg, u32, glcc_mir::Ty)> = Vec::new();
     for &p in entry_params.iter() {
         let ty = mir.values[p].ty.clone();
         match sel.isa.abi().param_loc(gp, fp, &ty) {
+            ParamLoc::Reg(preg) if sel.isa.abi().aggregate_by_ref(&ty) => {
+                let ptr = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    OpId::MOVE,
+                    Width::W64,
+                    smallvec::smallvec![Operand::Reg(Reg::V(ptr)), Operand::Reg(Reg::P(preg))],
+                ));
+                let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
+                sel.set_slot(p, slot);
+                by_ref_stores.push((ptr, slot, ty));
+                match preg.class {
+                    crate::machine::RegClass::Gpr => gp += 1,
+                    crate::machine::RegClass::Vec => fp += 1,
+                }
+            }
             ParamLoc::Reg(preg) => {
                 let vr = sel.value_vreg(mir, p);
                 sel.emit(MInst::new(
@@ -178,6 +207,11 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // block-argument copies at the entry block's branch are later and
     // must not be merged into it by the post-RA resolver.
     sel.emit(MInst::new(OpId::NOP, Width::W64, smallvec::smallvec![]));
+    for (ptr, slot, ty) in by_ref_stores {
+        let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
+        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+        copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
+    }
     for (pv, class, piece_bytes, slot, i) in piece_stores {
         let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: i * 8, sym: None };
         match class {
@@ -194,17 +228,38 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         }
     }
     for (p, ty, off) in stack_params {
-        // The caller stored this argument at rbp+16+off (after its
+        // The caller stored this argument at rbp+incoming+off (after its
         // return address and saved frame pointer). Copy it into the
         // parameter's home here.
-        if ty.is_aggregate() {
+        if sel.isa.abi().aggregate_by_ref(&ty) {
+            let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
+            sel.set_slot(p, slot);
+            let ptr = sel.alloc_vreg();
+            sel.emit(MInst::new(
+                op_id(Op::Load),
+                Width::W64,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::V(ptr)),
+                    Operand::Mem(crate::machine::MemOperand {
+                        base: Some(Reg::P(PReg::gpr(regs::RBP))),
+                        index: None,
+                        scale: 0,
+                        disp: incoming + off,
+                        sym: None,
+                    }),
+                ],
+            ));
+            let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
+            let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+            copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
+        } else if ty.is_aggregate() {
             let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
             sel.set_slot(p, slot);
             let src = crate::machine::MemOperand {
                 base: Some(Reg::P(PReg::gpr(regs::RBP))),
                 index: None,
                 scale: 0,
-                disp: 16 + off,
+                disp: incoming + off,
                 sym: None,
             };
             let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
@@ -226,7 +281,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                         base: Some(Reg::P(PReg::gpr(regs::RBP))),
                         index: None,
                         scale: 0,
-                        disp: 16 + off,
+                        disp: incoming + off,
                         sym: None,
                     }),
                 ],
