@@ -13,6 +13,28 @@ fn no_sse() -> bool {
 }
 
 pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
+    let save_area = sel.isa.abi().va_register_save_area();
+    if mir.sig.variadic && !save_area {
+        // Win64 `va_list` walks the caller's 32-byte shadow space, so
+        // a variadic callee must copy the four argument registers
+        // there before anything else can clobber them.
+        for (k, preg) in regs::WIN64_ARG_REGS.iter().enumerate() {
+            sel.emit(MInst::new(
+                op_id(Op::Store),
+                Width::W64,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::P(*preg)),
+                    Operand::Mem(crate::machine::MemOperand {
+                        base: Some(Reg::P(PReg::gpr(regs::RBP))),
+                        index: None,
+                        scale: 0,
+                        disp: 16 + 8 * k as i64,
+                        sym: None,
+                    }),
+                ],
+            ));
+        }
+    }
     // SysV variadic definitions spill every register-passed named
     // argument into a 176-byte save area (GP at +0, stride 8; FP at
     // +48, stride 16) and point the overflow cursor past the stack-
@@ -24,12 +46,9 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     let mut gp_save: Vec<(i64, crate::machine::VReg, bool)> = Vec::new();
     let mut fp_save: Vec<(i64, crate::machine::VReg)> = Vec::new();
     let incoming = sel.isa.abi().incoming_stack_base();
-    if mir.sig.variadic && !sel.isa.abi().va_register_save_area() {
-        // Win64 va_list walks the caller's argument area; the register
-        // spill into a SysV-style save area has no equivalent yet.
-        panic!("glcc native backend: variadic function definitions are not yet supported on Win64");
-    }
-    if mir.sig.variadic {
+    // SysV walks a register save window; Win64's `va_list` is a pointer
+    // into the caller's argument area (see the variadic epilogue below).
+    if mir.sig.variadic && save_area {
         save_slot = sel.slot(176, 16);
         sel.va_save_slot = Some(save_slot);
         sel.va_overflow_disp = 16;
@@ -64,7 +83,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                 let align = if by_ref { 8 } else { glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64 };
                 stack_off = (stack_off + align - 1) / align * align;
                 if mir.sig.variadic {
-                    sel.va_overflow_disp = 16 + stack_off + ty.size_bytes().next_multiple_of(8) as i64;
+                    sel.va_overflow_disp = incoming + stack_off + ty.size_bytes().next_multiple_of(8) as i64;
                 }
                 let rounded = if by_ref { 8 } else { ty.size_bytes().next_multiple_of(8) as i64 };
                 stack_params.push((p, ty, stack_off));
@@ -127,14 +146,14 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                 ));
                 match preg.class {
                     crate::machine::RegClass::Gpr => {
-                        if mir.sig.variadic {
+                        if mir.sig.variadic && save_area {
                             gp_save.push((gp as i64, vr, false));
                         }
                         gp_off += 8;
                         gp += 1;
                     }
                     crate::machine::RegClass::Vec => {
-                        if mir.sig.variadic && !no_sse() {
+                        if mir.sig.variadic && save_area && !no_sse() {
                             fp_save.push((fp_off, vr));
                         }
                         fp_off += 16;
@@ -183,7 +202,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // garbage; va_arg never reads past the offsets it tracks.
     let mut tail_gp: Vec<(usize, crate::machine::VReg)> = Vec::new();
     let mut tail_fp: Vec<(usize, crate::machine::VReg)> = Vec::new();
-    if mir.sig.variadic {
+    if mir.sig.variadic && save_area {
         for k in (gp_off / 8) as usize..regs::ARG_REGS.len() {
             let vr = sel.alloc_vreg();
             sel.emit(MInst::new(
@@ -289,21 +308,35 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         }
     }
     if mir.sig.variadic {
-        // Spill every pinned register's value into the save area.
-        for (k, vr, float) in gp_save.iter() {
-            spill_save_area(sel, save_slot, k * 8, *vr, *float);
+        if save_area {
+            // Spill every pinned register's value into the save area.
+            for (k, vr, float) in gp_save.iter() {
+                spill_save_area(sel, save_slot, k * 8, *vr, *float);
+            }
+            for (k, vr) in tail_gp.iter() {
+                spill_save_area(sel, save_slot, (*k * 8) as i64, *vr, false);
+            }
+            for (disp, vr) in fp_save.iter().filter(|_| !no_sse()) {
+                spill_save_area(sel, save_slot, *disp, *vr, true);
+            }
+            for (k, vr) in tail_fp.iter() {
+                spill_save_area(sel, save_slot, 48 + (*k as i64) * 16, *vr, true);
+            }
+            sel.va_gp_off = gp_off.min(48);
+            sel.va_fp_off = fp_off.min(176);
+        } else {
+            // Win64: named register arguments sit in the caller's
+            // shadow space (rbp + 16, one slot per argument position);
+            // once all four are used, the first variadic argument
+            // starts the stack arguments. `va_list` is a pointer to
+            // that address, so this is its initial value.
+            let position = gp + fp;
+            sel.va_overflow_disp = if position < regs::WIN64_ARG_REGS.len() {
+                16 + 8 * position as i64
+            } else {
+                incoming + stack_off
+            };
         }
-        for (k, vr) in tail_gp.iter() {
-            spill_save_area(sel, save_slot, (*k * 8) as i64, *vr, false);
-        }
-        for (disp, vr) in fp_save.iter().filter(|_| !no_sse()) {
-            spill_save_area(sel, save_slot, *disp, *vr, true);
-        }
-        for (k, vr) in tail_fp.iter() {
-            spill_save_area(sel, save_slot, 48 + (*k as i64) * 16, *vr, true);
-        }
-        sel.va_gp_off = gp_off.min(48);
-        sel.va_fp_off = fp_off.min(176);
     }
     true
 }

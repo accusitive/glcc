@@ -511,6 +511,12 @@ with the libstdc++ header).
   bit-fields, virtual inheritance (expression kind 20 in the probed
   shape), VLA, designated/repeat aggregate initializers, integer
   constants wider than 64 bits.
+- **mingw `va_list` is modelled as the SysV tag.** EDG's `win64` target
+  configuration returns `struct __va_list_tag[1]` from
+  `get_default_va_list_type` because `ms_compat` is off for a GNU-mode
+  target, while mingw's `char *` ABI expects the cursor itself. Variadic
+  definitions work, but forwarding a list (`vprintf(fmt, ap)`) passes the
+  tag address. See the stage2 section below for the diagnosis.
 - **`wchar_t` signedness diverges from native g++** on aarch64
   (cpfe predefines `__WCHAR_TYPE__ int` from the x86-oriented
   predefined-macro file, gcc uses `unsigned int`). Fixing it requires
@@ -523,9 +529,10 @@ with the libstdc++ header).
 host C++ compiler — the stage2 step of a self-hosting build. `frontend`
 mode (`edg/src/*.c`, 75 files) compiles completely on x86-64 Windows with
 `-fbackend=native`; `runtime` mode (`edg/lib_src`, minus the files
-`build_runtime_with_host_cc` also skips) passes 40 of 42. The two
-remaining failures are host-environment clashes, not codegen bugs:
-`thread_dtor.c` needs `USE_PTHREADS`, and `throw.c` is written against
+`build_runtime_with_host_cc` also skips) passes 40 of 42; `bridge` mode
+(`crates/edg-sys/bridge/*.cpp`, the glue glcpp itself is built from) passes
+both. The two `runtime` failures are host-environment clashes, not codegen
+bugs: `thread_dtor.c` needs `USE_PTHREADS`, and `throw.c` is written against
 EDG's own ABI declarations, which contradict mingw's libstdc++ headers
 (`__cxa_guard`/`__cxa_cdtor_type`/`jmp_buf`); on Windows glcpp links
 libstdc++'s `__cxa_*`, so EDG's copy is not used.
@@ -554,4 +561,31 @@ Bugs the probe found and fixed:
   `lang_feat.h` derives it from `__x86_64`, which MSVC spells `_M_X64`,
   so an MSVC host built a front end that rejected the gcc asm constraint
   letters mingw headers use. `edg-sys/build.rs` now pins it on x86.
+- **The bridge was not compilable by a Windows-targeting front end.**
+  `mir_gen_be.cpp` relied on `__int128` and `open_memstream` (both POSIX),
+  and its `alloca` member collided with mingw's `alloca` macro. It now
+  falls back to a 128-bit struct and a `tmpfile`-backed body buffer on
+  `_WIN32`, and `#undef`s the macro.
+- **Win64 variadic definitions were a hard panic** in the native backend.
+  The callee now spills the four argument registers into the caller's
+  32-byte shadow space, `va_start` seeds the `va_list` with a pointer into
+  that area, and `va_arg` walks it eight bytes at a time (an FP variadic
+  argument is duplicated into its positional integer register by the
+  caller, as the Win64 ABI specifies; an aggregate wider than one
+  eightbyte arrives by reference). `va_copy` copies the single pointer
+  instead of SysV's 24-byte tag. Regression:
+  `crates/glcc_codegen/tests/win64_varargs_e2e.rs`.
+- **`copy_bytes` rounded a copy up to its chunk size**, writing past
+  `len` into the next frame slot. A 12-byte aggregate copied with an
+  8-byte unit wrote 16 bytes; on Win64 that clobbered a neighbouring
+  slot's first four bytes. The final chunk now shrinks to the bytes left.
+
+Known gap: EDG's `win64` target configuration models the **SysV** va_list
+(`get_default_va_list_type` returns `struct __va_list_tag[1]` unless
+`ms_compat` is set, and glcpp is a GNU-mode target). Variadic *definitions*
+work, but passing a `va_list` to another function (`vprintf(fmt, ap)`)
+passes the address of the 24-byte tag where mingw's `char *` ABI expects
+the cursor itself. Fixing it means teaching EDG's win64 configuration to
+use `char *` (it is not reachable from a command-line option, and
+`-D__builtin_va_list=char*` is rejected as "incorrect use of va_start").
 

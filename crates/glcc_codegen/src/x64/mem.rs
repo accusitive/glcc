@@ -167,9 +167,21 @@ pub(super) fn mem_intrinsic(sel: &mut FuncSel, mir: &Function, inst: Inst, name:
 /// narrower of the two sides' natural alignment (packed aggregates
 /// force byte chunks).
 pub(super) fn copy_bytes(sel: &mut FuncSel, dst: &crate::machine::MemOperand, src: &crate::machine::MemOperand, len: u64, align: u64) {
-    let unit = align.min(8).max(1);
+    let max_unit = align.min(8).max(1);
     let mut off = 0i64;
     while (off as u64) < len {
+        // The final chunk shrinks to the bytes left, so the copy never
+        // writes past `len` into a neighbouring frame slot.
+        let remaining = len - off as u64;
+        let unit = if remaining >= max_unit {
+            max_unit
+        } else if remaining >= 4 && max_unit >= 4 {
+            4
+        } else if remaining >= 2 && max_unit >= 2 {
+            2
+        } else {
+            1
+        };
         let (op, width): (Op, Width) = match unit {
             8 => (Op::Load, Width::W64),
             4 => (Op::Load, Width::W32),

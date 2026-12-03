@@ -94,6 +94,33 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
 /// Seed the va_list tag: {gp_offset, fp_offset, overflow_arg_area,
 /// reg_save_area}. The offsets come from the Entry prelude's counts.
 pub(super) fn va_start(sel: &mut FuncSel, mir: &Function, ap: Value) {
+    if !sel.isa.abi().va_register_save_area() {
+        // Win64 `va_list` is a pointer into the caller's argument area.
+        // The Entry prelude computed where the first variadic argument
+        // starts (shadow space or the stack).
+        let base = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::Lea),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(base)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::P(PReg::gpr(regs::RBP))),
+                    index: None,
+                    scale: 0,
+                    disp: sel.va_overflow_disp,
+                    sym: None,
+                }),
+            ],
+        ));
+        let m = sel.mem_of(mir, ap);
+        sel.emit(MInst::new(
+            op_id(Op::Store),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(base)), Operand::Mem(m)],
+        ));
+        return;
+    }
     let save_slot = sel.va_save_slot.expect("va_start without a variadic prelude");
     let field = |sel: &mut FuncSel, val: Operand, disp: i64, width: Width| {
         let v = match &val {
@@ -140,6 +167,9 @@ pub(super) fn va_start(sel: &mut FuncSel, mir: &Function, ap: Value) {
 /// pick the register-save-area cursor or the overflow area, load the
 /// value, and advance the cursor (16 bytes per FP slot, 8 per GP).
 pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
+    if !sel.isa.abi().va_register_save_area() {
+        return va_arg_win64(sel, mir, inst);
+    }
     let InstKind::VaArg { ap } = mir.insts[inst].kind else { unreachable!() };
     let res = mir.insts[inst].result.expect("va_arg has a result");
     let res_ty = mir.values[res].ty.clone();
@@ -219,6 +249,106 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         op_id(Op::Store),
         Width::W64,
         smallvec::smallvec![Operand::Reg(Reg::V(bumped)), Operand::Mem(ovf_m)],
+    ));
+    true
+}
+
+/// Win64 `va_arg`: the `va_list` is a pointer to the next argument in
+/// the caller's argument area. Every slot is eight bytes wide, so the
+/// cursor advances by the argument's size rounded up to 8.
+fn va_arg_win64(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
+    let InstKind::VaArg { ap } = mir.insts[inst].kind else { unreachable!() };
+    let res = mir.insts[inst].result.expect("va_arg has a result");
+    let ty = mir.values[res].ty.clone();
+    if matches!(ty, glcc_mir::Ty::WideInt { .. }) {
+        panic!("glcc native backend: va_arg of {ty:?} is not yet supported");
+    }
+    let size = ty.size_bytes();
+    let ap_addr = sel.value_vreg(mir, ap);
+    let cursor = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::Load),
+        Width::W64,
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(cursor)),
+            Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(ap_addr)), index: None, scale: 0, disp: 0, sym: None }),
+        ],
+    ));
+    // An argument wider than one eightbyte starts on an eightbyte
+    // boundary; narrower ones are already aligned.
+    let addr = if size > 8 {
+        let rounded = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::AddI),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(rounded)), Operand::Reg(Reg::V(cursor)), Operand::Imm(7)],
+        ));
+        let aligned = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::AndI),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(aligned)), Operand::Reg(Reg::V(rounded)), Operand::Imm(-8)],
+        ));
+        aligned
+    } else {
+        cursor
+    };
+    if ty.is_aggregate() && size > 8 {
+        // Win64 passes aggregates wider than one eightbyte by reference,
+        // so the cursor holds the address of the caller's copy.
+        let ptr = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(ptr)),
+                Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(addr)), index: None, scale: 0, disp: 0, sym: None }),
+            ],
+        ));
+        let align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32;
+        let slot = sel.ensure_slot(res, size.max(1) as u32, align);
+        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+        let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
+        copy_bytes(sel, &dst, &src, size, align as u64);
+    } else if ty.is_aggregate() {
+        let align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32;
+        let slot = sel.ensure_slot(res, size.max(1) as u32, align);
+        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+        let src = crate::machine::MemOperand { base: Some(Reg::V(addr)), index: None, scale: 0, disp: 0, sym: None };
+        copy_bytes(sel, &dst, &src, size, align as u64);
+    } else {
+        let dst = result_vreg(sel, mir, inst);
+        let (load_op, width) = if matches!(ty, glcc_mir::Ty::Float(_)) {
+            (if is_f64(mir, res) { Op::MovsdL } else { Op::MovssL }, Width::W64)
+        } else {
+            (Op::Load, value_width(&ty))
+        };
+        sel.emit(MInst::new(
+            op_id(load_op),
+            width,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(addr)), index: None, scale: 0, disp: 0, sym: None }),
+            ],
+        ));
+    }
+    // By-reference aggregates occupy one pointer slot; everything else
+    // advances by its size rounded up to an eightbyte. The cursor (not
+    // the loaded address) is what moves.
+    let step = if ty.is_aggregate() && size > 8 { 8 } else { size.next_multiple_of(8) as i64 };
+    let next = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::AddI),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(next)), Operand::Reg(Reg::V(cursor)), Operand::Imm(step)],
+    ));
+    sel.emit(MInst::new(
+        op_id(Op::Store),
+        Width::W64,
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(next)),
+            Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(ap_addr)), index: None, scale: 0, disp: 0, sym: None }),
+        ],
     ));
     true
 }

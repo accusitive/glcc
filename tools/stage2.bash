@@ -3,7 +3,7 @@
 # host C++ compiler, the way a gcc stage2 build recompiles the compiler with
 # the compiler.
 #
-# Two source sets:
+# Three source sets:
 #   frontend  edg/src -- the EDG front end glcpp links against. This is the
 #             interesting one: every failure is a glcpp bug (or a gap in the
 #             C++/native backend).
@@ -12,8 +12,11 @@
 #             own headers; the host build excludes the files that redefine
 #             libstdc++ entities (see `build_runtime_with_host_cc` in
 #             crates/edg-sys/build.rs) and this mode mirrors that list.
+#   bridge    crates/edg-sys/bridge -- the C++ glue glcpp itself uses. Its
+#             headers and the EDG IL types come from edg/src, so this mode
+#             uses the frontend defines as well.
 #
-# Usage: tools/stage2.bash [frontend|runtime|all] [file ...]
+# Usage: tools/stage2.bash [frontend|runtime|bridge|all] [file ...]
 # Env:   GLCPP       (default target/debug/glcpp)
 #        STAGE2_OUT  (default target/stage2)
 #        STAGE2_TARGET (default x86_64-w64-mingw32 on Windows hosts,
@@ -22,8 +25,8 @@
 #        EDG_SYS_OUT  (default: the newest target/*/build/edg-sys/*/out)
 #
 # Only the compile step is attempted. Linking a real stage2 glcpp also needs
-# the Rust driver and the C++ bridge, which must be built for the same C++
-# ABI as the objects glcc produces.
+# the Rust driver and the C++ bridge objects, which must be built for the same
+# C++ ABI as the objects glcc produces.
 set -u
 
 cd "$(dirname "$0")/.."
@@ -139,12 +142,16 @@ skipped_names=()
 compile_one() {
   local src=$1 log=$2
   shift 2
+  local stem
+  stem=$(basename "$src")
+  stem=${stem%.c}
+  stem=${stem%.cpp}
   if "$GLCPP" --target="$TARGET" -fbackend="$BACKEND" -c "$src" "$@" \
-      -o "$(winpath "$OUT/$(basename "${src%.c}").o")" >"$log" 2>&1; then
+      -o "$(winpath "$OUT/$stem.o")" >"$log" 2>&1; then
     pass=$((pass + 1))
   else
     fail=$((fail + 1))
-    failed+=("$(basename "${src%.c}")")
+    failed+=("$stem")
   fi
 }
 
@@ -188,13 +195,29 @@ run_runtime() {
   done < <(runtime_files)
 }
 
+bridge_files() {
+  if [ $# -gt 0 ]; then printf '%s\n' "$@"; else printf '%s\n' crates/edg-sys/bridge/*.cpp; fi
+}
+
+run_bridge() {
+  local out_dir
+  out_dir=$(find_edg_out)
+  local includes=(-I "$(winpath edg/src)" -I "$(winpath "$out_dir")")
+  while IFS= read -r f; do
+    local stem
+    stem=$(basename "${f%.cpp}")
+    compile_one "$f" "$OUT/$stem.log" "${FRONTEND_DEFINES[@]}" "${includes[@]}"
+  done < <(bridge_files "$@")
+}
+
 mode=${1:-frontend}
 shift || true
 case "$mode" in
   frontend) run_frontend "$@" ;;
   runtime)  run_runtime ;;
-  all)      run_frontend "$@"; run_runtime ;;
-  *) echo "stage2: unknown mode '$mode' (frontend|runtime|all)" >&2; exit 2 ;;
+  bridge)   run_bridge "$@" ;;
+  all)      run_frontend "$@"; run_runtime; run_bridge ;;
+  *) echo "stage2: unknown mode '$mode' (frontend|runtime|bridge|all)" >&2; exit 2 ;;
 esac
 
 echo "stage2 ($mode, $TARGET): $pass passed, $fail failed, $skipped skipped"

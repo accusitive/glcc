@@ -40,12 +40,20 @@
 
 extern "C++" void c_gen_be_back_end(void);
 
+// mingw-w64 headers define `alloca` as a macro; the function emitter below
+// has a member function with that name.
+#ifdef alloca
+#undef alloca
+#endif
+
 // EDG stores a floating-point constant's host representation in at most 16
 // bytes, so the emitters here carry the payload as one 128-bit block of bits.
 // GCC and clang spell that `unsigned __int128`; MSVC has no 128-bit integer
 // type, so it gets a small struct with the operations used below (whole-block
 // shift, and/or/not, truncation to 64 bits). Both spellings are bit-exact.
-#if defined(_MSC_VER)
+// Windows always takes the struct: it keeps the emitter compilable by a
+// Windows-targeting front end that has no `__int128`.
+#if defined(_MSC_VER) || defined(_WIN32)
 struct Bits128 {
   unsigned long long lo;
   unsigned long long hi;
@@ -1106,12 +1114,17 @@ FILE *f_out = NULL;
 
 // A memory-backed stream for buffering one function body, which the
 // emitter must hold until it knows whether an `invoke` (and therefore a
-// personality) was emitted. `open_memstream` is POSIX; MSVC gets the same
-// interface backed by a temporary file.
+// personality) was emitted. `open_memstream` is POSIX; Windows (MSVC or
+// mingw) gets the same interface backed by a temporary file.
+#if defined(_MSC_VER) || defined(_WIN32)
+#define GLCC_BODY_BUFFER_TMPFILE 1
+#else
+#define GLCC_BODY_BUFFER_TMPFILE 0
+#endif
 class BodyBuffer {
  public:
   FILE *open() {
-#ifdef _MSC_VER
+#if GLCC_BODY_BUFFER_TMPFILE
     spill = std::tmpfile();
     f = spill;
 #else
@@ -1121,7 +1134,7 @@ class BodyBuffer {
   }
 
   void close() {
-#ifdef _MSC_VER
+#if GLCC_BODY_BUFFER_TMPFILE
     if (spill != NULL) {
       std::fflush(spill);
       std::fseek(spill, 0, SEEK_END);
@@ -1150,7 +1163,7 @@ class BodyBuffer {
   size_t size = 0;
 
  private:
-#ifdef _MSC_VER
+#if GLCC_BODY_BUFFER_TMPFILE
   FILE *spill = NULL;
 #endif
 };

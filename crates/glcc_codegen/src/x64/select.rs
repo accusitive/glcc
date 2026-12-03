@@ -248,8 +248,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::VaEnd { .. } => true,
         InstKind::VaCopy { dst, src } => {
-            // The 24-byte tag: three 8-byte words.
-            for k in 0..3i64 {
+            // SysV's tag is three 8-byte words; Win64's va_list is a
+            // single pointer.
+            let words = if sel.isa.abi().va_register_save_area() { 3 } else { 1 };
+            for k in 0..words {
                 let tmp = sel.alloc_vreg();
                 let mut sm = sel.mem_of(mir, *src);
                 sm.disp += k * 8;

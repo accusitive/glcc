@@ -266,6 +266,8 @@ External suites (shell-driven, not cargo):
   (`edg/src`, plus `edg/lib_src` minus the files the host runtime build also
   skips) with `glcpp` instead of the host C++ compiler. `frontend` mode is
   the useful one: every failure there is a glcpp/C++/native-backend bug.
+  `bridge` mode compiles `crates/edg-sys/bridge/*.cpp`, the glue glcpp
+  itself is built from.
 
 Testing conventions:
 

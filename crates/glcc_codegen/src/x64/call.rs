@@ -156,12 +156,29 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 ops.push(Operand::FixedReg(Reg::V(addr), preg));
             }
             ParamLoc::Reg(preg) => {
+                let position = gp + fp;
                 match preg.class {
                     crate::machine::RegClass::Gpr => gp += 1,
                     crate::machine::RegClass::Vec => fp += 1,
                 }
+                let v = sel.value_vreg(mir, *arg);
                 reg_args.push(preg);
-                ops.push(Operand::Reg(Reg::V(sel.value_vreg(mir, *arg))));
+                ops.push(Operand::Reg(Reg::V(v)));
+                // Win64 duplicates a variadic call's floating-point
+                // arguments into their positional integer register so
+                // the callee's `va_list` (a pointer into the shadow
+                // space) can read them.
+                if sig.variadic && preg.class == crate::machine::RegClass::Vec && sel.isa.abi().shadow_space() > 0 {
+                    let gpr = sel.isa.abi().arg_regs()[position];
+                    let g = sel.alloc_vreg();
+                    sel.emit(MInst::new(
+                        op_id(Op::MovqX2G),
+                        Width::W64,
+                        smallvec::smallvec![Operand::Reg(Reg::V(g)), Operand::Reg(Reg::V(v))],
+                    ));
+                    reg_args.push(gpr);
+                    ops.push(Operand::Reg(Reg::V(g)));
+                }
             }
             ParamLoc::Regs(pregs, n) => {
                 // Load each eightbyte piece from the aggregate's
