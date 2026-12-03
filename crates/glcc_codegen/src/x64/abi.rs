@@ -134,7 +134,7 @@ impl AbiImpl for SysV {
     }
 
     fn emit_prologue(&self, f: &mut MFunction) {
-        prologue(f, &tables::REGINFO);
+        prologue(f, &tables::REGINFO, false);
     }
 
     fn insert_epilogues(&self, f: &mut MFunction) {
@@ -207,7 +207,7 @@ impl AbiImpl for Win64 {
     }
 
     fn emit_prologue(&self, f: &mut MFunction) {
-        prologue(f, &tables::REGINFO_WIN64);
+        prologue(f, &tables::REGINFO_WIN64, true);
     }
 
     fn insert_epilogues(&self, f: &mut MFunction) {
@@ -235,8 +235,9 @@ impl AbiImpl for Win64 {
 
 /// Frame-pointer prologue shared by both conventions: save rbp, point it
 /// at the saved copy, push exactly the callee-saved registers the
-/// function uses, then make room for the frame.
-fn prologue(f: &mut MFunction, reginfo: &RegInfo) {
+/// function uses, then make room for the frame. Windows additionally
+/// probes the frame (see [`probe_frame`]).
+fn prologue(f: &mut MFunction, reginfo: &RegInfo, probe_stack: bool) {
     let saved = used_callee_saved(f, reginfo);
     let entry = &mut f.blocks[0];
     let mut pre = Vec::new();
@@ -256,19 +257,63 @@ fn prologue(f: &mut MFunction, reginfo: &RegInfo) {
     let sub = f.frame.frame_size as i64 + pad;
     f.frame.stack_adjust = sub as u32;
     if sub > 0 {
-        pre.push(MInst::new(
-            op_id(Op::SubI),
-            crate::machine::Width::W64,
-            vec![
-                Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
-                Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
-                Operand::Imm(sub),
-            ],
-        ));
+        if probe_stack {
+            pre.extend(probe_frame(sub));
+        } else {
+            pre.push(rsp_sub(sub));
+        }
     }
     f.frame.saved_regs = saved.clone();
     f.frame.prologue_len = pre.len() as u32;
     entry.insts.splice(0..0, pre);
+}
+
+fn rsp_sub(amount: i64) -> MInst {
+    MInst::new(
+        op_id(Op::SubI),
+        crate::machine::Width::W64,
+        vec![
+            Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
+            Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
+            Operand::Imm(amount),
+        ],
+    )
+}
+
+/// Allocate `size` bytes of frame in page-sized steps, touching each page
+/// as it becomes the lowest one. Windows commits stack pages lazily and
+/// only grows the stack when the single guard page is hit: one large
+/// `sub rsp` jumps straight over the guard page, so the first body access
+/// would land in reserved-but-uncommitted memory and fault. Linux and the
+/// other ELF targets grow the stack on any in-range access, so their
+/// prologues subtract the whole frame at once.
+fn probe_frame(size: i64) -> Vec<MInst> {
+    const PAGE: i64 = 4096;
+    let mut insts = Vec::new();
+    let mut left = size;
+    while left > PAGE {
+        insts.push(rsp_sub(PAGE));
+        // Reading the newly lowest page is what commits it and moves the
+        // guard page down for the next step. The touched bytes are part
+        // of the frame and are written before use.
+        insts.push(MInst::new(
+            op_id(Op::CmpI),
+            crate::machine::Width::W8,
+            vec![
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::P(PReg::gpr(regs::RSP))),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None,
+                }),
+                Operand::Imm(0),
+            ],
+        ));
+        left -= PAGE;
+    }
+    insts.push(rsp_sub(left));
+    insts
 }
 
 /// Epilogue shared by both conventions: drop the frame, pop the

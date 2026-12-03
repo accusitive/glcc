@@ -544,15 +544,19 @@ stage2 objects use the Itanium C++ ABI, so the link has to use the
 `x86_64-pc-windows-gnu` Rust target rather than the host MSVC one. The
 resulting `glcpp-stage2` compiles, links, and runs trivial programs (a
 return constant, a loop, functions with scalar arguments) and emits correct
-MIR for them. Real input still trips a stage2-only crash in EDG's constexpr
-interpreter: passing a member selection as a call argument
-(`add(p.x, p.y)`) faults inside `process_expr_work` via
-`fold_constexpr_member_selection`, while the stage1 glcpp handles the same
-source. The fault depends on address layout — it disappears under gdb's
-default ASLR setting and reproduces with randomization disabled — which
-points at uninitialized or truncated pointer state in the self-compiled
-front end rather than a deterministic IL or bridge bug. Getting this far
-exposed two ABI bugs:
+MIR for them. Real input initially faulted in EDG's constexpr interpreter —
+passing a member selection as a call argument (`add(p.x, p.y)`) died inside
+`process_expr_work` — and the failure looked like truncated pointer state
+because it depended on address layout (it disappeared under gdb's default
+ASLR setting and reproduced with randomization disabled). The actual cause
+was the native backend's Win64 prologue: it allocated the whole frame with
+one `sub rsp`, and `process_expr_work` has a ~30 KiB frame, so the first
+body access landed past Windows' single stack guard page in
+reserved-but-uncommitted memory. The Win64 prologue now steps down a page
+at a time and reads each page; ELF prologues still subtract the frame in
+one step because the kernel grows the stack on any in-range access. With
+the probe in place `add(p.x, p.y)` emits correct MIR under stage2. Getting
+this far exposed two ABI bugs:
 
 - **EDG's `win64` configuration used 32-bit Microsoft bit-field rules.**
   `edg/cmake/.../target/win64/base.cmakedef` sets
@@ -612,6 +616,19 @@ Bugs the probe found and fixed:
   `len` into the next frame slot. A 12-byte aggregate copied with an
   8-byte unit wrote 16 bytes; on Win64 that clobbered a neighbouring
   slot's first four bytes. The final chunk now shrinks to the bytes left.
+- **`(*fp)(...)` loaded through the code address.** `eval` for
+  `eok_indirect` treated a dereferenced function pointer like a
+  dereferenced object pointer and emitted a `load` of the first eight
+  bytes of the callee's machine code, so `call.ind` jumped to garbage
+  (or, in stage2, into the middle of an unrelated routine). A routine
+  designator now yields the pointer itself, covering plain function
+  pointers, C++ references, and the double-deref/decay spellings.
+  Regression: `tests/cpp/fnptr_deref.cpp`.
+
+With these fixes the stage2 `glcpp` compiles and runs the whole
+`tests/cpp` corpus with the same results as stage1; the only output
+difference is the known `va_list` forwarding gap (`vprintf(fmt, ap)`
+prints uninitialized stack bytes in both builds).
 
 Known gap: EDG's `win64` target configuration models the **SysV** va_list
 (`get_default_va_list_type` returns `struct __va_list_tag[1]` unless

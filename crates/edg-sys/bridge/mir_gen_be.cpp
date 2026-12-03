@@ -4059,8 +4059,14 @@ Val FuncEmitter::eval(an_expr_node_ptr expr) {
         return ptr;
       }
       a_type_ptr opty = skip_typerefs(op1->type);
-      if (opty->kind == (a_type_kind)tk_pointer &&
-          opty->variant.pointer.is_reference &&
+      if (opty->kind == (a_type_kind)tk_pointer) {
+        opty = skip_typerefs(opty->variant.pointer.type);
+      }
+      // A dereferenced pointer to routine (or a reference to one) is a
+      // function designator: the operand already is the address, so no
+      // memory is read. EDG sometimes types the operand as the routine
+      // and sometimes as the pointer, so also accept a routine result.
+      if (opty->kind == (a_type_kind)tk_routine ||
           skip_typerefs(result_ty)->kind == (a_type_kind)tk_routine) {
         return convert(ptr, ptr.ty, result_ty);
       }
