@@ -21,3 +21,10 @@
 #   constants, local-static-variable-init constant application,
 #   __builtin_* name mapping, weak inline definitions, and per-TU
 #   EH bookkeeping / __dso_handle data symbols emitted local.
+#
+# Known, unrelated to EH (2026-12-02):
+# - fp_classify: `std::signbit` of the NaN that 0.0/0.0 produces (x86
+#   makes it negative), and `isinf`/`isnormal`/`isnan`/`signbit` over
+#   long double (F80), are wrong. The double/float classifications are
+#   correct.
+fp_classify

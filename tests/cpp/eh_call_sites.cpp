@@ -39,6 +39,10 @@ int main() {
   } catch (const std::invalid_argument &) {
     printf("caught outer\n");
   }
-  printf("%d %d\n", plain_throw_then_guard("41"), caught_inside("x"));
+  // Sequenced explicitly: argument evaluation order is unspecified, and
+  // both calls must be observed as separate call sites.
+  int plain = plain_throw_then_guard("41");
+  int inside = caught_inside("x");
+  printf("%d %d\n", plain, inside);
   return 0;
 }
