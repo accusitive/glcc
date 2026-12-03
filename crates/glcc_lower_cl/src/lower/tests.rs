@@ -784,6 +784,46 @@ fn variadic_extern_calls_stay_indirect_off_x86() {
 }
 
 #[test]
+fn variadic_extern_invokes_use_the_va_trampoline() {
+    use cranelift_codegen::ir::Opcode;
+
+    // Inside an EH scope the call is an invoke, but it still needs the
+    // `%al` trampoline: the runtime declaration is decided per module,
+    // so the scan has to see invokes as well as plain calls.
+    let module = glcc_mir::parse_module(
+        r#"
+.extern @printf sig=(ptr(i8), ...) -> i32
+.extern @__gxx_personality_v0 sig=() -> i32
+
+.func @f sig=(ptr(i8)) -> i32 personality=@__gxx_personality_v0
+.params %0:ptr(i8)
+b0:
+  invoke.ext @printf sig=(ptr(i8), ...) -> i32, ptr(i8) %0 to b1 unwind b2
+b1(%1:i32):
+  ret %1
+b2(%2:ptr(void), %3:i64) .lpad [cleanup]:
+  resume %2, %3
+"#,
+    )
+    .expect("variadic invoke module parses");
+
+    let target = crate::abi::Target::from_triple("x86_64-unknown-linux-gnu").expect("target");
+    let mut sink = RecordingModule::new();
+    lower_module(&module, &mut sink, target);
+    let func = &sink.funcs[0];
+    let opcodes: Vec<_> = func
+        .layout
+        .blocks()
+        .flat_map(|block| func.layout.block_insts(block))
+        .map(|inst| func.dfg.insts[inst].opcode())
+        .collect();
+    assert!(opcodes.contains(&Opcode::TryCallIndirect), "{opcodes:?}");
+    // The trampoline publishes the callee address through the
+    // thread-local slot the runtime reads before setting `%al`.
+    assert!(opcodes.contains(&Opcode::TlsValue), "{opcodes:?}");
+}
+
+#[test]
 fn dense_switches_lower_to_a_jump_table() {
     use cranelift_codegen::ir::Opcode;
 

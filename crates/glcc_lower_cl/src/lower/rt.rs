@@ -142,6 +142,16 @@ impl Rt {
                     // An indirect variadic call needs the trampoline too.
                     mir::InstKind::CallIndirect { sig, .. } => sig.variadic,
                     _ => false,
+                }) || func.blocks.iter().any(|block| match &block.term {
+                    // Inside an EH scope the same calls become invokes;
+                    // they still route through the trampoline.
+                    Some(mir::Terminator::Invoke { callee, sig, .. }) => match callee {
+                        mir::InvokeCallee::Extern(e) => mir_module.externs[*e].sig.variadic,
+                        // Internal variadic callees are called directly.
+                        mir::InvokeCallee::Func(_) => false,
+                        mir::InvokeCallee::Indirect(_) => sig.variadic,
+                    },
+                    _ => false,
                 })
             });
         if foreign_variadic {
