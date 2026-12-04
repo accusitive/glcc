@@ -79,7 +79,8 @@ impl ModulePass for Inline {
 }
 
 impl Inline {
-    fn run_once(&mut self, module: &mut Module) -> bool {
+    pub(super) fn run_once(&mut self, module: &mut Module) -> bool {
+        let recursive = recursive_funcs(module);
         let mut changed = false;
         let mut call_counts = vec![0usize; module.funcs.len()];
         for func in module.funcs.iter() {
@@ -127,6 +128,14 @@ impl Inline {
                     }
                 };
                 if callee.index() >= module.funcs.len() || callee == caller_id {
+                    continue;
+                }
+                // Any member of a recursive cycle is off limits. Checking
+                // only the immediate caller lets a cycle (A calls B, B
+                // calls A) be copied into a third caller forever: each
+                // round duplicates the body and reintroduces the other
+                // member's call.
+                if recursive[callee.index()] {
                     continue;
                 }
                 // Hard opt-outs: `noinline` is honored as written, and
@@ -235,6 +244,86 @@ fn callee_eligible(module: &Module, caller: crate::ir::Func, callee: crate::ir::
         return false;
     }
     true
+}
+
+/// Mark every function that participates in a call cycle. A function is
+/// recursive when it can reach itself through one or more calls, which
+/// covers direct self-calls and mutual recursion of any length.
+pub(super) fn recursive_funcs(module: &Module) -> Vec<bool> {
+    let n = module.funcs.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (caller, func) in module.funcs.iter().enumerate() {
+        for inst in &func.insts {
+            if let InstKind::Call { callee, .. } = &inst.kind {
+                let callee = callee.index();
+                if callee < n {
+                    adj[caller].push(callee);
+                }
+            }
+        }
+    }
+    let mut radj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for caller in 0..n {
+        for &callee in &adj[caller] {
+            radj[callee].push(caller);
+        }
+    }
+
+    // Kosaraju: finishing order on the call graph, then components on
+    // the reversed graph. Both traversals are iterative because a long
+    // call chain would otherwise risk the thread stack.
+    let mut visited = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    for start in 0..n {
+        if visited[start] {
+            continue;
+        }
+        visited[start] = true;
+        let mut stack = vec![(start, 0usize)];
+        while let Some(top) = stack.last_mut() {
+            let caller = top.0;
+            if top.1 < adj[caller].len() {
+                let callee = adj[caller][top.1];
+                top.1 += 1;
+                if !visited[callee] {
+                    visited[callee] = true;
+                    stack.push((callee, 0));
+                }
+            } else {
+                order.push(caller);
+                stack.pop();
+            }
+        }
+    }
+
+    let mut component = vec![usize::MAX; n];
+    let mut recursive = vec![false; n];
+    let mut next_component = 0usize;
+    for &start in order.iter().rev() {
+        if component[start] != usize::MAX {
+            continue;
+        }
+        component[start] = next_component;
+        let mut members = Vec::new();
+        let mut stack = vec![start];
+        while let Some(func) = stack.pop() {
+            members.push(func);
+            for &caller in &radj[func] {
+                if component[caller] == usize::MAX {
+                    component[caller] = next_component;
+                    stack.push(caller);
+                }
+            }
+        }
+        let cyclic = members.len() > 1 || adj[start].contains(&start);
+        if cyclic {
+            for &func in &members {
+                recursive[func] = true;
+            }
+        }
+        next_component += 1;
+    }
+    recursive
 }
 
 /// Splice a single-block, single-return callee into the call site.

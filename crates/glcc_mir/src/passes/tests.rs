@@ -2206,6 +2206,81 @@ fn refuses_mutual_recursion() {
     assert!(caller_still_calls(&module, b_id));
 }
 
+#[test]
+fn refuses_recursion_cycle_reached_from_third_caller() {
+    // a -> b -> c -> a is recursive even though no function calls
+    // itself directly. Inlining any member into d copies the cycle's
+    // next call back into d, so the pass would grow d forever.
+    let mut module = Module::new();
+    let sig = Signature::new(vec![Ty::int(32)], Ty::int(32));
+    let mut ids = Vec::new();
+    let mut entries = Vec::new();
+    let mut args = Vec::new();
+    for name in ["a", "b", "c"] {
+        let (mut func, entry) = Function::new(name, sig.clone());
+        func.inline = true;
+        let arg = func.values.push(crate::ir::ValueData {
+            ty: Ty::int(32),
+            def: Def::Param(entry, 0),
+        });
+        func.blocks[entry].params.push(arg);
+        ids.push(module.push_func(func));
+        entries.push(entry);
+        args.push(arg);
+    }
+    for i in 0..ids.len() {
+        let callee = ids[(i + 1) % ids.len()];
+        let func = &mut module.funcs[ids[i]];
+        let rv = func.values.push(crate::ir::ValueData {
+            ty: Ty::int(32),
+            def: Def::Inst(crate::ir::Inst::from_usize(func.insts.len())),
+        });
+        let call = func.insts.push(crate::ir::InstData {
+            block: entries[i],
+            kind: InstKind::Call {
+                callee,
+                args: [args[i]].into_iter().collect(),
+            },
+            result: Some(rv),
+            loc: None,
+        });
+        func.values[rv].def = Def::Inst(call);
+        func.blocks[entries[i]].insts.push(call);
+        func.blocks[entries[i]].term = Some(Terminator::Return { val: Some(rv) });
+    }
+
+    let (mut caller, entry) = Function::new("d", Signature::new(vec![], Ty::int(32)));
+    let arg = caller.push_const(Const::Int { bits: 32, value: 1 });
+    let rv = caller.values.push(crate::ir::ValueData {
+        ty: Ty::int(32),
+        def: Def::Inst(crate::ir::Inst::from_usize(caller.insts.len())),
+    });
+    let call = caller.insts.push(crate::ir::InstData {
+        block: entry,
+        kind: InstKind::Call {
+            callee: ids[0],
+            args: [arg].into_iter().collect(),
+        },
+        result: Some(rv),
+        loc: None,
+    });
+    caller.values[rv].def = Def::Inst(call);
+    caller.blocks[entry].insts.push(call);
+    caller.blocks[entry].term = Some(Terminator::Return { val: Some(rv) });
+    let caller_id = module.push_func(caller);
+
+    let recursive = super::inline::recursive_funcs(&module);
+    for &id in &ids {
+        assert!(recursive[id.index()], "{} should be recursive", module.funcs[id].name);
+    }
+    assert!(!recursive[caller_id.index()]);
+
+    let mut inline = Inline::small();
+    assert!(!inline.run_once(&mut module));
+    assert!(caller_still_calls(&module, caller_id));
+    assert!(crate::verify::verify_module(&module).is_empty());
+}
+
 fn emit_alloca(func: &mut Function, block: crate::ir::Block, pointee: Ty) -> Value {
     let slot = func.values.push(crate::ir::ValueData {
         ty: Ty::ptr(pointee.clone()),
