@@ -55,7 +55,8 @@ pub(crate) fn msvc_link_command_with(
         args.push(OsString::from("/dll"));
     }
     args.push(OsString::from(format!("/out:{}", Path::new(out).display())));
-    args.push(OsString::from(if job.shared { "/subsystem:windows" } else { "/subsystem:console" }));
+    let gui = job.shared || job.order.iter().any(|item| matches!(item, OrderItem::LinkArg(a) if a == "-mwindows"));
+    args.push(OsString::from(if gui { "/subsystem:windows" } else { "/subsystem:console" }));
     let mut items = job.order.iter();
     while let Some(item) = items.next() {
         match item {
@@ -91,7 +92,7 @@ pub(crate) fn msvc_link_command_with(
 /// library search path, and flags the CRT already provides or that
 /// only exist on ELF drop out; anything else passes through verbatim.
 fn push_msvc_link_arg(args: &mut Vec<OsString>, a: &OsStr) {
-    const GCC_ONLY: [&str; 21] = [
+    const GCC_ONLY: [&str; 23] = [
         "-static",
         "-static-pie",
         "-pie",
@@ -113,6 +114,8 @@ fn push_msvc_link_arg(args: &mut Vec<OsString>, a: &OsStr) {
         "-ldl",
         "-lc",
         "-lgcc_s",
+        "-mwindows",
+        "-mconsole",
     ];
     let s = a.to_string_lossy();
     if GCC_ONLY.contains(&s.as_ref()) {

@@ -1442,6 +1442,23 @@ fn mingw_cpp_links_only_the_cpp_runtime() {
     assert!(native.link_libs.iter().any(|lib| lib == "-lgcc_s"), "native C++ keeps g++'s library set: {:?}", native.link_libs);
 }
 
+/// `-mwindows`/`-mconsole` select the PE subsystem and the GUI import
+/// libraries through the link driver's specs, so they must reach it
+/// instead of being swallowed with the machine flags.
+#[test]
+fn mingw_subsystem_flags_reach_the_link_driver() {
+    let job = parse_cpp(&["--target=x86_64-w64-mingw32", "-mwindows", "a.cpp"]);
+    let (_, args) = link_command(&job, &|_| OsString::from("a.o"), OsStr::new("a.exe"), false, None, &[]);
+    assert!(args.iter().any(|a| a == OsStr::new("-mwindows")), "{args:?}");
+    let console = parse_cpp(&["--target=x86_64-w64-mingw32", "-mconsole", "a.cpp"]);
+    let (_, args) = link_command(&console, &|_| OsString::from("a.o"), OsStr::new("a.exe"), false, None, &[]);
+    assert!(args.iter().any(|a| a == OsStr::new("-mconsole")), "{args:?}");
+    // The fixed LP64 machine flags are still ignored.
+    let machine = parse_cpp(&["--target=x86_64-w64-mingw32", "-m64", "-mavx", "a.cpp"]);
+    let (_, args) = link_command(&machine, &|_| OsString::from("a.o"), OsStr::new("a.exe"), false, None, &[]);
+    assert!(!args.iter().any(|a| a == OsStr::new("-m64") || a == OsStr::new("-mavx")), "{args:?}");
+}
+
 /// The MSVC link path spells gcc-shaped flags in `link.exe` terms:
 /// `-lfoo` names `foo.lib`, `-Ldir` adds a search path, `-e`/`-u`
 /// pairs become `/entry:`/`/include:`, and gcc-only flags drop out.
@@ -1482,6 +1499,17 @@ fn msvc_link_command_subsystem_and_defaults() {
     let bare = parse(&["--target=x86_64-windows", "-nostdlib", "a.c"]);
     let (_, args) = msvc_link_command_with(&bare, &|_| OsString::from("a.obj"), OsStr::new("a.exe"), &[], OsString::from("link.exe"), &[]);
     assert!(!args.iter().any(|a| a == OsStr::new("libcmt.lib")));
+}
+
+/// `-mwindows` selects the GUI subsystem for `link.exe` too, and the
+/// gcc-only spelling is not passed through.
+#[test]
+fn msvc_gui_flag_selects_the_windows_subsystem() {
+    let job = parse(&["--target=x86_64-windows", "-mwindows", "a.c"]);
+    let (_, args) = msvc_link_command_with(&job, &|_| OsString::from("a.obj"), OsStr::new("a.exe"), &[], OsString::from("link.exe"), &[]);
+    let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert!(s.contains(&"/subsystem:windows".to_string()), "{s:?}");
+    assert!(!s.contains(&"-mwindows".to_string()), "{s:?}");
 }
 
 #[test]

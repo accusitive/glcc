@@ -493,6 +493,10 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                 } else if s.starts_with("-f") {
                     // Spelling and machine-independent codegen flags:
                     // nothing to configure.
+                } else if s == "-mwindows" || s == "-mconsole" {
+                    // MinGW's subsystem selector: the link driver's specs
+                    // add the matching PE subsystem and GUI libraries.
+                    job.order.push(OrderItem::LinkArg(arg.clone()));
                 } else if s == "-m32" || s == "-mx32" {
                     return Err("32-bit targets are not supported; glcc always builds LP64".into());
                 } else if s.starts_with("-m") {
