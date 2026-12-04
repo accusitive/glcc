@@ -571,14 +571,17 @@ this far exposed two ABI bugs:
   module. `crates/edg-sys/build.rs` now overrides the three knobs to the
   x64 values on the compiler command line, so cargo's `cc` fingerprint also
   notices when they change.
-- **glcc's own C bit-field layout was bit-granular** rather than the
-  GCC/MSVC x64 model (type-sized storage units aligned to the declared
-  type, a new unit when the declared type changes or the field does not
-  fit, `:0` closing the run). This was invisible while EDG and the C
-  front end were only used independently; a self-hosted build needs both
-  to agree with the host compiler field-for-field. `layout.rs` now follows
-  the container model, verified against GCC 14 and cl 19 on the shapes in
-  `layout_probed_bitfields`.
+- **glcc's own C bit-field layout did not match the Windows ABI.** It
+  used the GCC block-packing model everywhere, but EDG's Win64
+  configuration and the host mingw/MSVC compiler use the Microsoft
+  container model (type-sized storage units aligned to the declared type,
+  a new unit when the declared type changes or the field does not fit,
+  `:0` closing the run). This was invisible while EDG and the C front end
+  were only used independently; a self-hosted build needs both to agree
+  with the host compiler field-for-field. `layout.rs` now selects the
+  container model for Windows targets and keeps the GCC model elsewhere.
+  `layout_probed_bitfields_gcc` and `layout_probed_bitfields_ms` pin
+  both, verified against GCC 15 and mingw-w64 GCC 16 / cl 19.
 
 Bugs the probe found and fixed:
 

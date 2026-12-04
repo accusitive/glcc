@@ -5,19 +5,28 @@
 //! variable-length bounds, opaque builtins, recursive types — yields
 //! `None` rather than a guess.
 //!
-//! Bit-fields follow the x86-64 GCC/MSVC model, verified field-by-field
-//! against GCC 14 and cl 19 (`offsetof` where observable, sizes and
-//! alignments throughout). A bit-field occupies a storage unit as wide
-//! as its declared type, aligned to that type's alignment; the unit
-//! starts at the first position past the previous member (or past the
-//! previous unit) that satisfies that alignment. Adjacent bit-fields
-//! share a unit only while their type shapes agree and the field fits;
-//! a type change or an overflow opens a fresh unit, so the member after
-//! the last bit-field starts past the whole unit, not at its last used
-//! bit. `:0` closes the open unit (it does not move the cursor on its
-//! own); every nonzero width, named or not, contributes its type's
-//! alignment to the aggregate. A full-width bit-field behaves like a
-//! regular member.
+//! Bit-field layout follows the target ABI, verified field-by-field
+//! against GCC 15 (x86-64 Linux) and mingw-w64 GCC 16 / cl 19
+//! (`offsetof` where observable, sizes and alignments throughout).
+//!
+//! Non-Windows targets use the x86-64 GCC model: a nonzero width packs
+//! into the remaining bits of the type-aligned block containing the
+//! cursor, moving to the next block when it would not fit. `:0` aligns
+//! the cursor to its type; unnamed widths consume space but contribute
+//! no alignment; named bit-fields contribute their type's alignment.
+//!
+//! Windows targets use the Microsoft model the mingw/MSVC toolchains
+//! follow: a bit-field occupies a storage unit as wide as its declared
+//! type, aligned to that type's alignment, and the unit starts at the
+//! first position past the previous member (or past the previous unit)
+//! that satisfies that alignment. Adjacent bit-fields share a unit only
+//! while their type shapes agree and the field fits; a type change or an
+//! overflow opens a fresh unit, so the member after the last bit-field
+//! starts past the whole unit, not at its last used bit. `:0` closes the
+//! open unit without moving the cursor; every nonzero width, named or
+//! not, contributes its type's alignment to the aggregate.
+//!
+//! A full-width bit-field behaves like a regular member in both models.
 
 use alloc::vec::Vec;
 use core::cell::RefCell;
@@ -32,7 +41,7 @@ use crate::{
 
 use string_interner::symbol::SymbolU32;
 
-use crate::target::Target;
+use crate::target::{Os, Target};
 
 /// Byte width of a pointer, honoring MSVC's `__ptr32`/`__ptr64`. On the
 /// targets glcc supports the default is always 8, so `__ptr64` is the
@@ -285,8 +294,9 @@ impl<'a> Sema<'a> {
         let mut struct_align: u64 = 1;
         let mut members = Vec::new();
         let mut member_offsets = Vec::new();
-        // Open bit-field unit: consecutive same-shaped fields pack into
-        // one type-sized block until it fills up.
+        // Open Microsoft-model bit-field unit: consecutive same-shaped
+        // fields pack into one type-sized block until it fills up. GCC
+        // layout tracks the position directly and never opens a run.
         let mut run: Option<BitFieldRun> = None;
         for member in &def.members {
             let (size, natural) = self.member_extent(member, interner)?;
@@ -311,44 +321,76 @@ impl<'a> Sema<'a> {
                     let type_bits = u128::from(size.checked_mul(8)?);
                     let align_bits = u128::from(align).checked_mul(8)?;
                     let w = u128::from(*width);
-                    if w == 0 {
-                        // `:0` only closes the open unit; a following
-                        // ordinary member aligns by its own rules.
-                        if let Some(open) = run.take() {
-                            pos = open.start.checked_add(open.type_bits)?;
+                    if self.target.os == Os::Windows {
+                        if w == 0 {
+                            // `:0` only closes the open unit; a following
+                            // ordinary member aligns by its own rules.
+                            if let Some(open) = run.take() {
+                                pos = open.start.checked_add(open.type_bits)?;
+                            }
+                            member_offsets.push(u64::try_from(pos.div_ceil(8)).ok()?);
+                            continue;
                         }
+                        let (unit, at) = match run {
+                            Some(open)
+                                if open.type_bits == type_bits
+                                    && open.align_bits == align_bits
+                                    && open.used + w <= type_bits =>
+                            {
+                                (open.start, open.start + open.used)
+                            }
+                            open => {
+                                let base = match open {
+                                    Some(open) => open.start + open.type_bits,
+                                    None => pos,
+                                };
+                                let unit = align_up_bits(base, align_bits)?;
+                                (unit, unit)
+                            }
+                        };
+                        run = Some(BitFieldRun { start: unit, used: at - unit + w, type_bits, align_bits });
+                        // Only named widths get an entry; unnamed ones just
+                        // consume space. Every slot records its unit offset
+                        // for designator walks.
+                        member_offsets.push(u64::try_from(unit / 8).ok()?);
+                        if let Some(name) = member.name {
+                            let bit = if self.target.little_endian {
+                                (at - unit) as u32
+                            } else {
+                                // Big-endian numbers bits from the unit's
+                                // high end; only the layout shape is
+                                // modeled, not exact BE bit order.
+                                ((type_bits - (at - unit) - w) % type_bits) as u32
+                            };
+                            members.push(MemberLayout {
+                                name,
+                                offset: u64::try_from(unit / 8).ok()?,
+                                bit: Some(bit),
+                            });
+                        }
+                        struct_align = struct_align.max(align);
+                        continue;
+                    }
+
+                    // GCC model: pack into the type-aligned block that
+                    // contains the cursor, or start the next block when
+                    // the field would cross this one's end.
+                    if w == 0 {
+                        pos = align_up_bits(pos, type_bits)?;
                         member_offsets.push(u64::try_from(pos.div_ceil(8)).ok()?);
                         continue;
                     }
-                    let (unit, at) = match run {
-                        Some(open)
-                            if open.type_bits == type_bits
-                                && open.align_bits == align_bits
-                                && open.used + w <= type_bits =>
-                        {
-                            (open.start, open.start + open.used)
-                        }
-                        open => {
-                            let base = match open {
-                                Some(open) => open.start + open.type_bits,
-                                None => pos,
-                            };
-                            let unit = align_up_bits(base, align_bits)?;
-                            (unit, unit)
-                        }
-                    };
-                    run = Some(BitFieldRun { start: unit, used: at - unit + w, type_bits, align_bits });
-                    // Only named widths get an entry; unnamed ones just
-                    // consume space. Every slot records its unit offset
-                    // for designator walks.
+                    let mut block = pos / type_bits * type_bits;
+                    if type_bits - (pos - block) < w {
+                        block = block.checked_add(type_bits)?;
+                    }
+                    let at = block.max(pos);
+                    let unit = at / type_bits * type_bits;
                     member_offsets.push(u64::try_from(unit / 8).ok()?);
                     if let Some(name) = member.name {
                         let bit = if self.target.little_endian {
                             (at - unit) as u32
                         } else {
-                            // Big-endian numbers bits from the unit's
-                            // high end; only the layout shape is
-                            // modeled, not exact BE bit order.
                             ((type_bits - (at - unit) - w) % type_bits) as u32
                         };
                         members.push(MemberLayout {
@@ -356,8 +398,9 @@ impl<'a> Sema<'a> {
                             offset: u64::try_from(unit / 8).ok()?,
                             bit: Some(bit),
                         });
+                        struct_align = struct_align.max(align);
                     }
-                    struct_align = struct_align.max(align);
+                    pos = at.checked_add(w)?;
                 }
             }
         }
@@ -403,11 +446,12 @@ impl<'a> Sema<'a> {
         align
     }
 
-    /// Union layout: every member starts at bit zero; the size covers
-    /// the largest member — a bit-field contributes its whole storage
-    /// unit, as in GCC — and the alignment is the largest member
-    /// alignment (every nonzero width counts, `:0` does not).
-    /// `packed`/`aligned` apply as in structs.
+    /// Union layout: every member starts at bit zero. Under the Microsoft
+    /// model a bit-field contributes its whole storage unit and its
+    /// alignment; under the GCC model a named bit-field adds its type's
+    /// alignment (the final rounding brings it up to the full unit) and an
+    /// unnamed one adds only the bytes its bits need, with no alignment.
+    /// `:0` contributes nothing. `packed`/`aligned` apply as in structs.
     fn union_layout(&self, def: &StructDef, interner: &Interner) -> Option<StructLayout> {
         let mut size: u64 = 0;
         let mut align: u64 = 1;
@@ -427,11 +471,19 @@ impl<'a> Sema<'a> {
                     }
                 }
                 Some(width) => {
-                    if *width == 0 {
+                    let w = *width;
+                    if w == 0 {
                         continue;
                     }
-                    size = size.max(msize);
-                    align = align.max(malign);
+                    if self.target.os == Os::Windows {
+                        size = size.max(msize);
+                        align = align.max(malign);
+                    } else {
+                        size = size.max(w.div_ceil(8));
+                        if member.name.is_some() {
+                            align = align.max(malign);
+                        }
+                    }
                     if let Some(name) = member.name {
                         members.push(MemberLayout { name, offset: 0, bit: Some(0) });
                     }

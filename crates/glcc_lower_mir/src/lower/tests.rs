@@ -1902,9 +1902,12 @@ fn bitfields() {
         run_main("struct S{char c:2; long long l:40;}; int main(){struct S s; s.c = 1; s.l = 1000000000L; return s.c + (int)(s.l / 1000000000L);}"),
         2
     );
+    // The mixed char/long long shape is 8 bytes under the GCC model and
+    // 16 under the Microsoft container model.
+    let mixed_size = if fe::target::Target::native().os == fe::target::Os::Windows { 16 } else { 8 };
     assert_eq!(
         run_main("struct M{char c:2; long long l:40;}; int main(){struct M m; m.c = 1; m.l = 5; return m.c + (int)m.l + (int)sizeof(struct M);}"),
-        1 + 5 + 8
+        1 + 5 + mixed_size
     );
     assert_eq!(run_main("struct W{unsigned long long u:40;}; int main(){struct W w; w.u = 5; return (int)w.u;}"), 5);
     assert_eq!(run_main("struct S{int z:17;}; int main(){struct S s; s.z = -1000; return s.z;}"), -1000);

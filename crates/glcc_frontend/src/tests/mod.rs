@@ -4374,6 +4374,19 @@ fn struct_size_of(src: &str, tag: &str) -> (u64, u64) {
     (layout.size, layout.align)
 }
 
+/// `layout_of` for an explicit target, so a test can pin one ABI's
+/// bit-field model regardless of the host it runs on.
+fn layout_of_for(src: &str, tag: &str, target: crate::target::Target) -> (StructLayout, Interner) {
+    let mut sema = Sema::leak_with_target_for_tests(target);
+    let mut interner = Interner::new();
+    let mut parser = test_parser(src, &mut sema, &mut interner);
+    parser.parse_translation_unit();
+    let sym = parser.intern.get_or_intern(tag);
+    let id = parser.sema.lookup_tag(sym).expect("tag declared");
+    let layout = parser.sema.struct_layout(id, &parser.intern).expect("layout known");
+    (layout, interner)
+}
+
 /// Byte offset of one member in a layout.
 fn member_offset_in(src: &str, tag: &str, member: &str) -> u64 {
     let (layout, interner) = layout_of(src, tag);
@@ -4545,11 +4558,59 @@ fn layout_flexible_array_member() {
 }
 
 #[test]
-fn layout_probed_bitfields() {
-    // Every shape below was verified against GCC 14 and cl 19 (sizes,
-    // alignments, and observable offsets). A bit-field run occupies a
-    // type-sized container, so a member after the run starts past the
+fn layout_probed_bitfields_gcc() {
+    use crate::target::Target;
+    // Verified against GCC 15 on x86-64 Linux. The type-aligned block
+    // holding the cursor holds a field when it fits, so members after a
+    // bit-field can start well before the block ends.
+    let target = Target::X86_64;
+    let cases = [
+        ("struct A { char c; int : 0; };", "A", (4, 1)),
+        ("struct B { char c; int x : 3; int y : 5; char d; };", "B", (4, 4)),
+        ("struct C { int a : 3; char c; };", "C", (4, 4)),
+        ("struct D { int f : 24; };", "D", (4, 4)),
+        ("union U { int a : 3; char c; };", "U", (4, 4)),
+        ("struct H { char c; int x : 9; char d; };", "H", (4, 4)),
+        ("struct I { char c; int x : 32; char d; };", "I", (12, 4)),
+        ("struct J { char c; int : 5; };", "J", (2, 1)),
+        ("struct K { int x : 9; };", "K", (4, 4)),
+        ("struct L { char c; short s : 3; int i : 20; char d; };", "L", (8, 4)),
+        ("struct M { int a : 30; int b : 3; };", "M", (8, 4)),
+        ("struct E {};", "E", (0, 1)),
+        ("struct N { char a : 3; int b : 3; char c; };", "N", (4, 4)),
+        ("struct O { int a : 3; short b : 3; char c; };", "O", (4, 4)),
+        ("struct P { short a : 9; short b : 9; short c : 9; };", "P", (6, 2)),
+        ("struct Q { int a : 3; unsigned int b : 3; char c; };", "Q", (4, 4)),
+        ("struct R { int a : 3; int : 0; int b : 3; };", "R", (8, 4)),
+        ("struct S { char c; int : 0; char d; };", "S", (5, 1)),
+        ("#pragma pack(1)\nstruct T { char c; int x : 9; char d; };", "T", (4, 1)),
+        ("union V { char c; int : 5; };", "V", (1, 1)),
+        ("struct W { char c : 2; long long l : 40; };", "W", (8, 8)),
+    ];
+    for (src, tag, expected) in cases {
+        let (layout, _) = layout_of_for(src, tag, target);
+        assert_eq!((layout.size, layout.align), expected, "{src}");
+    }
+    // A bit-field records the type-aligned block holding it (so accesses
+    // never overhang the struct) and the bit index of its first bit.
+    let (layout, interner) = layout_of_for("struct B { char c; int x : 3; int y : 5; char d; };", "B", target);
+    assert_eq!(
+        layout_entries(&interner, &layout),
+        [("c", 0, None), ("x", 0, Some(8)), ("y", 0, Some(11)), ("d", 2, None)]
+    );
+    let (layout, interner) = layout_of_for("struct H { char c; int x : 9; char d; };", "H", target);
+    assert_eq!(layout_entries(&interner, &layout), [("c", 0, None), ("x", 0, Some(8)), ("d", 3, None)]);
+    let (layout, interner) = layout_of_for("struct N { char a : 3; int b : 3; char c; };", "N", target);
+    assert_eq!(layout_entries(&interner, &layout), [("a", 0, Some(0)), ("b", 0, Some(3)), ("c", 1, None)]);
+}
+
+#[test]
+fn layout_probed_bitfields_ms() {
+    use crate::target::Target;
+    // Verified against mingw-w64 GCC 16 and cl 19. A field occupies a
+    // type-sized container, so a member after a run starts past the
     // whole container, never at the last used bit.
+    let target = Target::WINDOWS_X86_64_GNU;
     let cases = [
         ("struct A { char c; int : 0; };", "A", (1, 1)),
         ("struct B { char c; int x : 3; int y : 5; char d; };", "B", (12, 4)),
@@ -4563,8 +4624,8 @@ fn layout_probed_bitfields() {
         ("struct L { char c; short s : 3; int i : 20; char d; };", "L", (12, 4)),
         ("struct M { int a : 30; int b : 3; };", "M", (8, 4)),
         ("struct E {};", "E", (0, 1)),
-        // Mixed widths: a smaller or larger declared type opens a new
-        // container even when its bits would fit in the open one.
+        // A smaller or larger declared type opens a new container even
+        // when its bits would fit in the open one.
         ("struct N { char a : 3; int b : 3; char c; };", "N", (12, 4)),
         ("struct O { int a : 3; short b : 3; char c; };", "O", (8, 4)),
         ("struct P { short a : 9; short b : 9; short c : 9; };", "P", (6, 2)),
@@ -4576,41 +4637,21 @@ fn layout_probed_bitfields() {
         // Packing caps the container's alignment, not its width.
         ("#pragma pack(1)\nstruct T { char c; int x : 9; char d; };", "T", (6, 1)),
         ("union V { char c; int : 5; };", "V", (4, 4)),
+        ("struct W { char c : 2; long long l : 40; };", "W", (16, 8)),
     ];
     for (src, tag, expected) in cases {
-        assert_eq!(struct_size_of(src, tag), expected, "{src}");
+        let (layout, _) = layout_of_for(src, tag, target);
+        assert_eq!((layout.size, layout.align), expected, "{src}");
     }
-    // Offsets and bits within the packed shape: a bit-field records
-    // the storage unit holding it (so accesses never overhang the
-    // struct) and the bit index of its first bit within the unit.
-    let mut sema = Sema::leak_for_tests();
-    let mut interner = Interner::new();
-    let mut parser = test_parser("struct B { char c; int x : 3; int y : 5; char d; };", &mut sema, &mut interner);
-    parser.parse_translation_unit();
-    let b = parser.intern.get_or_intern("B");
-    let id = parser.sema.lookup_tag(b).unwrap();
-    let layout = parser.sema.struct_layout(id, &parser.intern).unwrap();
+    let (layout, interner) = layout_of_for("struct B { char c; int x : 3; int y : 5; char d; };", "B", target);
     assert_eq!(
-        layout_entries(&parser.intern, &layout),
+        layout_entries(&interner, &layout),
         [("c", 0, None), ("x", 4, Some(0)), ("y", 4, Some(3)), ("d", 8, None)]
     );
-    let mut sema = Sema::leak_for_tests();
-    let mut interner = Interner::new();
-    let mut parser = test_parser("struct H { char c; int x : 9; char d; };", &mut sema, &mut interner);
-    parser.parse_translation_unit();
-    let h = parser.intern.get_or_intern("H");
-    let id = parser.sema.lookup_tag(h).unwrap();
-    let layout = parser.sema.struct_layout(id, &parser.intern).unwrap();
-    assert_eq!(layout_entries(&parser.intern, &layout), [("c", 0, None), ("x", 4, Some(0)), ("d", 8, None)]);
-    // A type change opens a fresh unit for the next field.
-    let mut sema = Sema::leak_for_tests();
-    let mut interner = Interner::new();
-    let mut parser = test_parser("struct N { char a : 3; int b : 3; char c; };", &mut sema, &mut interner);
-    parser.parse_translation_unit();
-    let n = parser.intern.get_or_intern("N");
-    let id = parser.sema.lookup_tag(n).unwrap();
-    let layout = parser.sema.struct_layout(id, &parser.intern).unwrap();
-    assert_eq!(layout_entries(&parser.intern, &layout), [("a", 0, Some(0)), ("b", 4, Some(0)), ("c", 8, None)]);
+    let (layout, interner) = layout_of_for("struct H { char c; int x : 9; char d; };", "H", target);
+    assert_eq!(layout_entries(&interner, &layout), [("c", 0, None), ("x", 4, Some(0)), ("d", 8, None)]);
+    let (layout, interner) = layout_of_for("struct N { char a : 3; int b : 3; char c; };", "N", target);
+    assert_eq!(layout_entries(&interner, &layout), [("a", 0, Some(0)), ("b", 4, Some(0)), ("c", 8, None)]);
 }
 
 #[test]
