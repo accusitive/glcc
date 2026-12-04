@@ -514,12 +514,6 @@ with the libstdc++ header).
   bit-fields, virtual inheritance (expression kind 20 in the probed
   shape), VLA, designated/repeat aggregate initializers, integer
   constants wider than 64 bits.
-- **mingw `va_list` is modelled as the SysV tag.** EDG's `win64` target
-  configuration returns `struct __va_list_tag[1]` from
-  `get_default_va_list_type` because `ms_compat` is off for a GNU-mode
-  target, while mingw's `char *` ABI expects the cursor itself. Variadic
-  definitions work, but forwarding a list (`vprintf(fmt, ap)`) passes the
-  tag address. See the stage2 section below for the diagnosis.
 - **`wchar_t` signedness diverges from native g++** on aarch64
   (cpfe predefines `__WCHAR_TYPE__ int` from the x86-oriented
   predefined-macro file, gcc uses `unsigned int`). Fixing it requires
@@ -541,11 +535,16 @@ EDG's own ABI declarations, which contradict mingw's libstdc++ headers
 libstdc++'s `__cxa_*`, so EDG's copy is not used.
 
 `link` mode archives those objects and links a real stage2 `glcpp`: the
-Rust driver and the bridge come from the host C++ compiler, the front end
-comes from the glcc-built objects (`GLCPP_EDG_STAGE2_DIR`). On Windows the
-stage2 objects use the Itanium C++ ABI, so the link has to use the
-`x86_64-pc-windows-gnu` Rust target rather than the host MSVC one. The
-resulting `glcpp-stage2` compiles, links, and runs real C++ input (see the
+Rust driver comes from the host Rust toolchain, while both the front end
+and the bridge (`crates/edg-sys/bridge`, the C++ glue between the driver
+and EDG) come from the glcc-built objects. The two archives are passed to
+`edg-sys/build.rs` as `GLCPP_EDG_STAGE2_DIR` and
+`GLCPP_EDG_STAGE2_BRIDGE_DIR`; without the latter the bridge is compiled
+by the host C++ compiler, which remains available as
+`STAGE2_HOST_BRIDGE=1` for bisecting. On Windows the stage2 objects use
+the Itanium C++ ABI, so the link has to use the `x86_64-pc-windows-gnu`
+Rust target rather than the host MSVC one. The resulting
+`glcpp-stage2` compiles, links, and runs real C++ input (see the
 corpus result at the end of this section). Real input initially faulted in
 EDG's constexpr interpreter —
 passing a member selection as a call argument (`add(p.x, p.y)`) died inside
@@ -615,6 +614,14 @@ Bugs the probe found and fixed:
   eightbyte arrives by reference). `va_copy` copies the single pointer
   instead of SysV's 24-byte tag. Regression:
   `crates/glcc_codegen/tests/win64_varargs_e2e.rs`.
+- **mingw `va_list` was modelled as the SysV tag.** EDG's `win64` target
+  configuration returns `struct __va_list_tag[1]` from
+  `get_default_va_list_type` unless `ms_compat` is on, so forwarding a list
+  (`vprintf(fmt, ap)`) passed the tag address where mingw's `char *` ABI
+  expects the cursor. glcpp now passes `--ms_compatibility
+  --no_ms_extensions` for Windows targets: the first selects the Microsoft
+  `va_list` model, the second keeps GNU parsing rules. Regression:
+  `tests/cpp/varargs.cpp`.
 - **`copy_bytes` rounded a copy up to its chunk size**, writing past
   `len` into the next frame slot. A 12-byte aggregate copied with an
   8-byte unit wrote 16 bytes; on Win64 that clobbered a neighbouring
@@ -640,9 +647,7 @@ Bugs the probe found and fixed:
   bodies now match). Regression: `tests/cpp/negfloat_literals.cpp`.
 
 With these fixes the stage2 `glcpp` compiles and runs the whole
-`tests/cpp` corpus with the same results as stage1; the only output
-difference is the known `va_list` forwarding gap (`vprintf(fmt, ap)`
-prints uninitialized stack bytes in both builds).
+`tests/cpp` corpus with the same results as stage1.
 
 ### Stage3: the bootstrap fixpoint
 
@@ -655,8 +660,8 @@ GLCPP=target/stage2/glcpp-stage2.exe STAGE2_OUT=target/stage3 \
 ```
 
 All 75 files compile, the linked binary runs, and the stage2-vs-stage3
-`tests/cpp` sweep matches exactly (60 ok; the same two known gaps:
-`fp_classify` does not compile, and `varargs` prints stack garbage in both).
+`tests/cpp` sweep matches exactly (the only remaining known gap is
+`fp_classify`, which does not compile).
 That is the fixpoint criterion, and the object comparison shows it
 holds at the byte level:
 
@@ -682,12 +687,21 @@ holds at the byte level:
 So stage2 and stage3 are the same compiler, which is what a completed
 bootstrap is supposed to show.
 
-Known gap: EDG's `win64` target configuration models the **SysV** va_list
-(`get_default_va_list_type` returns `struct __va_list_tag[1]` unless
-`ms_compat` is set, and glcpp is a GNU-mode target). Variadic *definitions*
-work, but passing a `va_list` to another function (`vprintf(fmt, ap)`)
-passes the address of the 24-byte tag where mingw's `char *` ABI expects
-the cursor itself. Fixing it means teaching EDG's win64 configuration to
-use `char *` (it is not reachable from a command-line option, and
-`-D__builtin_va_list=char*` is rejected as "incorrect use of va_start").
+The stage2 and stage3 trees include the bridge (`stage2/bridge`,
+`stage3/bridge`) since `link` compiles it too. `tools/stage2-compare.bash
+target/stage2 target/stage3` checks the object trees: every object must
+be byte-identical, except that `.rodata` may differ (the `__DATE__`/
+`__TIME__` timestamp in `fe_init.o`) and module-id CRCs in
+internal-linkage symbols are normalized with `.strtab` ignored. Every
+other section and every relocation offset/type/target must match. The CI
+`bootstrap` jobs run this on Linux x86-64 and Windows, and on Linux they
+build a stage4 from the stage3 compiler and compare again.
+
+With the bridge self-hosted, a bootstrap build also runs glcpp-compiled
+C++ inside glcpp. Its `FuncEmitter::emit` forwards a `std::va_list` to
+`vfprintf`, which on Windows exposed the SysV-vs-mingw `va_list` mismatch
+described above; the driver's Microsoft-model flag fixes it, and
+`tests/cpp/varargs.cpp` is the regression. CI compiles and runs `varargs`
+and `precompiled_returns` with both the stage2 and stage3 binaries and
+diffs their output.
 

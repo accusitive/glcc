@@ -1,0 +1,4 @@
+# Shell scripts must keep LF endings on Windows checkouts: the CI bootstrap
+# jobs run tools/stage2.bash under MSYS2 bash, where CRLF breaks parsing.
+*.sh text eol=lf
+*.bash text eol=lf

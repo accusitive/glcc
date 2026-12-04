@@ -109,6 +109,137 @@ jobs:
       #     cargo run -q --locked -- $env:RUNNER_TEMP\smoke.c -o $env:RUNNER_TEMP\smoke.exe
       #     & $env:RUNNER_TEMP\smoke.exe; if ($LASTEXITCODE -ne 0) { exit 1 }
 
+  # Self-hosting gate: build glcpp, then use it to compile EDG's front end
+  # and the C++ bridge (stage2), then use that compiler to do it again
+  # (stage3) and require the object trees to agree. A stage2 build is the
+  # only test that exercises the C++ front end over the full EDG source
+  # base, and the bridge archive forces glcpp-compiled C++ to run inside
+  # glcpp. Linux additionally builds stage4 from the stage3 compiler so the
+  # fixpoint is checked against a compiler the fixpoint itself produced.
+  bootstrap:
+    name: bootstrap (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: linux-x86_64, os: ubuntu-24.04, timeout: 180 }
+          - { name: windows-x86_64, os: windows-2025, timeout: 180 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: ${{ matrix.timeout }}
+    steps:
+      # Only EDG is needed; the test-suite submodules are not.
+      - uses: actions/checkout@v7
+        with:
+          submodules: false
+      - name: Check out EDG
+        run: git submodule update --init edg
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os != 'Windows'
+      # The stage2 link targets mingw on Windows: EDG is compiled by glcpp
+      # with the Itanium C++ ABI, which the host MSVC target cannot link.
+      - uses: dtolnay/rust-toolchain@stable
+        if: runner.os == 'Windows'
+        with:
+          targets: x86_64-pc-windows-gnu
+      - name: Install EDG build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build python3
+      # Stage1 is a normal host build: MSVC on Windows, gcc/g++ on Linux.
+      - name: Set up MSVC for the stage1 build
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bootstrap-${{ matrix.name }}
+          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
+      - name: Build stage1 glcpp
+        run: cargo build -p glcc_cxx --features cxx --locked
+      # supplies mingw-w64 gcc/ar (the stage2 linker) plus bash and diff.
+      # Installed after the host build so MINGW64 never shadows the compiler
+      # that stage1 is built with.
+      - name: Set up MSYS2
+        if: runner.os == 'Windows'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc diffutils
+          path-type: inherit
+
+      - name: Stage2 (self-hosted front end and bridge)
+        if: runner.os != 'Windows'
+        env:
+          STAGE2_OUT: target/stage2
+        run: bash tools/stage2.bash link
+      - name: Stage2 (self-hosted front end and bridge)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          STAGE2_OUT: target/stage2
+        run: bash -o igncr tools/stage2.bash link
+
+      - name: Stage3 (fixpoint)
+        if: runner.os != 'Windows'
+        env:
+          GLCPP: target/stage2/glcpp-stage2
+          STAGE2_OUT: target/stage3
+        run: bash tools/stage2.bash link
+      - name: Stage3 (fixpoint)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        env:
+          GLCPP: target/stage2/glcpp-stage2.exe
+          STAGE2_OUT: target/stage3
+        run: bash -o igncr tools/stage2.bash link
+
+      - name: Compare stage2 and stage3 objects
+        if: runner.os != 'Windows'
+        run: bash tools/stage2-compare.bash target/stage2 target/stage3
+      - name: Compare stage2 and stage3 objects
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: bash -o igncr tools/stage2-compare.bash target/stage2 target/stage3
+
+      # Linux only: one more generation written by a compiler the fixpoint
+      # produced. The object trees must still match.
+      - name: Stage4 (fixpoint from stage3)
+        if: runner.os == 'Linux'
+        env:
+          GLCPP: target/stage3/glcpp-stage2
+          STAGE2_OUT: target/stage4
+        run: bash tools/stage2.bash link
+      - name: Compare stage3 and stage4 objects
+        if: runner.os == 'Linux'
+        run: bash tools/stage2-compare.bash target/stage3 target/stage4
+
+      # Behavioral fixpoint over the C++ corpus. run.sh compares against g++
+      # too, so this catches a self-hosted build that agrees with itself but
+      # not with the reference compiler.
+      - name: C++ corpus (stage2 vs stage3)
+        if: runner.os == 'Linux'
+        run: |
+          bash tests/cpp/run.sh "$PWD/target/stage2/glcpp-stage2" > target/corpus-stage2.log
+          bash tests/cpp/run.sh "$PWD/target/stage3/glcpp-stage2" > target/corpus-stage3.log
+          diff -u target/corpus-stage2.log target/corpus-stage3.log
+      # run.sh emits paths without an executable extension, which Windows
+      # cannot run, so the Windows gate compiles and runs a few real
+      # programs with each stage instead. `varargs` is the va_list gate:
+      # mingw's va_list is a plain pointer, not EDG's default SysV struct.
+      - name: C++ smoke (stage2 vs stage3)
+        if: runner.os == 'Windows'
+        shell: msys2 {0}
+        run: |
+          for prog in negfloat_literals varargs precompiled_returns; do
+            for stage in stage2 stage3; do
+              "target/$stage/glcpp-stage2.exe" --target=x86_64-windows-gnu -fbackend=native \
+                "tests/cpp/$prog.cpp" -o "target/$stage-$prog.exe"
+              "target/$stage-$prog.exe" > "target/$stage-$prog.out"
+            done
+            diff -u "target/stage2-$prog.out" "target/stage3-$prog.out"
+          done
+
   # End-to-end compiler check: build a real Linux kernel (tinyconfig,
   # x86-64) entirely with the native backend. This is the gate that caught
   # the early page-table, ALTERNATIVE, syscall-return, and uaccess bugs.

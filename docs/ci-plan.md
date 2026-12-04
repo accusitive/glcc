@@ -1,9 +1,9 @@
 # CI plan
 
 The workflow lives in [../.github/workflows/ci.yml](../.github/workflows/ci.yml).
-It has one matrix job for the compiler and make runner, and three SQLite
-end-to-end jobs. This document records what each one covers and why the
-boundaries are where they are.
+It has one matrix job for the compiler and make runner, a self-hosting
+bootstrap job, and three SQLite end-to-end jobs. This document records what
+each one covers and why the boundaries are where they are.
 
 ## Triggers and caching
 
@@ -64,6 +64,37 @@ without depending on the example's POSIX recipes creating an executable.
 The Windows link+run smoke test remains commented out until it is proven
 green; it would exercise `link.exe` and the CRT directly.
 
+## Self-hosting bootstrap job
+
+- **`bootstrap`** — matrix over `ubuntu-24.04` and `windows-2025`, 180
+  minutes each. It checks out only the `edg/` submodule and builds a host
+  `glcpp` (stage1), then:
+
+  1. `tools/stage2.bash link` compiles EDG's 75 front-end TUs and the two
+     `crates/edg-sys/bridge` TUs with stage1, archives them, and links a
+     stage2 `glcpp` against those archives
+     (`GLCPP_EDG_STAGE2_DIR` + `GLCPP_EDG_STAGE2_BRIDGE_DIR`). On Windows
+     the link uses the `x86_64-pc-windows-gnu` target and the MSYS2
+     mingw-w64 toolchain, because stage2 objects use the Itanium C++ ABI.
+  2. Stage3 repeats step 1 with the stage2 binary as `GLCPP`.
+  3. `tools/stage2-compare.bash` requires the two object trees to agree:
+     byte-identical everywhere except `.rodata` (the `__DATE__`/`__TIME__`
+     timestamp in `fe_init.o`) and the module-id CRC in internal-linkage
+     symbol names, which is normalized; `.strtab` is ignored. Every other
+     section and every relocation offset/type/target must match.
+  4. Linux builds a stage4 from the stage3 compiler and compares stage3
+     against stage4 as well.
+  5. Linux runs `tests/cpp/run.sh` with both the stage2 and stage3
+     binaries and diffs the two reports; Windows compiles and runs
+     `tests/cpp/negfloat_literals.cpp` with both (its executable names do
+     not carry the `.exe` suffix `run.sh` relies on). This is the
+     behavioral half: the object trees only prove the compiler reproduces
+     itself, the corpus proves what it reproduces runs real C++.
+
+  This job is deliberately not part of the `glcc` matrix: EDG is a large
+  submodule, the builds are minutes long, and the compiler gate above runs
+  on every platform without it.
+
 ## Kernel end-to-end job
 
 - **`kernel-build`** — on `ubuntu-24.04`, builds glcc with the native
@@ -91,7 +122,7 @@ green; it would exercise `link.exe` and the CRT directly.
 
 | Area | Why |
 |---|---|
-| EDG/C++ front end | Requires the `edg/` submodule and `--features cxx`; covered by `tests/cpp/run.sh` locally where EDG is available. |
+| EDG/C++ front end | The default `glcc` matrix would need the `edg/` submodule and `--features cxx`; the dedicated `bootstrap` job covers it, and `tests/cpp/run.sh` is also run locally where EDG is available. |
 | LLVM torture suites | Require the large LLVM test-suite submodule and are run explicitly with `tools/torture.bash` / `tests/run-llvm-cxx.sh`. |
 | GNU make's test suite | GPLv3+; fetched separately by `tools/gnumake-tests.bash` and never committed. |
 | Most examples | Demos with their own toolchain needs. The `glcc` matrix builds `examples/hello` through `glccmake`; the kernel/C++/SDL examples are local checks. |
@@ -113,4 +144,13 @@ tools/gnumake-tests.bash
 
 # SQLite.
 tests/sqlite/download-sqlite.sh
+
+# Self-hosting bootstrap (needs the edg/ submodule and --features cxx).
+# On Windows run the scripts from an MSYS2 shell:
+#   bash -o igncr tools/stage2.bash link
+cargo build -p glcc_cxx --features cxx
+STAGE2_OUT=target/stage2 tools/stage2.bash link
+GLCPP=target/stage2/glcpp-stage2 STAGE2_OUT=target/stage3 \
+    tools/stage2.bash link
+tools/stage2-compare.bash target/stage2 target/stage3
 ```

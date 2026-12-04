@@ -267,14 +267,16 @@ External suites (shell-driven, not cargo):
   skips) with `glcpp` instead of the host C++ compiler. `frontend` mode is
   the useful one: every failure there is a glcpp/C++/native-backend bug.
   `bridge` mode compiles `crates/edg-sys/bridge/*.cpp`, the glue glcpp
-  itself is built from. `runtime` compiles `edg/lib_src`, `link` archives the
-  stage2 front end and links a `glcpp-stage2` with
-  `GLCPP_EDG_STAGE2_DIR` (host C++ bridge, glcc-built front end); `all`
+  itself is built from. `runtime` compiles `edg/lib_src`, `link` compiles
+  and archives the stage2 front end and bridge, then links a `glcpp-stage2`
+  from both (`GLCPP_EDG_STAGE2_DIR` + `GLCPP_EDG_STAGE2_BRIDGE_DIR`);
+  `STAGE2_HOST_BRIDGE=1` keeps the bridge on the host C++ compiler. `all`
   runs the three compile modes. On Windows the stage2 objects use the Itanium
   C++ ABI, so the link needs the `x86_64-pc-windows-gnu` Rust target, not
   the host MSVC one. Pointing `GLCPP` at the resulting binary repeats the
-  `link` mode as stage3; stage2 and stage3 then agree object for object,
-  which is the bootstrap fixpoint check (`docs/edg-mir-backend.md`).
+  `link` mode as stage3; stage2 and stage3 then agree object for object and
+  `tools/stage2-compare.bash` checks that, which is the bootstrap fixpoint
+  check (`docs/edg-mir-backend.md`).
 
 Testing conventions:
 
