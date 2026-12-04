@@ -477,7 +477,10 @@ fn emit_seh(
     let xdata_section = ensure_section(asm, ".xdata", SectionFlags::Rodata, 4);
     let mut dwref_section: Option<usize> = None;
     let mut dwref_cache: HashMap<String, usize> = HashMap::new();
-    let personality = seh_personality_symbol(asm);
+    // Only a frame with an LSDA names the personality. Creating the
+    // symbol eagerly would leave an undefined `__gxx_personality_seh0`
+    // in every Win64 object, which the MSVC linker rejects.
+    let mut personality: Option<usize> = None;
 
     let (rva_type, _, rva_size) = isa.reloc(RelocKind::Abs32NB);
     let (pcrel_type, pcrel, pcrel_size) = isa.reloc(RelocKind::PcRel32);
@@ -546,6 +549,7 @@ fn emit_seh(
         if let Some(eh) = frame.eh.as_mut().filter(|_| has_eh) {
             let handler_off = xdata.len();
             xdata.extend_from_slice(&[0u8; 4]);
+            let personality = *personality.get_or_insert_with(|| seh_personality_symbol(asm));
             xrelocs.push(Reloc {
                 section: xdata_section,
                 offset: handler_off as i64,

@@ -474,6 +474,10 @@ fn os(d: &mut Vec<(String, String)>, t: &Target) {
             def(d, "__MINGW32__", "1");
             def(d, "__MINGW64__", "1");
             def(d, "__MSVCRT__", "1");
+            // GCC on mingw spells MSVC's storage-class keyword as an
+            // attribute; `_mingw.h` only keeps `__MINGW_IMPORT` when
+            // this is defined.
+            def(d, "__declspec(x)", "__attribute__((x))");
             // mingw-w64's freestanding headers (stddef.h via
             // crtdefs.h) spell wchar_t/wint_t through these GCC type
             // macros instead of hardcoding the MSVC types.

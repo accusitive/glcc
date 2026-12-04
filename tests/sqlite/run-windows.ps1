@@ -5,11 +5,14 @@
 .DESCRIPTION
   The Windows counterpart of download-sqlite.sh. It builds a Tcl 8.6
   shell, generates SQLite's amalgamation, builds the testfixture harness
-  with the MSVC toolchain, recompiles sqlite3.c with glcc, relinks
-  testfixture against that object, and runs test/veryquick.test.
+  with mingw-w64 gcc, recompiles sqlite3.c with glcc's native backend
+  (the Win64 ABI is the Microsoft x64 one either way, but only the mingw
+  target is supported), and runs test/veryquick.test.
 
-  Requires an MSVC environment: run from a Developer PowerShell, after
-  ilammy/msvc-dev-cmd on CI, or let the script locate vcvars64.bat.
+  Requires both toolchains: an MSVC environment (nmake generates the
+  amalgamation and builds Tcl; run from a Developer PowerShell, after
+  ilammy/msvc-dev-cmd on CI) and mingw-w64 gcc on PATH (MSYS2's
+  /mingw64/bin, which CI adds via setup-msys2).
 
   Environment:
     GLCC              path to glcc (default: target/release/glcc.exe,
@@ -73,7 +76,7 @@ function Get-GlccFlags {
   foreach ($token in ((Get-TestfixtureLine -Log $Log) -split '\s+')) {
     if ($token -like '-DSQLITE_PRIVATE=*') { $flags.Add("-DSQLITE_PRIVATE="); continue }
     if ($token -like '-D*' -or $token -like '-I*' -or $token -match '^-O[0-9sgz]?$') {
-      $flags.Add($token)
+      $flags.Add(($token -replace '\\', '/'))
     }
     # Everything else is cl-only (-W4, -MT, -Zi, -wd*, -fp:*, -Fe*, /link)
     # or a source file; glcc does not understand those.
@@ -105,6 +108,22 @@ function Get-TestfixtureBuild {
     CompileFlags  = $compileFlags
     LinkArgs      = $linkArgs
   }
+}
+
+# The harness line is an MSVC command. Keep the preprocessor, include,
+# and optimization tokens; drop the ones gcc spells differently or that
+# would swallow the next argument (-MT, -Zi, -W4, -fp:precise, ...).
+function Get-GccFlags {
+  param([string[]]$Tokens)
+
+  return @($Tokens | Where-Object {
+    $_ -like '-D*' -or $_ -like '-I*' -or $_ -match '^-O[d0-9sgz]?$'
+  } | ForEach-Object {
+    if ($_ -eq '-Od') { '-O0' }
+    elseif ($_ -eq '-Ox') { '-O2' }
+    elseif ($_ -like '-I*') { $_ -replace '\\', '/' }
+    else { $_ }
+  })
 }
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -186,29 +205,42 @@ try {
   Write-Host "Generating the SQLite amalgamation"
   Invoke-Checked { nmake -nologo -f Makefile.msc sqlite3.c } "generating sqlite3.c"
 
-  # A dry run of the harness build prints the cl invocation (sources and
-  # flags) without compiling anything. USE_SEH=0 makes the Makefile pass
-  # -DSQLITE_OMIT_SEH=1 to every translation unit, so the MSVC-compiled
-  # test harness and the glcc-compiled sqlite3.c agree on struct layouts.
+  # A dry run of the harness build prints the compile invocation (sources
+  # and flags) without compiling anything. USE_SEH=0 makes the Makefile
+  # pass -DSQLITE_OMIT_SEH=1 to every translation unit, so the mingw-built
+  # harness and the glcc-compiled sqlite3.c agree on struct layouts.
   $dryRun = Join-Path $work "testfixture-cl.txt"
   Invoke-Checked { nmake -nologo -n -f Makefile.msc testfixture.exe USE_SEH=0 *> $dryRun } "collecting compile flags"
   $flags = Get-GlccFlags -Log $dryRun
   $build = Get-TestfixtureBuild -Log $dryRun
 
-  Write-Host "Compiling sqlite3.c with $glcc"
+  # The dry run lists tclsqlite-ex.c but does not generate it; the real
+  # makefile rule combines qrf.c and tclsqlite.c into that file.
+  Write-Host "Generating tclsqlite-ex.c"
+  Invoke-Checked {
+    & $tclsh tool\mkcombo.tcl ext\qrf\qrf.h ext\qrf\qrf.c src\tclsqlite.c -o tclsqlite-ex.c
+  } "generating tclsqlite-ex.c"
+
+  $gcc = "x86_64-w64-mingw32-gcc"
+  if (-not (Get-Command $gcc -ErrorAction SilentlyContinue)) {
+    throw "$gcc is not on PATH (install MSYS2's mingw-w64-x86_64-gcc)"
+  }
+  $compileFlags = @(Get-GccFlags $build.CompileFlags)
+
+  # mingw's winnt.h pulls in <x86intrin.h>, whose inline wrappers use
+  # __builtin_ia32_* operations glcc does not implement. The suite needs
+  # no intrinsics, so suppress the include and SQLite's own intrinsic use.
+  $flags += '-D_X86INTRIN_H_INCLUDED', '-DSQLITE_DISABLE_INTRINSIC'
+  Write-Host "Compiling sqlite3.c with $glcc (native backend, mingw target)"
   $sw = [Diagnostics.Stopwatch]::StartNew()
-  Invoke-Checked { & $glcc @flags sqlite3.c -c -o sqlite3-glcc.obj } "compiling sqlite3.c with glcc"
+  Invoke-Checked {
+    & $glcc --target=x86_64-pc-windows-gnu -fbackend=native @flags sqlite3.c -c -o sqlite3-glcc.obj
+  } "compiling sqlite3.c with glcc"
   Write-Host ("glcc compiled sqlite3.c in {0:n0}s" -f $sw.Elapsed.TotalSeconds)
 
-  # Compile the harness one source at a time instead of letting one cl
-  # invocation compile the whole test corpus in a single process. This
-  # keeps memory bounded on hosted runners and gives a useful diagnostic
-  # if one test source fails.
-  Invoke-Checked {
-    nmake -nologo -f Makefile.msc sqlite3res.lo USE_SEH=0
-  } "building testfixture resources"
-
-  $compileFlags = @($build.CompileFlags)
+  # Compile the harness one source at a time instead of in one process.
+  # This keeps memory bounded on hosted runners and gives a useful
+  # diagnostic if one test source fails.
   $objects = New-Object System.Collections.Generic.List[string]
   $seen = @{}
   foreach ($source in $build.Sources) {
@@ -217,9 +249,10 @@ try {
     $object = "$base.obj"
     if ($seen.ContainsKey($object)) { throw "duplicate object name $object for $source" }
     $seen[$object] = $true
-    Write-Host "  cl $source"
+    Write-Host "  gcc $source"
+    $sourceArg = $source -replace '\\', '/'
     Invoke-Checked {
-      & cl.exe -nologo @compileFlags "/Fo$object" /c $source
+      & $gcc -c @compileFlags $sourceArg -o $object
     } "compiling $source"
     $objects.Add($object)
   }
@@ -228,10 +261,15 @@ try {
 
   Remove-Item testfixture.exe -ErrorAction SilentlyContinue
   Write-Host "Linking testfixture against the glcc object"
-  $linkArgs = @($build.LinkArgs | Select-Object -Skip 1)
+  # Tcl stays MSVC-built: the harness only talks to its DLL through the
+  # public API, so the CRT behind the DLL boundary does not matter. ld
+  # links a DLL directly, generating the import table itself.
+  $tclDll = Join-Path $tclBin "tcl86t.dll"
+  if (-not (Test-Path $tclDll)) { throw "Tcl DLL not found at $tclDll" }
+  $tclDllArg = $tclDll -replace '\\', '/'
   $objectArgs = @($objects)
   Invoke-Checked {
-    & link.exe @objectArgs /OUT:testfixture.exe @linkArgs
+    & $gcc -o testfixture.exe @objectArgs $tclDllArg -lws2_32 -luser32 -ladvapi32
   } "linking testfixture"
 
   Remove-Item -Recurse -Force testdir -ErrorAction SilentlyContinue

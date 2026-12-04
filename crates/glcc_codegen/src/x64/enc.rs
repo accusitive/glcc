@@ -29,6 +29,8 @@ pub enum Enc {
     Rm { opc: u8, opc8: u8, dir: Dir, reg_slot: u8, rm_slot: u8 },
     /// Two-byte opcode (0F xx) form of [`Enc::Rm`].
     Rm2 { opc: u8, dir: Dir, reg_slot: u8, rm_slot: u8 },
+    /// [`Enc::Rm`] with a LOCK prefix (atomic read-modify-write).
+    LockRm { opc: u8, opc8: u8, dir: Dir, reg_slot: u8, rm_slot: u8 },
     /// `opcode /r` plus a 32-bit immediate (three-operand imul).
     RmI { opc: u8, opc8: u8, dir: Dir, reg_slot: u8, rm_slot: u8, imm_slot: u8 },
     /// Opcode group with register-or-memory in `rm_slot`, a constant
@@ -204,6 +206,14 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 _ => ops_reg(inst, reg_slot),
             };
             emit_rm(f, inst, out, &[0x0F, opc], reg_field, rm_slot);
+        }
+        Enc::LockRm { opc, opc8, dir, reg_slot, rm_slot } => {
+            let reg_field = match dir {
+                Dir::Digit(d) => d,
+                _ => ops_reg(inst, reg_slot),
+            };
+            // CMPXCHG is 0F-prefixed (B0/B1 select the width).
+            emit_rm_locked(f, inst, out, &[0x0F, pick(inst.width, opc, opc8)], reg_field, rm_slot, true);
         }
         Enc::RmI { opc, dir, reg_slot, rm_slot, imm_slot, .. } => {
             // imul r, r/m, imm32 (0x69); the imm8 form is a size win we
@@ -480,10 +490,17 @@ fn emit_rex_f(out: &mut EncOut, w: bool, r: bool, x: bool, b: bool, force: bool)
 /// when the memory operand has no base. `opcode` is the full opcode
 /// sequence (one or two bytes), emitted after the REX prefix.
 fn emit_rm(f: &MFunction, inst: &MInst, out: &mut EncOut, opcode: &[u8], reg_field: u8, rm_slot: u8) {
+    emit_rm_locked(f, inst, out, opcode, reg_field, rm_slot, false);
+}
+
+fn emit_rm_locked(f: &MFunction, inst: &MInst, out: &mut EncOut, opcode: &[u8], reg_field: u8, rm_slot: u8, lock: bool) {
     // Operand-size prefix for 16-bit instructions (legacy prefixes
     // precede REX; the default operand size in long mode is 32-bit).
     if inst.width == Width::W16 {
         out.bytes.push(0x66);
+    }
+    if lock {
+        out.bytes.push(0xF0);
     }
     match &inst.ops[rm_slot as usize] {
         Operand::Mem(m) => emit_mem(f, inst, out, opcode, reg_field, m),

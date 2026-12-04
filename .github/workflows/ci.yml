@@ -324,9 +324,10 @@ jobs:
         run: tests/sqlite/download-sqlite.sh
 
   # The Windows half of the SQLite check: run-windows.ps1 builds Tcl 8.6
-  # and the MSVC testfixture itself, recompiles the amalgamation with glcc,
-  # and runs veryquick. It is allowed to fail until the path is proven green
-  # on the hosted image; flip continue-on-error once it is.
+  # with MSVC, recompiles the amalgamation with glcc's native backend for
+  # the mingw target, and builds/links the harness with mingw-w64 gcc.
+  # It is allowed to fail until the path is proven green on the hosted
+  # image; flip continue-on-error once it is.
   sqlite-windows:
     name: sqlite (veryquick, windows)
     runs-on: windows-2025
@@ -337,14 +338,21 @@ jobs:
         with:
           submodules: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Set up MSVC (link.exe/lib.exe on PATH, LIB set)
+      - name: Set up MSVC (nmake, Tcl build)
         uses: ilammy/msvc-dev-cmd@v1
+      - name: Set up MSYS2 (mingw-w64 gcc, the harness toolchain)
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+          path-type: inherit
       - uses: Swatinem/rust-cache@v2
         with:
           key: sqlite-windows
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
-      - name: Build glcc
-        run: cargo build --release --locked --features cranelift
+      - name: Build glcc (native backend)
+        run: cargo build --release --locked
       - name: SQLite veryquick suite
         shell: pwsh
         run: tests/sqlite/run-windows.ps1

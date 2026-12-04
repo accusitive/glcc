@@ -108,11 +108,18 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     let descriptors = isa.function_descriptors();
 
     // Pre-create every symbol row so functions can reference data
-    // defined later in the module.
+    // defined later in the module. Pure declarations stay undeclared
+    // unless something uses them: an unused undefined symbol is fatal
+    // to MSVC's linker, and an included-but-unused header (tcl.h under
+    // SQLITE_TEST, say) declares plenty of them.
+    let used_globals = referenced_globals(mir);
     for (fi, f) in mir.funcs.iter_enumerated() {
         sym_index(&mut asm, &mut func_syms, fi.index(), true, &f.name, f.local, f.weak, false);
     }
     for (gi, g) in mir.globals.iter_enumerated() {
+        if g.external && !used_globals.contains(&gi) {
+            continue;
+        }
         sym_index(&mut asm, &mut global_syms, gi.index(), !g.external, &g.name, g.local, g.weak, g.external);
     }
     // Global initializers can name externs without any function using
@@ -229,8 +236,11 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
 
     for (gi, g) in mir.globals.iter_enumerated() {
         if g.external {
-            // Declarations only: no storage, an undefined symbol.
-            sym_index(&mut asm, &mut global_syms, gi.index(), false, &g.name, g.local, g.weak, true);
+            // Declarations only: no storage, an undefined symbol (when
+            // something references it).
+            if used_globals.contains(&gi) {
+                sym_index(&mut asm, &mut global_syms, gi.index(), false, &g.name, g.local, g.weak, true);
+            }
             continue;
         }
         emit_global(&mut asm, &func_syms, &mut global_syms, &extern_syms, gi.index(), g, data_reloc64, data_reloc32, isa.big_endian())?;
@@ -675,6 +685,42 @@ fn define_function(asm: &mut AsmModule, sym: usize, name: &str, start: u32, desc
     asm.symbols[sym].defined = true;
     asm.symbols[sym].sect = Some(opd);
     asm.symbols[sym].value = at;
+}
+
+/// The globals some part of the module names: instruction operands,
+/// landing-pad catch clauses, and data relocations. Everything else is a
+/// declaration nothing will resolve against, so its symbol row is skipped.
+fn referenced_globals(mir: &glcc_mir::Module) -> std::collections::HashSet<glcc_mir::Global> {
+    use glcc_mir::{InstKind, LpadClause};
+    let mut used = std::collections::HashSet::new();
+    for func in &mir.funcs {
+        for inst in &func.insts {
+            match &inst.kind {
+                InstKind::GlobalAddr { global } => {
+                    used.insert(*global);
+                }
+                InstKind::EhTypeId { typeinfo } => {
+                    used.insert(*typeinfo);
+                }
+                _ => {}
+            }
+        }
+        for block in &func.blocks {
+            for clause in block.lpad.iter().flatten() {
+                if let LpadClause::Catch(global) = clause {
+                    used.insert(*global);
+                }
+            }
+        }
+    }
+    for global in &mir.globals {
+        for (_, reloc) in global.relocs.iter().chain(&global.relocs32) {
+            if let DataReloc::Global { target, .. } = reloc {
+                used.insert(*target);
+            }
+        }
+    }
+    used
 }
 
 fn sym_index(

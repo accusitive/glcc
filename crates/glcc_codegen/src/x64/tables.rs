@@ -99,9 +99,10 @@ pub enum Op {
     Bsf,
     Bsr,
     MovSym32S,
+    Cmpxchg,
 }
 
-pub const OP_COUNT: u32 = Op::MovSym32S as u32 + 1;
+pub const OP_COUNT: u32 = Op::Cmpxchg as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -284,6 +285,16 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("bsf", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),              // Bsf
         plain("bsr", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),              // Bsr
         plain("mov.sym32s", vec![reg(true, Constraint::Reg), sym()]),                           // MovSym32S
+        // CMPXCHG compares RAX with the memory operand and stores the
+        // replacement only on equality; RAX ends up holding the old
+        // value either way, so it is both the expected input and the
+        // result output. LOCK makes the read-modify-write atomic.
+        plain("cmpxchg", vec![
+            reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))),
+            reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
+            reg(false, Constraint::Reg),
+            mem_slot(),
+        ]),                                                                                     // Cmpxchg
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -509,5 +520,6 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
         Enc::Rm2 { opc: 0xBC, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Bsf
         Enc::Rm2 { opc: 0xBD, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Bsr
         Enc::GrpSym32S { opc: 0xC7, digit: 0, rm_slot: 0, sym_slot: 1 },                     // MovSym32S
+        Enc::LockRm { opc: 0xB1, opc8: 0xB0, dir: Dir::ToRm, reg_slot: 2, rm_slot: 3 },      // Cmpxchg
     ]
 });

@@ -231,7 +231,29 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             sel.emit(MInst::new(op_id(Op::Mfence), Width::W64, smallvec::smallvec![]));
             true
         }
-        InstKind::AtomicRmw { .. } | InstKind::AtomicCas { .. } => {
+        InstKind::AtomicCas { addr, expected, replacement } => {
+            // CMPXCHG compares RAX with memory and stores the
+            // replacement only on equality; RAX keeps the old value
+            // either way, which is the MIR result.
+            let result = mir.insts[inst].result.expect("atomic cas has a result");
+            let width = value_width(&mir.values[result].ty);
+            let dst = result_vreg(sel, mir, inst);
+            let expected = sel.value_vreg(mir, *expected);
+            let replacement = sel.value_vreg(mir, *replacement);
+            let mem = sel.mem_of(mir, *addr);
+            sel.emit(MInst::new(
+                op_id(Op::Cmpxchg),
+                width,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::V(dst)),
+                    Operand::Reg(Reg::V(expected)),
+                    Operand::Reg(Reg::V(replacement)),
+                    Operand::Mem(mem),
+                ],
+            ));
+            true
+        }
+        InstKind::AtomicRmw { .. } => {
             panic!("glcc native backend: atomic read-modify-write is not yet supported")
         }
         InstKind::InlineAsm { .. } => {

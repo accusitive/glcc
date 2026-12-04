@@ -382,6 +382,25 @@ fn predefines_cover_type_builtins() {
 }
 
 #[test]
+fn predefines_windows_gnu_match_mingw() {
+    let defs = predefines(&Target::WINDOWS_X86_64_GNU, None);
+    let get = |n: &str| defs.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
+    assert_eq!(get("_WIN64").as_deref(), Some("1"));
+    assert_eq!(get("__MINGW32__").as_deref(), Some("1"));
+    assert_eq!(get("__declspec(x)").as_deref(), Some("__attribute__((x))"));
+    assert!(get("_MSC_VER").is_none(), "mingw mode must not claim MSVC");
+    // _mingw.h only keeps __MINGW_IMPORT when the compiler spells
+    // __declspec as an attribute; time.h fails to parse without it.
+    let o = PpOptions {
+        predefined: defs,
+        ..opts()
+    };
+    let source = "#define __MINGW_IMPORT __declspec(dllimport)\n__MINGW_IMPORT int _daylight;\n";
+    let out = preprocess(source, "t.c", &o).expect("preprocesses");
+    assert!(out.contains("__attribute__((dllimport)) int _daylight"), "{out}");
+}
+
+#[test]
 fn predefines_windows_are_msvc_mode() {
     let defs = predefines(&Target::WINDOWS_X86_64, None);
     let get = |n: &str| defs.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
