@@ -6758,6 +6758,11 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
         }
       }
       bool has_explicit_default = default_block >= 0;
+      // A switch without an explicit `default` falls through to the
+      // statement after it. The default edge targets that join block so
+      // a non-matching value reaches the fallthrough code.
+      int after = new_block();
+      if (!has_explicit_default) default_block = after;
       // The body is a block; its locals (the case bodies' temporaries)
       // must be allocated in a block that dominates every case. Emit
       // them here, before the switch terminator: declaring them when
@@ -6771,8 +6776,7 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
       if (!ranges.empty()) {
         // GNU case ranges cannot be spelled as MIR switch labels; use an
         // equality/range comparison chain instead.
-        int after = new_block();
-        int fallthrough = default_block >= 0 ? default_block : after;
+        int fallthrough = default_block;
         for (auto &c : cases) {
           int next = new_block();
           Val cv = int_const(c.first, v.ty);
@@ -6820,38 +6824,25 @@ void FuncEmitter::walk_statement(a_statement_ptr stmt) {
           }
         }
         if (target < 0) target = default_block;
-        if (target >= 0) {
-          emit_br(target);
-        } else {
-          int b_skip = new_block();
-          emit_br(b_skip);
-          walk_statement(stmt->variant.switch_stmt.body_statement);
-          start_block(b_skip);
-          break;
-        }
-      } else {
-        if (!has_explicit_default) default_block = new_block();
-        ensure_open();
-        std::string text = "  switch %" + std::to_string(v.n) + " [";
-        bool first = TRUE;
-        for (auto &c : cases) {
-          if (!first) text += ", ";
-          first = FALSE;
-          text += std::to_string(c.first) + ": b" + std::to_string(c.second);
-        }
-        text += "] default b" + std::to_string(default_block);
-        std::fputs(text.c_str(), f_out);
-        std::fputc('\n', f_out);
-        terminated = true;
-        // A switch without an explicit default gets an empty
-        // unreachable default block so every label has a terminator.
-        if (!has_explicit_default) {
-          start_block(default_block);
-          emit("unreachable");
-          terminated = true;
-        }
+        emit_br(target);
+        walk_statement(stmt->variant.switch_stmt.body_statement);
+        start_block(after);
+        break;
       }
+      ensure_open();
+      std::string text = "  switch %" + std::to_string(v.n) + " [";
+      bool first = TRUE;
+      for (auto &c : cases) {
+        if (!first) text += ", ";
+        first = FALSE;
+        text += std::to_string(c.first) + ": b" + std::to_string(c.second);
+      }
+      text += "] default b" + std::to_string(default_block);
+      std::fputs(text.c_str(), f_out);
+      std::fputc('\n', f_out);
+      terminated = true;
       walk_statement(stmt->variant.switch_stmt.body_statement);
+      start_block(after);
       break;
     }
     case stmk_switch_case: {
