@@ -22,6 +22,42 @@ pub fn find_clang() -> Option<PathBuf> {
     CACHE.get_or_init(find_clang_uncached).clone()
 }
 
+/// GNU-compatible C++ drivers probed for the host platform EDG mimics, in
+/// preference order. GCC first because EDG's `--gnu_version` and warning
+/// baseline are GCC's; clang and generic drivers follow for hosts that only
+/// have those.
+pub const HOST_CXX_CANDIDATES: &[&str] = &["g++", "clang++", "c++", "gcc", "clang", "cc"];
+
+/// The host C++ compiler EDG should model: `GLCPP_HOST_CC` when set, else the
+/// first installed candidate from [`HOST_CXX_CANDIDATES`]. `None` when the
+/// host has no GNU-compatible driver.
+pub fn find_host_cxx() -> Option<PathBuf> {
+    static CACHE: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            if let Some(cc) = std::env::var_os("GLCPP_HOST_CC").filter(|cc| !cc.is_empty()) {
+                return Some(PathBuf::from(cc));
+            }
+            HOST_CXX_CANDIDATES.iter().find_map(|name| {
+                let path = find_program(name)?;
+                runs(&path).then_some(path)
+            })
+        })
+        .clone()
+}
+
+/// This process's `PATH` with `dir` prepended. Compiler drivers keep their
+/// helper executables (`cc1plus`, `as`) next to themselves, and Windows
+/// finds them through `PATH` even when the driver itself was located in a
+/// known install tree rather than on `PATH`.
+pub fn prepend_to_path(dir: &Path) -> Option<std::ffi::OsString> {
+    let mut entries = vec![dir.to_path_buf()];
+    if let Some(path) = std::env::var_os("PATH") {
+        entries.extend(std::env::split_paths(&path));
+    }
+    std::env::join_paths(entries).ok()
+}
+
 fn runs(prog: &Path) -> bool {
     Command::new(prog)
         .arg("--version")

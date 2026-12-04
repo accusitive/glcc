@@ -12,3 +12,4 @@ cxx = []
 
 [build-dependencies]
 cc = { version = "1", features = ["parallel"] }
+glcc_toolchain = { path = "../glcc_toolchain" }

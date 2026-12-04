@@ -26,6 +26,14 @@ builds, but the shared EDG front end is now compiled in zero-cost EH mode
 does not accept; treat that path as unavailable until a second,
 portable-mode front end build exists.
 
+The driver models EDG's target platform on a host C++ compiler: it asks
+EDG's `edg-scrape-compiler` for that compiler's include search and GNU
+version. `GLCPP_HOST_CC` overrides the compiler; otherwise
+`glcc_toolchain::HOST_CXX_CANDIDATES` (`g++`, `clang++`, `c++`, `gcc`,
+`clang`, `cc`) picks the first installed, so a normal host needs no
+environment setup. mingw targets take their include search and version
+from the cross compiler instead of the host.
+
 ## Why the IL is C-like
 
 cpfe runs with `DO_IL_LOWERING=1`: name mangling, vtables, ctor/dtor

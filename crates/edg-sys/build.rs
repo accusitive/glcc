@@ -46,14 +46,24 @@ fn run(cmd: &mut Command) {
     assert!(status.success(), "command failed: {cmd:?}");
 }
 
-/// `EDG_GCC_VER_SCRAPE` for the host `gcc`, in EDG's `major * 10000`
+/// `EDG_GCC_VER_SCRAPE` for the host GNU compiler, in EDG's `major * 10000`
 /// spelling. EDG's eccp config uses it to decide whether to pass
 /// GCC-14-only warning flags: a 13.x `gcc` rejects
 /// `-Wno-error=return-mismatch`, while 14+ needs the flags because it
 /// made those warnings errors by default. The config defaults the value
 /// to 140000, which is wrong in both directions on a different host.
+///
+/// The compiler is `GLCPP_HOST_CC` when set, else the first installed
+/// candidate from [`glcc_toolchain::HOST_CXX_CANDIDATES`]. A clang host
+/// reports clang's version, not a GCC release, so it keeps EDG's baseline.
 fn host_gcc_scrape_version() -> Option<String> {
-    let out = Command::new("gcc").arg("-dumpversion").output().ok()?;
+    let cc = glcc_toolchain::find_host_cxx()?;
+    let banner = Command::new(&cc).arg("--version").output().ok()?;
+    let banner = String::from_utf8_lossy(&banner.stdout);
+    if banner.to_ascii_lowercase().contains("clang") {
+        return None;
+    }
+    let out = Command::new(&cc).arg("-dumpversion").output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -597,6 +607,7 @@ fn main() {
         // the checkout documents, then build only the host runtime.
         let edg_build = workspace_root.join("edg/build/gcc");
         println!("cargo:rerun-if-env-changed=EDG_GCC_VER_SCRAPE");
+        println!("cargo:rerun-if-env-changed=GLCPP_HOST_CC");
         let gcc_version = env::var("EDG_GCC_VER_SCRAPE").ok().or_else(host_gcc_scrape_version);
         if !edg_build.join("CMakeCache.txt").exists() {
             // EDG_BASE explicitly: EDG's host-defaults detection only knows

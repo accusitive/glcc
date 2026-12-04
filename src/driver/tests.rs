@@ -1108,6 +1108,14 @@ fn edg_c_flag_routes_c_inputs_through_edg_c_frontend() {
     assert!(parse_args(&args(&["--edg-c", "a.c"])).is_err());
 }
 
+#[test]
+fn edg_include_dirs_rejoin_windows_drives_and_trim_crlf() {
+    let dirs = include_dirs("C:\\msys64\\mingw64\\include\\c++\\16.2.0\r:D:\\SDK\\include\r");
+    assert_eq!(dirs, [r"C:\msys64\mingw64\include\c++\16.2.0", r"D:\SDK\include"]);
+    assert_eq!(include_dirs("/usr/include:/usr/local/include"), ["/usr/include", "/usr/local/include"]);
+    assert!(include_dirs("\r\n").is_empty());
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn native_extern_globals_stay_undefined() {

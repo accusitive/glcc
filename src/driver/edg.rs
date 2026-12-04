@@ -307,17 +307,18 @@ const MINGW_PREDEFINES: &[&str] = &[
 
 /// `edg-scrape-compiler` joins directories with `:`, which also separates a
 /// Windows drive from its path (`C:\...`), so a lone drive letter is glued
-/// back onto the fragment that follows it.
-fn include_dirs(list: &str) -> Vec<String> {
+/// back onto the fragment that follows it. Each fragment is trimmed because
+/// Python on Windows writes CRLF line endings into the list.
+pub(crate) fn include_dirs(list: &str) -> Vec<String> {
     let mut dirs: Vec<String> = Vec::new();
-    for part in list.split(':') {
+    for part in list.split(':').map(str::trim) {
         if let Some(last) = dirs.last_mut()
             && last.len() == 1
             && last.as_bytes()[0].is_ascii_alphabetic()
         {
             last.push(':');
             last.push_str(part);
-        } else {
+        } else if !part.is_empty() {
             dirs.push(part.to_string());
         }
     }
@@ -607,23 +608,27 @@ pub(crate) fn edg_frontend_capture(args: &[OsString]) -> Outcome<(i32, Vec<u8>)>
 }
 
 /// Standard-library include directories, as reported by the host compiler
-/// EDG is configured to mimic. Both `gcc` and `clang` print the search list,
-/// so either serves; `$GLCPP_HOST_CC` names the executable. When no such
-/// compiler is installed (a Windows host without one), the list is empty and
-/// only the target's own predefines are visible -- enough to compile code
-/// that does not include the C++ standard library.
+/// EDG is configured to mimic. `$GLCPP_HOST_CC` overrides the compiler;
+/// otherwise [`glcc_toolchain::find_host_cxx`] probes the usual GNU-compatible
+/// drivers (`g++`, `clang++`, `c++`, ...). When none is installed (a Windows
+/// host without one), the list is empty and only the target's own predefines
+/// are visible -- enough to compile code that does not include the C++
+/// standard library.
 fn edg_scrape(root: &Path) -> EdpScrape {
     static CACHE: OnceLock<EdpScrape> = OnceLock::new();
     CACHE
         .get_or_init(|| {
             let tool = root.join("dev_tools/bin/edg-scrape-compiler");
-            let host_cc = std::env::var_os("GLCPP_HOST_CC");
+            let host_cc = glcc_toolchain::find_host_cxx();
             let run = |lang: &str, sub: &str| -> Option<String> {
                 let (python, prefix) = python_command()?;
+                let cc = host_cc.as_deref()?;
                 let mut cmd = Command::new(python);
-                cmd.args(prefix).arg(&tool).arg("gcc");
-                if let Some(cc) = &host_cc {
-                    cmd.arg("--compiler-path").arg(cc);
+                cmd.args(prefix).arg(&tool).arg("gcc").arg("--compiler-path").arg(cc);
+                if let Some(bin) = cc.parent().filter(|dir| !dir.as_os_str().is_empty())
+                    && let Some(path) = glcc_toolchain::prepend_to_path(bin)
+                {
+                    cmd.env("PATH", path);
                 }
                 let out = cmd.arg("--lang").arg(lang).arg(sub).output().ok()?;
                 if out.status.success() {
@@ -636,10 +641,18 @@ fn edg_scrape(root: &Path) -> EdpScrape {
             let c = run("c", "includes");
             let version = run("c++", "version");
             if cxx.is_none() || c.is_none() || version.is_none() {
-                eprintln!(
-                    "glcpp: warning: cannot scrape a host gcc/clang for EDG system includes; \
-                     the C++ standard headers will not be found (set GLCPP_HOST_CC)"
-                );
+                match &host_cc {
+                    None => eprintln!(
+                        "glcpp: warning: no host C++ compiler found (tried {}); \
+                         the C++ standard headers will not be found (set GLCPP_HOST_CC)",
+                        glcc_toolchain::HOST_CXX_CANDIDATES.join(", ")
+                    ),
+                    Some(cc) => eprintln!(
+                        "glcpp: warning: cannot scrape {} for EDG system includes; \
+                         the C++ standard headers will not be found (set GLCPP_HOST_CC to another compiler)",
+                        cc.display()
+                    ),
+                }
             }
             // gcc 13.2 is the dialect EDG's linux-gcc configuration defaults
             // to; the version only feeds `--gnu_version` predefines.
