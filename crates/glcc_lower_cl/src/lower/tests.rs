@@ -2979,7 +2979,9 @@ fn aggregate_argument_passed_by_address_loads_pieces() {
 // cannot catch that (SysV passes the aggregate in two registers),
 // which is how this regressed only on Windows CI. The 0-argument
 // caller and i64-in-RAX return are identical under both conventions,
-// so executing Windows-compiled JIT code from this test is sound.
+// so executing Windows-compiled JIT code from this test is sound on an
+// x86-64 host (aarch64 CI would trap on the first instruction).
+#[cfg(target_arch = "x86_64")]
 #[test]
 fn aggregate_argument_passed_by_address_loads_pieces_win64() {
     use cranelift_codegen::settings::Configurable;
