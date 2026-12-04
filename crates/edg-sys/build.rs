@@ -46,6 +46,22 @@ fn run(cmd: &mut Command) {
     assert!(status.success(), "command failed: {cmd:?}");
 }
 
+/// `EDG_GCC_VER_SCRAPE` for the host `gcc`, in EDG's `major * 10000`
+/// spelling. EDG's eccp config uses it to decide whether to pass
+/// GCC-14-only warning flags: a 13.x `gcc` rejects
+/// `-Wno-error=return-mismatch`, while 14+ needs the flags because it
+/// made those warnings errors by default. The config defaults the value
+/// to 140000, which is wrong in both directions on a different host.
+fn host_gcc_scrape_version() -> Option<String> {
+    let out = Command::new("gcc").arg("-dumpversion").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    let major = text.trim().split('.').next()?.parse::<u32>().ok()?;
+    Some((major * 10000).to_string())
+}
+
 fn write_if_changed(path: &Path, content: &[u8]) -> bool {
     match fs::read(path) {
         Ok(existing) if existing == content => false,
@@ -580,16 +596,23 @@ fn main() {
         // so drive EDG's cmake target: configure once with the same preset
         // the checkout documents, then build only the host runtime.
         let edg_build = workspace_root.join("edg/build/gcc");
+        println!("cargo:rerun-if-env-changed=EDG_GCC_VER_SCRAPE");
+        let gcc_version = env::var("EDG_GCC_VER_SCRAPE").ok().or_else(host_gcc_scrape_version);
         if !edg_build.join("CMakeCache.txt").exists() {
             // EDG_BASE explicitly: EDG's host-defaults detection only knows
             // x86_64/amd64 Linux hosts, but the base itself (edg_eccp_config
             // plus per-target include/lib trees) is arch-independent.
             let edg_base = workspace_root.join("edg/bases/docker/dev-env/gcc");
-            run(Command::new("cmake")
+            let mut configure = Command::new("cmake");
+            configure
                 .arg("--preset")
                 .arg("linux-gcc-debug")
                 .arg(format!("-DEDG_BASE={}", edg_base.display()))
-                .current_dir(workspace_root.join("edg")));
+                .current_dir(workspace_root.join("edg"));
+            if let Some(v) = &gcc_version {
+                configure.env("EDG_GCC_VER_SCRAPE", v);
+            }
+            run(&mut configure);
         }
         let built = edg_build.join("lib_linux_x86_64/libC.a");
         let staged = out_dir.join("libC.a");
@@ -598,13 +621,18 @@ fn main() {
             staged.exists() && mtime(&staged).is_some_and(|o| newest_input.is_none_or(|i| o >= i)) && built.exists();
         if !staged_fresh {
             let jobs = std::thread::available_parallelism().map(|n| n.get().to_string()).unwrap_or_else(|_| "4".to_string());
-            run(Command::new("cmake")
+            let mut build = Command::new("cmake");
+            build
                 .arg("--build")
                 .arg(&edg_build)
                 .arg("--target")
                 .arg("edg-cpp-rt-linux_x86_64")
                 .arg("-j")
-                .arg(jobs));
+                .arg(jobs);
+            if let Some(v) = &gcc_version {
+                build.env("EDG_GCC_VER_SCRAPE", v);
+            }
+            run(&mut build);
             fs::copy(&built, &staged).unwrap_or_else(|e| panic!("copy {} -> {}: {e}", built.display(), staged.display()));
         }
         println!("cargo:libc_dir={}", out_dir.display());
