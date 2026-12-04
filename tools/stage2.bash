@@ -17,9 +17,11 @@
 #             uses the frontend defines as well.
 #
 # Usage: tools/stage2.bash [frontend|runtime|bridge|link|all] [file ...]
-#   link      compile EDG's front end with the stage1 glcpp, archive it, and
-#             link a stage2 glcpp against that archive (needs a mingw Rust
-#             target on Windows hosts; the bridge is host-compiled).
+#   link      compile EDG's front end and the bridge with the stage1 glcpp,
+#             archive both, and link a stage2 glcpp against those archives
+#             (needs a mingw Rust target on Windows hosts). Set
+#             STAGE2_HOST_BRIDGE=1 to compile the bridge with edg-sys' host
+#             C++ compiler instead.
 # Env:   GLCPP       (default target/debug/glcpp)
 #        STAGE2_OUT  (default target/stage2)
 #        STAGE2_TARGET (default x86_64-w64-mingw32 on Windows hosts,
@@ -27,6 +29,8 @@
 #        STAGE2_BACKEND (default native)
 #        STAGE2_RUST_TARGET (default x86_64-pc-windows-gnu on Windows,
 #                       STAGE2_TARGET elsewhere)
+#        STAGE2_HOST_BRIDGE (default 0: the bridge is self-compiled too)
+#        STAGE2_SKIP_COMPILE (default 0: reuse objects already in STAGE2_OUT)
 #        EDG_SYS_OUT  (default: the newest host-target edg-sys out dir)
 #        AR           (default ar)
 #
@@ -82,10 +86,21 @@ else
   TARGET=${STAGE2_TARGET:-x86_64-unknown-linux-gnu}
 fi
 
-# Windows paths for -I/-o: the tools are native Windows binaries and do not
-# understand the /c/... spellings msys bash hands them.
+# Windows paths for -I/-o and for the build-script metadata: the tools are
+# native Windows binaries and do not understand the /c/... spellings msys
+# bash hands them. Relative paths are made absolute because build scripts
+# run with the crate directory as their cwd.
 winpath() {
-  if host_windows; then cygpath -w "$1" 2>/dev/null || printf '%s' "$1"; else printf '%s' "$1"; fi
+  local p=$1
+  case "$p" in
+    /* | [A-Za-z]:[\\/]*) ;;
+    *) p="$(pwd)/$p" ;;
+  esac
+  if host_windows; then
+    cygpath -w "$p" 2>/dev/null || printf '%s' "$p"
+  else
+    printf '%s' "$p"
+  fi
 }
 
 find_edg_out() {
@@ -125,15 +140,18 @@ find_edg_out() {
 # defines come from the generated cmake_defines.h rather than a command line.
 # Two host-only knobs are overridden because glcpp is not MSVC:
 #   * NATIVE_MULTIBYTE_CHARS_SUPPORTED_WITH_UNICODE -- host_envir.h requires
-#     _MSC_VER when EDG_WIN32 is set, which the mingw target is.
+#     _MSC_VER when EDG_WIN32 is set, which the mingw target is, so only the
+#     Windows-hosted build needs it.
 #   * GNU_X86_ASM_EXTENSIONS_ALLOWED -- lang_feat.h derives it from the host
 #     compiler's __x86_64, which MSVC spells _M_X64; build.rs pins it for
 #     the same reason.
 FRONTEND_DEFINES=(
   -DUSE_CMAKE_DEFINES
-  -DNATIVE_MULTIBYTE_CHARS_SUPPORTED_WITH_UNICODE=0
   -DGNU_X86_ASM_EXTENSIONS_ALLOWED=1
 )
+if host_windows; then
+  FRONTEND_DEFINES+=(-DNATIVE_MULTIBYTE_CHARS_SUPPORTED_WITH_UNICODE=0)
+fi
 
 # Mirrors build_runtime_with_host_cc: the files that clash with the libstdc++
 # headers glcpp links (placement new/delete, std::exception/-bad_alloc/
@@ -191,14 +209,14 @@ failed=()
 skipped_names=()
 
 compile_one() {
-  local src=$1 log=$2
-  shift 2
+  local src=$1 log=$2 out_dir=$3
+  shift 3
   local stem
   stem=$(basename "$src")
   stem=${stem%.c}
   stem=${stem%.cpp}
   if "$GLCPP" --target="$TARGET" -fbackend="$BACKEND" -c "$src" "$@" \
-      -o "$(winpath "$OUT/$stem.o")" >"$log" 2>&1; then
+      -o "$(winpath "$out_dir/$stem.o")" >"$log" 2>&1; then
     pass=$((pass + 1))
   else
     fail=$((fail + 1))
@@ -235,14 +253,14 @@ run_frontend() {
     case "$(basename "${f%.c}")" in
       c_gen_be) extra=(-DDO_FULL_PORTABLE_EH_LOWERING=TRUE -DMINIMAL_INLINING=TRUE -Dback_end=c_gen_be_back_end) ;;
     esac
-    compile_one "$f" "$OUT/$(basename "${f%.c}").log" "${FRONTEND_DEFINES[@]}" "${extra[@]}" "${includes[@]}"
+    compile_one "$f" "$OUT/$(basename "${f%.c}").log" "$OUT" "${FRONTEND_DEFINES[@]}" "${extra[@]}" "${includes[@]}"
   done < <(frontend_files "$@")
 }
 
 run_runtime() {
   local includes=(-I "$(winpath edg/lib_src)" -I "$(winpath edg/include_c++)" -I "$(winpath edg/include_c99)")
   while IFS= read -r f; do
-    compile_one "$f" "$OUT/$(basename "${f%.c}").log" "${RUNTIME_PREDEFINES[@]}" "${includes[@]}"
+    compile_one "$f" "$OUT/$(basename "${f%.c}").log" "$OUT" "${RUNTIME_PREDEFINES[@]}" "${includes[@]}"
   done < <(runtime_files)
 }
 
@@ -251,19 +269,21 @@ bridge_files() {
 }
 
 run_bridge() {
-  local out_dir
-  out_dir=$(find_edg_out)
-  local includes=(-I "$(winpath edg/src)" -I "$(winpath "$out_dir")")
+  local out_dir=${BRIDGE_OUT:-$OUT}
+  mkdir -p "$out_dir"
+  local edg_out includes
+  edg_out=$(find_edg_out)
+  includes=(-I "$(winpath edg/src)" -I "$(winpath "$edg_out")")
   while IFS= read -r f; do
     local stem
     stem=$(basename "${f%.cpp}")
-    compile_one "$f" "$OUT/$stem.log" "${FRONTEND_DEFINES[@]}" "${includes[@]}"
+    compile_one "$f" "$out_dir/$stem.log" "$out_dir" "${FRONTEND_DEFINES[@]}" "${includes[@]}"
   done < <(bridge_files "$@")
 }
 
 # The stage2 archive is exactly the objects glcpp compiled for EDG's front
-# end (including c_gen_be.o). The bridge is compiled by edg-sys with the
-# host C++ compiler, and runtime objects would duplicate libstdc++ symbols.
+# end (including c_gen_be.o). Runtime objects would duplicate libstdc++
+# symbols, so they are never archived.
 stage2_members() {
   local f stem
   for f in edg/src/*.c; do
@@ -273,38 +293,73 @@ stage2_members() {
   done
 }
 
+bridge_members() {
+  local f stem
+  for f in crates/edg-sys/bridge/*.cpp; do
+    stem=$(basename "$f")
+    stem=${stem%.cpp}
+    printf '%s\n' "$BRIDGE_OUT/$stem.o"
+  done
+}
+
+# Read object paths on stdin, verify they exist, and archive them into the
+# named library. Prints the member count on success.
+archive_objects() {
+  local archive=$1 label=$2
+  local ar=${AR:-ar}
+  local members=() missing=0 f
+  while IFS= read -r f; do
+    if [ -f "$f" ]; then
+      members+=("$(winpath "$f")")
+    else
+      echo "stage2: missing $label object $f" >&2
+      missing=1
+    fi
+  done
+  [ "$missing" -eq 0 ] || return 1
+  [ ${#members[@]} -gt 0 ] || { echo "stage2: no $label objects" >&2; return 1; }
+  rm -f "$archive"
+  "$ar" rcs "$(winpath "$archive")" "${members[@]}" || return 1
+  echo "stage2: archived ${#members[@]} $label objects -> $archive"
+}
+
 run_link() {
   local ar=${AR:-ar}
   if ! command -v "$ar" >/dev/null 2>&1; then
     echo "stage2: no ar found (set AR, or put the mingw toolchain on PATH)" >&2
     return 2
   fi
+
+  local bridge_archive=
+  if [ "${STAGE2_HOST_BRIDGE:-0}" = 1 ]; then
+    echo "stage2: bridge stays with the host compiler (STAGE2_HOST_BRIDGE=1)"
+  else
+    BRIDGE_OUT="$OUT/bridge"
+    bridge_archive="$OUT/libglcc_edg_bridge_stage2.a"
+  fi
+
   if [ "${STAGE2_SKIP_COMPILE:-0}" = 1 ]; then
     echo "stage2: reusing objects in $OUT"
   else
-    # Only the front end is stage2; the bridge is compiled by edg-sys with
-    # the host C++ compiler (see crates/edg-sys/build.rs).
     run_frontend "$@"
     if [ "$fail" -ne 0 ]; then
       echo "stage2: not linking: $fail compile failure(s)" >&2
       return 1
     fi
+    if [ -n "$bridge_archive" ]; then
+      run_bridge
+      if [ "$fail" -ne 0 ]; then
+        echo "stage2: not linking: $fail bridge compile failure(s)" >&2
+        return 1
+      fi
+    fi
   fi
 
   local archive="$OUT/libglcc_edg_stage2.a"
-  local members=() missing=0 f
-  while IFS= read -r f; do
-    if [ -f "$f" ]; then
-      members+=("$(winpath "$f")")
-    else
-      echo "stage2: missing object $f" >&2
-      missing=1
-    fi
-  done < <(stage2_members)
-  [ "$missing" -eq 0 ] || return 1
-  rm -f "$archive"
-  "$ar" rcs "$(winpath "$archive")" "${members[@]}" || return 1
-  echo "stage2: archived ${#members[@]} objects -> $archive"
+  archive_objects "$archive" frontend < <(stage2_members) || return 1
+  if [ -n "$bridge_archive" ]; then
+    archive_objects "$bridge_archive" bridge < <(bridge_members) || return 1
+  fi
 
   local rust_target built exe
   if host_windows; then
@@ -322,7 +377,11 @@ run_link() {
     echo "stage2: no cargo found (set CARGO)" >&2
     return 2
   fi
-  GLCPP_EDG_STAGE2_DIR=$(winpath "$OUT") "$cargo" build -p glcc_cxx --features cxx --target "$rust_target" || return 1
+  local stage2_env=(GLCPP_EDG_STAGE2_DIR="$(winpath "$OUT")")
+  if [ -n "$bridge_archive" ]; then
+    stage2_env+=(GLCPP_EDG_STAGE2_BRIDGE_DIR="$(winpath "$OUT")")
+  fi
+  env "${stage2_env[@]}" "$cargo" build -p glcc_cxx --features cxx --target "$rust_target" || return 1
   cp "$built" "$OUT/$exe" || return 1
   echo "stage2: wrote $OUT/$exe"
   # `--version` does not touch EDG, but it catches a broken link or a

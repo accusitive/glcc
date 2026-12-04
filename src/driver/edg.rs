@@ -68,6 +68,13 @@ fn cpfe_argv(
     }
     if job.target.os == Os::Windows {
         fe.extend(MINGW_PREDEFINES.iter().map(OsString::from));
+        // mingw-w64 on x86-64 uses the Microsoft `va_list` model (a plain
+        // `char *`), but EDG's x86-64 GNU configuration predefines the SysV
+        // array-of-struct `__builtin_va_list`. Ask for the Microsoft model,
+        // then disable the language extensions that switch also implies:
+        // only the va_list type should change, not GNU parsing rules.
+        fe.push(OsString::from("--ms_compatibility"));
+        fe.push(OsString::from("--no_ms_extensions"));
     } else {
         fe.push(OsString::from("-D_POSIX_SOURCE"));
     }

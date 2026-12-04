@@ -226,14 +226,36 @@ fn main() {
     // A stage2 build links the front end that a previous glcpp compiled
     // (tools/stage2.bash) instead of compiling edg/src with the host C++
     // compiler. The archive holds the front end and the C-generating back
-    // end; the bridge is still compiled here by the host compiler.
+    // end. `GLCPP_EDG_STAGE2_BRIDGE_DIR` additionally supplies the bridge
+    // archive that the same glcpp compiled; without it the bridge is
+    // compiled here by the host compiler.
     let stage2_dir = env::var_os("GLCPP_EDG_STAGE2_DIR").map(PathBuf::from);
+    let stage2_bridge_dir = env::var_os("GLCPP_EDG_STAGE2_BRIDGE_DIR").map(PathBuf::from);
     if let Some(dir) = &stage2_dir {
         println!("cargo:rerun-if-env-changed=GLCPP_EDG_STAGE2_DIR");
         println!("cargo:rerun-if-changed={}", dir.join("libglcc_edg_stage2.a").display());
         assert!(
             !msvc,
             "GLCPP_EDG_STAGE2_DIR={} needs a mingw target: glcpp compiles the stage2 objects with the Itanium C++ ABI",
+            dir.display()
+        );
+    }
+    if let Some(dir) = &stage2_bridge_dir {
+        let archive = dir.join("libglcc_edg_bridge_stage2.a");
+        println!("cargo:rerun-if-env-changed=GLCPP_EDG_STAGE2_BRIDGE_DIR");
+        println!("cargo:rerun-if-changed={}", archive.display());
+        assert!(
+            archive.exists(),
+            "missing stage2 bridge archive {} (build it with tools/stage2.bash link)",
+            archive.display()
+        );
+        assert!(
+            stage2_dir.is_some(),
+            "GLCPP_EDG_STAGE2_BRIDGE_DIR needs GLCPP_EDG_STAGE2_DIR: the stage2 bridge is linked with the stage2 front end"
+        );
+        assert!(
+            !msvc,
+            "GLCPP_EDG_STAGE2_BRIDGE_DIR={} needs a mingw target: glcpp compiles the bridge with the Itanium C++ ABI",
             dir.display()
         );
     }
@@ -528,16 +550,19 @@ fn main() {
         cgen_build.file(compiler_src.join("c_gen_be.c"));
         cgen_build.compile("edg_c_gen_be");
     } else {
-        // The stage2 archive supplies EDG itself; only the bridge is
-        // compiled here, by the host C++ compiler, so the C ABI the Rust
-        // driver calls into is the one this target expects.
-        let mut bridge = cc::Build::new();
-        configure(&mut bridge, msvc);
-        apply_definitions(&mut bridge, &defs, use_header);
-        bridge.include(&compiler_src).include(&out_dir).define("USE_CMAKE_DEFINES", None);
-        bridge.file(bridge_dir.join("edg.cpp"));
-        bridge.file(bridge_dir.join("mir_gen_be.cpp"));
-        bridge.compile("edg_bridge");
+        // The stage2 archive supplies EDG itself. The bridge comes from the
+        // second stage2 archive when `GLCPP_EDG_STAGE2_BRIDGE_DIR` is set;
+        // otherwise the host C++ compiler builds it here so the C ABI the
+        // Rust driver calls into is the one this target expects.
+        if stage2_bridge_dir.is_none() {
+            let mut bridge = cc::Build::new();
+            configure(&mut bridge, msvc);
+            apply_definitions(&mut bridge, &defs, use_header);
+            bridge.include(&compiler_src).include(&out_dir).define("USE_CMAKE_DEFINES", None);
+            bridge.file(bridge_dir.join("edg.cpp"));
+            bridge.file(bridge_dir.join("mir_gen_be.cpp"));
+            bridge.compile("edg_bridge");
+        }
     }
 
     // ---- 4. EDG C++ runtime (libC.a) --------------------------------------
@@ -601,9 +626,16 @@ fn main() {
         println!("cargo:libc_dir={}", out_dir.display());
     }
 
+    // The bridge archive goes before the front end archive: the driver
+    // references the bridge's C entry points, and the bridge references
+    // EDG, so a single-pass static link resolves them in that order.
+    if let Some(dir) = &stage2_bridge_dir {
+        println!("cargo:rustc-link-search=native={}", dir.display());
+        println!("cargo:rustc-link-lib=static=glcc_edg_bridge_stage2");
+    }
     if let Some(dir) = &stage2_dir {
         // The archive holds EDG's front end and the C-generating back end,
-        // both compiled by an earlier glcpp; the bridge was built above.
+        // compiled by an earlier glcpp.
         println!("cargo:rustc-link-search=native={}", dir.display());
         println!("cargo:rustc-link-lib=static=glcc_edg_stage2");
     } else {
