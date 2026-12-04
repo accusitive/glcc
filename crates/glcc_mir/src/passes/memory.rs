@@ -348,7 +348,11 @@ pub(crate) fn ranges_may_overlap(func: &Function, non_escaping: &std::collection
 /// reuse. Arena-orphaned instructions cannot execute, so they do not
 /// count.
 pub fn escaping_addresses(func: &Function) -> Vec<bool> {
-    let resident = func.resident_mask();
+    escaping_addresses_with(func, &func.resident_mask())
+}
+
+/// `escaping_addresses` when the caller already built `resident_mask`.
+pub(crate) fn escaping_addresses_with(func: &Function, resident: &[bool]) -> Vec<bool> {
     let mut escaped = vec![false; func.values.len()];
     for (id, inst) in func.insts.iter_enumerated() {
         if !resident[id.index()] {
