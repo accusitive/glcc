@@ -106,6 +106,8 @@ tests/sqlite/download-sqlite.sh
 CFLAGS_EXTRA=-fbackend=native tests/sqlite/download-sqlite.sh
 
 # Self-hosting bootstrap (needs the edg/ submodule and --features cxx).
+# `./x.py bootstrap` runs the same three steps and the object comparison;
+# `--stage 4` adds the extra Linux fixpoint and `--smoke` runs tests/cpp.
 # On Windows run the scripts from an MSYS2 shell:
 #   bash -o igncr tools/stage2.bash link
 cargo build -p glcc_cxx --features cxx

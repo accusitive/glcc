@@ -34,6 +34,21 @@ builds them too (into `target/release`) and copies the runtime files
 they link against into `~/.local/lib/glcc`: `glccrt.o` for C, and EDG's
 `libC.a` for C++.
 
+### Build driver (`x.py`)
+
+`./x.py` is a single entry point in the style of Rust's `x.py`. It wraps
+the commands above and sequences the EDG self-hosting build:
+
+    ./x.py build --cranelift      # workspace build
+    ./x.py test --cranelift       # workspace tests, both backends
+    ./x.py test c-testsuite -- --targets=x86_64
+    ./x.py bootstrap              # stage1 -> stage2 -> stage3 fixpoint
+    ./x.py bootstrap --stage 4 --smoke
+    ./x.py install
+
+Run `./x.py --help` or `./x.py test --help` for the suite list. `bootstrap`
+needs the EDG submodule (`git submodule update --init edg`).
+
 ## License
 
 Licensed under either of the following, at your option:

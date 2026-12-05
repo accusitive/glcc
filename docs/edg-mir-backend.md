@@ -530,6 +530,11 @@ with the libstdc++ header).
 
 ## Stage2 bootstrap probe (2026-12)
 
+`./x.py bootstrap` runs the whole sequence below (stage1 through the
+stage2/stage3 object comparison) and is the recommended entry point.
+`--stage 4` adds the extra Linux fixpoint and `--smoke` compiles and runs
+the `tests/cpp` corpus with each newly built stage.
+
 `tools/stage2.bash` compiles EDG's own sources with `glcpp` instead of the
 host C++ compiler — the stage2 step of a self-hosting build. `frontend`
 mode (`edg/src/*.c`, 75 files) compiles completely on x86-64 Windows with

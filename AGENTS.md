@@ -277,6 +277,12 @@ External suites (shell-driven, not cargo):
   `link` mode as stage3; stage2 and stage3 then agree object for object and
   `tools/stage2-compare.bash` checks that, which is the bootstrap fixpoint
   check (`docs/edg-mir-backend.md`).
+- `./x.py` — the x.py-style driver over the build and test commands above:
+  `build`, `check`, `test [suite ...]`, `bootstrap`, `install`, `fmt`,
+  `clippy`, and `clean`. `./x.py bootstrap` runs stage1 -> stage2 -> stage3
+  and the object comparison (`--stage 4` adds the Linux extra check,
+  `--smoke` runs the C++ corpus with each stage). `./x.py test --cranelift`
+  runs the workspace tests in both backend configurations, matching CI.
 
 Testing conventions:
 
