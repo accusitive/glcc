@@ -162,16 +162,17 @@ impl Ty {
         }
     }
 
-    /// Type of limb `index`: a full-width limb everywhere but the last
-    /// one, which holds the remaining `bits % LIMB_BITS` bits (or a full
-    /// limb when the width divides evenly).
+    /// Type of limb `index`: a full-width limb everywhere but a
+    /// trailing partial one, which holds the remaining
+    /// `bits % LIMB_BITS` bits. A width that divides evenly gives every
+    /// limb a full width.
     pub fn limb_ty(&self, index: u32) -> Ty {
         let Ty::WideInt { bits } = self else {
             panic!("limb type of a non-wide integer");
         };
-        let full = index + 1 < self.limb_count();
+        let remaining = bits - index * LIMB_BITS;
         Ty::Int {
-            bits: if full { LIMB_BITS } else { bits - index * LIMB_BITS },
+            bits: remaining.min(LIMB_BITS),
         }
     }
 

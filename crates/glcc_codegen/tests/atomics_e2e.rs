@@ -57,7 +57,7 @@ fn compare_and_swap_executes() {
     let old = emit(&mut f, entry, mir::InstKind::AtomicCas { addr, expected, replacement }, i32_ty.clone());
     f.blocks[entry].term = Some(mir::Terminator::Return { val: Some(old) });
     module.push_func(f);
-    glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig { vectorize: false });
+    glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig::native());
 
     let out = glcc_codegen::emit_module(&module, glcc_codegen::Arch::X86_64).expect("native object");
     let dir = std::env::temp_dir().join("glcc-native-cas");

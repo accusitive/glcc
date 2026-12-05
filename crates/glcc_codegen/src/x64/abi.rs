@@ -49,6 +49,10 @@ impl AbiImpl for SysV {
                 RetLoc::Regs(pregs, pieces.len() as u8)
             }
             Ty::Struct { .. } => RetLoc::Memory,
+            // A 16-byte integer is two INTEGER eightbytes: rax then rdx.
+            Ty::WideInt { .. } if ty.size_bytes() <= 16 => {
+                RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
+            }
             _ => panic!("glcc native backend: return type {ty:?} not yet supported"),
         }
     }
@@ -107,6 +111,15 @@ impl AbiImpl for SysV {
                 }
                 ParamLoc::Regs(pregs, pieces.len() as u8)
             }
+            // A 16-byte integer is two INTEGER eightbytes in successive
+            // registers, and goes wholly on the stack when they run out.
+            Ty::WideInt { .. } if ty.size_bytes() <= 16 => {
+                let pieces = ty.size_bytes().div_ceil(8) as usize;
+                if gp_used + pieces > regs::ARG_REGS.len() {
+                    return ParamLoc::Stack;
+                }
+                ParamLoc::Regs([regs::ARG_REGS[gp_used], regs::ARG_REGS[gp_used + 1], regs::ARG_REGS[0], regs::ARG_REGS[0]], pieces as u8)
+            }
             // Larger aggregates travel on the stack, never split.
             Ty::Struct { .. } => ParamLoc::Stack,
             _ => panic!("glcc native backend: parameter type {ty:?} not yet supported"),
@@ -160,6 +173,13 @@ impl AbiImpl for Win64 {
                 RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
             }
             Ty::Struct { .. } => RetLoc::Memory,
+            // Win64 has no multi-register SSE/integer pair rule for
+            // integers: a 16-byte integer returns in rax:rdx, like a
+            // 16-byte struct.
+            Ty::WideInt { .. } if ty.size_bytes() <= 8 => RetLoc::Regs([PReg::gpr(regs::RAX); 4], 1),
+            Ty::WideInt { .. } if ty.size_bytes() <= 16 => {
+                RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
+            }
             _ => panic!("glcc native backend: return type {ty:?} not yet supported"),
         }
     }
@@ -182,6 +202,12 @@ impl AbiImpl for Win64 {
             // Wider aggregates arrive as a pointer to a caller-made copy
             // in this argument's slot (see `aggregate_by_ref`).
             Ty::Struct { .. } => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
+            // A 16-byte integer follows the same rule: one argument slot
+            // holds the address of the caller's copy.
+            Ty::WideInt { .. } if ty.size_bytes() <= 8 => {
+                ParamLoc::Regs([regs::WIN64_ARG_REGS[position]; 4], 1)
+            }
+            Ty::WideInt { .. } if ty.size_bytes() <= 16 => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             _ => panic!("glcc native backend: parameter type {ty:?} not yet supported"),
         }
     }
@@ -223,7 +249,7 @@ impl AbiImpl for Win64 {
     }
 
     fn aggregate_by_ref(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::Struct { .. }) && ty.size_bytes() > 8
+        matches!(ty, Ty::Struct { .. } | Ty::WideInt { .. }) && ty.size_bytes() > 8
     }
 
     fn va_register_save_area(&self) -> bool {

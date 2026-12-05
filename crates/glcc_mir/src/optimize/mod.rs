@@ -57,11 +57,29 @@ impl OptLevel {
 #[derive(Clone, Copy)]
 pub struct OptConfig {
     pub vectorize: bool,
+    /// Wide-integer legalization threshold: integers wider than this
+    /// lower to `Ty::WideInt` limb operations. Backends whose widest
+    /// integer register is 64 bits pass [`crate::ty::LIMB_BITS`].
+    pub max_scalar_int_bits: u32,
 }
 
 impl Default for OptConfig {
     fn default() -> OptConfig {
-        OptConfig { vectorize: true }
+        OptConfig {
+            vectorize: true,
+            max_scalar_int_bits: crate::ty::MAX_SCALAR_INT_BITS,
+        }
+    }
+}
+
+impl OptConfig {
+    /// Configuration for the native machine-code backend: no vector
+    /// codegen, and `i128` legalized to limbs.
+    pub fn native() -> OptConfig {
+        OptConfig {
+            vectorize: false,
+            max_scalar_int_bits: crate::ty::LIMB_BITS,
+        }
     }
 }
 
@@ -71,7 +89,7 @@ pub fn optimize(module: &mut Module, level: OptLevel) -> Vec<(&'static str, bool
 
 pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Vec<(&'static str, bool)> {
     let mut report = PassManager::new()
-        .add_module_pass(passes::LegalizeWideInts::new())
+        .add_module_pass(passes::LegalizeWideInts::with_max_scalar_bits(cfg.max_scalar_int_bits))
         .run(module);
     if !level.optimize() {
         return report;

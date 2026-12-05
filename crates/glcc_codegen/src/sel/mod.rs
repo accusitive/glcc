@@ -897,6 +897,12 @@ pub fn scalar_bits(ty: &glcc_mir::Ty) -> u32 {
 }
 
 pub fn value_width(ty: &glcc_mir::Ty) -> crate::machine::Width {
+    // Aggregates are addressed through 64-bit limbs; a wide integer
+    // reaching selection has no arithmetic left (legalization split
+    // it), only inserts, extracts, and copies.
+    if ty.is_aggregate() {
+        return crate::machine::Width::W64;
+    }
     match scalar_bits(ty) {
         b if (1..=8).contains(&b) => crate::machine::Width::W8,
         b if (9..=16).contains(&b) => crate::machine::Width::W16,
@@ -913,7 +919,11 @@ pub fn result_vreg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> VReg {
 
 /// Width of the result type of `inst`.
 pub fn result_width(mir: &Function, inst: Inst) -> crate::machine::Width {
-    value_width(&mir.values[mir.insts[inst].result.expect("instruction has a result")].ty)
+    let result = mir.insts[inst].result.expect("instruction has a result");
+    if mir.values[result].ty.is_aggregate() {
+        return crate::machine::Width::W64;
+    }
+    value_width(&mir.values[result].ty)
 }
 
 /// The first (often only) MIR operand of `inst`.

@@ -105,10 +105,14 @@ pub(crate) fn lower_source_to_mir(
         .run(&mut mir_module);
     // The canonical pipeline shared with every other consumer. It always
     // runs wide-integer legalization; at `-O0` that is the only pass
-    // (best debug fidelity).
-    // Vector-generating passes stay off for the native backend: it
-    // has no vector codegen yet.
-    glcc_mir::optimize_with(&mut mir_module, opt_level, glcc_mir::OptConfig { vectorize: backend != Backend::Native });
+    // (best debug fidelity). The native backend has no vector codegen
+    // and lowers `i128` to 64-bit limbs; Cranelift carries both natively.
+    let config = if backend == Backend::Native {
+        glcc_mir::OptConfig::native()
+    } else {
+        glcc_mir::OptConfig::default()
+    };
+    glcc_mir::optimize_with(&mut mir_module, opt_level, config);
     let errors = glcc_mir::verify::verify_module(&mir_module);
     if !errors.is_empty() {
         for e in &errors {
@@ -256,8 +260,10 @@ fn emit_shader_source(
         let (sema, interner, tu) = parse_source(src, &arena, flavor, target, false, lang, error_format)?;
         let mut mir_module = glcc_lower_mir::lower_translation_unit(&sema, &interner, &tu);
         // The vector-generating passes stay off: prism's own vector
-        // types are the whole story, and targets want stable IR.
-        glcc_mir::optimize_with(&mut mir_module, opt_level, glcc_mir::OptConfig { vectorize: false });
+        // types are the whole story, and targets want stable IR. Its
+        // generated code carries native 128-bit scalars, so keep the
+        // 128-bit legalization threshold.
+        glcc_mir::optimize_with(&mut mir_module, opt_level, glcc_mir::OptConfig { vectorize: false, ..Default::default() });
         let errors = glcc_mir::verify::verify_module(&mir_module);
         if !errors.is_empty() {
             for e in &errors {

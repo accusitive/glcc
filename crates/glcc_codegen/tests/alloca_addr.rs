@@ -8,7 +8,7 @@
 
 fn emit(mir: &str) {
     let mut module = glcc_mir::parse_module(mir).expect("MIR parses");
-    glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig { vectorize: false });
+    glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig::native());
     glcc_codegen::emit_module_with_debug(&module, glcc_codegen::Arch::X86_64, false).expect("native object");
 }
 

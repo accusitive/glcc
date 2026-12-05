@@ -25,26 +25,22 @@ use crate::ir::{
 use crate::pass::ModulePass;
 use crate::ty::{Signature, Ty, LIMB_BITS, MAX_SCALAR_INT_BITS};
 
-fn is_wide(bits: u32) -> bool {
-    bits > MAX_SCALAR_INT_BITS
-}
-
-/// Rewrite every integer field of `ty` wider than the scalar limit into
-/// a [`Ty::WideInt`]. Recurses through pointers, arrays, and structs so
+/// Rewrite every integer field of `ty` wider than `max_bits` into a
+/// [`Ty::WideInt`]. Recurses through pointers, arrays, and structs so
 /// nested wide integers keep their byte layout.
-pub fn legalize_ty(ty: &Ty) -> Ty {
+pub fn legalize_ty(ty: &Ty, max_bits: u32) -> Ty {
     match ty {
-        Ty::Int { bits } if is_wide(*bits) => Ty::WideInt { bits: *bits },
+        Ty::Int { bits } if *bits > max_bits => Ty::WideInt { bits: *bits },
         Ty::Ptr { pointee, bits } => Ty::Ptr {
-            pointee: Box::new(legalize_ty(pointee)),
+            pointee: Box::new(legalize_ty(pointee, max_bits)),
             bits: *bits,
         },
         Ty::Array { elem, len } => Ty::Array {
-            elem: Box::new(legalize_ty(elem)),
+            elem: Box::new(legalize_ty(elem, max_bits)),
             len: *len,
         },
         Ty::Struct { fields, offsets, size } => Ty::Struct {
-            fields: fields.iter().map(legalize_ty).collect(),
+            fields: fields.iter().map(|f| legalize_ty(f, max_bits)).collect(),
             offsets: offsets.clone(),
             size: *size,
         },
@@ -52,22 +48,22 @@ pub fn legalize_ty(ty: &Ty) -> Ty {
     }
 }
 
-fn legalize_sig(sig: &Signature) -> Signature {
+fn legalize_sig(sig: &Signature, max_bits: u32) -> Signature {
     Signature {
-        params: sig.params.iter().map(legalize_ty).collect(),
-        ret: legalize_ty(&sig.ret),
+        params: sig.params.iter().map(|ty| legalize_ty(ty, max_bits)).collect(),
+        ret: legalize_ty(&sig.ret, max_bits),
         variadic: sig.variadic,
         sret: sig.sret,
     }
 }
 
-fn legalize_inst_types(kind: &mut InstKind) {
+fn legalize_inst_types(kind: &mut InstKind, max_bits: u32) {
     match kind {
-        InstKind::Alloca { pointee, .. } => *pointee = legalize_ty(pointee),
-        InstKind::CallIndirect { sig, .. } => *sig = legalize_sig(sig),
+        InstKind::Alloca { pointee, .. } => *pointee = legalize_ty(pointee, max_bits),
+        InstKind::CallIndirect { sig, .. } => *sig = legalize_sig(sig, max_bits),
         InstKind::InlineAsm { block } => {
             for operand in &mut block.operands {
-                operand.ty = legalize_ty(&operand.ty);
+                operand.ty = legalize_ty(&operand.ty, max_bits);
             }
         }
         _ => {}
@@ -76,26 +72,29 @@ fn legalize_inst_types(kind: &mut InstKind) {
 
 /// Whether the module still contains a scalar integer that needs
 /// legalization, anywhere.
-fn module_needs_legalizing(module: &Module) -> bool {
-    fn ty_needs(ty: &Ty) -> bool {
+fn module_needs_legalizing(module: &Module, max_bits: u32) -> bool {
+    fn ty_needs(ty: &Ty, max_bits: u32) -> bool {
         match ty {
-            Ty::Int { bits } => is_wide(*bits),
-            Ty::Ptr { pointee, .. } => ty_needs(pointee),
-            Ty::Array { elem, .. } => ty_needs(elem),
-            Ty::Struct { fields, .. } => fields.iter().any(ty_needs),
+            Ty::Int { bits } => *bits > max_bits,
+            Ty::Ptr { pointee, .. } => ty_needs(pointee, max_bits),
+            Ty::Array { elem, .. } => ty_needs(elem, max_bits),
+            Ty::Struct { fields, .. } => fields.iter().any(|f| ty_needs(f, max_bits)),
             _ => false,
         }
     }
-    module.globals.iter().any(|g| ty_needs(&g.ty))
-        || module.externs.iter().any(|e| e.sig.params.iter().any(ty_needs) || ty_needs(&e.sig.ret))
+    module.globals.iter().any(|g| ty_needs(&g.ty, max_bits))
+        || module
+            .externs
+            .iter()
+            .any(|e| e.sig.params.iter().any(|t| ty_needs(t, max_bits)) || ty_needs(&e.sig.ret, max_bits))
         || module.funcs.iter().any(|f| {
-            ty_needs(&f.sig.ret)
-                || f.sig.params.iter().any(ty_needs)
-                || f.values.iter().any(|v| ty_needs(&v.ty))
+            ty_needs(&f.sig.ret, max_bits)
+                || f.sig.params.iter().any(|t| ty_needs(t, max_bits))
+                || f.values.iter().any(|v| ty_needs(&v.ty, max_bits))
                 || f.insts.iter().any(|inst| match &inst.kind {
-                    InstKind::Alloca { pointee, .. } => ty_needs(pointee),
-                    InstKind::CallIndirect { sig, .. } => ty_needs(&sig.ret) || sig.params.iter().any(ty_needs),
-                    InstKind::InlineAsm { block } => block.operands.iter().any(|o| ty_needs(&o.ty)),
+                    InstKind::Alloca { pointee, .. } => ty_needs(pointee, max_bits),
+                    InstKind::CallIndirect { sig, .. } => ty_needs(&sig.ret, max_bits) || sig.params.iter().any(|t| ty_needs(t, max_bits)),
+                    InstKind::InlineAsm { block } => block.operands.iter().any(|o| ty_needs(&o.ty, max_bits)),
                     _ => false,
                 })
         })
@@ -103,36 +102,36 @@ fn module_needs_legalizing(module: &Module) -> bool {
 
 /// Rewrite all wide integer types in signatures, globals, and values.
 /// Returns whether anything changed.
-fn legalize_module_types(module: &mut Module) -> bool {
+fn legalize_module_types(module: &mut Module, max_bits: u32) -> bool {
     let mut changed = false;
     for global in module.globals.iter_mut() {
-        let ty = legalize_ty(&global.ty);
+        let ty = legalize_ty(&global.ty, max_bits);
         changed |= ty != global.ty;
         global.ty = ty;
     }
     for external in module.externs.iter_mut() {
-        let sig = legalize_sig(&external.sig);
+        let sig = legalize_sig(&external.sig, max_bits);
         changed |= sig != external.sig;
         external.sig = sig;
     }
     for func in module.funcs.iter_mut() {
-        let sig = legalize_sig(&func.sig);
+        let sig = legalize_sig(&func.sig, max_bits);
         changed |= sig != func.sig;
         func.sig = sig;
         if let Some(ret) = func.coroutine.take() {
-            func.coroutine = Some(legalize_ty(&ret));
+            func.coroutine = Some(legalize_ty(&ret, max_bits));
         }
         for value in func.values.iter_mut() {
-            let ty = legalize_ty(&value.ty);
+            let ty = legalize_ty(&value.ty, max_bits);
             changed |= ty != value.ty;
             value.ty = ty;
         }
         for inst in func.insts.iter_mut() {
-            legalize_inst_types(&mut inst.kind);
+            legalize_inst_types(&mut inst.kind, max_bits);
         }
         for block in func.blocks.iter_mut() {
             for param in &block.params {
-                let ty = legalize_ty(&func.values[*param].ty);
+                let ty = legalize_ty(&func.values[*param].ty, max_bits);
                 changed |= ty != func.values[*param].ty;
                 func.values[*param].ty = ty;
             }
@@ -148,14 +147,31 @@ enum DivKind {
     Remainder,
 }
 
-#[derive(Default)]
 pub struct LegalizeWideInts {
+    /// Integers wider than this lower to limb operations; narrower ones
+    /// stay scalar. Targets that carry native 128-bit scalars (Cranelift)
+    /// pass [`MAX_SCALAR_INT_BITS`]; the machine-code backend's 64-bit
+    /// units pass [`LIMB_BITS`].
+    max_bits: u32,
     helpers: HashMap<(u32, DivKind), Func>,
+}
+
+impl Default for LegalizeWideInts {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LegalizeWideInts {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_max_scalar_bits(MAX_SCALAR_INT_BITS)
+    }
+
+    pub fn with_max_scalar_bits(max_bits: u32) -> Self {
+        Self {
+            max_bits,
+            helpers: HashMap::new(),
+        }
     }
 }
 
@@ -165,10 +181,10 @@ impl ModulePass for LegalizeWideInts {
     }
 
     fn run(&mut self, module: &mut Module) -> bool {
-        if !module_needs_legalizing(module) {
+        if !module_needs_legalizing(module, self.max_bits) {
             return false;
         }
-        legalize_module_types(module);
+        legalize_module_types(module, self.max_bits);
         // Helpers are synthesized before rewriting so call sites can
         // refer to them without borrowing two functions at once.
         let mut needed: Vec<(u32, DivKind)> = Vec::new();
@@ -300,9 +316,9 @@ fn to_i64_count(func: &mut Function, block: Block, value: Value) -> Value {
         }
         Ty::Int { bits } if bits == LIMB_BITS => value,
         Ty::Int { .. } => emit_value(func, block, InstKind::Trunc(value), Ty::int(LIMB_BITS)),
-        Ty::WideInt { bits } => {
+        Ty::WideInt { .. } => {
             let limbs = limbs_of(func, block, value);
-            trunc_wide_to_scalar(func, block, &limbs, bits, LIMB_BITS)
+            trunc_limb(func, block, limbs[0], Ty::int(LIMB_BITS))
         }
         _ => panic!("shift count is not an integer"),
     }
@@ -461,21 +477,19 @@ fn mul_limbs(func: &mut Function, block: Block, a: &[Value], b: &[Value]) -> Vec
         let first = k.saturating_sub(n - 1);
         for i in first..=k {
             let j = k - i;
-            let wide_ty = Ty::int(2 * LIMB_BITS);
-            let x = emit_value(func, block, InstKind::Zext(a[i]), wide_ty.clone());
-            let y = emit_value(func, block, InstKind::Zext(b[j]), wide_ty.clone());
-            let product = emit_value(func, block, InstKind::Mul(x, y), wide_ty.clone());
-            let cur_wide = emit_value(func, block, InstKind::Zext(cur), wide_ty.clone());
-            let carry_wide = emit_value(func, block, InstKind::Zext(carry), wide_ty.clone());
-            let sum = emit_value(func, block, InstKind::Add(cur_wide, product), wide_ty.clone());
-            let sum = emit_value(func, block, InstKind::Add(sum, carry_wide), wide_ty.clone());
-            cur = emit_value(func, block, InstKind::Trunc(sum), Ty::int(LIMB_BITS));
-            let shift = func.push_const(Const::Int {
-                bits: 2 * LIMB_BITS,
-                value: i128::from(LIMB_BITS),
-            });
-            let high = emit_value(func, block, InstKind::LShr(sum, shift), wide_ty);
-            carry = emit_value(func, block, InstKind::Trunc(high), Ty::int(LIMB_BITS));
+            // 64x64 -> 128 product as two 64-bit limbs, then the running
+            // sum `cur + product + carry` with its carry-out.
+            let product = emit_value(func, block, InstKind::Mul(a[i], b[j]), Ty::int(LIMB_BITS));
+            let product_hi = emit_value(func, block, InstKind::Umulh(a[i], b[j]), Ty::int(LIMB_BITS));
+            let t = emit_value(func, block, InstKind::Add(product, cur), Ty::int(LIMB_BITS));
+            let t_carry = icmp_i64(func, block, IcmpPred::Ult, t, product);
+            let t_hi = zext_i64(func, block, t_carry);
+            let t_hi = emit_value(func, block, InstKind::Add(product_hi, t_hi), Ty::int(LIMB_BITS));
+            let u = emit_value(func, block, InstKind::Add(t, carry), Ty::int(LIMB_BITS));
+            let u_carry = icmp_i64(func, block, IcmpPred::Ult, u, t);
+            let u_hi = zext_i64(func, block, u_carry);
+            cur = u;
+            carry = emit_value(func, block, InstKind::Add(t_hi, u_hi), Ty::int(LIMB_BITS));
         }
         out.push(cur);
     }
@@ -660,30 +674,24 @@ enum ShiftKind {
 /// Shift the 128-bit pair `lo | hi << 64` by `0..63` and return the
 /// selected 64-bit half.
 fn pair_shift(func: &mut Function, block: Block, lo: Value, hi: Value, shift: Value, left: bool) -> Value {
-    let wide_ty = Ty::int(2 * LIMB_BITS);
-    let lo = emit_value(func, block, InstKind::Zext(lo), wide_ty.clone());
-    let hi = emit_value(func, block, InstKind::Zext(hi), wide_ty.clone());
+    let i64_ty = Ty::int(LIMB_BITS);
     let sixty_four = func.push_const(Const::Int {
-        bits: 2 * LIMB_BITS,
+        bits: LIMB_BITS,
         value: i128::from(LIMB_BITS),
     });
-    let hi = emit_value(func, block, InstKind::Shl(hi, sixty_four), wide_ty.clone());
-    let pair = emit_value(func, block, InstKind::Or(lo, hi), wide_ty.clone());
-    let shifted = if left {
-        emit_value(func, block, InstKind::Shl(pair, shift), wide_ty.clone())
+    let complement = emit_value(func, block, InstKind::Sub(sixty_four, shift), i64_ty.clone());
+    // Left: `(lo << s) | (hi << s)` picks up the bits crossing out of
+    // `lo`'s top. Right: `(lo >> s) | (hi << (64 - s))`; a zero count
+    // makes the complement 64, whose shift is zero, so the OR is inert.
+    if left {
+        let lo_shifted = emit_value(func, block, InstKind::Shl(lo, shift), i64_ty.clone());
+        let hi_shifted = emit_value(func, block, InstKind::Shl(hi, shift), i64_ty.clone());
+        emit_value(func, block, InstKind::Or(lo_shifted, hi_shifted), i64_ty)
     } else {
-        emit_value(func, block, InstKind::LShr(pair, shift), wide_ty.clone())
-    };
-    let sixty_four = func.push_const(Const::Int {
-        bits: 2 * LIMB_BITS,
-        value: i128::from(LIMB_BITS),
-    });
-    let selected = if left {
-        emit_value(func, block, InstKind::LShr(shifted, sixty_four), wide_ty)
-    } else {
-        shifted
-    };
-    emit_value(func, block, InstKind::Trunc(selected), Ty::int(LIMB_BITS))
+        let lo_shifted = emit_value(func, block, InstKind::LShr(lo, shift), i64_ty.clone());
+        let hi_shifted = emit_value(func, block, InstKind::Shl(hi, complement), i64_ty.clone());
+        emit_value(func, block, InstKind::Or(lo_shifted, hi_shifted), i64_ty)
+    }
 }
 
 /// Extend a scalar or wide integer into canonical 64-bit limbs, filling
@@ -706,12 +714,12 @@ fn extend_to_limbs(func: &mut Function, block: Block, value: Value, target_bits:
             };
             (vec![v], bits)
         }
-        Ty::Int { bits } if bits <= MAX_SCALAR_INT_BITS => {
+        // Wider than one limb but still scalar (i128 as built by the
+        // native backend's front end): take its low half and fill the
+        // rest by sign, exactly like a narrower source.
+        Ty::Int { bits } => {
             let lo = emit_value(func, block, InstKind::Trunc(value), Ty::int(LIMB_BITS));
-            let sixty_four = func.push_const(Const::Int { bits, value: i128::from(LIMB_BITS) });
-            let high = emit_value(func, block, InstKind::LShr(value, sixty_four), Ty::int(bits));
-            let hi = emit_value(func, block, InstKind::Trunc(high), Ty::int(LIMB_BITS));
-            (vec![lo, hi], bits)
+            (vec![lo], bits)
         }
         other => panic!("cannot extend {other:?} to a wide integer"),
     };
@@ -727,26 +735,11 @@ fn extend_to_limbs(func: &mut Function, block: Block, value: Value, target_bits:
     limbs
 }
 
-/// Low `target_bits` of a wide value, as a scalar.
+/// Low `target_bits` of a wide value as a scalar. Scalars reach at most
+/// one limb, so this is always limb 0 truncated.
 fn trunc_wide_to_scalar(func: &mut Function, block: Block, limbs: &[Value], _source_bits: u32, target_bits: u32) -> Value {
-    assert!(target_bits <= MAX_SCALAR_INT_BITS);
-    if target_bits <= LIMB_BITS {
-        return trunc_limb(func, block, limbs[0], Ty::int(target_bits));
-    }
-    let wide_ty = Ty::int(MAX_SCALAR_INT_BITS);
-    let lo = emit_value(func, block, InstKind::Zext(limbs[0]), wide_ty.clone());
-    let sixty_four = func.push_const(Const::Int {
-        bits: MAX_SCALAR_INT_BITS,
-        value: i128::from(LIMB_BITS),
-    });
-    let hi = emit_value(func, block, InstKind::Zext(limbs[1]), wide_ty.clone());
-    let hi = emit_value(func, block, InstKind::Shl(hi, sixty_four), wide_ty.clone());
-    let joined = emit_value(func, block, InstKind::Or(lo, hi), wide_ty);
-    if target_bits == MAX_SCALAR_INT_BITS {
-        joined
-    } else {
-        emit_value(func, block, InstKind::Trunc(joined), Ty::int(target_bits))
-    }
+    assert!(target_bits <= LIMB_BITS);
+    trunc_limb(func, block, limbs[0], Ty::int(target_bits))
 }
 
 fn udiv_limbs(func: &mut Function, block: Block, a: &[Value], b: &[Value], bits: u32, kind: DivKind, helpers: &HashMap<(u32, DivKind), Func>) -> Vec<Value> {
@@ -916,11 +909,17 @@ fn legalize_function(func: &mut Function, helpers: &HashMap<(u32, DivKind), Func
     let blocks = func.blocks.len();
     for index in 0..blocks {
         let block = Block::from_usize(index);
-        let pending = std::mem::take(&mut func.blocks[block].insts);
-        for inst in pending {
+        // The resident arena keeps instructions no block lists any more
+        // (dead defs, relied-upon allocas); only the block's live list
+        // is rewritten. The list grows as helpers emit, so step it by
+        // index and stop at the length the input had.
+        let mut live_len = func.blocks[block].insts.len();
+        let mut index = 0usize;
+        while index < live_len {
+            let inst = func.blocks[block].insts[index];
+            index += 1;
             let data = func.insts[inst].clone();
             let Some(result) = data.result else {
-                func.blocks[block].insts.push(inst);
                 continue;
             };
             let result_ty = func.values[result].ty.clone();
@@ -928,10 +927,12 @@ fn legalize_function(func: &mut Function, helpers: &HashMap<(u32, DivKind), Func
             let operands = data.kind.operands();
             let has_wide_operand = operands.iter().any(|v| matches!(func.values[*v].ty, Ty::WideInt { .. }));
             if (!is_wide_result && !has_wide_operand) || !needs_limb_rewrite(&data.kind) {
-                func.blocks[block].insts.push(inst);
                 continue;
             }
             func.insts[inst].result = None;
+            func.blocks[block].insts.retain(|i| *i != inst);
+            index -= 1;
+            live_len -= 1;
             let first_new = func.insts.len();
             match &data.kind {
                 InstKind::Add(a, b) => {
@@ -1101,6 +1102,15 @@ fn legalize_function(func: &mut Function, helpers: &HashMap<(u32, DivKind), Func
                 if func.insts[id].loc.is_none() {
                     func.insts[id].loc = loc;
                 }
+            }
+            // Helpers emitted into this block while its list was being
+            // walked; splice them in place of the retired instruction.
+            let appended = func.blocks[block].insts.len() - live_len;
+            if appended > 0 {
+                let new: Vec<Inst> = func.blocks[block].insts.drain(live_len..).collect();
+                func.blocks[block].insts.splice(index..index, new);
+                index += appended;
+                live_len += appended;
             }
         }
     }

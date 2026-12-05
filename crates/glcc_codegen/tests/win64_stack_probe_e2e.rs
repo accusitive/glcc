@@ -63,7 +63,7 @@ fn win64_large_frame_probes_the_stack() {
     assert!(gxx.is_file(), "mingw C++ driver not found at {}", gxx.display());
 
     let mut module = glcc_mir::parse_module(MIR).expect("module parses");
-    glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig { vectorize: false });
+    glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig::native());
     let out = glcc_codegen::emit_module(&module, glcc_codegen::Arch::X86_64Win).expect("native COFF object");
 
     let out_dir = std::env::temp_dir().join("glcc-native-win64-probe");
