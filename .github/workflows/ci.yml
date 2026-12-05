@@ -18,20 +18,18 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # One job per platform: the workspace tests, then SQLite's in-house
-  # veryquick suite as a real-program end-to-end check of the compiler.
-  # x86-64 runs veryquick through Cranelift (the production default);
-  # aarch64 runs it through the native backend, which has no other
-  # end-to-end gate there; Windows keeps the Cranelift/MSVC path.
+  # One job per platform. Each runs the workspace tests for both code
+  # generators, the c-testsuite on Linux, and SQLite's in-house veryquick
+  # suite through every backend the platform can link.
   ci:
     name: ${{ matrix.name }}
     strategy:
       fail-fast: false # a Windows failure must not cancel Linux
       matrix:
         include:
-          - { name: linux-x86_64, os: ubuntu-24.04, timeout: 90 }
-          - { name: linux-aarch64, os: ubuntu-24.04-arm, timeout: 90 }
-          - { name: windows-x86_64, os: windows-2025, timeout: 90 }
+          - { name: linux-x86_64, os: ubuntu-24.04, timeout: 180 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, timeout: 180 }
+          - { name: windows-x86_64, os: windows-2025, timeout: 180 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:
@@ -59,17 +57,21 @@ jobs:
         run: |
           "$env:ProgramFiles\Git\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      # The `glcc` binary itself is built by this command, so driver tests
-      # inside the workspace find it next to the test binaries.
-      - name: Build and test
+      # Two build configurations: the default native-only build (no
+      # Cranelift in the binary), then both backends. The second run also
+      # executes the Cranelift-gated driver tests, and every test that
+      # names `Backend::Native` runs in both.
+      - name: Build and test (native backend)
+        run: cargo test --workspace --locked
+      - name: Build and test (native + cranelift)
         run: cargo test --workspace --locked --features glcc/cranelift
 
       # Exercise the in-tree GNU make-compatible runner against a real
-      # example Makefile.
+      # example Makefile on both Linux architectures.
       - name: glccmake example build
-        if: matrix.name == 'linux-x86_64'
+        if: runner.os == 'Linux'
         run: |
-          cargo build -p glcc -p glcc_make --locked
+          cargo build -p glcc -p glcc_make --locked --features glcc/cranelift
           ./target/debug/glccmake -C examples/hello "GLCC=$GITHUB_WORKSPACE/target/debug/glcc" all
           ./examples/hello/build/hello
           ./target/debug/glccmake -C examples/hello clean
@@ -81,28 +83,35 @@ jobs:
           & "$env:GITHUB_WORKSPACE\target\debug\glccmake.exe" -C examples\hello -n all
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Compile and run a C program through the driver, end to end.
+      # Compile and run a C program through the driver, once per backend.
       # build.rs staged glccrt.o and cc is present on the Linux runners.
       - name: C driver smoke test
         if: runner.os == 'Linux'
         run: |
           printf '#include <stdio.h>\nint main(void) { puts("smoke-ok"); return 0; }\n' > "$RUNNER_TEMP/smoke.c"
-          cargo run -q --locked --features cranelift -- "$RUNNER_TEMP/smoke.c" -o "$RUNNER_TEMP/smoke"
-          "$RUNNER_TEMP/smoke"
+          for backend in cranelift native; do
+            cargo run -q --locked --features glcc/cranelift -- \
+              "$RUNNER_TEMP/smoke.c" -fbackend="$backend" -o "$RUNNER_TEMP/smoke-$backend"
+            "$RUNNER_TEMP/smoke-$backend" | grep -qx smoke-ok
+          done
 
-      # The c-testsuite end to end (compile, link, run, diff output) on the
-      # default Cranelift backend. Only the x86-64 Linux runner runs it:
-      # cross targets need zig + qemu, and the native backend is x86-64
-      # ELF here.
-      - name: C test suite (cranelift)
+      # The c-testsuite end to end (compile, link, run, diff output) for
+      # each backend. Each Linux runner tests its own architecture natively:
+      # the script runs aarch64 on an aarch64 host without zig/qemu.
+      - name: C test suite (cranelift, x86-64)
         if: matrix.name == 'linux-x86_64'
         run: ./tools/ctestsuite.bash --targets=x86_64 --no-build
-      # Same suite through the native machine-code backend. 00204 is the
-      # one known gap — va_arg of a float-containing struct panics; see
-      # HANDOFF-native-x64.md. Everything else must pass.
-      - name: C test suite (native backend)
+      - name: C test suite (native, x86-64)
         if: matrix.name == 'linux-x86_64'
         run: ./tools/ctestsuite.bash --targets=x86_64 --no-build --allow=00204
+        env:
+          CFLAGS_EXTRA: -fbackend=native
+      - name: C test suite (cranelift, aarch64)
+        if: matrix.name == 'linux-aarch64'
+        run: ./tools/ctestsuite.bash --targets=aarch64 --no-build
+      - name: C test suite (native, aarch64)
+        if: matrix.name == 'linux-aarch64'
+        run: ./tools/ctestsuite.bash --targets=aarch64 --no-build --allow=00204
         env:
           CFLAGS_EXTRA: -fbackend=native
 
@@ -111,19 +120,21 @@ jobs:
       # glcc in release first: the scripts prefer target/release and a
       # release compiler keeps the large-suite compile time down.
       - name: Build glcc release
-        run: cargo build --release --locked --features cranelift
+        run: cargo build --release --locked --features glcc/cranelift
       - name: Install Tcl
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tcl tcl-dev
       - name: SQLite veryquick (Cranelift)
-        if: matrix.name == 'linux-x86_64'
+        if: runner.os == 'Linux'
         run: tests/sqlite/download-sqlite.sh
       - name: SQLite veryquick (native backend)
-        if: matrix.name == 'linux-aarch64'
+        if: runner.os == 'Linux'
         env:
           CFLAGS_EXTRA: -fbackend=native
         run: tests/sqlite/download-sqlite.sh
-      - name: SQLite veryquick (Windows)
+      # The native backend emits COFF only for the mingw target, so the
+      # MSVC testfixture path stays on Cranelift.
+      - name: SQLite veryquick (Windows, Cranelift)
         if: runner.os == 'Windows'
         shell: pwsh
         # run-windows.ps1 builds Tcl 8.6 and the MSVC testfixture, then

@@ -16,11 +16,11 @@ what each job covers and why the boundaries are where they are.
 
 ## One job per platform
 
-| Name | OS | Timeout | SQLite veryquick backend |
+| Name | OS | Timeout | SQLite veryquick backends |
 |---|---|---|---|
-| `linux-x86_64` | `ubuntu-24.04` | 90 min | Cranelift (production default) |
-| `linux-aarch64` | `ubuntu-24.04-arm` | 90 min | native |
-| `windows-x86_64` | `windows-2025` | 90 min | Cranelift via `run-windows.ps1` |
+| `linux-x86_64` | `ubuntu-24.04` | 180 min | Cranelift and native |
+| `linux-aarch64` | `ubuntu-24.04-arm` | 180 min | Cranelift and native |
+| `windows-x86_64` | `windows-2025` | 180 min | Cranelift via `run-windows.ps1` |
 
 Each job:
 
@@ -28,7 +28,12 @@ Each job:
    and are not needed for the default workspace build.
 2. Installs stable Rust. Windows additionally sets up MSVC so `link.exe` and
    `lib.exe` are on `PATH` and `LIB` is set.
-3. Runs `cargo test --workspace --locked --features glcc/cranelift`.
+3. Runs the workspace tests in two configurations:
+   - `cargo test --workspace --locked` — the default native-only build, which
+     is what `cargo build` produces.
+   - `cargo test --workspace --locked --features glcc/cranelift` — both
+     backends. This also compiles and runs the Cranelift-gated driver tests;
+     the native-gated ones run in both configurations.
 
 Never use `--all-features`: it enables `cxx`/EDG, which requires the
 `edg/` submodule and is not part of this gate.
@@ -36,30 +41,23 @@ Never use `--all-features`: it enables `cxx`/EDG, which requires the
 The workspace test command also builds the `glcc` and `glccmake` binaries, so
 driver and make-runner tests find them next to their test executables.
 
-### Linux x86-64 extra coverage
+### Linux coverage (both architectures)
 
 - **C driver smoke test** — compile, link, and run a C program through the
-  driver.
-- **c-testsuite, Cranelift backend** — `./tools/ctestsuite.bash
-  --targets=x86_64 --no-build`; compile, link, run, and diff against the
-  expected output.
-- **c-testsuite, native backend** — the same suite with
-  `CFLAGS_EXTRA=-fbackend=native`. Test `00204` is a known `va_arg` gap and
-  is explicitly allowed.
+  driver once per backend (`-fbackend=cranelift` and `-fbackend=native`).
+- **c-testsuite, both backends** — each runner tests its own architecture
+  natively: `--targets=x86_64` on x86-64 and `--targets=aarch64` on aarch64
+  (the script runs aarch64 on an aarch64 host without zig/qemu). Test
+  `00204` is a known `va_arg` gap in the native backend and is explicitly
+  allowed on both.
 - **glccmake example build** — `cargo build -p glcc_make`, then build, run,
   and clean `examples/hello` with `target/debug/glccmake`. This is the
   in-tree replacement for the old ad-hoc make runner and exercises the
   ordinary example Makefile end to end.
-- **SQLite veryquick, Cranelift** — the production backend on the primary
-  platform.
-
-### Linux aarch64 coverage
-
-- The workspace tests run natively.
-- **SQLite veryquick, native backend** — `download-sqlite.sh` with
-  `CFLAGS_EXTRA=-fbackend=native`. On the aarch64 runner the host compiler
-  target is aarch64, so the suite runs without cross tooling. This is the
-  only end-to-end SQLite gate for the aarch64 native backend. The script
+- **SQLite veryquick, both backends** — `download-sqlite.sh` once per
+  backend. On each runner the host compiler target is the runner's own
+  architecture, so the suite runs without cross tooling. Setting
+  `CFLAGS_EXTRA=-fbackend=native` selects the native backend; the script
   moves the `ext/recover` tests aside for native runs (an open miscompile
   there; see `HANDOFF-native-x64.md`).
 
@@ -72,7 +70,9 @@ without depending on the example's POSIX recipes creating an executable.
 
 **SQLite veryquick** — `tests/sqlite/run-windows.ps1` builds Tcl 8.6 and the
 MSVC testfixture, recompiles the amalgamation with glcc, and runs veryquick.
-It is `continue-on-error` until the hosted-image path is proven green.
+It stays on Cranelift because the native backend emits COFF only for the
+mingw target, which the MSVC testfixture cannot link. It is
+`continue-on-error` until the hosted-image path is proven green.
 
 ## What is deliberately not in CI
 
@@ -88,10 +88,12 @@ It is `continue-on-error` until the hosted-image path is proven green.
 ## Local equivalents
 
 ```bash
-# The main gate.
+# The main gates: the default native-only build, then both backends.
+cargo test --workspace --locked
 cargo test --workspace --locked --features glcc/cranelift
 
-# Native machine-code backend suite.
+# c-testsuite for the host architecture (x86_64 or aarch64), both backends.
+./tools/ctestsuite.bash --targets=x86_64 --no-build
 CFLAGS_EXTRA=-fbackend=native \
     ./tools/ctestsuite.bash --targets=x86_64 --no-build --allow=00204
 
@@ -99,9 +101,9 @@ CFLAGS_EXTRA=-fbackend=native \
 cargo test -p glcc_make
 tools/gnumake-tests.bash
 
-# SQLite veryquick (Cranelift on x86-64; add CFLAGS_EXTRA=-fbackend=native
-# for the native backend).
+# SQLite veryquick, both backends.
 tests/sqlite/download-sqlite.sh
+CFLAGS_EXTRA=-fbackend=native tests/sqlite/download-sqlite.sh
 
 # Self-hosting bootstrap (needs the edg/ submodule and --features cxx).
 # On Windows run the scripts from an MSYS2 shell:
