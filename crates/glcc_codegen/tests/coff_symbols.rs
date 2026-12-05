@@ -33,6 +33,37 @@ b0:
 }
 
 #[test]
+fn orphaned_global_address_leaves_no_symbol() {
+    // A pass can unlink an instruction from its block without removing it
+    // from the arena; global renumbering skips those orphans, leaving a
+    // stale `GlobalAddr`. It must not resurrect the extern's symbol.
+    let mut module = glcc_mir::parse_module(
+        r#"
+.dataextern @tclStubsPtr ty=ptr(void)
+
+.func @f sig=() -> void
+b0:
+  ret
+"#,
+    )
+    .expect("MIR parses");
+    glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig { vectorize: false });
+
+    let (global, _) = module.globals.iter_enumerated().next().expect("extern global");
+    let func = module.funcs.iter_mut().next().expect("function");
+    let (block, _) = func.blocks.iter_enumerated().next().expect("entry block");
+    func.insts.push(glcc_mir::InstData {
+        block,
+        kind: glcc_mir::InstKind::GlobalAddr { global },
+        result: None,
+        loc: None,
+    });
+
+    let object = glcc_codegen::emit_module(&module, glcc_codegen::Arch::X86_64Win).expect("native COFF object").object;
+    assert!(!has_symbol(&object, "tclStubsPtr"), "orphaned GlobalAddr must not be a symbol");
+}
+
+#[test]
 fn referenced_extern_object_stays_undefined() {
     let object = emit(
         r#"

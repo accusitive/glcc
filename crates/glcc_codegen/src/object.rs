@@ -694,7 +694,14 @@ fn referenced_globals(mir: &glcc_mir::Module) -> std::collections::HashSet<glcc_
     use glcc_mir::{InstKind, LpadClause};
     let mut used = std::collections::HashSet::new();
     for func in &mir.funcs {
-        for inst in &func.insts {
+        // Orphaned arena instructions cannot execute and are not renumbered
+        // when globals are merged, so their operands may name the wrong
+        // global; only instructions still listed in a block count.
+        let resident = func.resident_mask();
+        for (id, inst) in func.insts.iter().enumerate() {
+            if !resident[id] {
+                continue;
+            }
             match &inst.kind {
                 InstKind::GlobalAddr { global } => {
                     used.insert(*global);

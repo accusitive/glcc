@@ -185,7 +185,15 @@ pub(crate) fn lower_module_impl<M: Module>(
     let mut used_externs = std::collections::HashSet::new();
     let mut used_globals = std::collections::HashSet::new();
     for func in mir_module.funcs.iter() {
-        for inst in &func.insts {
+        // Only instructions still listed in a block can execute. Passes that
+        // renumber globals leave arena-orphaned instructions untouched, so
+        // their `GlobalAddr` ids can point at an unrelated global; counting
+        // one would declare a symbol the object never references.
+        let resident = func.resident_mask();
+        for (id, inst) in func.insts.iter().enumerate() {
+            if !resident[id] {
+                continue;
+            }
             match &inst.kind {
                 mir::InstKind::CallExtern { target, .. } => {
                     used_externs.insert(*target);

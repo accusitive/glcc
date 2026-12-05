@@ -2557,6 +2557,36 @@ fn weak_definitions_emit_stb_weak() {
 }
 
 #[test]
+fn orphaned_global_address_does_not_declare_extern() {
+    // Passes may unlink an instruction from its block without removing it
+    // from the arena, and global renumbering skips those orphans. Their
+    // stale `GlobalAddr` operands must not count as references: declaring
+    // the extern would leave an undefined COFF symbol with no relocation,
+    // which MSVC's linker rejects (SQLite's `tclStubsPtr`).
+    let mut module = mir::Module::new();
+    let unused = module.push_global("unused_extern", mir::Ty::int(8), None);
+    module.globals[unused].external = true;
+
+    let sig = mir::Signature::new(vec![], mir::Ty::int(32));
+    let (mut func, entry) = mir::Function::new("f", sig);
+    let zero = iconst(&mut func, 32, 0);
+    ret(&mut func, entry, Some(zero));
+    func.insts.push(mir::InstData {
+        block: entry,
+        kind: mir::InstKind::GlobalAddr { global: unused },
+        result: None,
+        loc: None,
+    });
+    module.push_func(func);
+
+    let object = emit_object(&module);
+    use object::read::{Object, ObjectSymbol};
+    let file = object::File::parse(object.as_slice()).expect("parse object");
+    let names: Vec<_> = file.symbols().filter_map(|sym| sym.name().ok()).collect();
+    assert!(!names.contains(&"unused_extern"), "orphaned GlobalAddr must not declare the extern: {names:?}");
+}
+
+#[test]
 fn weak_imports_emit_stb_weak() {
     // `extern ... __attribute__((weak))` with no definition: the
     // undefined symbol is `STB_WEAK`, so the linker resolves it to
