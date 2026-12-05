@@ -112,10 +112,16 @@ find_edg_out() {
   # defines it was built with over a cross-target build's out dir.
   local host_matches=() any_matches=()
   local f
-  for f in target/debug/build/edg-sys/*/out/cmake_defines.h target/release/build/edg-sys/*/out/cmake_defines.h; do
+  # Cargo names the build dir `edg-sys-<hash>` in current releases and
+  # `edg-sys/<hash>` in older ones; accept both layouts.
+  for f in target/debug/build/edg-sys*/out/cmake_defines.h \
+           target/debug/build/edg-sys/*/out/cmake_defines.h \
+           target/release/build/edg-sys*/out/cmake_defines.h \
+           target/release/build/edg-sys/*/out/cmake_defines.h; do
     [ -f "$f" ] && host_matches+=("$f")
   done
-  for f in target/*/build/edg-sys/*/out/cmake_defines.h; do
+  for f in target/*/build/edg-sys*/out/cmake_defines.h \
+           target/*/build/edg-sys/*/out/cmake_defines.h; do
     [ -f "$f" ] && any_matches+=("$f")
   done
   local candidates=("${host_matches[@]}")
