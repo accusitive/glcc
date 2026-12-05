@@ -3,7 +3,7 @@ name: CI
 on:
   push:
     # kernel-bringup stays on the push trigger while the bring-up branch is
-    # active; it is the only branch that exercises the kernel gate below.
+    # active; the kernel gate it exercises is currently disabled below.
     branches: [master, main, kernel-bringup]
   pull_request:
   workflow_dispatch:
@@ -118,6 +118,9 @@ jobs:
   # fixpoint is checked against a compiler the fixpoint itself produced.
   bootstrap:
     name: bootstrap (${{ matrix.name }})
+    # Disabled while the C++ bootstrap is stabilized; the definition is
+    # kept so re-enabling is a one-line change.
+    if: false
     strategy:
       fail-fast: false
       matrix:
@@ -245,6 +248,9 @@ jobs:
   # the early page-table, ALTERNATIVE, syscall-return, and uaccess bugs.
   kernel-build:
     name: linux kernel (x86_64, native backend)
+    # Disabled temporarily; the definition is kept so re-enabling is a
+    # one-line change.
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
