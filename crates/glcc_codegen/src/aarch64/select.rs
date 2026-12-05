@@ -6,7 +6,7 @@ use crate::sel::{
     value_width,
 };
 
-use super::arith::{alu, divide, mulh, shift};
+use super::arith::{alu, count_zeros, divide, mulh, shift};
 use super::call::call;
 use super::cond::{cond_cc, emit_icmp};
 use super::enc;
@@ -101,8 +101,11 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             if *src_ty == Ty::Bool {
                 // Canonicalize the 0/1 byte first: `neg` reads the full
                 // result width, and a bool's upper bits may be garbage.
-                sel.emit(MInst::new(op_id(Op::Uxtb), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
-                sel.emit(MInst::new(op_id(Op::Neg), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(dst))]));
+                // The zero-extended value is a fresh vreg so `neg`'s
+                // in-place def does not redefine it.
+                let zero_ext = sel.alloc_vreg();
+                sel.emit(MInst::new(op_id(Op::Uxtb), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(zero_ext)), Operand::Reg(Reg::V(src))]));
+                sel.emit(MInst::new(op_id(Op::Neg), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(zero_ext))]));
                 return true;
             }
             let src_bits = scalar_bits_of(mir, single_value(mir, inst));
@@ -433,6 +436,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 result_width(mir, inst),
                 smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))],
             ));
+            true
+        }
+        InstKind::Clz(_) | InstKind::Ctz(_) => {
+            count_zeros(sel, mir, inst, matches!(kind, InstKind::Clz(_)));
             true
         }
         _ => panic!("glcc native backend: cannot select {:?}", kind),

@@ -60,6 +60,10 @@ pub enum Op {
     Not,
     /// Byte reversal of a 16/32/64-bit value: `rev16`/`rev`.
     Bswap,
+    /// Reverse bit order of a W/X value: `rbit dst, src`.
+    Rbit,
+    /// Count leading zeros of a W/X value: `clz dst, src`.
+    Clz,
     /// Variable shifts: `lslv/lsrv/asrv dst, a, b`.
     ShlRR,
     LshrRR,
@@ -237,6 +241,8 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("neg", un_g()),                                                        // Neg
         plain("mvn", un_g()),                                                        // Not
         plain("rev", un_g()),                                                        // Bswap
+        plain("rbit", un_g()),                                                       // Rbit
+        plain("clz", un_g()),                                                        // Clz
         plain("lslv", alu3_g()),                                                     // ShlRR
         plain("lsrv", alu3_g()),                                                     // LshrRR
         plain("asrv", alu3_g()),                                                     // AsrRR

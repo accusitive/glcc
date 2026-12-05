@@ -47,7 +47,7 @@ b0:
 "#,
     )
     .expect("MIR parses");
-    glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig { vectorize: false });
+    glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig::native());
 
     let (global, _) = module.globals.iter_enumerated().next().expect("extern global");
     let func = module.funcs.iter_mut().next().expect("function");

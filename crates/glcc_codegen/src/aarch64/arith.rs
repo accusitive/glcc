@@ -1,7 +1,7 @@
 use glcc_mir::{Const, Def, Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, OpId, Operand, Reg, Width};
-use crate::sel::{FuncSel, result_vreg, result_width};
+use crate::sel::{FuncSel, result_vreg, result_width, scalar_bits_of, single_value};
 
 use super::helpers::canonicalize;
 use super::tables::{Op, op_id};
@@ -140,6 +140,75 @@ pub(super) fn divide(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         op_id(op),
         width,
         smallvec::smallvec![Operand::Reg(Reg::V(result)), Operand::Reg(Reg::V(a_vr)), Operand::Reg(Reg::V(b_vr))],
+    ));
+}
+
+/// Count leading/trailing zeros at the operand width (a zero operand
+/// counts `bits`, matching Cranelift's `clz`/`ctz`). `clz`/`rbit` only
+/// have W/X forms and read the whole register, so a narrow operand
+/// zero-extends first and the count is corrected back to the source
+/// width.
+///
+/// * `clz`: a zero-extended narrow value over-counts by `reg_bits - bits`,
+///   so subtract that.
+/// * `ctz x` is `rbit x; clz x`. `rbit` fans the cleared high bits into
+///   the low bits, so a non-zero value's trailing count already carries
+///   the source width; a zero value would still read the full register
+///   width, so a sentinel bit just above the value is set first — `rbit`
+///   moves it to the leading position, making the zero count `bits`.
+pub(super) fn count_zeros(sel: &mut FuncSel, mir: &Function, inst: Inst, leading: bool) {
+    let src = single_value(mir, inst);
+    let dst = result_vreg(sel, mir, inst);
+    let bits = scalar_bits_of(mir, src);
+    let (op_width, reg_bits) = if bits <= 32 { (Width::W32, 32) } else { (Width::W64, 64) };
+    let narrow = bits < reg_bits;
+    let src_vr = if bits <= 32 {
+        canonicalize(sel, mir, src, false)
+    } else {
+        sel.value_vreg(mir, src)
+    };
+    let reversed = if leading {
+        src_vr
+    } else {
+        // ctz: set a sentinel just above the value so a zero operand's
+        // count lands at the operand width (rbit moves the sentinel to
+        // the leading position) rather than the full register width.
+        let scanned = if narrow {
+            let sentinel = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::Const64), op_width, smallvec::smallvec![Operand::Reg(Reg::V(sentinel)), Operand::Imm((1i64) << bits)]));
+            let marked = sel.alloc_vreg();
+            sel.emit(MInst::new(
+                op_id(Op::OrRR),
+                op_width,
+                smallvec::smallvec![Operand::Reg(Reg::V(marked)), Operand::Reg(Reg::V(src_vr)), Operand::Reg(Reg::V(sentinel))],
+            ));
+            marked
+        } else {
+            src_vr
+        };
+        let t = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::Rbit), op_width, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(scanned))]));
+        t
+    };
+    let leading_zeros = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::Clz), op_width, smallvec::smallvec![Operand::Reg(Reg::V(leading_zeros)), Operand::Reg(Reg::V(reversed))]));
+    // clz over-counts a zero-extended narrow value by `reg_bits - bits`.
+    let counted = if leading && narrow {
+        let adjusted = sel.alloc_vreg();
+        let excess = i64::from(reg_bits - bits);
+        sel.emit(MInst::new(
+            op_id(Op::SubI),
+            op_width,
+            smallvec::smallvec![Operand::Reg(Reg::V(adjusted)), Operand::Reg(Reg::V(leading_zeros)), Operand::Imm(excess)],
+        ));
+        adjusted
+    } else {
+        leading_zeros
+    };
+    sel.emit(MInst::new(
+        op_id(Op::MovRR),
+        result_width(mir, inst),
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(counted))],
     ));
 }
 

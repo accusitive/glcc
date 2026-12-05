@@ -186,6 +186,14 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             };
             word(out, encoded);
         }
+        Op::Rbit | Op::Clz => {
+            let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
+            let word_base = match op_of(inst.op) {
+                Op::Rbit => 0x5AC00000,
+                _ => 0x5AC01000,
+            };
+            word(out, log_shift(word_base, inst.width) | (s as u32) << 5 | d as u32);
+        }
         Op::ShlRR => alu3(inst, out, 0x1AC02000),
         Op::LshrRR => alu3(inst, out, 0x1AC02400),
         Op::AsrRR => alu3(inst, out, 0x1AC02800),
@@ -772,6 +780,10 @@ mod tests {
         expect(&enc1(m(Op::Bswap, Width::W16, vec![g(0), g(1)])), &[0x5AC0_0420]);
         expect(&enc1(m(Op::Bswap, Width::W32, vec![g(2), g(3)])), &[0x5AC0_0862]);
         expect(&enc1(m(Op::Bswap, Width::W64, vec![g(4), g(5)])), &[0xDAC0_0CA4]);
+        expect(&enc1(m(Op::Rbit, Width::W32, vec![g(0), g(1)])), &[0x5AC0_0020]);
+        expect(&enc1(m(Op::Rbit, Width::W64, vec![g(4), g(5)])), &[0xDAC0_00A4]);
+        expect(&enc1(m(Op::Clz, Width::W32, vec![g(2), g(3)])), &[0x5AC0_1062]);
+        expect(&enc1(m(Op::Clz, Width::W64, vec![g(6), g(7)])), &[0xDAC0_10E6]);
     }
 
     #[test]
