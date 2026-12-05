@@ -780,6 +780,16 @@ fn build_runtime_with_host_cc(out_dir: &Path, lib_src: &Path, workspace_root: &P
     if !msvc {
         build.flag("-fPIC");
     }
+    // The runtime implements the Itanium ABI's type_info/typeid and
+    // exception entry points itself: `throw.c` and `rtti.c` use `typeid`,
+    // and `rtti.c` throws `bad_cast`/`bad_typeid`. Unlike the front end
+    // and bridge it must be compiled with RTTI, exceptions, and unwind
+    // tables.
+    if msvc {
+        build.flag("/GR").flag("/EHsc");
+    } else {
+        build.flag("-frtti").flag("-fexceptions").flag("-funwind-tables");
+    }
     build
         .include(lib_src)
         .include(workspace_root.join("edg/include_c++"))
