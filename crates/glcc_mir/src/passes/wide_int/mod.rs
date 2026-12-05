@@ -616,7 +616,6 @@ fn shift_limbs(
     let limb_shift = emit_value(func, block, InstKind::LShr(count, six), Ty::int(LIMB_BITS));
     let mask = i64_const(func, i64::from(LIMB_BITS - 1));
     let bit_shift = emit_value(func, block, InstKind::And(count, mask), Ty::int(LIMB_BITS));
-    let bit_shift_wide = emit_value(func, block, InstKind::Zext(bit_shift), Ty::int(2 * LIMB_BITS));
     let ext = |func: &mut Function, index: usize, sign: Option<Value>| -> Value {
         if index < n {
             a[index]
@@ -646,12 +645,12 @@ fn shift_limbs(
                 ShiftKind::Shl => {
                     let lo = if j == 0 { i64_const(func, 0) } else { ext(func, j - 1, None) };
                     let hi = ext(func, j, None);
-                    pair_shift(func, block, lo, hi, bit_shift_wide, true)
+                    pair_shift(func, block, lo, hi, bit_shift, true)
                 }
                 ShiftKind::LShr | ShiftKind::AShr => {
                     let lo = ext(func, j, sign);
                     let hi = ext(func, j + 1, sign);
-                    pair_shift(func, block, lo, hi, bit_shift_wide, false)
+                    pair_shift(func, block, lo, hi, bit_shift, false)
                 }
             };
             let distance = j.abs_diff(i) as i64;
@@ -675,21 +674,24 @@ enum ShiftKind {
 /// selected 64-bit half.
 fn pair_shift(func: &mut Function, block: Block, lo: Value, hi: Value, shift: Value, left: bool) -> Value {
     let i64_ty = Ty::int(LIMB_BITS);
-    let sixty_four = func.push_const(Const::Int {
-        bits: LIMB_BITS,
-        value: i128::from(LIMB_BITS),
-    });
-    let complement = emit_value(func, block, InstKind::Sub(sixty_four, shift), i64_ty.clone());
-    // Left: `(lo << s) | (hi << s)` picks up the bits crossing out of
-    // `lo`'s top. Right: `(lo >> s) | (hi << (64 - s))`; a zero count
-    // makes the complement 64, whose shift is zero, so the OR is inert.
+    // A left shift returns the high half, `(hi << s) | (lo >> (64 - s))`;
+    // a right shift returns the low half, `(lo >> s) | (hi << (64 - s))`.
+    // The crossing term is written as `(lo >> 1) >> (63 - s)` (or
+    // `(hi << (63 - s)) << 1`) so no shift count reaches 64: at `s == 0`
+    // the extra step discards the whole crossing half instead of the
+    // hardware masking 64 down to zero and OR-ing the operand back in.
+    let one = i64_const(func, 1);
+    let sixty_three = i64_const(func, i64::from(LIMB_BITS - 1));
+    let crossing = emit_value(func, block, InstKind::Sub(sixty_three, shift), i64_ty.clone());
     if left {
-        let lo_shifted = emit_value(func, block, InstKind::Shl(lo, shift), i64_ty.clone());
         let hi_shifted = emit_value(func, block, InstKind::Shl(hi, shift), i64_ty.clone());
-        emit_value(func, block, InstKind::Or(lo_shifted, hi_shifted), i64_ty)
+        let lo_high = emit_value(func, block, InstKind::LShr(lo, one), i64_ty.clone());
+        let lo_shifted = emit_value(func, block, InstKind::LShr(lo_high, crossing), i64_ty.clone());
+        emit_value(func, block, InstKind::Or(hi_shifted, lo_shifted), i64_ty)
     } else {
         let lo_shifted = emit_value(func, block, InstKind::LShr(lo, shift), i64_ty.clone());
-        let hi_shifted = emit_value(func, block, InstKind::Shl(hi, complement), i64_ty.clone());
+        let hi_low = emit_value(func, block, InstKind::Shl(hi, crossing), i64_ty.clone());
+        let hi_shifted = emit_value(func, block, InstKind::Shl(hi_low, one), i64_ty.clone());
         emit_value(func, block, InstKind::Or(lo_shifted, hi_shifted), i64_ty)
     }
 }
@@ -715,11 +717,15 @@ fn extend_to_limbs(func: &mut Function, block: Block, value: Value, target_bits:
             (vec![v], bits)
         }
         // Wider than one limb but still scalar (i128 as built by the
-        // native backend's front end): take its low half and fill the
-        // rest by sign, exactly like a narrower source.
+        // native backend's front end): split out both halves so the sign
+        // fill reads the source's real sign bit, not bit 63 of the low
+        // half.
         Ty::Int { bits } => {
             let lo = emit_value(func, block, InstKind::Trunc(value), Ty::int(LIMB_BITS));
-            (vec![lo], bits)
+            let sixty_four = i64_const(func, i64::from(LIMB_BITS));
+            let high = emit_value(func, block, InstKind::LShr(value, sixty_four), Ty::int(bits));
+            let hi = emit_value(func, block, InstKind::Trunc(high), Ty::int(LIMB_BITS));
+            (vec![lo, hi], bits)
         }
         other => panic!("cannot extend {other:?} to a wide integer"),
     };
