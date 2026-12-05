@@ -704,15 +704,16 @@ target/stage2 target/stage3` checks the object trees: every object must
 be byte-identical, except that `.rodata` may differ (the `__DATE__`/
 `__TIME__` timestamp in `fe_init.o`) and module-id CRCs in
 internal-linkage symbols are normalized with `.strtab` ignored. Every
-other section and every relocation offset/type/target must match. The CI
-`bootstrap` jobs run this on Linux x86-64 and Windows, and on Linux they
-build a stage4 from the stage3 compiler and compare again.
+other section and every relocation offset/type/target must match. The
+self-hosting probe runs this on Linux x86-64 and Windows; on Linux it also
+builds a stage4 from the stage3 compiler and compares again. This is a local
+check (it needs the `edg/` submodule and `--features cxx`), not part of CI.
 
 With the bridge self-hosted, a bootstrap build also runs glcpp-compiled
 C++ inside glcpp. Its `FuncEmitter::emit` forwards a `std::va_list` to
 `vfprintf`, which on Windows exposed the SysV-vs-mingw `va_list` mismatch
 described above; the driver's Microsoft-model flag fixes it, and
-`tests/cpp/varargs.cpp` is the regression. CI compiles and runs `varargs`
-and `precompiled_returns` with both the stage2 and stage3 binaries and
+`tests/cpp/varargs.cpp` is the regression. The local stage2/stage3 check
+compiles and runs `varargs` and `precompiled_returns` with both binaries and
 diffs their output.
 

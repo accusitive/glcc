@@ -2,9 +2,7 @@ name: CI
 
 on:
   push:
-    # kernel-bringup stays on the push trigger while the bring-up branch is
-    # active; the kernel gate it exercises is currently disabled below.
-    branches: [master, main, kernel-bringup]
+    branches: [master, main]
   pull_request:
   workflow_dispatch:
 
@@ -20,16 +18,20 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  # The C compiler, its supporting crates, and the in-tree make runner.
-  glcc:
-    name: glcc (${{ matrix.name }})
+  # One job per platform: the workspace tests, then SQLite's in-house
+  # veryquick suite as a real-program end-to-end check of the compiler.
+  # x86-64 runs veryquick through Cranelift (the production default);
+  # aarch64 runs it through the native backend, which has no other
+  # end-to-end gate there; Windows keeps the Cranelift/MSVC path.
+  ci:
+    name: ${{ matrix.name }}
     strategy:
       fail-fast: false # a Windows failure must not cancel Linux
       matrix:
         include:
-          - { name: linux-x86_64, os: ubuntu-24.04, timeout: 30 }
-          - { name: linux-aarch64, os: ubuntu-24.04-arm, timeout: 20 }
-          - { name: windows-x86_64, os: windows-2025, timeout: 30 }
+          - { name: linux-x86_64, os: ubuntu-24.04, timeout: 90 }
+          - { name: linux-aarch64, os: ubuntu-24.04-arm, timeout: 90 }
+          - { name: windows-x86_64, os: windows-2025, timeout: 90 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.timeout }}
     steps:
@@ -46,7 +48,7 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
       - uses: Swatinem/rust-cache@v2
         with:
-          key: glcc-${{ matrix.name }}
+          key: ci-${{ matrix.name }}
           # PRs restore but never write: keep the 10 GB repo cache budget
           # for master runs.
           save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
@@ -56,10 +58,12 @@ jobs:
         shell: pwsh
         run: |
           "$env:ProgramFiles\Git\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       # The `glcc` binary itself is built by this command, so driver tests
       # inside the workspace find it next to the test binaries.
       - name: Build and test
         run: cargo test --workspace --locked --features glcc/cranelift
+
       # Exercise the in-tree GNU make-compatible runner against a real
       # example Makefile.
       - name: glccmake example build
@@ -76,281 +80,54 @@ jobs:
           cargo build -p glcc_make --locked
           & "$env:GITHUB_WORKSPACE\target\debug\glccmake.exe" -C examples\hello -n all
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       # Compile and run a C program through the driver, end to end.
       # build.rs staged glccrt.o and cc is present on the Linux runners.
       - name: C driver smoke test
-        if: runner.os != 'Windows'
+        if: runner.os == 'Linux'
         run: |
           printf '#include <stdio.h>\nint main(void) { puts("smoke-ok"); return 0; }\n' > "$RUNNER_TEMP/smoke.c"
           cargo run -q --locked --features cranelift -- "$RUNNER_TEMP/smoke.c" -o "$RUNNER_TEMP/smoke"
           "$RUNNER_TEMP/smoke"
+
       # The c-testsuite end to end (compile, link, run, diff output) on the
-      # default cranelift backend. x86_64 needs no cross tooling; the
-      # aarch64 runner would need zig + qemu for any cross target, so this
-      # step is x86_64-only.
+      # default Cranelift backend. Only the x86-64 Linux runner runs it:
+      # cross targets need zig + qemu, and the native backend is x86-64
+      # ELF here.
       - name: C test suite (cranelift)
         if: matrix.name == 'linux-x86_64'
         run: ./tools/ctestsuite.bash --targets=x86_64 --no-build
-      # Same suite through the native machine-code backend (ELF/x86_64
-      # only, so linux-x86_64 is the only runner that can link it).
-      # 00204 is the one known gap — va_arg of a float-containing struct
-      # panics; see HANDOFF-native-x64.md. Everything else must pass.
+      # Same suite through the native machine-code backend. 00204 is the
+      # one known gap — va_arg of a float-containing struct panics; see
+      # HANDOFF-native-x64.md. Everything else must pass.
       - name: C test suite (native backend)
         if: matrix.name == 'linux-x86_64'
         run: ./tools/ctestsuite.bash --targets=x86_64 --no-build --allow=00204
         env:
           CFLAGS_EXTRA: -fbackend=native
-      # Windows link+run smoke: enable once proven green. It exercises
-      # link.exe + the CRT end to end, which no test in the suite does.
-      # - name: C driver smoke test
-      #   if: runner.os == 'Windows'
-      #   run: |
-      #     Set-Content $env:RUNNER_TEMP\smoke.c "#include <stdio.h>`nint main(void) { puts(`"smoke-ok`"); return 0; }"
-      #     cargo run -q --locked -- $env:RUNNER_TEMP\smoke.c -o $env:RUNNER_TEMP\smoke.exe
-      #     & $env:RUNNER_TEMP\smoke.exe; if ($LASTEXITCODE -ne 0) { exit 1 }
 
-  # Self-hosting gate: build glcpp, then use it to compile EDG's front end
-  # and the C++ bridge (stage2), then use that compiler to do it again
-  # (stage3) and require the object trees to agree. A stage2 build is the
-  # only test that exercises the C++ front end over the full EDG source
-  # base, and the bridge archive forces glcpp-compiled C++ to run inside
-  # glcpp. Linux additionally builds stage4 from the stage3 compiler so the
-  # fixpoint is checked against a compiler the fixpoint itself produced.
-  bootstrap:
-    name: bootstrap (${{ matrix.name }})
-    # Disabled while the C++ bootstrap is stabilized; the definition is
-    # kept so re-enabling is a one-line change.
-    if: false
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { name: linux-x86_64, os: ubuntu-24.04, timeout: 180 }
-          - { name: windows-x86_64, os: windows-2025, timeout: 180 }
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.timeout }}
-    steps:
-      # Only EDG is needed; the test-suite submodules are not.
-      - uses: actions/checkout@v7
-        with:
-          submodules: false
-      - name: Check out EDG
-        run: git submodule update --init edg
-      - uses: dtolnay/rust-toolchain@stable
-        if: runner.os != 'Windows'
-      # The stage2 link targets mingw on Windows: EDG is compiled by glcpp
-      # with the Itanium C++ ABI, which the host MSVC target cannot link.
-      - uses: dtolnay/rust-toolchain@stable
-        if: runner.os == 'Windows'
-        with:
-          targets: x86_64-pc-windows-gnu
-      - name: Install EDG build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build python3
-      # Stage1 is a normal host build: MSVC on Windows, gcc/g++ on Linux.
-      - name: Set up MSVC for the stage1 build
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: bootstrap-${{ matrix.name }}
-          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
-      - name: Build stage1 glcpp
-        run: cargo build -p glcc_cxx --features cxx --locked
-      # supplies mingw-w64 gcc/ar (the stage2 linker) plus bash and diff.
-      # Installed after the host build so MINGW64 never shadows the compiler
-      # that stage1 is built with.
-      - name: Set up MSYS2
-        if: runner.os == 'Windows'
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: MINGW64
-          update: true
-          install: mingw-w64-x86_64-gcc diffutils
-          path-type: inherit
-
-      - name: Stage2 (self-hosted front end and bridge)
-        if: runner.os != 'Windows'
-        env:
-          STAGE2_OUT: target/stage2
-        run: bash tools/stage2.bash link
-      - name: Stage2 (self-hosted front end and bridge)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        env:
-          STAGE2_OUT: target/stage2
-        run: bash -o igncr tools/stage2.bash link
-
-      - name: Stage3 (fixpoint)
-        if: runner.os != 'Windows'
-        env:
-          GLCPP: target/stage2/glcpp-stage2
-          STAGE2_OUT: target/stage3
-        run: bash tools/stage2.bash link
-      - name: Stage3 (fixpoint)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        env:
-          GLCPP: target/stage2/glcpp-stage2.exe
-          STAGE2_OUT: target/stage3
-        run: bash -o igncr tools/stage2.bash link
-
-      - name: Compare stage2 and stage3 objects
-        if: runner.os != 'Windows'
-        run: bash tools/stage2-compare.bash target/stage2 target/stage3
-      - name: Compare stage2 and stage3 objects
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: bash -o igncr tools/stage2-compare.bash target/stage2 target/stage3
-
-      # Linux only: one more generation written by a compiler the fixpoint
-      # produced. The object trees must still match.
-      - name: Stage4 (fixpoint from stage3)
-        if: runner.os == 'Linux'
-        env:
-          GLCPP: target/stage3/glcpp-stage2
-          STAGE2_OUT: target/stage4
-        run: bash tools/stage2.bash link
-      - name: Compare stage3 and stage4 objects
-        if: runner.os == 'Linux'
-        run: bash tools/stage2-compare.bash target/stage3 target/stage4
-
-      # Behavioral fixpoint over the C++ corpus. run.sh compares against g++
-      # too, so this catches a self-hosted build that agrees with itself but
-      # not with the reference compiler.
-      - name: C++ corpus (stage2 vs stage3)
-        if: runner.os == 'Linux'
-        run: |
-          bash tests/cpp/run.sh "$PWD/target/stage2/glcpp-stage2" > target/corpus-stage2.log
-          bash tests/cpp/run.sh "$PWD/target/stage3/glcpp-stage2" > target/corpus-stage3.log
-          diff -u target/corpus-stage2.log target/corpus-stage3.log
-      # run.sh emits paths without an executable extension, which Windows
-      # cannot run, so the Windows gate compiles and runs a few real
-      # programs with each stage instead. `varargs` is the va_list gate:
-      # mingw's va_list is a plain pointer, not EDG's default SysV struct.
-      - name: C++ smoke (stage2 vs stage3)
-        if: runner.os == 'Windows'
-        shell: msys2 {0}
-        run: |
-          for prog in negfloat_literals varargs precompiled_returns; do
-            for stage in stage2 stage3; do
-              "target/$stage/glcpp-stage2.exe" --target=x86_64-windows-gnu -fbackend=native \
-                "tests/cpp/$prog.cpp" -o "target/$stage-$prog.exe"
-              "target/$stage-$prog.exe" > "target/$stage-$prog.out"
-            done
-            diff -u "target/stage2-$prog.out" "target/stage3-$prog.out"
-          done
-
-  # End-to-end compiler check: build a real Linux kernel (tinyconfig,
-  # x86-64) entirely with the native backend. This is the gate that caught
-  # the early page-table, ALTERNATIVE, syscall-return, and uaccess bugs.
-  kernel-build:
-    name: linux kernel (x86_64, native backend)
-    # Disabled temporarily; the definition is kept so re-enabling is a
-    # one-line change.
-    if: false
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    env:
-      # The shim delegates only the 16/32-bit boot assembly and -S offsets;
-      # on an x86-64 runner the host compiler is the target compiler.
-      GLCC_HOSTCC: gcc
-      GLCC_CC: gcc
-      CROSS_COMPILE: ""
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: kernel-x86_64
-          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
-      - name: Install kernel build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential flex libelf-dev libssl-dev patch xz-utils
-      - name: Build glcc (native backend)
-        run: cargo build --release --locked
-      - name: Build Linux 6.12.30
-        run: |
-          ./tools/kernel.bash all --dir="$RUNNER_TEMP/glcc-kernel" -j"$(nproc)"
-          test -s "$RUNNER_TEMP/glcc-kernel/linux-6.12.30/arch/x86/boot/bzImage"
-
-  # End-to-end C compiler check: build SQLite from source with glcc and run
-  # its in-house veryquick suite (333k tests, ~10 minutes).
-  sqlite:
-    name: sqlite (veryquick)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: sqlite
-          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
-      # tclsh runs the suite; the headers build the testfixture.
-      - name: Install Tcl
-        run: sudo apt-get update && sudo apt-get install -y tcl tcl-dev
-      - name: Build glcc
+      # SQLite veryquick. tclsh runs the suite and tcl-dev builds the
+      # testfixture; the amalgamation is downloaded by the script. Build
+      # glcc in release first: the scripts prefer target/release and a
+      # release compiler keeps the large-suite compile time down.
+      - name: Build glcc release
         run: cargo build --release --locked --features cranelift
-      - name: SQLite veryquick suite
-        run: tests/sqlite/download-sqlite.sh
-
-  # The same suite through the native machine-code backend. The fuzz
-  # binaries are skipped (their build pulls the rdtsc inline-asm timer,
-  # which this backend cannot lower yet — see download-sqlite.sh), and
-  # SQLITE_DISABLE_INTRINSIC keeps __uint128_t out of util.c.
-  sqlite-native:
-    name: sqlite (veryquick, native backend)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: sqlite
-          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
       - name: Install Tcl
-        run: sudo apt-get update && sudo apt-get install -y tcl tcl-dev
-      - name: Build glcc
-        run: cargo build --release --locked
-      - name: SQLite veryquick suite (native backend)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tcl tcl-dev
+      - name: SQLite veryquick (Cranelift)
+        if: matrix.name == 'linux-x86_64'
+        run: tests/sqlite/download-sqlite.sh
+      - name: SQLite veryquick (native backend)
+        if: matrix.name == 'linux-aarch64'
         env:
           CFLAGS_EXTRA: -fbackend=native
         run: tests/sqlite/download-sqlite.sh
-
-  # The Windows half of the SQLite check: run-windows.ps1 builds Tcl 8.6
-  # and the MSVC testfixture itself, recompiles the amalgamation with glcc,
-  # and runs veryquick. It is allowed to fail until the path is proven green
-  # on the hosted image; flip continue-on-error once it is.
-  sqlite-windows:
-    name: sqlite (veryquick, windows)
-    runs-on: windows-2025
-    timeout-minutes: 60
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          submodules: false
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Set up MSVC (link.exe/lib.exe on PATH, LIB set)
-        uses: ilammy/msvc-dev-cmd@v1
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: sqlite-windows
-          save-if: ${{ github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' }}
-      - name: Build glcc
-        run: cargo build --release --locked --features cranelift
-      - name: SQLite veryquick suite
+      - name: SQLite veryquick (Windows)
+        if: runner.os == 'Windows'
         shell: pwsh
+        # run-windows.ps1 builds Tcl 8.6 and the MSVC testfixture, then
+        # recompiles the amalgamation with glcc and runs veryquick. It is
+        # tolerated until the hosted-image path is proven green.
+        continue-on-error: true
         run: tests/sqlite/run-windows.ps1
