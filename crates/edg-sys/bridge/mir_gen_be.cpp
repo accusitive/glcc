@@ -51,9 +51,12 @@ extern "C++" void c_gen_be_back_end(void);
 // GCC and clang spell that `unsigned __int128`; MSVC has no 128-bit integer
 // type, so it gets a small struct with the operations used below (whole-block
 // shift, and/or/not, truncation to 64 bits). Both spellings are bit-exact.
-// Windows always takes the struct: it keeps the emitter compilable by a
-// Windows-targeting front end that has no `__int128`.
-#if defined(_MSC_VER) || defined(_WIN32)
+//
+// Windows and EDG take the struct. Windows has no `__int128`; EDG is the
+// self-hosting path, and the MIR back end cannot emit an integer constant
+// wider than 64 bits, so `~(Bits128)0` in `low_bits` would stop the bridge
+// from compiling its own source. EDG predefines `__EDG__` for the compile.
+#if defined(_MSC_VER) || defined(_WIN32) || defined(__EDG__)
 struct Bits128 {
   unsigned long long lo;
   unsigned long long hi;
@@ -629,7 +632,10 @@ unsigned long long int_const_text_value(a_constant_ptr con) {
   // no integer kind of their own.
   bool pointer = skip_typerefs(con->type)->kind == (a_type_kind)tk_pointer;
   unsigned bits = pointer ? 64 : int_bits(con->type);
-  if (bits > 64) unsupported("integer constant wider than 64 bits");
+  if (bits > 64) {
+    unsupported_f("integer constant wider than 64 bits (%u-bit %s in %s)",
+                  bits, ty_name(con->type).c_str(), current_entity.c_str());
+  }
   a_host_large_integer value;
   a_boolean err;
   conv_integer_value_to_host_large_integer(
@@ -1957,7 +1963,10 @@ struct FuncEmitter {
     bool pointer =
         skip_typerefs(con->type)->kind == (a_type_kind)tk_pointer;
     unsigned bits = pointer ? 64 : int_bits(con->type);
-    if (bits > 64) unsupported("integer constant wider than 64 bits");
+    if (bits > 64) {
+      unsupported_f("integer constant wider than 64 bits (%u-bit %s in %s)",
+                    bits, ty_name(con->type).c_str(), current_entity.c_str());
+    }
     a_host_large_integer value;
     a_boolean err;
     conv_integer_value_to_host_large_integer(
