@@ -844,6 +844,226 @@
 #error "unsupported platform"
 #endif
 
+/* The per-architecture blocks above may leave the assembler in a data
+   section (the x86-64 block ends in `.bss`), and GCC keeps that section
+   for the C code that follows, silently emitting these helpers as
+   non-executable data. Put it back before the shared definitions. */
+__asm__(".text");
+
+/* `_Float16` helpers. The MIR legalization pass rewrites every half
+   operation and conversion into a call to one of these, exchanging raw
+   IEEE binary16 bits as 16-bit integers, so the same definitions work
+   for every target and backend. Arithmetic matches clang: widen both
+   operands to `float`, compute in binary32, then round once to binary16.
+   The bit-level code avoids `_Float16` itself so glcc can compile this
+   file for the mingw runtime while `_Float16` support is still booting. */
+typedef unsigned short __glcc_hf_u16;
+typedef unsigned int __glcc_hf_u32;
+typedef int __glcc_hf_i32;
+typedef unsigned long long __glcc_hf_u64;
+typedef long long __glcc_hf_i64;
+
+static __glcc_hf_u32 __glcc_hf_f32_bits(float f) {
+    union { float f; __glcc_hf_u32 u; } v;
+    v.f = f;
+    return v.u;
+}
+
+static float __glcc_hf_bits_f32(__glcc_hf_u32 u) {
+    union { float f; __glcc_hf_u32 u; } v;
+    v.u = u;
+    return v.f;
+}
+
+static __glcc_hf_u64 __glcc_hf_f64_bits(double d) {
+    union { double d; __glcc_hf_u64 u; } v;
+    v.d = d;
+    return v.u;
+}
+
+static float __glcc_hf_to_f32_bits(__glcc_hf_u16 h) {
+    __glcc_hf_u32 sign = ((__glcc_hf_u32)h & 0x8000u) << 16;
+    __glcc_hf_u32 exp = (h >> 10) & 0x1fu;
+    __glcc_hf_u32 frac = h & 0x3ffu;
+    __glcc_hf_u32 bits;
+    if (exp == 0) {
+        if (frac == 0) {
+            bits = sign;
+        } else {
+            int e = -1;
+            do {
+                e++;
+                frac <<= 1;
+            } while ((frac & 0x400u) == 0);
+            frac &= 0x3ffu;
+            bits = sign | (((__glcc_hf_u32)(127 - 15 - e)) << 23) | (frac << 13);
+        }
+    } else if (exp == 0x1fu) {
+        bits = sign | 0x7f800000u | (frac << 13);
+        if (frac != 0) bits |= 0x00400000u;
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (frac << 13);
+    }
+    return __glcc_hf_bits_f32(bits);
+}
+
+static __glcc_hf_u16 __glcc_hf_from_f32_bits(__glcc_hf_u32 u) {
+    __glcc_hf_u16 sign = (__glcc_hf_u16)((u >> 16) & 0x8000u);
+    __glcc_hf_u32 exp = (u >> 23) & 0xffu;
+    __glcc_hf_u32 mant = u & 0x7fffffu;
+    int e;
+    if (exp == 0xffu) {
+        if (mant == 0) return (__glcc_hf_u16)(sign | 0x7c00u);
+        return (__glcc_hf_u16)(sign | 0x7e00u | (mant >> 13));
+    }
+    if (exp == 0) return sign;
+    e = (int)exp - 127 + 15;
+    if (e >= 0x1f) return (__glcc_hf_u16)(sign | 0x7c00u);
+    if (e <= 0) {
+        __glcc_hf_u32 m, rem, halfway;
+        int shift = 14 - e;
+        if (shift >= 32) return sign;
+        m = mant | 0x800000u;
+        rem = m & ((1u << shift) - 1);
+        m >>= shift;
+        halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (m & 1u))) m++;
+        return (__glcc_hf_u16)(sign | (__glcc_hf_u16)m);
+    }
+    {
+        __glcc_hf_u32 m = mant;
+        __glcc_hf_u32 rem = m & 0x1fffu;
+        m >>= 13;
+        if (rem > 0x1000u || (rem == 0x1000u && (m & 1u))) {
+            m++;
+            if (m == 0x400u) {
+                m = 0;
+                e++;
+                if (e >= 0x1f) return (__glcc_hf_u16)(sign | 0x7c00u);
+            }
+        }
+        return (__glcc_hf_u16)(sign | ((__glcc_hf_u16)e << 10) | (__glcc_hf_u16)m);
+    }
+}
+
+static __glcc_hf_u16 __glcc_hf_from_f64_bits(__glcc_hf_u64 u) {
+    __glcc_hf_u16 sign = (__glcc_hf_u16)((u >> 48) & 0x8000u);
+    __glcc_hf_u32 exp = (__glcc_hf_u32)((u >> 52) & 0x7ffu);
+    __glcc_hf_u64 mant = u & 0x000fffffffffffffull;
+    int e;
+    if (exp == 0x7ffu) {
+        if (mant == 0) return (__glcc_hf_u16)(sign | 0x7c00u);
+        return (__glcc_hf_u16)(sign | 0x7e00u | (__glcc_hf_u16)(mant >> 42));
+    }
+    if (exp == 0) return sign;
+    e = (int)exp - 1023 + 15;
+    if (e >= 0x1f) return (__glcc_hf_u16)(sign | 0x7c00u);
+    if (e <= 0) {
+        __glcc_hf_u64 m, rem, halfway;
+        int shift = 43 - e;
+        if (shift >= 64) return sign;
+        m = mant | 0x0010000000000000ull;
+        rem = m & ((1ull << shift) - 1);
+        m >>= shift;
+        halfway = 1ull << (shift - 1);
+        if (rem > halfway || (rem == halfway && (m & 1ull))) m++;
+        return (__glcc_hf_u16)(sign | (__glcc_hf_u16)m);
+    }
+    {
+        __glcc_hf_u64 m = mant;
+        __glcc_hf_u64 rem = m & 0x000003ffffffffffull;
+        m >>= 42;
+        if (rem > 0x0000020000000000ull || (rem == 0x0000020000000000ull && (m & 1ull))) {
+            m++;
+            if (m == 0x400ull) {
+                m = 0;
+                e++;
+                if (e >= 0x1f) return (__glcc_hf_u16)(sign | 0x7c00u);
+            }
+        }
+        return (__glcc_hf_u16)(sign | ((__glcc_hf_u16)e << 10) | (__glcc_hf_u16)m);
+    }
+}
+
+static __glcc_hf_u16 __glcc_hf_from_u64_mag(__glcc_hf_u64 mag, __glcc_hf_u16 sign) {
+    __glcc_hf_u64 tmp, kept, rem, halfway;
+    int msb = -1;
+    int e, shift;
+    if (mag == 0) return sign;
+    for (tmp = mag; tmp != 0; tmp >>= 1) msb++;
+    if (msb <= 10) {
+        __glcc_hf_u32 m = (__glcc_hf_u32)(mag << (10 - msb));
+        e = msb + 15;
+        return (__glcc_hf_u16)(sign | ((__glcc_hf_u16)e << 10) | (__glcc_hf_u16)(m & 0x3ffu));
+    }
+    shift = msb - 10;
+    kept = mag >> shift;
+    rem = mag & ((1ull << shift) - 1);
+    halfway = 1ull << (shift - 1);
+    if (rem > halfway || (rem == halfway && (kept & 1ull))) kept++;
+    if (kept == 0x800ull) {
+        kept >>= 1;
+        msb++;
+    }
+    e = msb + 15;
+    if (e >= 0x1f) return (__glcc_hf_u16)(sign | 0x7c00u);
+    return (__glcc_hf_u16)(sign | ((__glcc_hf_u16)e << 10) | (__glcc_hf_u16)(kept & 0x3ffu));
+}
+
+float __glcc_hf_to_f32(__glcc_hf_u16 h) {
+    return __glcc_hf_to_f32_bits(h);
+}
+
+__glcc_hf_u16 __glcc_hf_from_f32(float f) {
+    return __glcc_hf_from_f32_bits(__glcc_hf_f32_bits(f));
+}
+
+__glcc_hf_u16 __glcc_hf_from_f64(double d) {
+    return __glcc_hf_from_f64_bits(__glcc_hf_f64_bits(d));
+}
+
+__glcc_hf_u16 __glcc_hf_from_i32(__glcc_hf_i32 x) {
+    __glcc_hf_u64 mag = x < 0 ? (__glcc_hf_u64)(-(__glcc_hf_i64)x) : (__glcc_hf_u64)x;
+    return __glcc_hf_from_u64_mag(mag, (__glcc_hf_u16)(x < 0 ? 0x8000u : 0));
+}
+
+__glcc_hf_u16 __glcc_hf_from_u32(__glcc_hf_u32 x) {
+    return __glcc_hf_from_u64_mag((__glcc_hf_u64)x, 0);
+}
+
+__glcc_hf_u16 __glcc_hf_from_i64(__glcc_hf_i64 x) {
+    __glcc_hf_u64 mag = x < 0 ? (__glcc_hf_u64)(-(x + 1)) + 1ull : (__glcc_hf_u64)x;
+    return __glcc_hf_from_u64_mag(mag, (__glcc_hf_u16)(x < 0 ? 0x8000u : 0));
+}
+
+__glcc_hf_u16 __glcc_hf_from_u64(__glcc_hf_u64 x) {
+    return __glcc_hf_from_u64_mag(x, 0);
+}
+
+__glcc_hf_i32 __glcc_hf_to_i32(__glcc_hf_u16 h) {
+    return (__glcc_hf_i32)__glcc_hf_to_f32_bits(h);
+}
+
+__glcc_hf_u32 __glcc_hf_to_u32(__glcc_hf_u16 h) {
+    return (__glcc_hf_u32)__glcc_hf_to_f32_bits(h);
+}
+
+__glcc_hf_u16 __glcc_hf_add(__glcc_hf_u16 a, __glcc_hf_u16 b) {
+    return __glcc_hf_from_f32_bits(__glcc_hf_f32_bits(__glcc_hf_to_f32_bits(a) + __glcc_hf_to_f32_bits(b)));
+}
+
+__glcc_hf_u16 __glcc_hf_sub(__glcc_hf_u16 a, __glcc_hf_u16 b) {
+    return __glcc_hf_from_f32_bits(__glcc_hf_f32_bits(__glcc_hf_to_f32_bits(a) - __glcc_hf_to_f32_bits(b)));
+}
+
+__glcc_hf_u16 __glcc_hf_mul(__glcc_hf_u16 a, __glcc_hf_u16 b) {
+    return __glcc_hf_from_f32_bits(__glcc_hf_f32_bits(__glcc_hf_to_f32_bits(a) * __glcc_hf_to_f32_bits(b)));
+}
+
+__glcc_hf_u16 __glcc_hf_div(__glcc_hf_u16 a, __glcc_hf_u16 b) {
+    return __glcc_hf_from_f32_bits(__glcc_hf_f32_bits(__glcc_hf_to_f32_bits(a) / __glcc_hf_to_f32_bits(b)));
+}
+
 /* C99 complex helpers used by the EDG-lowered C++ front end. The lowered
    form of `_Complex T` is a two-element aggregate, so these take and
    return that aggregate directly; layout and calling convention then

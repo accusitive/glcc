@@ -825,6 +825,7 @@ fn float_from_limbs(func: &mut Function, block: Block, limbs: &[Value], bits: u3
         panic!("integer-to-float result is not a float");
     };
     match kind {
+        crate::ty::FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
         crate::ty::FloatKind::F64 => acc,
         crate::ty::FloatKind::F32 => emit_value(func, block, InstKind::Fptrunc(acc), result_ty),
         crate::ty::FloatKind::F80 | crate::ty::FloatKind::F128 => {
@@ -847,6 +848,7 @@ fn limbs_from_float(func: &mut Function, block: Block, value: Value, target_bits
         ref other => panic!("float-to-integer source is {other:?}"),
     };
     let (frac_bits, exp_mask, bias, sign_shift, raw) = match kind {
+        crate::ty::FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
         crate::ty::FloatKind::F32 => {
             let raw = emit_value(func, block, InstKind::Bitcast(value), Ty::int(32));
             let wide = emit_value(func, block, InstKind::Zext(raw), Ty::int(LIMB_BITS));

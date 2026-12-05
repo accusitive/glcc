@@ -136,6 +136,7 @@ pub(crate) fn materialize_const(builder: &mut FunctionBuilder, c: &mir::Const, t
             }
         }
         mir::Const::Float { kind, bits } => match kind {
+            mir::FloatKind::F16 => builder.ins().iconst(types::I16, (*bits as u16) as i64),
             mir::FloatKind::F32 => builder.ins().f32const(f32::from_bits(*bits as u32)),
             mir::FloatKind::F64 => builder.ins().f64const(f64::from_bits(*bits as u64)),
             mir::FloatKind::F80 | mir::FloatKind::F128 => {

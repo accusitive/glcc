@@ -489,7 +489,7 @@ fn is_unsigned_integer(ty: &Ty) -> bool {
 }
 
 fn is_real_float(ty: &Ty) -> bool {
-    matches!(ty.unqualified(), Ty::Float | Ty::Double | Ty::LongDouble | Ty::Float128)
+    matches!(ty.unqualified(), Ty::Float | Ty::Double | Ty::LongDouble | Ty::Float128 | Ty::Float16)
 }
 
 pub fn is_complex(ty: &Ty) -> bool {

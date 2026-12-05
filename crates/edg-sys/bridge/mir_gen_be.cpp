@@ -278,6 +278,10 @@ const char *long_double_kind_name() {
 
 const char *float_kind_name(a_float_kind kind) {
   switch (kind) {
+    case fk_float16:
+    case fk_fp16:
+    case fk_std_float16:
+      return "f16";
     case fk_float:
     case fk_std_float32:
       return "f32";
@@ -298,6 +302,10 @@ const char *float_kind_name(a_float_kind kind) {
 
 int float_kind_bytes(a_float_kind kind) {
   switch (kind) {
+    case fk_float16:
+    case fk_fp16:
+    case fk_std_float16:
+      return 2;
     case fk_float:
     case fk_std_float32:
       return 4;
@@ -516,6 +524,12 @@ std::string ty_name(a_type_ptr type) {
           (lane == "i8" || lane == "i16" || lane == "i32" ||
            lane == "i64" || lane == "f32" || lane == "f64")) {
         return "v" + std::to_string(lanes) + "x" + lane;
+      }
+      // Every other 128-bit vector is only storage: mirror the C front
+      // end's `lower_ty`, which keeps it as an integer bit-bag. Half
+      // lanes are the common case (`__m128h`, NEON float16x8_t).
+      if (type->size == 16) {
+        return "i128";
       }
       // Smaller vectors bit-pun to an integer image, matching the C
       // front end's `lower_ty`; larger shapes stay unsupported.
@@ -1464,12 +1478,13 @@ std::string string_global_name(a_constant_ptr con) {
 // ---------------------------------------------------------------------------
 
 a_type_ptr static_float_il_type(a_float_kind kind) {
-  // One process-lifetime type per MIR float kind.
+  // One process-lifetime type per EDG float kind (including the
+  // `_Float16`/`__fp16`/`std::float16_t` spellings).
   struct Entry {
     a_float_kind kind;
     a_type ty;
   };
-  static Entry entries[4] = {};
+  static Entry entries[16] = {};
   static unsigned count = 0;
   for (unsigned i = 0; i < count; i++) {
     if (entries[i].kind == kind) return &entries[i].ty;
@@ -2522,6 +2537,128 @@ struct FuncEmitter {
 
 // Compile-time conversion of a constant operand: the MIR text format
 // has no constant instructions, so casts of constants must fold.
+//
+// These are the IEEE binary16 conversions from rt/glccrt.c, duplicated
+// here because the emitter cannot call the runtime while folding.
+static float half_bits_to_float(unsigned short h) {
+  unsigned sign = ((unsigned)h & 0x8000u) << 16;
+  unsigned exp = (h >> 10) & 0x1fu;
+  unsigned frac = h & 0x3ffu;
+  unsigned bits;
+  if (exp == 0) {
+    if (frac == 0) {
+      bits = sign;
+    } else {
+      int e = -1;
+      do {
+        e++;
+        frac <<= 1;
+      } while ((frac & 0x400u) == 0);
+      frac &= 0x3ffu;
+      bits = sign | (((unsigned)(127 - 15 - e)) << 23) | (frac << 13);
+    }
+  } else if (exp == 0x1fu) {
+    bits = sign | 0x7f800000u | (frac << 13);
+    if (frac != 0) bits |= 0x00400000u;
+  } else {
+    bits = sign | ((exp + (127 - 15)) << 23) | (frac << 13);
+  }
+  float f;
+  std::memcpy(&f, &bits, sizeof(f));
+  return f;
+}
+
+static unsigned short double_bits_to_half(unsigned long long u) {
+  unsigned short sign = (unsigned short)((u >> 48) & 0x8000u);
+  unsigned exp = (unsigned)((u >> 52) & 0x7ffu);
+  unsigned long long mant = u & 0x000fffffffffffffull;
+  int e;
+  if (exp == 0x7ffu) {
+    if (mant == 0) return (unsigned short)(sign | 0x7c00u);
+    return (unsigned short)(sign | 0x7e00u | (unsigned short)(mant >> 42));
+  }
+  if (exp == 0) return sign;
+  e = (int)exp - 1023 + 15;
+  if (e >= 0x1f) return (unsigned short)(sign | 0x7c00u);
+  if (e <= 0) {
+    unsigned long long m, rem, halfway;
+    unsigned shift = 43u - (unsigned)e;
+    if (shift >= 64) return sign;
+    m = mant | 0x0010000000000000ull;
+    rem = m & ((1ull << shift) - 1);
+    m >>= shift;
+    halfway = 1ull << (shift - 1);
+    if (rem > halfway || (rem == halfway && (m & 1ull))) m++;
+    return (unsigned short)(sign | (unsigned short)m);
+  }
+  unsigned long long m = mant;
+  unsigned long long rem = m & 0x000003ffffffffffull;
+  m >>= 42;
+  if (rem > 0x0000020000000000ull ||
+      (rem == 0x0000020000000000ull && (m & 1ull))) {
+    m++;
+    if (m == 0x400ull) {
+      m = 0;
+      e++;
+      if (e >= 0x1f) return (unsigned short)(sign | 0x7c00u);
+    }
+  }
+  return (unsigned short)(sign | ((unsigned short)e << 10) | (unsigned short)m);
+}
+
+static long double float_const_value(a_float_kind kind, Bits128 bits) {
+  switch (float_kind_bytes(kind)) {
+    case 2: {
+      unsigned short h;
+      std::memcpy(&h, &bits, 2);
+      return half_bits_to_float(h);
+    }
+    case 4: {
+      float f;
+      std::memcpy(&f, &bits, 4);
+      return f;
+    }
+    case 8: {
+      double d;
+      std::memcpy(&d, &bits, 8);
+      return d;
+    }
+    default: {
+      long double ld;
+      std::memcpy(&ld, &bits, 16);
+      return ld;
+    }
+  }
+}
+
+static Bits128 float_bits_from_value(a_float_kind kind, long double value) {
+  Bits128 bits = 0;
+  switch (float_kind_bytes(kind)) {
+    case 2: {
+      unsigned long long u;
+      double d = (double)value;
+      std::memcpy(&u, &d, 8);
+      unsigned short h = double_bits_to_half(u);
+      std::memcpy(&bits, &h, 2);
+      break;
+    }
+    case 4: {
+      float f = (float)value;
+      std::memcpy(&bits, &f, 4);
+      break;
+    }
+    case 8: {
+      double d = (double)value;
+      std::memcpy(&bits, &d, 8);
+      break;
+    }
+    default:
+      std::memcpy(&bits, &value, 16);
+      break;
+  }
+  return bits;
+}
+
 Val FuncEmitter::convert_const(Val v, a_type_ptr from, a_type_ptr to) {
   if (v.const_kind == Val::MiscC) {
     // null stays null across pointer casts; as an integer it is 0.
@@ -2567,6 +2704,7 @@ Val FuncEmitter::convert_const(Val v, a_type_ptr from, a_type_ptr to) {
                   ty_name(to).c_str());
   }
   // Float constant.
+  long double ld = float_const_value(from->variant.float_kind, v.float_bits);
   if (to->kind == (a_type_kind)tk_float) {
     unsigned fb = float_kind_bytes(from->variant.float_kind);
     unsigned tb = float_kind_bytes(to->variant.float_kind);
@@ -2574,48 +2712,10 @@ Val FuncEmitter::convert_const(Val v, a_type_ptr from, a_type_ptr to) {
       v.ty = to;
       return v;
     }
-    long double ld;
-    if (fb == 4) {
-      float f;
-      std::memcpy(&f, &v.float_bits, 4);
-      ld = f;
-    } else if (fb == 8) {
-      double d;
-      std::memcpy(&d, &v.float_bits, 8);
-      ld = d;
-    } else {
-      std::memcpy(&ld, &v.float_bits, 16);
-    }
-    if (tb == 4) {
-      float f = (float)ld;
-      Bits128 bits = 0;
-      std::memcpy(&bits, &f, 4);
-      return float_const_bits(to->variant.float_kind, bits);
-    }
-    if (tb == 8) {
-      double d = (double)ld;
-      Bits128 bits = 0;
-      std::memcpy(&bits, &d, 8);
-      return float_const_bits(to->variant.float_kind, bits);
-    }
-    Bits128 bits = 0;
-    std::memcpy(&bits, &ld, 16);
-    return float_const_bits(to->variant.float_kind, bits);
+    return float_const_bits(to->variant.float_kind,
+                            float_bits_from_value(to->variant.float_kind, ld));
   }
   if (to->kind == (a_type_kind)tk_integer) {
-    long double ld;
-    unsigned fb = float_kind_bytes(from->variant.float_kind);
-    if (fb == 4) {
-      float f;
-      std::memcpy(&f, &v.float_bits, 4);
-      ld = f;
-    } else if (fb == 8) {
-      double d;
-      std::memcpy(&d, &v.float_bits, 8);
-      ld = d;
-    } else {
-      std::memcpy(&ld, &v.float_bits, 16);
-    }
     long long result = il_int_signed(to) ? (long long)ld
                                          : (long long)(unsigned long long)ld;
     return const_int_val(result, to);
@@ -2626,19 +2726,7 @@ Val FuncEmitter::convert_const(Val v, a_type_ptr from, a_type_ptr to) {
 
 Val FuncEmitter::double_const_to(a_type_ptr to, double d) {
   a_float_kind kind = skip_typerefs(to)->variant.float_kind;
-  Bits128 bits = 0;
-  if (kind == (a_float_kind)fk_float ||
-      kind == (a_float_kind)fk_std_float32) {
-    float f = (float)d;
-    std::memcpy(&bits, &f, 4);
-  } else if (kind == (a_float_kind)fk_double ||
-             kind == (a_float_kind)fk_std_float64) {
-    std::memcpy(&bits, &d, 8);
-  } else {
-    long double ld = (long double)d;
-    std::memcpy(&bits, &ld, 16);
-  }
-  return float_const_bits(kind, bits);
+  return float_const_bits(kind, float_bits_from_value(kind, (long double)d));
 }
 
 Val FuncEmitter::convert(Val v, a_type_ptr from_il, a_type_ptr to_il) {
@@ -4654,7 +4742,16 @@ Val FuncEmitter::emit_fp_class(const std::string &name, an_expr_node_ptr args,
     unsupported_f("%s on a non-float argument", name.c_str());
   }
   const char *suffix = "";
+  bool widen_half = false;
   switch (x_ty->variant.float_kind) {
+    case fk_float16:
+    case fk_fp16:
+    case fk_std_float16:
+      // glibc has no binary16 classifier; widening to float is exact for
+      // every finite half and preserves NaN/infinity and the sign bit.
+      suffix = "f";
+      widen_half = true;
+      break;
     case fk_float:
     case fk_std_float32:
       suffix = "f";
@@ -4669,6 +4766,12 @@ Val FuncEmitter::emit_fp_class(const std::string &name, an_expr_node_ptr args,
       break;
   }
   Val x = eval(x_expr);
+  a_type f32_ty;
+  if (widen_half) {
+    f32_ty = synth_float_type("f32");
+    x = convert(x, x_expr->type, &f32_ty);
+    x_ty = &f32_ty;
+  }
   a_type i32 = synth_int_type(32, TRUE);
   a_type bty = synth_bool_type();
   auto call_helper = [&](const char *base) {

@@ -511,6 +511,7 @@ pub fn dump_ty(t: &Ty, sema: &Sema, interner: &Interner) -> String {
         Ty::Float => "float".to_string(),
         Ty::Double => "double".to_string(),
         Ty::LongDouble => "long double".to_string(),
+        Ty::Float16 => "_Float16".to_string(),
         Ty::Complex(inner) => format!("{} _Complex", dump_ty(inner, sema, interner)),
         Ty::Vector { elem, len } => format!("{}[{}]", dump_ty(elem, sema, interner), len),
         Ty::Pointer { qualifiers, size, pointee } => {

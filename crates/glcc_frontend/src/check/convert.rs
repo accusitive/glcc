@@ -185,6 +185,11 @@ impl<'a> Sema<'a> {
             Ty::Double
         } else if l == Ty::Float || r == Ty::Float {
             Ty::Float
+        } else if l == Ty::Float16 || r == Ty::Float16 {
+            // `_Float16` outranks every integer but sits below
+            // `float`, so `half + 1` computes in half (`half + 1.0f`
+            // in float).
+            Ty::Float16
         } else {
             let common = Self::uac_integer_common(&l, &r, target);
             return if complex { complex_of(common) } else { common };

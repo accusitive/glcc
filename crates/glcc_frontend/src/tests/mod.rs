@@ -4414,6 +4414,7 @@ fn type_sizes_and_aligns() {
     assert_eq!((size(&Ty::Long), align(&Ty::Long)), (Some(8), Some(8)));
     assert_eq!((size(&Ty::Double), align(&Ty::Double)), (Some(8), Some(8)));
     assert_eq!((size(&Ty::LongDouble), align(&Ty::LongDouble)), (Some(16), Some(16)));
+    assert_eq!((size(&Ty::Float16), align(&Ty::Float16)), (Some(2), Some(2)));
     assert_eq!(
         (
             size(&Ty::Pointer {
@@ -9891,7 +9892,13 @@ fn uac_common_type_table() {
     assert_eq!(Sema::uac_common_type(&Long, &UnsignedInt), Long);
     assert_eq!(Sema::uac_common_type(&UnsignedLong, &Long), UnsignedLong);
     assert_eq!(Sema::uac_common_type(&LongLong, &UnsignedInt), LongLong);
-    // Float ladder beats integers, in rank order.
+    // Float ladder beats integers, in rank order; `_Float16` sits below
+    // `float` but still outranks every integer.
+    assert_eq!(Sema::uac_common_type(&Float16, &Int), Float16);
+    assert_eq!(Sema::uac_common_type(&Float16, &Float16), Float16);
+    assert_eq!(Sema::uac_common_type(&Float16, &Float), Float);
+    assert_eq!(Sema::uac_common_type(&Float16, &Double), Double);
+    assert_eq!(Sema::uac_common_type(&LongDouble, &Float16), LongDouble);
     assert_eq!(Sema::uac_common_type(&Float, &Int), Float);
     assert_eq!(Sema::uac_common_type(&Double, &Float), Double);
     assert_eq!(Sema::uac_common_type(&LongDouble, &Int), LongDouble);
@@ -9899,6 +9906,44 @@ fn uac_common_type_table() {
     assert_eq!(Sema::uac_common_type(&Complex(Box::new(Float)), &Int), Complex(Box::new(Float)));
     assert_eq!(Sema::uac_common_type(&Double, &Complex(Box::new(Float))), Complex(Box::new(Double)));
     assert_eq!(Sema::uac_common_type(&Complex(Box::new(Int)), &Complex(Box::new(Long))), Complex(Box::new(Long)));
+}
+
+#[test]
+fn float16_parses_checks_and_folds() {
+    use crate::eval::{FloatValue, Value, eval_const};
+    fn fold(src: &str) -> Option<Value> {
+        let mut sema = Sema::leak_for_tests();
+        let mut interner = Interner::new();
+        let mut parser = test_parser(src, &mut sema, &mut interner);
+        let expr = parser.parse_expression();
+        assert!(parser.tokens.is_empty(), "trailing tokens in {src:?}");
+        let checked = parser.sema.check_expr(&expr, &parser.intern).expect("check failed");
+        eval_const(&checked, parser.sema, &parser.intern)
+    }
+    fn half(value: Option<Value>) -> f64 {
+        match value {
+            Some(Value::Float(f @ FloatValue::F16(_))) => f.to_f64(),
+            other => panic!("did not fold to binary16: {other:?}"),
+        }
+    }
+
+    assert_eq!(check_with(&["_Float16 h;"], "h").ty, Ty::Float16);
+    assert_eq!(check_with(&["_Float16 h;"], "h + 1").ty, Ty::Float16);
+    assert_eq!(check_with(&["_Float16 h;"], "h + 1.0f").ty, Ty::Float);
+    assert_eq!(check_with(&["_Float16 h;"], "h + 1.0").ty, Ty::Double);
+    assert_eq!(check_with(&["_Float16 h;"], "h < 1").ty, Ty::Int);
+    assert_eq!(check_with(&["_Float16 h;"], "!h").ty, Ty::Int);
+    assert_eq!(check_with(&[], "sizeof(_Float16)").ty, Ty::UnsignedLong);
+
+    assert_eq!(half(fold("(_Float16)1.5 + (_Float16)2.25")), 3.75);
+    assert_eq!(half(fold("-(_Float16)1.5")), -1.5);
+    // 1 + 2^-11 is exactly halfway between 1 and 1 + 2^-10; ties to
+    // even, so the result rounds back to 1.
+    assert_eq!(half(fold("(_Float16)(1.0 + 0x1p-11)")), 1.0);
+    // Values beyond binary16's range fold to infinity.
+    assert!(half(fold("(_Float16)1e30")).is_infinite());
+    // Integer to half uses one rounding at the destination.
+    assert_eq!(half(fold("(_Float16)65504")), 65504.0);
 }
 
 #[test]

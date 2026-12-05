@@ -471,6 +471,7 @@ fn eval(kind: &InstKind, result_ty: &Ty, lats: &[Lat]) -> Lat {
                 // F80 rides a 16-byte carrier with the x87 sign at bit
                 // 79, not the top.
                 let sign = match kind {
+                    FloatKind::F16 => 1u128 << 15,
                     FloatKind::F32 => 1u128 << 31,
                     FloatKind::F64 => 1u128 << 63,
                     FloatKind::F80 => 1u128 << 79,

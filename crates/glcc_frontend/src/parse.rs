@@ -5387,11 +5387,16 @@ impl<'a, 'b> Parser<'a, 'b> {
                 ds.type_specifier.push(TypeSpecifier::Builtin(Ty::Double));
                 continue;
             }
-            // `_Float16` and clang's `__bf16`: a 16-bit placeholder.
-            // The SSE2 headers only typedef vectors of these (the
-            // arithmetic users sit behind AVX512FP16 guards), so the
-            // shape is all that matters.
-            if ds.type_specifier.is_empty() && (self.peek_ext("_Float16") || self.peek_ext("__bf16")) {
+            // `_Float16` is IEEE binary16 and gets its own type;
+            // clang's `__bf16` stays a 16-bit placeholder (the SSE2
+            // headers only typedef vectors of it, and the arithmetic
+            // users sit behind AVX512BF16 guards).
+            if ds.type_specifier.is_empty() && self.peek_ext("_Float16") {
+                self.tokens.advance();
+                ds.type_specifier.push(TypeSpecifier::Builtin(Ty::Float16));
+                continue;
+            }
+            if ds.type_specifier.is_empty() && self.peek_ext("__bf16") {
                 self.tokens.advance();
                 ds.type_specifier.push(TypeSpecifier::Builtin(Ty::Short));
                 continue;
@@ -7844,7 +7849,21 @@ impl<'a, 'b> Parser<'a, 'b> {
             return ty;
         };
         let elem = match ty.unqualified() {
-            Ty::Bool | Ty::Char | Ty::SignedChar | Ty::UnsignedChar | Ty::Short | Ty::UnsignedShort | Ty::Int | Ty::UnsignedInt | Ty::Long | Ty::UnsignedLong | Ty::LongLong | Ty::UnsignedLongLong | Ty::Float | Ty::Double => ty.unqualified().clone(),
+            Ty::Bool
+            | Ty::Char
+            | Ty::SignedChar
+            | Ty::UnsignedChar
+            | Ty::Short
+            | Ty::UnsignedShort
+            | Ty::Int
+            | Ty::UnsignedInt
+            | Ty::Long
+            | Ty::UnsignedLong
+            | Ty::LongLong
+            | Ty::UnsignedLongLong
+            | Ty::Float
+            | Ty::Double
+            | Ty::Float16 => ty.unqualified().clone(),
             _ => return self.fail(span, "attribute `vector_size` applies to an integer or floating-point type"),
         };
         let Some(elem_size) = self.sema.type_size(&elem, self.intern) else {
@@ -9589,6 +9608,10 @@ pub enum Ty {
     Float,
     Double,
     LongDouble,
+    /// IEEE binary16 (`_Float16`): half precision, 2 bytes. Arithmetic
+    /// and conversions run through runtime helpers (see
+    /// `rt/glccrt.c`), so no target needs scalar half support.
+    Float16,
     /// A complex number (`_Complex`, GNU `__complex__`) over any real
     /// component type: `float`/`double`/`long double` in standard C,
     /// any integer type as a GNU extension (`__complex__ int`).

@@ -47,9 +47,11 @@ impl OptLevel {
 
 /// Run the canonical MIR optimization pipeline at `level`.
 ///
-/// Wide-integer legalization is not an optimization: the backend only
-/// lowers scalars, so it runs first at every level, before any pass
-/// that assumes `Ty::Int` fits in a register.
+/// Legalization is not an optimization. `_Float16` becomes 16-bit
+/// integers plus runtime calls first (no backend lowers binary16
+/// arithmetic), then wide-integer legalization runs: the backend only
+/// lowers scalars, so both run at every level, before any pass that
+/// assumes a register-sized `Ty::Int`.
 /// Pipeline configuration knobs. `vectorize` gates the passes that
 /// mint `Ty::Vector` values (`LoopVec`, `Slp`): backends without
 /// vector codegen (the native machine-code backend) must not receive
@@ -89,6 +91,7 @@ pub fn optimize(module: &mut Module, level: OptLevel) -> Vec<(&'static str, bool
 
 pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Vec<(&'static str, bool)> {
     let mut report = PassManager::new()
+        .add_module_pass(passes::LegalizeFloat16)
         .add_module_pass(passes::LegalizeWideInts::with_max_scalar_bits(cfg.max_scalar_int_bits))
         .run(module);
     if !level.optimize() {

@@ -112,6 +112,7 @@ pub(crate) fn write_const(bytes: &mut [u8], off: usize, c: &mir::Const) {
         }
         mir::Const::Float { kind, bits } => {
             let len = match kind {
+                mir::FloatKind::F16 => 2,
                 mir::FloatKind::F32 => 4,
                 mir::FloatKind::F64 => 8,
                 mir::FloatKind::F80 | mir::FloatKind::F128 => 16,

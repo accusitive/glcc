@@ -3,6 +3,10 @@ use smallvec::SmallVec;
 /// Scalar float kinds. Integer sign lives on the operation, not the type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FloatKind {
+    /// IEEE binary16 (`_Float16`). No backend lowers it directly: the
+    /// `LegalizeFloat16` pass rewrites its operations into runtime
+    /// calls and its values into 16-bit integers before codegen.
+    F16,
     F32,
     F64,
     /// 80-bit extended carrier (x86-64 `long double`), held as 16 bytes.
@@ -190,6 +194,7 @@ impl Ty {
             Ty::Int { bits } => ((*bits).max(8) / 8) as u64,
             Ty::WideInt { bits } => ((*bits).max(8) / 8) as u64,
             Ty::Float(k) => match k {
+                FloatKind::F16 => 2,
                 FloatKind::F32 => 4,
                 FloatKind::F64 => 8,
                 FloatKind::F80 | FloatKind::F128 => 16,
@@ -283,6 +288,7 @@ pub fn ty_align(ty: &Ty) -> u64 {
         // same), so a wide value never demands 16-byte alignment.
         Ty::WideInt { bits } => ((*bits).max(8) / 8).min(8) as u64,
         Ty::Float(k) => match k {
+            FloatKind::F16 => 2,
             FloatKind::F32 => 4,
             FloatKind::F64 => 8,
             // Quad and x87 extended both align to 16 bytes.

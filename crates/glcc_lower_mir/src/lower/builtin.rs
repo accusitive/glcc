@@ -161,6 +161,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             return None;
         };
         let bits = match kind {
+            mir::FloatKind::F16 => u128::from(if nan { 0x7e00u16 } else { 0x7c00u16 }),
             mir::FloatKind::F32 => u128::from(if nan { 0x7fc00000u32 } else { 0x7f800000u32 }),
             mir::FloatKind::F64 => u128::from(if nan { 0x7ff8000000000000u64 } else { 0x7ff0000000000000u64 }),
             mir::FloatKind::F80 | mir::FloatKind::F128 => {

@@ -321,6 +321,9 @@ impl PrismCheck<'_, '_> {
             Ty::Double | Ty::LongDouble => {
                 self.err(format!("double precision is not supported in prism shaders ({what}); use float"), span);
             }
+            Ty::Float16 => {
+                self.err(format!("half precision is not supported in prism shaders ({what}); use float"), span);
+            }
             Ty::Float128 => {
                 self.err(format!("`__float128` is not allowed in prism shaders ({what})"), span);
             }

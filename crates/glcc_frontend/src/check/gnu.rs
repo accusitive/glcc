@@ -654,7 +654,7 @@ impl<'a> Sema<'a> {
             Ty::Enum(_) => 3,
             Ty::Bool => 4,
             Ty::Pointer { .. } => 5,
-            Ty::Float | Ty::Double | Ty::LongDouble | Ty::Float128 => 8,
+            Ty::Float | Ty::Double | Ty::LongDouble | Ty::Float128 | Ty::Float16 => 8,
             Ty::Complex(_) => 9,
             // Vectors are past the manual's table (GCC/clang answer 18
             // for `__m128` in practice).

@@ -771,6 +771,7 @@ pub(crate) fn is_mir_scalar(ty: &mir::Ty) -> bool {
 
 pub(crate) fn float_bits(value: fe::eval::FloatValue, ty: &mir::Ty) -> u128 {
     match float_kind(ty) {
+        mir::FloatKind::F16 => u128::from(value.to_f16_bits()),
         mir::FloatKind::F32 => u128::from(value.to_f32().to_bits()),
         mir::FloatKind::F64 => u128::from(value.to_f64().to_bits()),
         mir::FloatKind::F128 => value.to_quad_bits(),
@@ -784,6 +785,7 @@ pub(crate) fn float_bits(value: fe::eval::FloatValue, ty: &mir::Ty) -> u128 {
 /// padded to 128 bits).
 pub(crate) fn float_int_form(ty: &mir::Ty) -> (mir::Ty, u32) {
     match float_kind(ty) {
+        mir::FloatKind::F16 => (mir::Ty::int(16), 15),
         mir::FloatKind::F32 => (mir::Ty::int(32), 31),
         mir::FloatKind::F64 => (mir::Ty::int(64), 63),
         mir::FloatKind::F80 => (mir::Ty::int(128), 79),
@@ -794,6 +796,7 @@ pub(crate) fn float_int_form(ty: &mir::Ty) -> (mir::Ty, u32) {
 /// Bit pattern of the kind's positive infinity (every exponent bit).
 pub(crate) fn float_inf_bits(ty: &mir::Ty) -> u128 {
     match float_kind(ty) {
+        mir::FloatKind::F16 => u128::from(0x7c00u16),
         mir::FloatKind::F32 => u128::from(0x7f800000u32),
         mir::FloatKind::F64 => u128::from(0x7ff0000000000000u64),
         mir::FloatKind::F80 => float_bits(fe::eval::FloatValue::long_double_infinity_in(fe::target::LongDoubleKind::F80), ty),
@@ -807,6 +810,7 @@ pub(crate) fn float_inf_bits(ty: &mir::Ty) -> u128 {
 /// 112.
 pub(crate) fn float_min_normal_bits(ty: &mir::Ty) -> u128 {
     match float_kind(ty) {
+        mir::FloatKind::F16 => u128::from(0x0400u16),
         mir::FloatKind::F32 => u128::from(f32::MIN_POSITIVE.to_bits()),
         mir::FloatKind::F64 => u128::from(f64::MIN_POSITIVE.to_bits()),
         mir::FloatKind::F80 => (1u128 << 64) | (1u128 << 63),

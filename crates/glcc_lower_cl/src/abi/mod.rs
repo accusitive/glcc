@@ -563,6 +563,13 @@ fn classify_value(target: Target, ty: &mir::Ty, counters: &mut Counters, is_ret:
             ValueClass::Regs(vec![(0, types::I64)])
         }
         mir::Ty::Float(kind) => match kind {
+            // Float16 is legalized to I16 before codegen; keeping a
+            // compatible integer classification here just makes the
+            // backend total.
+            mir::FloatKind::F16 => {
+                counters.gp += 1;
+                ValueClass::Regs(vec![(0, types::I16)])
+            }
             mir::FloatKind::F32 => {
                 counters.fp += 1;
                 ValueClass::Regs(vec![(0, types::F32)])
@@ -656,6 +663,7 @@ fn mir_align(ty: &mir::Ty) -> u64 {
         mir::Ty::Int { bits } => ((*bits).max(8) / 8).min(16) as u64,
         mir::Ty::WideInt { bits } => ((*bits).max(8) / 8).min(8) as u64,
         mir::Ty::Float(k) => match k {
+            mir::FloatKind::F16 => 2,
             mir::FloatKind::F32 => 4,
             mir::FloatKind::F64 => 8,
             // Quad and x87 extended both align to 16 bytes.
@@ -684,6 +692,8 @@ enum LeafClass {
 fn aggregate_leaves(ty: &mir::Ty, base: u64, out: &mut Vec<(u64, u64, LeafClass)>) {
     match ty {
         mir::Ty::Bool | mir::Ty::Int { .. } | mir::Ty::WideInt { .. } | mir::Ty::Ptr { .. } => out.push((base, ty.size_bytes(), LeafClass::Int)),
+        // Legalized to a 16-bit integer before codegen.
+        mir::Ty::Float(mir::FloatKind::F16) => out.push((base, 2, LeafClass::Int)),
         mir::Ty::Float(mir::FloatKind::F32) | mir::Ty::Float(mir::FloatKind::F64) => out.push((base, ty.size_bytes(), LeafClass::Sse)),
         mir::Ty::Float(mir::FloatKind::F128) => out.push((base, 16, LeafClass::Quad)),
         mir::Ty::Float(mir::FloatKind::F80) | mir::Ty::Void | mir::Ty::BuiltinVaList { .. } => {

@@ -66,6 +66,7 @@ impl FunctionPass for ConstFold {
                 InstKind::FNeg(a) => match func.const_value(*a) {
                     Some(Const::Float { kind, bits }) => {
                         let sign = match kind {
+                            FloatKind::F16 => 1u128 << 15,
                             FloatKind::F32 => 1u128 << 31,
                             FloatKind::F64 => 1u128 << 63,
                             // F80 rides a 16-byte carrier with the

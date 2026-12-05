@@ -185,6 +185,7 @@ impl<'a> Sema<'a> {
             Ty::Float => Some(t.float_size),
             Ty::Double => Some(t.double_size),
             Ty::LongDouble => Some(t.long_double_size),
+            Ty::Float16 => Some(2),
             Ty::Complex(inner) => self.type_size(inner, interner)?.checked_mul(2),
             Ty::Vector { elem, len } => self.type_size(elem, interner)?.checked_mul(*len as u64),
             Ty::Pointer { size, .. } => Some(pointer_size_bytes(t, *size)),
@@ -225,6 +226,7 @@ impl<'a> Sema<'a> {
             Ty::Float => Some(t.float_align),
             Ty::Double => Some(t.double_align),
             Ty::LongDouble => Some(t.long_double_align),
+            Ty::Float16 => Some(2),
             Ty::Complex(inner) => self.type_align(inner, interner),
             // GCC aligns a vector at its total size (up to 16: SSE
             // wants natural `movaps` alignment; 8-byte MMX vectors get

@@ -29,7 +29,7 @@ use alloc::{boxed::Box, vec::Vec};
 
 use rustc_apfloat::{
     Float, FloatConvert, Round,
-    ieee::{Double, Quad, Single, X87DoubleExtended},
+    ieee::{Double, Half, Quad, Single, X87DoubleExtended},
 };
 
 use crate::{
@@ -51,16 +51,18 @@ use crate::{
 /// mantissa bits instead of 53.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum FloatValue {
+    F16(Half),
     F32(Single),
     F64(Double),
     F80(X87DoubleExtended),
     F128(Quad),
 }
 
-/// The four C floating precisions [`FloatValue`] covers; private, since
+/// The C floating precisions [`FloatValue`] covers; private, since
 /// callers work in terms of `Ty` (via [`float_kind`]) or whole values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FloatKind {
+    F16,
     F32,
     F64,
     F80,
@@ -74,6 +76,7 @@ enum FloatKind {
 /// `__float128`), or plain `double` (`F64`, Windows).
 fn float_kind(ty: &Ty, long_double: LongDoubleKind) -> Option<FloatKind> {
     match ty.unqualified() {
+        Ty::Float16 => Some(FloatKind::F16),
         Ty::Float => Some(FloatKind::F32),
         Ty::Double => Some(FloatKind::F64),
         Ty::LongDouble => Some(match long_double {
@@ -89,6 +92,7 @@ fn float_kind(ty: &Ty, long_double: LongDoubleKind) -> Option<FloatKind> {
 impl FloatValue {
     fn kind(self) -> FloatKind {
         match self {
+            FloatValue::F16(_) => FloatKind::F16,
             FloatValue::F32(_) => FloatKind::F32,
             FloatValue::F64(_) => FloatKind::F64,
             FloatValue::F80(_) => FloatKind::F80,
@@ -102,6 +106,7 @@ impl FloatValue {
     fn to_quad(self) -> Quad {
         let mut loses = false;
         match self {
+            FloatValue::F16(v) => v.convert_r(Round::NearestTiesToEven, &mut loses).value,
             FloatValue::F32(v) => v.convert_r(Round::NearestTiesToEven, &mut loses).value,
             FloatValue::F64(v) => v.convert_r(Round::NearestTiesToEven, &mut loses).value,
             FloatValue::F80(v) => v.convert_r(Round::NearestTiesToEven, &mut loses).value,
@@ -118,6 +123,7 @@ impl FloatValue {
         let q = self.to_quad();
         let mut loses = false;
         match kind {
+            FloatKind::F16 => FloatValue::F16(q.convert_r(Round::NearestTiesToEven, &mut loses).value),
             FloatKind::F32 => FloatValue::F32(q.convert_r(Round::NearestTiesToEven, &mut loses).value),
             FloatKind::F64 => FloatValue::F64(q.convert_r(Round::NearestTiesToEven, &mut loses).value),
             FloatKind::F80 => FloatValue::F80(q.convert_r(Round::NearestTiesToEven, &mut loses).value),
@@ -129,6 +135,7 @@ impl FloatValue {
     /// nonzero).
     pub fn is_zero(self) -> bool {
         match self {
+            FloatValue::F16(v) => v.is_zero(),
             FloatValue::F32(v) => v.is_zero(),
             FloatValue::F64(v) => v.is_zero(),
             FloatValue::F80(v) => v.is_zero(),
@@ -139,6 +146,7 @@ impl FloatValue {
     /// Whether the value is NaN, for `__builtin_isnan` folding.
     pub fn is_nan(self) -> bool {
         match self {
+            FloatValue::F16(v) => v.is_nan(),
             FloatValue::F32(v) => v.is_nan(),
             FloatValue::F64(v) => v.is_nan(),
             FloatValue::F80(v) => v.is_nan(),
@@ -150,6 +158,7 @@ impl FloatValue {
     /// `__builtin_isinf` folding.
     pub fn is_infinite(self) -> bool {
         match self {
+            FloatValue::F16(v) => v.is_infinite(),
             FloatValue::F32(v) => v.is_infinite(),
             FloatValue::F64(v) => v.is_infinite(),
             FloatValue::F80(v) => v.is_infinite(),
@@ -167,6 +176,7 @@ impl FloatValue {
     /// infinite or NaN), for `__builtin_isnormal` folding.
     pub fn is_normal(self) -> bool {
         match self {
+            FloatValue::F16(v) => v.is_normal(),
             FloatValue::F32(v) => v.is_normal(),
             FloatValue::F64(v) => v.is_normal(),
             FloatValue::F80(v) => v.is_normal(),
@@ -177,6 +187,7 @@ impl FloatValue {
     /// Whether the value is negative (sign bit set, even for NaN).
     pub fn is_negative(self) -> bool {
         match self {
+            FloatValue::F16(v) => v.is_negative(),
             FloatValue::F32(v) => v.is_negative(),
             FloatValue::F64(v) => v.is_negative(),
             FloatValue::F80(v) => v.is_negative(),
@@ -187,6 +198,7 @@ impl FloatValue {
     /// Negation (a sign flip, even for NaN).
     fn neg(self) -> FloatValue {
         match self {
+            FloatValue::F16(v) => FloatValue::F16(-v),
             FloatValue::F32(v) => FloatValue::F32(-v),
             FloatValue::F64(v) => FloatValue::F64(-v),
             FloatValue::F80(v) => FloatValue::F80(-v),
@@ -254,6 +266,7 @@ impl FloatValue {
     /// An integer converted to the given precision (nearest-even).
     fn from_int(value: i128, kind: FloatKind) -> FloatValue {
         match kind {
+            FloatKind::F16 => FloatValue::F16(Half::from_i128(value).value),
             FloatKind::F32 => FloatValue::F32(Single::from_i128(value).value),
             FloatKind::F64 => FloatValue::F64(Double::from_i128(value).value),
             FloatKind::F80 => FloatValue::F80(X87DoubleExtended::from_i128(value).value),
@@ -266,6 +279,10 @@ impl FloatValue {
     /// conversion result).
     fn to_int_trunc(self) -> Option<i128> {
         let (status, value) = match self {
+            FloatValue::F16(v) => {
+                let r = v.to_i128(128);
+                (r.status, r.value)
+            }
             FloatValue::F32(v) => {
                 let r = v.to_i128(128);
                 (r.status, r.value)
@@ -284,6 +301,14 @@ impl FloatValue {
             }
         };
         if status.contains(rustc_apfloat::Status::INVALID_OP) { None } else { Some(value) }
+    }
+
+    /// The value as IEEE binary16 bits, rounded once to nearest-even.
+    pub fn to_f16_bits(self) -> u16 {
+        match self.convert_to(FloatKind::F16) {
+            FloatValue::F16(v) => v.to_bits() as u16,
+            _ => unreachable!("converted to binary16"),
+        }
     }
 
     /// The value as `f32`, rounded once to nearest-even.
@@ -1753,6 +1778,7 @@ fn compare_u128(op: BinaryOp, a: u128, b: u128) -> bool {
 fn compare_float(op: BinaryOp, a: FloatValue, b: FloatValue) -> bool {
     use BinaryOp::*;
     let ord = match (a, b) {
+        (FloatValue::F16(x), FloatValue::F16(y)) => x.partial_cmp(&y),
         (FloatValue::F32(x), FloatValue::F32(y)) => x.partial_cmp(&y),
         (FloatValue::F64(x), FloatValue::F64(y)) => x.partial_cmp(&y),
         (FloatValue::F80(x), FloatValue::F80(y)) => x.partial_cmp(&y),
@@ -1777,6 +1803,22 @@ fn compare_signed(op: BinaryOp, a: i128, b: i128) -> bool {
 /// matching the target.
 fn eval_float_op(op: BinaryOp, a: FloatValue, b: FloatValue) -> Option<Value> {
     use BinaryOp::*;
+    // Half arithmetic matches the runtime and clang: promote both
+    // operands to binary32, compute there, then round once to binary16.
+    if let (FloatValue::F16(x), FloatValue::F16(y)) = (a, b) {
+        let mut loses = false;
+        let x: Single = x.convert_r(Round::NearestTiesToEven, &mut loses).value;
+        let y: Single = y.convert_r(Round::NearestTiesToEven, &mut loses).value;
+        let r = match op {
+            Add => (x + y).value,
+            Sub => (x - y).value,
+            Mul => (x * y).value,
+            Div => (x / y).value,
+            _ => return None,
+        };
+        let h: Half = r.convert_r(Round::NearestTiesToEven, &mut loses).value;
+        return Some(Value::Float(FloatValue::F16(h)));
+    }
     macro_rules! binop {
         ($a:expr, $b:expr, $op:tt) => {
             match ($a, $b) {

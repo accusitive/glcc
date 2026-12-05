@@ -12,6 +12,61 @@ fn run_opt_pipeline(module: &mut mir::Module) {
     mir::optimize(module, mir::OptLevel::Speed);
 }
 
+fn ty_contains_f16(ty: &mir::Ty) -> bool {
+    match ty {
+        mir::Ty::Float(mir::FloatKind::F16) => true,
+        mir::Ty::Ptr { pointee, .. } => ty_contains_f16(pointee),
+        mir::Ty::Array { elem, .. } => ty_contains_f16(elem),
+        mir::Ty::Struct { fields, .. } => fields.iter().any(ty_contains_f16),
+        mir::Ty::Vector { elem, .. } => ty_contains_f16(elem),
+        _ => false,
+    }
+}
+
+/// `_Float16` survives lowering as a real MIR float type, then the
+/// legalization pass turns it into `i16` plus glccrt calls before any
+/// backend sees it.
+#[test]
+fn float16_legalizes_to_runtime_helpers() {
+    let mut module = lower_module(
+        "_Float16 add(_Float16 a, _Float16 b) { return a + b; }\n\
+         _Float16 mix(int i, float f, double d) {\n\
+             _Float16 x = i;\n\
+             x = x + (_Float16)f;\n\
+             x = x + (_Float16)d;\n\
+             return -x;\n\
+         }\n\
+         int cmp(_Float16 a, _Float16 b) { return a < b ? 1 : 0; }",
+    );
+    assert!(
+        module.funcs.iter().any(|f| f.sig.params.iter().any(ty_contains_f16) || ty_contains_f16(&f.sig.ret)),
+        "lowering should keep Float16 until legalization"
+    );
+
+    mir::optimize(&mut module, mir::OptLevel::None);
+
+    assert!(mir::verify::verify_module(&module).is_empty());
+    for func in module.funcs.iter() {
+        assert!(!ty_contains_f16(&func.sig.ret), "{} return type kept Float16", func.name);
+        assert!(func.sig.params.iter().all(|p| !ty_contains_f16(p)), "{} parameter kept Float16", func.name);
+        assert!(func.values.iter().all(|v| !ty_contains_f16(&v.ty)), "{} value kept Float16", func.name);
+    }
+    let names: std::collections::HashSet<&str> = module.externs.iter().map(|e| e.name.as_str()).collect();
+    for helper in ["__glcc_hf_add", "__glcc_hf_to_f32", "__glcc_hf_from_f32", "__glcc_hf_from_f64", "__glcc_hf_from_i32"] {
+        assert!(names.contains(helper), "missing runtime helper {helper}");
+    }
+    let add = module.funcs.iter().find(|f| f.name == "add").expect("add lowered");
+    assert!(add.insts.iter().any(|inst| matches!(
+        &inst.kind,
+        mir::InstKind::CallExtern { target, .. } if module.externs[*target].name == "__glcc_hf_add"
+    )));
+    let mix = module.funcs.iter().find(|f| f.name == "mix").expect("mix lowered");
+    assert!(
+        mix.insts.iter().any(|inst| matches!(inst.kind, mir::InstKind::Xor(..))),
+        "negation should become a sign-bit xor"
+    );
+}
+
 /// The optimized pipeline collapses C integer-promotion round
 /// trips: `x > 0` lowers to `icmp` -> `zext` -> `icmp != 0`, and a
 /// branch must end up testing the comparison directly.

@@ -46,6 +46,7 @@ pub fn lower_ty(ty: &fe::parse::Ty, sema: &fe::sema::Sema, interner: &fe::lexer:
             mir::Ty::int(u32::try_from(bytes * 8).expect("bit-int storage width"))
         }
         fe::parse::Ty::Nullptr => mir::Ty::ptr(mir::Ty::Void),
+        fe::parse::Ty::Float16 => mir::Ty::Float(mir::FloatKind::F16),
         fe::parse::Ty::Float => mir::Ty::Float(mir::FloatKind::F32),
         fe::parse::Ty::Double => mir::Ty::Float(mir::FloatKind::F64),
         fe::parse::Ty::LongDouble => match sema.target.long_double {
@@ -87,8 +88,14 @@ pub fn lower_ty(ty: &fe::parse::Ty, sema: &fe::sema::Sema, interner: &fe::lexer:
             {
                 return mir::Ty::vector_shape(elem_mir, *len);
             }
+            // Half-precision vectors (`__m128h` and friends) are only
+            // named by headers here, never computed on, and MIR's
+            // first-class vectors require integer or f32/f64 lanes;
+            // keep them as a 16-byte integer bit-bag like the MMX
+            // shapes.
+            let first_class = matches!(elem_mir, mir::Ty::Int { .. } | mir::Ty::Float(mir::FloatKind::F32 | mir::FloatKind::F64));
             match elem_size * (*len as u64) {
-                16 => mir::Ty::vector(elem_mir, *len),
+                16 if first_class => mir::Ty::vector(elem_mir, *len),
                 bytes => mir::Ty::int((bytes * 8) as u32),
             }
         }

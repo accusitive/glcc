@@ -256,6 +256,7 @@ fn scalar_info(ty: &fe::parse::Ty) -> Option<(&'static str, mir::BaseEncoding, u
         Ty::Double => ("double", Float, 8),
         // x87 80-bit extended in a 16-byte slot (LP64), like gcc.
         Ty::LongDouble => ("long double", Float, 16),
+        Ty::Float16 => ("_Float16", Float, 2),
         Ty::Float128 => ("__float128", Float, 16),
         Ty::Complex(inner) => match inner.as_ref() {
             Ty::Float => ("float _Complex", ComplexFloat, 8),

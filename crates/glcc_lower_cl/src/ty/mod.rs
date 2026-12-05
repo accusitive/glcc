@@ -18,6 +18,7 @@ pub fn clif_ty(ty: &mir::Ty) -> Option<Type> {
             _ => types::I128,
         }),
         mir::Ty::Float(kind) => Some(match kind {
+            mir::FloatKind::F16 => types::I16,
             mir::FloatKind::F32 => types::F32,
             mir::FloatKind::F64 => types::F64,
             mir::FloatKind::F80 | mir::FloatKind::F128 => types::F128,

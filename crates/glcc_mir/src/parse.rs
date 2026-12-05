@@ -413,6 +413,7 @@ fn parse_hex_bytes(word: &str) -> Result<Vec<u8>, String> {
 /// not a float kind (the caller falls through to other interpretations).
 fn parse_float_const(c: &mut Cursor, word: &str) -> Result<Option<(FloatKind, u128)>, MirParseError> {
     let kind = match word {
+        "f16" => FloatKind::F16,
         "f32" => FloatKind::F32,
         "f64" => FloatKind::F64,
         "f80" => FloatKind::F80,
@@ -426,6 +427,7 @@ fn parse_float_const(c: &mut Cursor, word: &str) -> Result<Option<(FloatKind, u1
     let hex = c.word()?;
     let hex = hex.strip_prefix("0x").unwrap_or(&hex);
     let max_digits = match kind {
+        FloatKind::F16 => 4,
         FloatKind::F32 => 8,
         FloatKind::F64 => 16,
         FloatKind::F80 | FloatKind::F128 => 32,
@@ -480,6 +482,7 @@ fn parse_ty_word(c: &mut Cursor, word: &str) -> Result<Ty, MirParseError> {
     match word {
         "void" => return Ok(Ty::Void),
         "bool" => return Ok(Ty::Bool),
+        "f16" => return Ok(Ty::Float(FloatKind::F16)),
         "f32" => return Ok(Ty::Float(FloatKind::F32)),
         "f64" => return Ok(Ty::Float(FloatKind::F64)),
         "f80" => return Ok(Ty::Float(FloatKind::F80)),

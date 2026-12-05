@@ -29,6 +29,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         match ty {
             mir::Ty::Float(_) => {
                 let bits = match float_kind(ty) {
+                    mir::FloatKind::F16 => u128::from(0x3c00u16),
                     mir::FloatKind::F32 => u128::from(1.0f32.to_bits()),
                     mir::FloatKind::F64 => u128::from(1.0f64.to_bits()),
                     mir::FloatKind::F80 => float_bits(fe::eval::FloatValue::long_double_one_in(fe::target::LongDoubleKind::F80), ty),

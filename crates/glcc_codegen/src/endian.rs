@@ -15,6 +15,7 @@ pub fn image_to_big(ty: &Ty, bytes: &mut [u8]) {
         Ty::Bool => {}
         Ty::Float(kind) => {
             let width = match kind {
+                FloatKind::F16 => 2,
                 FloatKind::F32 => 4,
                 FloatKind::F64 => 8,
                 FloatKind::F80 | FloatKind::F128 => 16,
