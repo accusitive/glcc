@@ -57,9 +57,10 @@ augmentation. The unwinder (`libgcc_s`) does the stack walk; we never
 implement one.
 
 Explicitly out of scope: Windows (SEH/funclets — the existing "no story
-yet" note stands), exception specifications/filters (`throw(int)` is gone
-in C++17; `noexcept` lowers to a catch-all that calls `std::terminate`),
-coroutine/async interplay.
+yet" note stands; the MSVC-ABI side is scoped separately in
+[msvc-eh-scoping.md](msvc-eh-scoping.md)), exception
+specifications/filters (`throw(int)` is gone in C++17; `noexcept` lowers to
+a catch-all that calls `std::terminate`), coroutine/async interplay.
 
 ## S0 outcome (2026-11-02, aarch64)
 

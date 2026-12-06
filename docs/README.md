@@ -58,6 +58,7 @@ the inline-asm notes as appropriate.
 
 | Document | What it is |
 |---|---|
+| [msvc-eh-scoping.md](msvc-eh-scoping.md) | Scoping/analysis for MSVC-ABI exception handling on the native backend: the C SEH track, the C++ MSVC EH track, the metadata/funclet/runtime gaps, the EDG ABI gate, and a phased plan. |
 | [kernel-bringup.md](kernel-bringup.md) | Status of building linux-6.12.30 with the native backend and integrated assembler: what works, what the shim works around, and which gaps are real. |
 | [kernel-blockers.md](kernel-blockers.md) | Per-blocker writeups from the kernel build (symptom, root cause, fix sketch, verification). |
 | [../vector-size-plan.md](../vector-size-plan.md) | Plan for GNU `vector_size` types, aimed at unblocking SSE headers on mingw. |
