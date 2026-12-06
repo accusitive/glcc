@@ -640,7 +640,7 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         (Reg::P(d), Reg::Spill(s)) if d.class == crate::machine::RegClass::Vec => {
             let off = spill_disp(f, s);
             out.bytes.push(if inst.width == Width::W32 { 0xF3 } else { 0xF2 });
-            emit_rex_f(out, false, false, false, false, false);
+            emit_rex_f(out, false, rex_bit(d.hw), false, false, false);
             out.bytes.extend_from_slice(&[0x0F, 0x10]);
             out.bytes.push(modrm(d.hw & 7, 0b10, regs::RBP & 7));
             out.bytes.extend_from_slice(&off.to_le_bytes()[..4]);
@@ -648,7 +648,7 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         (Reg::Spill(s), Reg::P(src)) if src.class == crate::machine::RegClass::Vec => {
             let off = spill_disp(f, s);
             out.bytes.push(if inst.width == Width::W32 { 0xF3 } else { 0xF2 });
-            emit_rex_f(out, false, false, false, rex_bit(src.hw), false);
+            emit_rex_f(out, false, rex_bit(src.hw), false, false, false);
             out.bytes.extend_from_slice(&[0x0F, 0x11]);
             out.bytes.push(modrm(src.hw & 7, 0b10, regs::RBP & 7));
             out.bytes.extend_from_slice(&off.to_le_bytes()[..4]);
