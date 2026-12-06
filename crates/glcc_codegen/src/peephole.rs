@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::isa::{SlotKind, TargetIsa};
-use crate::machine::{AddrExpr, MFunction, Operand, Reg, VReg, Width};
+use crate::machine::{AddrExpr, BlockId, MFunction, MemOperand, MInst, Operand, Reg, VReg, Width};
 
 /// One place a virtual register is read: `f.blocks[block].insts[inst]`
 /// operand `opnd`, a memory operand whose base is the register.
@@ -27,6 +27,9 @@ struct MemUse {
 /// so a value that also escapes (say, passed to a call) keeps its
 /// register definition.
 pub fn fold_addresses(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    // First merge `base + (index << k)` into one scaled-index `lea`, so
+    // the fold below can absorb the whole address into a memory operand.
+    while fold_scaled_adds(f, isa) {}
     for _ in 0..64 {
         let (uses, candidates) = collect(f, isa);
         if candidates.is_empty() {
@@ -97,6 +100,332 @@ pub fn fold_addresses(f: &mut MFunction, isa: &'static dyn TargetIsa) {
             return;
         }
     }
+}
+
+/// Drop register-to-register moves whose source and destination are the
+/// same physical register, which the allocator leaves behind after
+/// coalescing and which encode as true no-ops. 32-bit moves are kept:
+/// they zero the upper half of the register, so dropping one could
+/// change a value that later reads all 64 bits.
+pub fn drop_self_moves(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    fn keep(inst: &MInst, isa: &'static dyn TargetIsa) -> bool {
+        let is_copy = inst.op == crate::machine::OpId::MOVE || isa.is_reg_copy(inst);
+        if !is_copy || inst.width == Width::W32 {
+            return true;
+        }
+        match &inst.ops[..] {
+            [Operand::Reg(Reg::P(dst)), Operand::Reg(Reg::P(src))] => dst != src,
+            _ => true,
+        }
+    }
+    for block in &mut f.blocks {
+        block.insts.retain(|inst| keep(inst, isa));
+    }
+}
+
+/// Remove a `test r, r` whose flags the preceding instruction already
+/// computed identically (a bitwise AND/OR/XOR writing `r`). Those
+/// instructions set ZF/SF from the result and clear CF/OF, exactly like
+/// the self-test, so the test is pure overhead.
+pub fn drop_self_tests(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    for block in &mut f.blocks {
+        let mut i = 1;
+        while i < block.insts.len() {
+            let redundant = isa.self_test_reg(&block.insts[i]).is_some_and(|reg| {
+                block.insts[i].width == block.insts[i - 1].width && isa.self_test_flags(&block.insts[i - 1]) == Some(reg)
+            });
+            if redundant {
+                block.insts.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+/// Remove forwarding blocks left over from critical-edge splitting.
+///
+/// `sel` splits every critical edge because regalloc2 cannot place edge
+/// moves on one. The forwarding block it creates holds nothing but a
+/// jump, so after allocation it is pure overhead — one taken branch per
+/// entry, and a block that defeats fallthrough. A forwarding block has
+/// exactly one predecessor, so redirect that predecessor straight to
+/// the real target and compact the block away.
+///
+/// Only blocks reachable through an ordinary edge are candidates: a
+/// call's unwind entry is addressed by the call instruction rather than
+/// a successor list, so it is left alone.
+pub fn bypass_forwarding_blocks(f: &mut MFunction) {
+    let n = f.blocks.len();
+    let mut preds = vec![0u32; n];
+    let mut unwind_entry = vec![false; n];
+    for b in &f.blocks {
+        for &s in b.succs.iter().chain(&b.unwind_succs) {
+            preds[s as usize] += 1;
+        }
+        for inst in &b.insts {
+            if let Some(target) = inst.eh_unwind {
+                unwind_entry[target as usize] = true;
+            }
+        }
+    }
+
+    let mut redirect: Vec<Option<BlockId>> = vec![None; n];
+    for i in 1..n {
+        if unwind_entry[i] || preds[i] != 1 {
+            continue;
+        }
+        let block = &f.blocks[i];
+        let [inst] = &block.insts[..] else { continue };
+        if inst.op != crate::machine::OpId::JMP {
+            continue;
+        }
+        let Some(branch) = &inst.branch else { continue };
+        let [target] = branch.targets[..] else { continue };
+        redirect[i] = Some(target);
+    }
+
+    // Follow chains of forwarding blocks. A chain that loops back on
+    // itself (an empty infinite loop) cannot be bypassed.
+    for i in 1..n {
+        let Some(mut target) = redirect[i] else { continue };
+        let mut seen = vec![false; n];
+        seen[i] = true;
+        loop {
+            match redirect[target as usize] {
+                Some(next) if next != target && !seen[next as usize] => {
+                    seen[next as usize] = true;
+                    target = next;
+                }
+                _ => break,
+            }
+        }
+        redirect[i] = ((target as usize) != i).then_some(target);
+    }
+    if redirect.iter().all(Option::is_none) {
+        return;
+    }
+
+    let mut remap = vec![0u32; n];
+    let mut kept = 0u32;
+    for (i, slot) in remap.iter_mut().enumerate() {
+        if redirect[i].is_none() {
+            *slot = kept;
+            kept += 1;
+        }
+    }
+    let resolve = |remap: &[u32], redirect: &[Option<BlockId>], b: BlockId| -> BlockId {
+        let b = redirect[b as usize].unwrap_or(b);
+        remap[b as usize]
+    };
+
+    let mut blocks = std::mem::take(&mut f.blocks);
+    for (i, block) in blocks.iter_mut().enumerate() {
+        if redirect[i].is_some() {
+            continue;
+        }
+        for s in block.succs.iter_mut().chain(block.unwind_succs.iter_mut()) {
+            *s = resolve(&remap, &redirect, *s);
+        }
+        for inst in block.insts.iter_mut() {
+            if let Some(branch) = &mut inst.branch {
+                for t in branch.targets.iter_mut() {
+                    *t = resolve(&remap, &redirect, *t);
+                }
+            }
+            if let Some(target) = &mut inst.eh_unwind {
+                *target = resolve(&remap, &redirect, *target);
+            }
+            if let Some(table) = &mut inst.jump_table {
+                for t in table.entries.iter_mut() {
+                    *t = resolve(&remap, &redirect, *t);
+                }
+            }
+            inst.fallthrough = None;
+        }
+    }
+    f.blocks = blocks.into_iter().enumerate().filter(|(i, _)| redirect[*i].is_none()).map(|(_, b)| b).collect();
+}
+
+/// Fold a load into its only consumer's memory operand.
+///
+/// Lowering and selection keep `%v = load %addr; %r = add %s, %v` as
+/// two instructions, but x86 can read the source straight from memory
+/// (`add (%addr), dst`). A load folded this way disappears entirely,
+/// which is one fewer instruction and one fewer live register. Only a
+/// load immediately followed by its single use is folded, so the access
+/// stays exactly where it was.
+pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    let Some(load) = isa.load_op() else { return };
+
+    let mut uses: HashMap<VReg, u32> = HashMap::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            let spec = isa.opcodes().spec(inst.op);
+            for (i, op) in inst.ops.iter().enumerate() {
+                if spec.slots.get(i).is_some_and(|slot| slot.def) {
+                    continue;
+                }
+                match op {
+                    Operand::Reg(Reg::V(v)) | Operand::FixedReg(Reg::V(v), _) => *uses.entry(*v).or_insert(0) += 1,
+                    Operand::Mem(m) => {
+                        for r in [m.base, m.index] {
+                            if let Some(Reg::V(v)) = r {
+                                *uses.entry(v).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(br) = &inst.branch {
+                for args in &br.args {
+                    for v in args {
+                        *uses.entry(*v).or_insert(0) += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    for block in &mut f.blocks {
+        let mut i = 0;
+        while i + 1 < block.insts.len() {
+            let (result, mem, width) = match (&block.insts[i].op, &block.insts[i].ops[..]) {
+                (op, [Operand::Reg(Reg::V(v)), Operand::Mem(m)]) if *op == load => (*v, m.clone(), block.insts[i].width),
+                _ => {
+                    i += 1;
+                    continue;
+                }
+            };
+            if uses.get(&result).copied().unwrap_or(0) != 1 {
+                i += 1;
+                continue;
+            }
+            let consumer = &mut block.insts[i + 1];
+            let slot = isa.memory_source_slot(consumer);
+            let foldable = slot.is_some_and(|slot| {
+                consumer.width == width && matches!(consumer.ops.get(slot), Some(Operand::Reg(Reg::V(v))) if *v == result)
+            });
+            if !foldable {
+                i += 1;
+                continue;
+            }
+            consumer.ops[slot.expect("checked")] = Operand::Mem(mem);
+            block.insts.remove(i);
+            i += 1;
+        }
+    }
+}
+
+/// Merge `base + (index << k)` into one `lea` with a scaled index.
+///
+/// Lowering turns `a[i]` into `base + i * elem_size` with a shift or
+/// multiply for the element size, so the add and the scaling are two
+/// instructions before the address even reaches its load. A scaled
+/// index is one `lea`, which the address fold then absorbs into the
+/// consumer's memory operand. The scaling instruction is removed only
+/// when this add is its sole use.
+fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
+    let mut uses: HashMap<VReg, u32> = HashMap::new();
+    let mut defs: HashMap<VReg, (usize, usize)> = HashMap::new();
+
+    let note = |uses: &mut HashMap<VReg, u32>, v: VReg| *uses.entry(v).or_insert(0) += 1;
+    for (bi, block) in f.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            for (oi, op) in inst.ops.iter().enumerate() {
+                match op {
+                    Operand::Reg(Reg::V(v)) => {
+                        note(&mut uses, *v);
+                        if operand_is_def(isa, inst, oi) {
+                            defs.insert(*v, (bi, ii));
+                        }
+                    }
+                    Operand::FixedReg(Reg::V(v), _) => note(&mut uses, *v),
+                    Operand::Mem(m) => {
+                        if let Some(Reg::V(v)) = m.base {
+                            note(&mut uses, v);
+                        }
+                        if let Some(Reg::V(v)) = m.index {
+                            note(&mut uses, v);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(branch) = &inst.branch {
+                for args in &branch.args {
+                    for &v in args {
+                        note(&mut uses, v);
+                    }
+                }
+            }
+        }
+    }
+
+    struct Rewrite {
+        at: (usize, usize),
+        dst: VReg,
+        base: VReg,
+        index: VReg,
+        scale: u8,
+        scale_at: (usize, usize),
+    }
+    let mut rewrites: Vec<Rewrite> = Vec::new();
+    let mut claimed: HashSet<(usize, usize)> = HashSet::new();
+    for (bi, block) in f.blocks.iter().enumerate() {
+        for (ii, inst) in block.insts.iter().enumerate() {
+            let Some((dst, a, b)) = isa.address_add(inst) else { continue };
+            for (base, index) in [(a, b), (b, a)] {
+                let Some(&scale_at) = defs.get(&index) else { continue };
+                // One def plus this use: the scaling exists only here.
+                if uses.get(&index).copied() != Some(2) || claimed.contains(&scale_at) {
+                    continue;
+                }
+                let Some((scaled, source, scale)) = isa.scaled_index(&f.blocks[scale_at.0].insts[scale_at.1]) else {
+                    continue;
+                };
+                if scaled != index || scale == 0 {
+                    continue;
+                }
+                claimed.insert(scale_at);
+                rewrites.push(Rewrite { at: (bi, ii), dst, base, index: source, scale, scale_at });
+                break;
+            }
+        }
+    }
+    if rewrites.is_empty() {
+        return false;
+    }
+
+    let delete_set: HashSet<(usize, usize)> = rewrites.iter().map(|r| r.scale_at).collect();
+    for rewrite in rewrites {
+        let loc = f.blocks[rewrite.at.0].insts[rewrite.at.1].loc;
+        let mut inst = MInst::new(
+            isa.lea_op(),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(rewrite.dst)),
+                Operand::Mem(MemOperand {
+                    base: Some(Reg::V(rewrite.base)),
+                    index: Some(Reg::V(rewrite.index)),
+                    scale: rewrite.scale,
+                    disp: 0,
+                    sym: None,
+                })
+            ],
+        );
+        inst.loc = loc;
+        f.blocks[rewrite.at.0].insts[rewrite.at.1] = inst;
+    }
+    for (bi, block) in f.blocks.iter_mut().enumerate() {
+        block.insts = std::mem::take(&mut block.insts)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(ii, inst)| (!delete_set.contains(&(bi, ii))).then_some(inst))
+            .collect();
+    }
+    true
 }
 
 /// Every use of every virtual register, plus the instructions that are

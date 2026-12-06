@@ -292,6 +292,7 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
             }
         }
     }
+    crate::peephole::fold_loads(&mut mf, isa);
     crate::peephole::fold_addresses(&mut mf, isa);
     if trace {
         eprintln!("TRACE: ra {}", f.name);
@@ -301,13 +302,20 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
         p.function(&mf, isa);
         eprintln!("{}", p.finish());
     }
-    if std::env::var_os("GLCC_NATIVE_DUMP").is_some() {
+    let dump_fn = std::env::var("GLCC_DUMP_FN").ok();
+    let dump_here = std::env::var_os("GLCC_NATIVE_DUMP").is_some()
+        && dump_fn.as_deref().is_none_or(|n| n == f.name);
+    if dump_here {
         let mut p = crate::printer::Printer::new();
         p.function(&mf, isa);
         eprintln!("=== before RA ==={}", p.finish());
     }
     if isa.needs_ra() {
         ra::allocate(&mut mf, isa);
+        crate::peephole::drop_self_moves(&mut mf, isa);
+        crate::peephole::drop_self_tests(&mut mf, isa);
+        crate::peephole::bypass_forwarding_blocks(&mut mf);
+        sel::set_fallthrough(&mut mf);
     }
     if trace {
         eprintln!("TRACE: frame {}", f.name);
@@ -316,7 +324,7 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
     if trace {
         eprintln!("TRACE: done {}", f.name);
     }
-    if std::env::var_os("GLCC_NATIVE_DUMP").is_some() {
+    if dump_here {
         let mut p = crate::printer::Printer::new();
         p.function(&mf, isa);
         eprintln!("=== after RA ==={}", p.finish());

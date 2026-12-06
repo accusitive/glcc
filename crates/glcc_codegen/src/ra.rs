@@ -36,8 +36,8 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     let out = {
         let ra = Adapter::new(f, isa);
         let mut options = RegallocOptions::default();
-        options.verbose_log = std::env::var_os("GLCC_RA_VERBOSE").is_some();
-        options.validate_ssa = cfg!(debug_assertions);
+        options.verbose_log = std::env::var("GLCC_RA_VERBOSE").is_ok_and(|v| v == "*" || f.name == v);
+        options.validate_ssa = cfg!(debug_assertions) || std::env::var_os("GLCC_RA_VALIDATE").is_some();
         match regalloc2::run(&ra, &env, &options) {
             Ok(out) => out,
             Err(e) => {

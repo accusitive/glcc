@@ -66,10 +66,9 @@ pub(super) fn emit_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glc
 pub(super) fn cond_cc(sel: &mut FuncSel, mir: &Function, cond: Value) -> u8 {
     let Def::Inst(cmp_inst) = mir.values[cond].def else { return bool_test(sel, mir, cond) };
     let InstKind::Icmp { pred, .. } = mir.insts[cmp_inst].kind else { return bool_test(sel, mir, cond) };
-    if sel.use_count(cond) != 1 {
+    if !sel.is_fused(cond) {
         return bool_test(sel, mir, cond);
     }
-    sel.mark_fused(cond);
     emit_icmp(sel, mir, cmp_inst, pred)
 }
 

@@ -21,7 +21,7 @@ mod vaarg;
 use glcc_mir::Function;
 
 use crate::isa::{EncOut, SelItem, TargetIsa};
-use crate::machine::{AddrExpr, MFunction, MInst, OpId, Operand, PReg, Reg, Width};
+use crate::machine::{AddrExpr, MFunction, MInst, OpId, Operand, PReg, Reg, VReg, Width};
 use crate::sel::FuncSel;
 
 use tables::{Op, op_id, op_of};
@@ -132,6 +132,96 @@ impl TargetIsa for X64 {
                 let disp = if op_of(inst.op) == Op::AddI { *imm } else { -*imm };
                 Some(AddrExpr { dst: *dst, base: *base, index: None, scale: 0, disp })
             }
+            // `add a, b` is `a + b`: a memory consumer can take `a` as
+            // the base and `b` as an index at scale 1, which removes the
+            // add and the copy its destructive form forces.
+            Op::AddRR if inst.width == Width::W64 => {
+                let [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))] = &inst.ops[..] else {
+                    return None;
+                };
+                Some(AddrExpr { dst: *dst, base: Reg::V(*a), index: Some(Reg::V(*b)), scale: 0, disp: 0 })
+            }
+            _ => None,
+        }
+    }
+
+    fn address_add(&self, inst: &MInst) -> Option<(VReg, VReg, VReg)> {
+        if inst.op.is_pseudo() || op_of(inst.op) != Op::AddRR || inst.width != Width::W64 {
+            return None;
+        }
+        let [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))] = &inst.ops[..] else {
+            return None;
+        };
+        Some((*dst, *a, *b))
+    }
+
+    fn scaled_index(&self, inst: &MInst) -> Option<(VReg, VReg, u8)> {
+        if inst.op.is_pseudo() || inst.width != Width::W64 {
+            return None;
+        }
+        // `MemOperand::scale` is the ModRM shift count, not the factor.
+        let shift = |k: i64| (1..=3).contains(&k).then_some(k as u8);
+        match (op_of(inst.op), &inst.ops[..]) {
+            (Op::ShlI, [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(k)]) => {
+                Some((*dst, *src, shift(*k)?))
+            }
+            (Op::ImulI, [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(k)]) => {
+                let shift = match *k {
+                    2 => 1,
+                    4 => 2,
+                    8 => 3,
+                    _ => return None,
+                };
+                Some((*dst, *src, shift))
+            }
+            _ => None,
+        }
+    }
+
+    fn is_reg_copy(&self, inst: &MInst) -> bool {
+        !inst.op.is_pseudo() && op_of(inst.op) == Op::MovRR
+    }
+
+    fn self_test_flags(&self, inst: &MInst) -> Option<crate::machine::Reg> {
+        if inst.op.is_pseudo() {
+            return None;
+        }
+        match op_of(inst.op) {
+            Op::AndRR | Op::OrRR | Op::XorRR | Op::AndI | Op::OrI | Op::XorI => match inst.ops.first() {
+                Some(Operand::Reg(reg)) => Some(*reg),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn self_test_reg(&self, inst: &MInst) -> Option<crate::machine::Reg> {
+        if inst.op.is_pseudo() || op_of(inst.op) != Op::TestRR {
+            return None;
+        }
+        match &inst.ops[..] {
+            [Operand::Reg(a), Operand::Reg(b)] if a == b => Some(*a),
+            _ => None,
+        }
+    }
+
+    fn load_op(&self) -> Option<OpId> {
+        Some(op_id(Op::Load))
+    }
+
+    fn memory_source_slot(&self, inst: &MInst) -> Option<usize> {
+        if inst.op.is_pseudo() {
+            return None;
+        }
+        match op_of(inst.op) {
+            // `op r/m, imm` (CMP) reads the first operand from memory.
+            Op::CmpI => Some(0),
+            // `op r, r/m` forms write the register field and read the
+            // second operand from the r/m field.
+            Op::AddRR | Op::SubRR | Op::AndRR | Op::OrRR | Op::XorRR | Op::ImulRR => Some(2),
+            Op::CmpRR => Some(1),
+            // TEST is commutative: `test r/m, r` reads memory first.
+            Op::TestRR => Some(0),
             _ => None,
         }
     }

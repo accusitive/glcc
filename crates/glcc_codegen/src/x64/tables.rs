@@ -444,17 +444,17 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
         Enc::Rm { opc: 0x8D, opc8: 0x8D, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },         // Lea
         Enc::Rm { opc: 0x8B, opc8: 0x8A, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },         // Load
         Enc::Rm { opc: 0x89, opc8: 0x88, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },          // Store
-        Enc::Rm { opc: 0x01, opc8: 0x00, dir: Dir::ToRm, reg_slot: 2, rm_slot: 0 },          // AddRR
-        Enc::Rm { opc: 0x29, opc8: 0x28, dir: Dir::ToRm, reg_slot: 2, rm_slot: 0 },          // SubRR
-        Enc::Rm { opc: 0x21, opc8: 0x20, dir: Dir::ToRm, reg_slot: 2, rm_slot: 0 },          // AndRR
-        Enc::Rm { opc: 0x09, opc8: 0x08, dir: Dir::ToRm, reg_slot: 2, rm_slot: 0 },          // OrRR
-        Enc::Rm { opc: 0x31, opc8: 0x30, dir: Dir::ToRm, reg_slot: 2, rm_slot: 0 },          // XorRR
+        Enc::Rm { opc: 0x03, opc8: 0x02, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },         // AddRR
+        Enc::Rm { opc: 0x2B, opc8: 0x2A, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },         // SubRR
+        Enc::Rm { opc: 0x23, opc8: 0x22, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },         // AndRR
+        Enc::Rm { opc: 0x0B, opc8: 0x0A, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },         // OrRR
+        Enc::Rm { opc: 0x33, opc8: 0x32, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },         // XorRR
         Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 0, rm_slot: 0, imm_slot: 2 },              // AddI
         Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 5, rm_slot: 0, imm_slot: 2 },              // SubI
         Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 4, rm_slot: 0, imm_slot: 2 },              // AndI
         Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 1, rm_slot: 0, imm_slot: 2 },              // OrI
         Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 6, rm_slot: 0, imm_slot: 2 },              // XorI
-        Enc::Rm { opc: 0x39, opc8: 0x38, dir: Dir::ToRm, reg_slot: 1, rm_slot: 0 },          // CmpRR
+        Enc::Rm { opc: 0x3B, opc8: 0x3A, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },          // CmpRR
         Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 7, rm_slot: 0, imm_slot: 1 },              // CmpI
         Enc::Rm { opc: 0x85, opc8: 0x84, dir: Dir::ToRm, reg_slot: 1, rm_slot: 0 },          // TestRR
         Enc::Jcc,                                                                            // Jcc

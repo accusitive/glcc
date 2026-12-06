@@ -94,7 +94,13 @@ fn operand_text(o: &Operand, reginfo: &crate::isa::RegInfo) -> String {
         Operand::FrameIndex(i) => format!("%slot{i}"),
         Operand::Mem(m) => {
             let base = m.base.map(reg_text).unwrap_or_else(|| "rip".into());
-            let index = m.index.map(|r| format!("+{}", reg_text(r))).unwrap_or_default();
+            let index = m
+                .index
+                .map(|r| match m.scale {
+                    0 => format!("+{}", reg_text(r)),
+                    scale => format!("+{}*{}", reg_text(r), 1u32 << scale),
+                })
+                .unwrap_or_default();
             format!("{}({}{index})", m.disp, base)
         }
         Operand::Sym(s) => format!("{}{:?}", if s.addend < 0 { "-" } else { "" }, s.target),

@@ -215,10 +215,59 @@ pub trait TargetIsa: Sync {
     /// operand (x86-64: `lea`).
     fn lea_op(&self) -> OpId;
 
+    /// Opcode that reads a value from memory (x86-64: `load`).
+    fn load_op(&self) -> Option<OpId> {
+        None
+    }
+
+    /// Operand index that this instruction's encoding reads directly
+    /// from an `r/m` field, when it is a use and may hold a `Mem`
+    /// operand in place of a register. The load-fold peephole rewrites
+    /// a load's single consumer through this slot, so `load; add`
+    /// becomes one `add mem, reg`.
+    fn memory_source_slot(&self, _inst: &crate::machine::MInst) -> Option<usize> {
+        None
+    }
+
     /// The address expression an instruction computes, when it is a
     /// pure `base + disp (+ scaled index)` form that a memory consumer
     /// can absorb. `None` for everything else.
     fn addr_expr(&self, _inst: &crate::machine::MInst) -> Option<crate::machine::AddrExpr> {
+        None
+    }
+
+    /// Operands of a register-register address add (`dst = lhs + rhs`),
+    /// for the peephole that turns `lhs + (rhs << k)` into one `lea`
+    /// with a scaled index. `None` when the target has no such form.
+    fn address_add(&self, _inst: &crate::machine::MInst) -> Option<(crate::machine::VReg, crate::machine::VReg, crate::machine::VReg)> {
+        None
+    }
+
+    /// `(destination, source, scale)` when `inst` computes `source *
+    /// scale` for a scale a memory index can encode (`x << k` or
+    /// `x * 2^k`). `None` otherwise.
+    fn scaled_index(&self, _inst: &crate::machine::MInst) -> Option<(crate::machine::VReg, crate::machine::VReg, u8)> {
+        None
+    }
+
+    /// Whether `inst` is a plain register-to-register copy whose
+    /// operands the allocator ties to one register, so a copy between
+    /// the same pair encodes as a no-op the peephole may delete.
+    fn is_reg_copy(&self, _inst: &crate::machine::MInst) -> bool {
+        false
+    }
+
+    /// The destination register of an instruction whose flags are
+    /// exactly those `test dst, dst` would set (bitwise AND/OR/XOR:
+    /// ZF/SF from the result, CF/OF cleared). A following self-test of
+    /// the same register is then redundant.
+    fn self_test_flags(&self, _inst: &crate::machine::MInst) -> Option<crate::machine::Reg> {
+        None
+    }
+
+    /// The register a `test r, r` instruction tests, when both operands
+    /// are the same register.
+    fn self_test_reg(&self, _inst: &crate::machine::MInst) -> Option<crate::machine::Reg> {
         None
     }
 

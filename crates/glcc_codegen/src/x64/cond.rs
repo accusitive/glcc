@@ -69,14 +69,14 @@ pub(super) fn emit_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glc
     icc(pred)
 }
 
-/// Condition code for a branch/select: fuse a single-use compare
-/// feeding the condition, else test the boolean itself.
+/// Condition code for a branch/select: fuse a compare feeding the
+/// condition (marked ahead of selection, and re-emitted here), else test
+/// the boolean itself.
 pub(super) fn select_cc(sel: &mut FuncSel, mir: &Function, cond: Value) -> u8 {
     if let Def::Inst(cmp_inst) = mir.values[cond].def
         && let InstKind::Icmp { pred, .. } = mir.insts[cmp_inst].kind
-        && sel.use_count(cond) == 1
+        && sel.is_fused(cond)
     {
-        sel.mark_fused(cond);
         return emit_icmp(sel, mir, cmp_inst, pred);
     }
     let vr = sel.value_vreg(mir, cond);

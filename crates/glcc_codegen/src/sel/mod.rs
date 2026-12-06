@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 
-use glcc_mir::{Const, Def, Function, Inst, InstKind, Value};
+use glcc_mir::{Const, Def, Function, Inst, InstKind, Terminator, Value};
 use smallvec::{SmallVec, smallvec};
 
 use crate::isa::TargetIsa;
@@ -201,12 +201,15 @@ impl<'a> FuncSel<'a> {
                 eh_filters: chain,
             });
         }
-        // One pass over the whole function; see the `use_counts` field.
+        // One pass over every block; see the `use_counts` field. Only
+        // instructions still listed in a block emit machine code, so
+        // operands of arena entries that earlier passes deleted must not
+        // count: they would hide single-use compares from fusion.
         let mut use_counts = vec![0u32; mir.values.len()];
-        for inst in mir.insts.iter() {
-            inst.kind.for_each_operand(&mut |o| use_counts[o.index()] += 1);
-        }
         for block in mir.blocks.iter() {
+            for &inst in &block.insts {
+                mir.insts[inst].kind.for_each_operand(&mut |o| use_counts[o.index()] += 1);
+            }
             if let Some(term) = &block.term {
                 term.for_each_operand(&mut |o| use_counts[o.index()] += 1);
             }
@@ -236,8 +239,8 @@ impl<'a> FuncSel<'a> {
     }
 
     /// Precomputed use count for `v`: O(1) lookup into the table
-    /// built in `FuncSel::new`. Identical to `Function::use_count`
-    /// — same counts, same fusion decisions.
+    /// built in `FuncSel::new`. Counts only instructions that will be
+    /// emitted, so deleted arena entries cannot inflate a use count.
     pub fn use_count(&self, v: Value) -> usize {
         self.use_counts.get(v.index()).copied().unwrap_or(0) as usize
     }
@@ -646,9 +649,29 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     // the same vreg the def will write. Def-site selection overwrites
     // this with a slot for values that live in memory (allocas,
     // aggregates), which simply retires the preassigned vreg.
+    // A value nothing in the final IR reads needs no register and, when
+    // it is an alloca, no frame slot either. SROA mints one alloca per
+    // tracked leaf and later passes drop the unused ones from their
+    // blocks; the abandoned arena entries would otherwise each reserve
+    // a slot (SQLite's `sqlite3VdbeExec` wastes ~11 KiB that way).
+    let mut used = vec![false; mir.values.len()];
+    for block in mir.blocks.iter() {
+        for &p in &block.params {
+            used[p.index()] = true;
+        }
+        for &inst in &block.insts {
+            mir.insts[inst].kind.for_each_operand(&mut |o| used[o.index()] = true);
+        }
+        if let Some(term) = &block.term {
+            term.for_each_operand(&mut |o| used[o.index()] = true);
+        }
+    }
     for (v, data) in mir.values.iter_enumerated() {
         if let Def::Inst(inst) = data.def {
             if let glcc_mir::InstKind::Alloca { pointee, count } = &mir.insts[inst].kind {
+                if !used[v.index()] {
+                    continue;
+                }
                 // An alloca's value is the address of its frame slot.
                 // Preassign the slot so a use in a block selected before
                 // the defining block still resolves; `value_vreg`
@@ -674,6 +697,10 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
         }
     }
 
+    isa.select_custom(&mut sel, mir, crate::isa::SelItem::Entry);
+    // Entry parameters only get a register in the entry hook, so alias
+    // their casts to that register afterwards; doing it first would
+    // give every `ptrtoint p` its own copy of the incoming argument.
     preassign_aliases(&mut sel, mir);
     if std::env::var_os("GLCC_SELMAP").is_some() {
         for (v, loc) in &sel.locs {
@@ -682,11 +709,11 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
             }
         }
     }
-    isa.select_custom(&mut sel, mir, crate::isa::SelItem::Entry);
     // Only after the entry hook has moved the ABI arguments out of
     // their incoming registers: the slot initialization below is
     // ordinary code and may be allocated to any of them.
     sel.prepare_aggregate_constants(mir);
+    premark_fused_compares(&mut sel, mir);
 
     for (b, data) in mir.blocks.iter_enumerated() {
         sel.cur = b.index() as BlockId;
@@ -725,13 +752,46 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
 
 /// Record which block physically follows each branch, so encoders can
 /// drop the explicit jump for an edge that is already the fallthrough.
-fn set_fallthrough(f: &mut MFunction) {
+pub(crate) fn set_fallthrough(f: &mut MFunction) {
     for bi in 0..f.blocks.len() {
         let next = (bi + 1 < f.blocks.len()).then_some((bi + 1) as BlockId);
         for inst in &mut f.blocks[bi].insts {
             if inst.branch.is_some() {
                 inst.fallthrough = next;
             }
+        }
+    }
+}
+
+/// Mark compares that branches and `select`s can re-emit at each use.
+///
+/// Selection walks a block's instructions before its terminator, so the
+/// compare that sets a condition's flags would already have emitted its
+/// `setcc`/`cset` by the time the terminator asks to fuse it. Deciding
+/// fuseability up front lets the instruction arm skip that definition.
+/// A compare is fusable when every use is a branch or `select`
+/// condition: the compare is then re-emitted at each use (which also
+/// beats materializing it and testing a boolean), so it never needs a
+/// value of its own.
+fn premark_fused_compares(sel: &mut FuncSel, mir: &Function) {
+    let mut cond_uses = std::collections::HashMap::new();
+    for block in mir.blocks.iter() {
+        for &inst in &block.insts {
+            if let InstKind::Select { cond, .. } = mir.insts[inst].kind {
+                *cond_uses.entry(cond).or_insert(0usize) += 1;
+            }
+        }
+        if let Some(Terminator::CondBr { cond, .. }) = &block.term {
+            *cond_uses.entry(*cond).or_insert(0usize) += 1;
+        }
+    }
+    for (value, uses) in cond_uses {
+        if uses != sel.use_count(value) {
+            continue;
+        }
+        let Def::Inst(inst) = mir.values[value].def else { continue };
+        if matches!(mir.insts[inst].kind, InstKind::Icmp { .. }) {
+            sel.mark_fused(value);
         }
     }
 }
