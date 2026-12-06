@@ -136,6 +136,17 @@ fn stage_windows(root: &Path) {
         println!("cargo:warning=glcc not found ($GLCC unset, no binary under target/); run `cargo build` again to stage glccrt-win64.lib");
         return;
     };
+    if !glcc_has_cranelift(&glcc) {
+        println!(
+            "cargo:warning=glcc at {} predates the cranelift feature; \
+             run `cargo build` again to stage glccrt-win64.lib",
+            glcc.display()
+        );
+        // The binary this build links replaces the stale one, so track it:
+        // the next build script run then stages the runtime with it.
+        println!("cargo:rerun-if-changed={}", glcc.display());
+        return;
+    }
     let lib_exe = glcc_toolchain::msvc_dirs()
         .and_then(|d| d.bin.as_ref())
         .map(|bin| bin.join("lib.exe"))
@@ -221,6 +232,15 @@ fn stage_mingw(root: &Path) {
     let Some(glcc) = find_glcc(root) else {
         return;
     };
+    if !glcc_has_cranelift(&glcc) {
+        println!(
+            "cargo:warning=glcc at {} predates the cranelift feature; \
+             run `cargo build` again to stage glccrt-mingw.a",
+            glcc.display()
+        );
+        println!("cargo:rerun-if-changed={}", glcc.display());
+        return;
+    }
     // MSYS2 ships the gcc wrapper `ar.exe` (and `ar.exe`), a POSIX cross
     // install the triple-named one.
     let Some(ar) = ["x86_64-w64-mingw32-ar", "x86_64-w64-mingw32-gcc-ar", "ar"]
@@ -295,6 +315,17 @@ fn find_glcc(root: &Path) -> Option<PathBuf> {
     let profile = std::env::var("PROFILE").unwrap_or_else(|_| "debug".into());
     let exe = target.join(profile).join(format!("glcc{}", std::env::consts::EXE_SUFFIX));
     exe.is_file().then_some(exe)
+}
+
+/// Whether `glcc` advertises the Cranelift backend. The Windows-target
+/// runtime TUs need COFF from Cranelift, and the binary a previous build
+/// left behind can be an older native-only one; staging then waits for the
+/// build that replaces it, like the missing-tool cases.
+fn glcc_has_cranelift(glcc: &Path) -> bool {
+    Command::new(glcc)
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("Cranelift"))
 }
 
 /// Run a tool to completion; build-script staging fails loudly.

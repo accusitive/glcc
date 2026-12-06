@@ -31,6 +31,7 @@
 #                       STAGE2_TARGET elsewhere)
 #        STAGE2_HOST_BRIDGE (default 0: the bridge is self-compiled too)
 #        STAGE2_SKIP_COMPILE (default 0: reuse objects already in STAGE2_OUT)
+#        STAGE2_JOBS (default: one per logical CPU; 1 compiles serially)
 #        EDG_SYS_OUT  (default: the newest host-target edg-sys out dir)
 #        AR           (default ar)
 #
@@ -72,6 +73,27 @@ fi
 GLCPP=${GLCPP:-target/debug/glcpp}
 OUT=${STAGE2_OUT:-target/stage2}
 BACKEND=${STAGE2_BACKEND:-native}
+
+# Each TU is an independent glcpp invocation with its own log and object, so
+# a compile pass runs one job per logical CPU. NUMBER_OF_PROCESSORS is set on
+# Windows (including MSYS/Cygwin, which may not have nproc).
+detect_jobs() {
+  if [ -n "${NUMBER_OF_PROCESSORS:-}" ]; then
+    printf '%s' "$NUMBER_OF_PROCESSORS"
+  elif command -v nproc >/dev/null 2>&1; then
+    nproc
+  elif command -v getconf >/dev/null 2>&1; then
+    getconf _NPROCESSORS_ONLN 2>/dev/null || printf 1
+  else
+    printf 1
+  fi
+}
+
+JOBS=${STAGE2_JOBS:-$(detect_jobs)}
+case "$JOBS" in
+  '' | *[!0-9]*) JOBS=1 ;;
+esac
+[ "$JOBS" -ge 1 ] || JOBS=1
 
 host_windows() {
   case "$(uname -s)" in
@@ -221,13 +243,49 @@ compile_one() {
   stem=$(basename "$src")
   stem=${stem%.c}
   stem=${stem%.cpp}
-  if "$GLCPP" --target="$TARGET" -fbackend="$BACKEND" -c "$src" "$@" \
-      -o "$(winpath "$out_dir/$stem.o")" >"$log" 2>&1; then
+  local object
+  object=$(winpath "$out_dir/$stem.o")
+  if [ "$JOBS" -le 1 ]; then
+    "$GLCPP" --target="$TARGET" -fbackend="$BACKEND" -c "$src" "$@" \
+        -o "$object" >"$log" 2>&1
+    record_result $? "$stem"
+    return
+  fi
+  while [ ${#job_pids[@]} -ge "$JOBS" ]; do
+    reap_job
+  done
+  "$GLCPP" --target="$TARGET" -fbackend="$BACKEND" -c "$src" "$@" \
+      -o "$object" >"$log" 2>&1 </dev/null &
+  job_pids+=("$!")
+  job_stems+=("$stem")
+}
+
+record_result() {
+  if [ "$1" -eq 0 ]; then
     pass=$((pass + 1))
   else
     fail=$((fail + 1))
-    failed+=("$stem")
+    failed+=("$2")
   fi
+}
+
+# Background jobs cannot update the parent's counters, so the parent reaps
+# them in launch order and tallies the exit status here.
+job_pids=()
+job_stems=()
+
+reap_job() {
+  local pid=${job_pids[0]} stem=${job_stems[0]}
+  job_pids=("${job_pids[@]:1}")
+  job_stems=("${job_stems[@]:1}")
+  wait "$pid"
+  record_result $? "$stem"
+}
+
+drain_jobs() {
+  while [ ${#job_pids[@]} -gt 0 ]; do
+    reap_job
+  done
 }
 
 frontend_files() {
@@ -261,6 +319,7 @@ run_frontend() {
     esac
     compile_one "$f" "$OUT/$(basename "${f%.c}").log" "$OUT" "${FRONTEND_DEFINES[@]}" "${extra[@]}" "${includes[@]}"
   done < <(frontend_files "$@")
+  drain_jobs
 }
 
 run_runtime() {
@@ -268,6 +327,7 @@ run_runtime() {
   while IFS= read -r f; do
     compile_one "$f" "$OUT/$(basename "${f%.c}").log" "$OUT" "${RUNTIME_PREDEFINES[@]}" "${includes[@]}"
   done < <(runtime_files)
+  drain_jobs
 }
 
 bridge_files() {
@@ -285,6 +345,7 @@ run_bridge() {
     stem=$(basename "${f%.cpp}")
     compile_one "$f" "$out_dir/$stem.log" "$out_dir" "${FRONTEND_DEFINES[@]}" "${includes[@]}"
   done < <(bridge_files "$@")
+  drain_jobs
 }
 
 # The stage2 archive is exactly the objects glcpp compiled for EDG's front
@@ -401,6 +462,9 @@ run_link() {
 
 mode=${1:-frontend}
 shift || true
+if [ "$JOBS" -gt 1 ]; then
+  echo "stage2: $JOBS parallel compile jobs"
+fi
 case "$mode" in
   frontend) run_frontend "$@" ;;
   runtime)  run_runtime ;;

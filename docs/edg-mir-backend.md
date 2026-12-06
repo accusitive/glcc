@@ -535,6 +535,17 @@ stage2/stage3 object comparison) and is the recommended entry point.
 `--stage 4` adds the extra Linux fixpoint and `--smoke` compiles and runs
 the `tests/cpp` corpus with each newly built stage.
 
+On Windows, x.py selects an MSYS2 bash (preferred, for its mingw-w64
+toolchain) or a Git-for-Windows bash and adds that install's `usr/bin` and
+`mingw64/bin` to the shell's PATH; `GLCC_BASH` overrides the choice. The
+WSL `bash` on PATH cannot run the scripts: it reports a Linux host and
+sees the checkout under `/mnt/c`.
+
+`tools/stage2.bash` compiles one EDG translation unit per logical CPU by
+default (`STAGE2_JOBS=N` / `x.py bootstrap -j N` override it, `1` is
+serial); each TU is an independent compiler invocation with its own log and
+object, so the front end, runtime, and bridge passes are all parallel.
+
 `tools/stage2.bash` compiles EDG's own sources with `glcpp` instead of the
 host C++ compiler — the stage2 step of a self-hosting build. `frontend`
 mode (`edg/src/*.c`, 75 files) compiles completely on x86-64 Windows with

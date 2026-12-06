@@ -25,6 +25,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -35,6 +36,103 @@ def host_windows() -> bool:
         return True
     system = platform.system().lower()
     return system.startswith(("mingw", "msys", "cygwin"))
+
+
+class Failure(Exception):
+    """A user-facing error; main() turns it into exit status 1."""
+
+
+def bash_path(bash: str) -> str:
+    """The PATH that lets a directly launched bash find its own tools.
+
+    A bash.exe started from Windows inherits PATH without the install's
+    /usr/bin, so basic tools disappear. The sibling directories of the
+    install put them back: MSYS2 keeps bash in <root>/usr/bin, Git for
+    Windows in <root>/bin, and both put the mingw toolchain in
+    <root>/mingw64/bin.
+    """
+    exe_dir = Path(bash).parent
+    root = exe_dir.parent.parent if exe_dir.parent.name == "usr" else exe_dir.parent
+    dirs = [exe_dir, root / "usr" / "bin", root / "mingw64" / "bin"]
+    return os.pathsep.join(str(d) for d in dirs if d.is_dir())
+
+
+def bash_is_msys(bash: str) -> bool:
+    env = dict(os.environ)
+    if host_windows():
+        env["PATH"] = bash_path(bash) + os.pathsep + env.get("PATH", "")
+    try:
+        proc = subprocess.run(
+            [bash, "-c", "uname -s"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    host = proc.stdout.strip().upper()
+    return proc.returncode == 0 and host.startswith(("MINGW", "MSYS", "CYGWIN"))
+
+
+@lru_cache(maxsize=1)
+def find_bash() -> str | None:
+    """The bash used for the shell tools, or None when there is no usable one.
+
+    On Windows the `bash` on PATH is usually WSL's launcher: it reports a
+    Linux host and sees the checkout under /mnt/c, while tools/stage2.bash
+    and the suite scripts expect an MSYS/Cygwin host. Prefer an MSYS2 or
+    Git-for-Windows install and accept a candidate only when its `uname -s`
+    identifies one of those.
+    """
+    override = os.environ.get("GLCC_BASH")
+    if override:
+        return override
+    if not host_windows():
+        return shutil.which("bash")
+    candidates: list[str] = []
+    for root in (
+        os.environ.get("MSYS2_ROOT"),
+        os.environ.get("MSYS_ROOT"),
+        r"C:\msys64",
+        r"C:\msys32",
+    ):
+        if root:
+            candidates.append(str(Path(root) / "usr/bin/bash.exe"))
+    for root in (
+        os.environ.get("ProgramFiles"),
+        os.environ.get("ProgramFiles(x86)"),
+        os.path.join(os.environ["LOCALAPPDATA"], "Programs")
+        if os.environ.get("LOCALAPPDATA")
+        else None,
+    ):
+        if root:
+            candidates.append(str(Path(root) / "Git/bin/bash.exe"))
+    candidates.append(shutil.which("bash") or "")
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and bash_is_msys(candidate):
+            return candidate
+    return None
+
+
+def resolve_bash() -> str:
+    bash = find_bash()
+    if bash is not None:
+        return bash
+    if host_windows():
+        raise Failure(
+            "no MSYS2 or Git-for-Windows bash found; install one or set "
+            "GLCC_BASH (the WSL `bash` on PATH cannot run tools/stage2.bash)"
+        )
+    raise Failure("bash is required to run the shell tools; install bash")
+
+
+def bash_env() -> dict[str, str]:
+    """PATH additions for the bash subprocess (see `bash_path`)."""
+    bash = find_bash()
+    if bash is None or not host_windows():
+        return {}
+    return {"PATH": bash_path(bash) + os.pathsep + os.environ.get("PATH", "")}
 
 
 EXE = ".exe" if host_windows() else ""
@@ -69,12 +167,11 @@ CXX_SUITES = {"cpp", "llvm-cxx", "gxx"}
 VALID_BACKENDS = ("native", "cranelift", "template")
 
 
-class Failure(Exception):
-    """A user-facing error; main() turns it into exit status 1."""
-
-
 def bash_tool(path: str) -> list[str]:
-    return ["bash", (ROOT / path).as_posix()]
+    # The suite scripts are checked out with CRLF on Windows when git's
+    # autocrlf is on; `-o igncr` keeps bash from choking on the stray CR.
+    crlf = ["-o", "igncr"] if host_windows() else []
+    return [resolve_bash(), *crlf, (ROOT / path).as_posix()]
 
 
 def cargo(*args: str) -> list[str]:
@@ -141,6 +238,8 @@ class Driver:
         if self.dry_run:
             return 0
         merged = {**self.base_env, **(env or {})}
+        if cmd and cmd[0] == find_bash():
+            merged = {**merged, **bash_env()}
         proc = subprocess.run(cmd, cwd=ROOT, env=merged)
         if proc.returncode != 0:
             raise Failure(
@@ -416,8 +515,7 @@ def cmd_test(args: argparse.Namespace, driver: Driver) -> None:
 
 def cmd_bootstrap(args: argparse.Namespace, driver: Driver) -> None:
     ensure_edg()
-    if not shutil.which("bash"):
-        raise Failure("bash is required to run tools/stage2.bash")
+    resolve_bash()
     if args.host_cc:
         # build.rs scrapes GLCPP_HOST_CC; cc-rs builds the bridge/runtime
         # with CXX. Keep both pointed at the same compiler.
@@ -426,6 +524,11 @@ def cmd_bootstrap(args: argparse.Namespace, driver: Driver) -> None:
 
     stage1 = binary_path(args, "glcpp")
     print(f"x.py: stage1 (host C++ compiler) -> {stage1}")
+    # The C++ front end turns on glcc's Cranelift feature (the EDG MIR path
+    # needs it), and the Windows runtime staging compiles COFF with glcc.
+    # Build the driver binary with that feature first so the staging does not
+    # have to fall back on a stale native-only binary.
+    build_workspace(args, driver, packages=["glcc"], features=["glcc/cranelift"])
     build_cxx(args, driver)
 
     current = stage1
@@ -439,6 +542,8 @@ def cmd_bootstrap(args: argparse.Namespace, driver: Driver) -> None:
             "STAGE2_OUT": (ROOT / out).as_posix(),
             "STAGE2_BACKEND": args.backend,
         }
+        if args.jobs:
+            env["STAGE2_JOBS"] = str(args.jobs)
         if args.host_bridge:
             env["STAGE2_HOST_BRIDGE"] = "1"
         print(f"x.py: stage{stage} ({args.backend} backend) -> {out}")

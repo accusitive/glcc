@@ -348,8 +348,18 @@ impl<'a> FuncSel<'a> {
         // form. The width follows the value's precision: on PowerPC the
         // FPR holds double-format values, so F32 needs the single
         // conversion (`lfs`) rather than a raw double load.
-        if let Def::Const(Const::Float { bits, .. }) = &mir.values[v].def {
-            let bits = *bits as i64;
+        //
+        // An undef (or null) float is the zero payload: EDG ends a
+        // non-void function with an unreachable `ret undef`, which appears
+        // for `long double` results (e.g. the bridge's float folding
+        // helpers) and must not stop selection.
+        let float_bits = match &mir.values[v].def {
+            Def::Const(Const::Float { bits, .. }) => Some(*bits),
+            Def::Const(Const::Undef | Const::Null | Const::Zero) if matches!(ty, glcc_mir::Ty::Float(_)) => Some(0),
+            _ => None,
+        };
+        if let Some(bits) = float_bits {
+            let bits = bits as i64;
             let width = match ty {
                 glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) => crate::machine::Width::W32,
                 _ => crate::machine::Width::W64,
