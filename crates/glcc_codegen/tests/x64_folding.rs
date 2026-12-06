@@ -136,3 +136,63 @@ b2(%2:i32):
     let jumps = asm.lines().filter(|l| l.trim_start().starts_with("jmp")).count();
     assert!(jumps <= 1, "forwarding blocks should collapse to at most one jump:\n{asm}");
 }
+
+#[test]
+fn sign_extending_load_folds_into_movsxd() {
+    let asm = listing(
+        r#"
+.func @movsxd_mem sig=(ptr(i32)) -> i64
+.params %0:ptr(i32)
+b0:
+  %1:i32 = load %0
+  %2:i64 = sext %1
+  ret %2
+"#,
+    );
+    assert!(!asm.contains("load "), "load should fold into the extending move:\n{asm}");
+    let ext = asm.lines().find(|l| l.contains("movsxd ")).expect("a sign-extending move");
+    assert!(ext.contains("(%"), "movsxd should read its source from memory:\n{asm}");
+}
+
+#[test]
+fn zero_extending_load_folds_into_movzx() {
+    let asm = listing(
+        r#"
+.func @movzx_mem sig=(ptr(i16)) -> i64
+.params %0:ptr(i16)
+b0:
+  %1:i16 = load %0
+  %2:i64 = zext %1
+  ret %2
+"#,
+    );
+    assert!(!asm.contains("load "), "load should fold into the extending move:\n{asm}");
+    let ext = asm.lines().find(|l| l.contains("movzx16 ")).expect("a zero-extending move");
+    assert!(ext.contains("(%"), "movzx should read its source from memory:\n{asm}");
+}
+
+#[test]
+fn rematerializes_symbol_addresses_and_constants_only() {
+    use glcc_codegen::isa::TargetIsa;
+    use glcc_codegen::machine::{MemOperand, MInst, Operand, Reg, RelocKind, SymOperand, SymTarget, VReg, Width};
+    use glcc_codegen::x64::X64_ISA;
+    use glcc_codegen::x64::tables::{Op, op_id};
+
+    let dst = Operand::Reg(Reg::V(VReg(0)));
+    let sym = Operand::Mem(MemOperand {
+        base: None,
+        index: None,
+        scale: 0,
+        disp: 0,
+        sym: Some(SymOperand { target: SymTarget::Named("g"), reloc: RelocKind::PcRel32, addend: 0 }),
+    });
+    let address = MInst::new(op_id(Op::Lea), Width::W64, vec![dst.clone(), sym]);
+    assert!(X64_ISA.rematerialize(&address).is_some(), "a symbol address recomputes anywhere");
+
+    let immediate = MInst::new(op_id(Op::MovRI), Width::W32, vec![dst.clone(), Operand::Imm(7)]);
+    assert!(X64_ISA.rematerialize(&immediate).is_some(), "a constant recomputes anywhere");
+
+    let based = Operand::Mem(MemOperand { base: Some(Reg::V(VReg(1))), index: None, scale: 0, disp: 0, sym: None });
+    let dependent = MInst::new(op_id(Op::Lea), Width::W64, vec![dst, based]);
+    assert!(X64_ISA.rematerialize(&dependent).is_none(), "a register base is not free to recompute");
+}

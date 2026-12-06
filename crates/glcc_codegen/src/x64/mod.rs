@@ -219,11 +219,46 @@ impl TargetIsa for X64 {
             // `op r, r/m` forms write the register field and read the
             // second operand from the r/m field.
             Op::AddRR | Op::SubRR | Op::AndRR | Op::OrRR | Op::XorRR | Op::ImulRR => Some(2),
+            // The extending moves (`movsx`/`movzx`/`movsxd`) read their
+            // source from the same r/m field, so a load can fold into
+            // them: `movslq (%rax), %rcx`.
+            Op::Movzx8 | Op::Movzx16 | Op::Movsx8 | Op::Movsx16 | Op::Movsxd => Some(1),
             Op::CmpRR => Some(1),
             // TEST is commutative: `test r/m, r` reads memory first.
             Op::TestRR => Some(0),
             _ => None,
         }
+    }
+
+    fn memory_source_width(&self, inst: &MInst) -> Width {
+        if !inst.op.is_pseudo() {
+            return match op_of(inst.op) {
+                Op::Movzx8 | Op::Movsx8 => Width::W8,
+                Op::Movzx16 | Op::Movsx16 => Width::W16,
+                Op::Movsxd => Width::W32,
+                _ => inst.width,
+            };
+        }
+        inst.width
+    }
+
+    fn rematerialize(&self, inst: &MInst) -> Option<MInst> {
+        if inst.op != op_id(Op::MovRI) && inst.op != op_id(Op::MovRI64) && inst.op != op_id(Op::Lea) {
+            return None;
+        }
+        let [Operand::Reg(Reg::V(_)), src] = &inst.ops[..] else { return None };
+        // A symbol or frame address is a pure function of the link-time
+        // layout and the frame pointer. A register base would only be
+        // usable if that register still held it at the reload point.
+        if inst.op == op_id(Op::Lea) {
+            let Operand::Mem(m) = src else { return None };
+            if m.index.is_some() || !matches!(m.base, None | Some(Reg::FI(_))) || (m.base.is_none() && m.sym.is_none()) {
+                return None;
+            }
+        }
+        let mut out = MInst::new(inst.op, inst.width, smallvec::smallvec![inst.ops[0].clone(), src.clone()]);
+        out.loc = inst.loc;
+        Some(out)
     }
 
     fn encode_inst(&self, f: &MFunction, inst: &crate::machine::MInst, out: &mut EncOut) {

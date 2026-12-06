@@ -1,6 +1,6 @@
 use super::*;
-use crate::ir::{Const, Global, IcmpPred, InstData, InstKind, Terminator, ValueData};
-use crate::ty::{Signature, Ty};
+use crate::ir::{Const, Extern, Global, IcmpPred, InstData, InstKind, Terminator, ValueData};
+use crate::ty::{GepIndex, Signature, Ty};
 use crate::verify::verify_func;
 
 fn param(func: &mut Function, block: Block, ty: Ty, index: u32) -> Value {
@@ -509,4 +509,106 @@ fn hoists_from_a_self_loop() {
     assert_eq!(kinds_in(&func, entry).len(), 1);
     assert_eq!(kinds_in(&func, header).len(), 0);
     assert!(!Licm.run(&mut func), "second run is a no-op");
+}
+
+/// Helper: a loop `entry -> header -> latch -> header` whose latch may
+/// call out, parameterized by the latch body built by `body`.
+fn calling_loop(body: impl FnOnce(&mut Function, Block, Block, Value)) -> (Function, Block, Block) {
+    let sig = Signature::new(vec![Ty::int(32), Ty::Bool], Ty::Void);
+    let (mut func, entry) = Function::new("f", sig);
+    let x = param(&mut func, entry, Ty::int(32), 0);
+    let cond = param(&mut func, entry, Ty::Bool, 1);
+    let header = func.push_block(vec![]);
+    let latch = func.push_block(vec![]);
+    let exit = func.push_block(vec![]);
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: Default::default(),
+    });
+    func.blocks[header].term = Some(Terminator::CondBr {
+        cond,
+        then_block: latch,
+        else_block: exit,
+        then_args: Default::default(),
+        else_args: Default::default(),
+    });
+    body(&mut func, entry, latch, x);
+    func.blocks[latch].term = Some(Terminator::Br {
+        dest: header,
+        args: Default::default(),
+    });
+    func.blocks[exit].term = Some(Terminator::Return { val: None });
+    (func, entry, latch)
+}
+
+/// Address arithmetic stays where it is used when the loop calls out:
+/// hoisting would make it live across the call, while the backend folds
+/// it into the memory operand.
+#[test]
+fn keeps_address_arithmetic_in_a_calling_loop() {
+    let (mut func, entry, latch) = calling_loop(|func, entry, latch, _x| {
+        let p = param(func, entry, Ty::ptr(Ty::int(32)), 2);
+        let call = emit(
+            func,
+            latch,
+            InstKind::CallExtern { target: Extern::from_usize(0), args: Default::default() },
+            Ty::Void,
+        );
+        let _ = call;
+        let addr = emit(
+            func,
+            latch,
+            InstKind::GetElementPtr { base: p, indices: [GepIndex::ConstIndex(1)].into_iter().collect() },
+            Ty::ptr(Ty::int(32)),
+        );
+        let read = emit(func, latch, InstKind::Load { addr, flags: crate::ir::MemFlags::plain() }, Ty::int(32));
+        emit(func, latch, InstKind::Add(read, read), Ty::int(32));
+    });
+    Licm.run(&mut func);
+    assert!(verify_func(&func).is_empty());
+    assert!(
+        kinds_in(&func, latch).iter().any(|k| matches!(k, InstKind::GetElementPtr { .. })),
+        "address should stay in the loop: {:?}",
+        kinds_in(&func, latch)
+    );
+    assert!(!kinds_in(&func, entry).iter().any(|k| matches!(k, InstKind::GetElementPtr { .. })));
+}
+
+/// A single-use computation is not worth a live range across every call
+/// in the loop; it stays and recomputes each iteration.
+#[test]
+fn keeps_single_use_work_in_a_calling_loop() {
+    let (mut func, entry, latch) = calling_loop(|func, _entry, latch, x| {
+        let one = func.push_const(Const::Int { bits: 32, value: 1 });
+        emit(func, latch, InstKind::CallExtern { target: Extern::from_usize(0), args: Default::default() }, Ty::Void);
+        let bumped = emit(func, latch, InstKind::Add(x, one), Ty::int(32));
+        emit(func, latch, InstKind::Icmp { pred: IcmpPred::Eq, lhs: bumped, rhs: x }, Ty::Bool);
+    });
+    Licm.run(&mut func);
+    assert!(verify_func(&func).is_empty());
+    assert!(
+        kinds_in(&func, latch).iter().any(|k| matches!(k, InstKind::Add(..))),
+        "single-use add should stay: {:?}",
+        kinds_in(&func, latch)
+    );
+    assert!(!kinds_in(&func, entry).iter().any(|k| matches!(k, InstKind::Add(..))));
+}
+
+/// Two uses still pay for the hoist even when the loop calls out.
+#[test]
+fn hoists_reused_work_out_of_a_calling_loop() {
+    let (mut func, entry, _latch) = calling_loop(|func, _entry, latch, x| {
+        let one = func.push_const(Const::Int { bits: 32, value: 1 });
+        emit(func, latch, InstKind::CallExtern { target: Extern::from_usize(0), args: Default::default() }, Ty::Void);
+        let bumped = emit(func, latch, InstKind::Add(x, one), Ty::int(32));
+        let twice = emit(func, latch, InstKind::Add(bumped, bumped), Ty::int(32));
+        emit(func, latch, InstKind::Add(twice, bumped), Ty::int(32));
+    });
+    assert!(Licm.run(&mut func));
+    assert!(verify_func(&func).is_empty());
+    assert!(
+        kinds_in(&func, entry).iter().any(|k| matches!(k, InstKind::Add(..))),
+        "reused add should hoist: {:?}",
+        kinds_in(&func, entry)
+    );
 }

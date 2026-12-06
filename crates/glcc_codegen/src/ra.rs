@@ -17,6 +17,10 @@ use crate::machine::{BlockId, MFunction, MInst, OpId, Operand, PReg, Reg, RegCla
 /// register operand resolves to a physical register or spill slot, the
 /// allocator's moves are interleaved, and its spill slots are appended
 /// to the frame. User frame slots keep their indices.
+///
+/// A reload of a value the target can recompute (`lea sym(%rip)`, an
+/// immediate) becomes that recomputation instead of a load from the
+/// slot. This is what keeps long-lived hoisted addresses affordable.
 pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     if std::env::var_os("GLCC_RA_VERBOSE").is_some() {
         unsafe {
@@ -33,8 +37,9 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         printer.function(f, isa);
         let _ = std::fs::write(&path, printer.finish());
     }
+    let remats = rematerializable_values(f, isa);
     let out = {
-        let ra = Adapter::new(f, isa);
+        let ra = Adapter::new(f, isa, &remats);
         let mut options = RegallocOptions::default();
         options.verbose_log = std::env::var("GLCC_RA_VERBOSE").is_ok_and(|v| v == "*" || f.name == v);
         options.validate_ssa = cfg!(debug_assertions) || std::env::var_os("GLCC_RA_VALIDATE").is_some();
@@ -54,6 +59,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
         eprintln!("TRACE: regalloc2 done {}", f.name);
     }
+    let reloads = remat_reloads(&out);
     let reginfo = isa.reginfo();
     let resolve = |alloc: Allocation| -> Reg {
         match alloc.kind() {
@@ -108,7 +114,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         f.frame.slots.push(crate::machine::Slot { size: 8, align: 8, offset: 0 });
     }
     let mut plans: Vec<Vec<MInst>> = {
-        let ra = Adapter::new(f, isa);
+        let ra = Adapter::new(f, isa, &remats);
         f.blocks
             .iter()
             .enumerate()
@@ -116,7 +122,8 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                 ends_in_branch.push(f.blocks[bi].insts.last().is_some_and(|i| i.branch.is_some()));
                 let mut insts = Vec::with_capacity(f.blocks[bi].insts.len());
                 let seq_debug = std::env::var_os("GLCC_RA_SEQ").is_some();
-                for item in out.block_insts_and_edits(&ra, regalloc2::Block::new(bi)) {
+                let items: Vec<_> = out.block_insts_and_edits(&ra, regalloc2::Block::new(bi)).collect();
+                for (pos, item) in items.iter().enumerate() {
                     if seq_debug {
                         match item {
                             regalloc2::InstOrEdit::Inst(i) => eprintln!("RA SEQ b{bi}: inst {}", i.index()),
@@ -127,8 +134,10 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                     }
                     match item {
                         regalloc2::InstOrEdit::Inst(i) => {
+                            let i = *i;
                             let (mb, mi) = ra.inst_loc[i.index()];
                             let mut inst = f.blocks[mb as usize].insts[mi].clone();
+                            let orig_ops = inst.ops.clone();
                             apply_allocs(&mut inst, out.inst_allocs(i), &resolve);
                             let mut post_insts: Vec<MInst> = Vec::new();
                             // Register-only encodings cannot name a
@@ -142,13 +151,32 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                     slot: u32,
                                     regs: Vec<usize>,
                                     mems: Vec<(usize, bool)>,
+                                    /// The pre-allocation vreg each reference
+                                    /// came from, in the same order as the
+                                    /// two lists above (regs first, then
+                                    /// mems).
+                                    vregs: Vec<Option<VReg>>,
+                                    has_def: bool,
                                 }
+                                impl Group {
+                                    fn remat_value(&self) -> Option<VReg> {
+                                        let first = self.vregs.first().copied().flatten()?;
+                                        self.vregs.iter().all(|v| *v == Some(first)).then_some(first)
+                                    }
+                                }
+                                let defs = def_operands(isa, &inst);
                                 let mut groups: Vec<Group> = Vec::new();
-                                let mut add = |slot: u32, idx: usize, mem: Option<bool>| {
+                                let mut add = |slot: u32, idx: usize, mem: Option<bool>, vreg: Option<VReg>| {
                                     let group = match groups.iter_mut().find(|g| g.slot == slot) {
                                         Some(g) => g,
                                         None => {
-                                            groups.push(Group { slot, regs: Vec::new(), mems: Vec::new() });
+                                            groups.push(Group {
+                                                slot,
+                                                regs: Vec::new(),
+                                                mems: Vec::new(),
+                                                vregs: Vec::new(),
+                                                has_def: false,
+                                            });
                                             groups.last_mut().unwrap()
                                         }
                                     };
@@ -156,16 +184,29 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                         Some(index) => group.mems.push((idx, index)),
                                         None => group.regs.push(idx),
                                     }
+                                    group.vregs.push(vreg);
+                                    group.has_def |= defs.get(idx).copied().unwrap_or(false);
                                 };
                                 for (idx, op) in inst.ops.iter().enumerate() {
+                                    let orig = &orig_ops[idx];
                                     match op {
-                                        Operand::Reg(Reg::Spill(s)) | Operand::FixedReg(Reg::Spill(s), _) => add(*s, idx, None),
+                                        Operand::Reg(Reg::Spill(s)) | Operand::FixedReg(Reg::Spill(s), _) => {
+                                            let vreg = match orig {
+                                                Operand::Reg(r) | Operand::FixedReg(r, _) => r.vreg(),
+                                                _ => None,
+                                            };
+                                            add(*s, idx, None, vreg)
+                                        }
                                         Operand::Mem(m) => {
+                                            let orig = match orig {
+                                                Operand::Mem(m) => Some(m),
+                                                _ => None,
+                                            };
                                             if let Some(Reg::Spill(s)) = m.base {
-                                                add(s, idx, Some(false));
+                                                add(s, idx, Some(false), orig.and_then(|m| m.base).and_then(Reg::vreg));
                                             }
                                             if let Some(Reg::Spill(s)) = m.index {
-                                                add(s, idx, Some(true));
+                                                add(s, idx, Some(true), orig.and_then(|m| m.index).and_then(Reg::vreg));
                                             }
                                         }
                                         _ => {}
@@ -199,11 +240,26 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                                 smallvec::smallvec![Operand::Reg(Reg::Spill(*save)), Operand::Reg(Reg::P(*scratch))],
                                             ));
                                         }
-                                        insts.push(MInst::new(
-                                            OpId::MOVE,
-                                            crate::machine::Width::W64,
-                                            smallvec::smallvec![Operand::Reg(Reg::P(*scratch)), Operand::Reg(spill)],
-                                        ));
+                                        // An address or constant recomputes
+                                        // more cheaply than it reloads, and
+                                        // the recomputation does not depend
+                                        // on the slot. Only a group that only
+                                        // reads the value qualifies; a
+                                        // read-modify-write has to round-trip.
+                                        let remat = match (save, group.has_def) {
+                                            (None, false) => group.remat_value().and_then(|v| remats.get(&v)).cloned(),
+                                            _ => None,
+                                        };
+                                        if let Some(mut remat) = remat {
+                                            remat.ops[0] = Operand::Reg(Reg::P(*scratch));
+                                            insts.push(remat);
+                                        } else {
+                                            insts.push(MInst::new(
+                                                OpId::MOVE,
+                                                crate::machine::Width::W64,
+                                                smallvec::smallvec![Operand::Reg(Reg::P(*scratch)), Operand::Reg(spill)],
+                                            ));
+                                        }
                                         for &idx in &group.regs {
                                             inst.ops[idx] = Operand::Reg(Reg::P(*scratch));
                                         }
@@ -216,11 +272,15 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                                 }
                                             }
                                         }
-                                        post_insts.push(MInst::new(
-                                            OpId::MOVE,
-                                            crate::machine::Width::W64,
-                                            smallvec::smallvec![Operand::Reg(spill), Operand::Reg(Reg::P(*scratch))],
-                                        ));
+                                        // Only a definition writes the slot;
+                                        // a read-only reload leaves it intact.
+                                        if group.has_def {
+                                            post_insts.push(MInst::new(
+                                                OpId::MOVE,
+                                                crate::machine::Width::W64,
+                                                smallvec::smallvec![Operand::Reg(spill), Operand::Reg(Reg::P(*scratch))],
+                                            ));
+                                        }
                                         if let Some(save) = save {
                                             post_insts.push(MInst::new(
                                                 OpId::MOVE,
@@ -333,11 +393,32 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                             insts.extend(post_insts);
                         }
                         regalloc2::InstOrEdit::Edit(Edit::Move { from, to }) => {
-                            insts.push(MInst::new(
-                                OpId::MOVE,
-                                crate::machine::Width::W64,
-                                smallvec::smallvec![Operand::Reg(resolve(*to)), Operand::Reg(resolve(*from))],
-                            ));
+                            let dst = resolve(*to);
+                            let remat = match (dst, from.kind()) {
+                                (Reg::P(_), regalloc2::AllocationKind::Stack) => {
+                                    let slot = from.as_stack().expect("stack allocation").index();
+                                    let next = items[pos + 1..].iter().find_map(|item| match item {
+                                        regalloc2::InstOrEdit::Inst(i) => Some(i.index()),
+                                        _ => None,
+                                    });
+                                    let v = next.and_then(|next| {
+                                        let point = regalloc2::ProgPoint::before(RaInst::new(next));
+                                        reload_vreg_at(&reloads, slot as u32, point)
+                                    });
+                                    v.and_then(|v| remats.get(&v)).cloned()
+                                }
+                                _ => None,
+                            };
+                            if let Some(mut remat) = remat {
+                                remat.ops[0] = Operand::Reg(dst);
+                                insts.push(remat);
+                            } else {
+                                insts.push(MInst::new(
+                                    OpId::MOVE,
+                                    crate::machine::Width::W64,
+                                    smallvec::smallvec![Operand::Reg(dst), Operand::Reg(resolve(*from))],
+                                ));
+                            }
                         }
                     }
                 }
@@ -619,6 +700,104 @@ fn ra_operand_count(inst: &MInst) -> usize {
     n
 }
 
+/// Which operands of `inst` the allocator sees as definitions, in
+/// operand-list positions. Mirrors `Adapter::collect_operands`.
+fn def_operands(isa: &'static dyn TargetIsa, inst: &MInst) -> Vec<bool> {
+    let mut defs = vec![false; inst.ops.len()];
+    if inst.op == OpId::MOVE {
+        defs[0] = true;
+        return defs;
+    }
+    if inst.op.is_pseudo() {
+        return defs;
+    }
+    let spec = isa.opcodes().spec(inst.op);
+    if spec.flags.call {
+        return defs;
+    }
+    for (i, slot) in spec.slots.iter().enumerate() {
+        if i < defs.len() && slot.def {
+            defs[i] = true;
+        }
+    }
+    defs
+}
+
+/// Values the target can recompute instead of reloading from a spill
+/// slot, keyed by vreg. Only values with exactly one definition qualify:
+/// a merge block's parameter, or any value written twice, must reload.
+fn rematerializable_values(f: &MFunction, isa: &'static dyn TargetIsa) -> std::collections::HashMap<VReg, MInst> {
+    use std::collections::hash_map::Entry;
+    let mut defs: std::collections::HashMap<VReg, Option<MInst>> = std::collections::HashMap::new();
+    let mut note = |v: VReg, template: Option<MInst>| match defs.entry(v) {
+        Entry::Vacant(e) => {
+            e.insert(template);
+        }
+        Entry::Occupied(mut e) => *e.get_mut() = None,
+    };
+    for block in &f.blocks {
+        for inst in &block.insts {
+            let def = if inst.op == OpId::MOVE {
+                match inst.ops[0] {
+                    Operand::Reg(Reg::V(v)) => Some(v),
+                    _ => None,
+                }
+            } else if inst.op.is_pseudo() {
+                None
+            } else {
+                let spec = isa.opcodes().spec(inst.op);
+                spec.slots
+                    .iter()
+                    .zip(&inst.ops)
+                    .find_map(|(slot, op)| match op {
+                        Operand::Reg(Reg::V(v)) if slot.def => Some(*v),
+                        _ => None,
+                    })
+            };
+            if let Some(v) = def {
+                note(v, isa.rematerialize(inst));
+            }
+        }
+    }
+    defs.into_iter().filter_map(|(v, template)| Some((v, template?))).collect()
+}
+
+/// Spill-slot contents by program point, from the allocator's value
+/// location metadata: `slot -> [(from, to, vreg)]`.
+fn remat_reloads(out: &regalloc2::Output) -> std::collections::HashMap<u32, Vec<(regalloc2::ProgPoint, regalloc2::ProgPoint, VReg)>> {
+    let mut map: std::collections::HashMap<u32, Vec<_>> = std::collections::HashMap::new();
+    for &(label, from, to, alloc) in &out.debug_locations {
+        if alloc.kind() != regalloc2::AllocationKind::Stack {
+            continue;
+        }
+        if let Some(slot) = alloc.as_stack() {
+            map.entry(slot.index() as u32).or_default().push((from, to, VReg(label)));
+        }
+    }
+    map
+}
+
+/// The value a reload edit reads out of `slot` just before `point`.
+/// The allocator's edits name only the allocation, so the value comes
+/// from the location metadata; a slot reused by overlapping ranges is
+/// ambiguous, and the edit then stays a plain load.
+fn reload_vreg_at(
+    reloads: &std::collections::HashMap<u32, Vec<(regalloc2::ProgPoint, regalloc2::ProgPoint, VReg)>>,
+    slot: u32,
+    point: regalloc2::ProgPoint,
+) -> Option<VReg> {
+    let mut found: Option<VReg> = None;
+    for &(from, to, v) in reloads.get(&slot)? {
+        if from <= point && point <= to {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(v);
+        }
+    }
+    found
+}
+
 fn apply_allocs(inst: &mut MInst, allocs: &[Allocation], resolve: &impl Fn(Allocation) -> Reg) {
     // Allocations arrive in the order regalloc2 saw operands; walk the
     // instruction rebuilding only the vreg operands in that order.
@@ -696,6 +875,10 @@ struct Adapter<'a> {
     succs: Vec<Vec<regalloc2::Block>>,
     preds: Vec<Vec<regalloc2::Block>>,
     block_params: Vec<Vec<RaVReg>>,
+    /// Value-location labels: every rematerializable vreg over the whole
+    /// function, so the allocator reports which vreg a spill slot holds
+    /// at each program point (see `reload_vreg_at`).
+    debug_labels: Vec<(RaVReg, RaInst, RaInst, u32)>,
 }
 
 impl<'a> Adapter<'a> {
@@ -705,7 +888,7 @@ impl<'a> Adapter<'a> {
         ra_class(self.f.vreg_class[v.0 as usize])
     }
 
-    fn new(f: &'a MFunction, isa: &'static dyn TargetIsa) -> Self {
+    fn new(f: &'a MFunction, isa: &'static dyn TargetIsa, remats: &std::collections::HashMap<VReg, MInst>) -> Self {
         let ops = isa.opcodes();
         let mut a = Adapter {
             f,
@@ -725,6 +908,7 @@ impl<'a> Adapter<'a> {
                 .collect(),
             preds: vec![Vec::new(); f.blocks.len()],
             block_params: Vec::new(),
+            debug_labels: Vec::new(),
         };
         a.block_params = f
             .blocks
@@ -827,6 +1011,16 @@ impl<'a> Adapter<'a> {
                 }
             }
         }
+        // Label the rematerializable values for the whole function: the
+        // allocator then reports which one lives in each spill slot at
+        // each program point, which is what a reload edit needs to know.
+        let num_insts = a.inst_loc.len();
+        let mut remat_vregs: Vec<VReg> = remats.keys().copied().collect();
+        remat_vregs.sort_by_key(|v| v.0);
+        a.debug_labels = remat_vregs
+            .iter()
+            .map(|v| (RaVReg::new(v.0 as usize, a.vclass(*v)), RaInst::new(0), RaInst::new(num_insts), v.0))
+            .collect();
         a
     }
 
@@ -1205,6 +1399,10 @@ impl<'a> RaFunctionTrait for Adapter<'a> {
 
     fn num_vregs(&self) -> usize {
         self.f.num_vregs as usize
+    }
+
+    fn debug_value_labels(&self) -> &[(RaVReg, RaInst, RaInst, u32)] {
+        &self.debug_labels
     }
 
     fn spillslot_size(&self, class: RaRegClass) -> usize {

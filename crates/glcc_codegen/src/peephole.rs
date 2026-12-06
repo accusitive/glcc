@@ -304,8 +304,9 @@ pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
             }
             let consumer = &mut block.insts[i + 1];
             let slot = isa.memory_source_slot(consumer);
+            let source_width = isa.memory_source_width(consumer);
             let foldable = slot.is_some_and(|slot| {
-                consumer.width == width && matches!(consumer.ops.get(slot), Some(Operand::Reg(Reg::V(v))) if *v == result)
+                source_width == width && matches!(consumer.ops.get(slot), Some(Operand::Reg(Reg::V(v))) if *v == result)
             });
             if !foldable {
                 i += 1;

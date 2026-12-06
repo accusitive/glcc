@@ -3,7 +3,7 @@
 //! data here where possible; code lives behind small trait methods only
 //! where data cannot express it.
 
-use crate::machine::{MFunction, OpId, PReg, RegClass};
+use crate::machine::{MFunction, MInst, OpId, PReg, RegClass, Width};
 
 /// Static description of every physical register the target names.
 /// The position in `pregs` is the allocator's preg index; `hw` carries
@@ -226,6 +226,22 @@ pub trait TargetIsa: Sync {
     /// a load's single consumer through this slot, so `load; add`
     /// becomes one `add mem, reg`.
     fn memory_source_slot(&self, _inst: &crate::machine::MInst) -> Option<usize> {
+        None
+    }
+
+    /// Width of the memory read when [`memory_source_slot`] folds a
+    /// load into `inst`. Extending moves read a narrower source than
+    /// their destination, so they override this; everything else reads
+    /// at the instruction's own width.
+    fn memory_source_width(&self, inst: &MInst) -> Width {
+        inst.width
+    }
+
+    /// A machine instruction that recomputes `inst`'s result from
+    /// constants, symbols, or the frame alone — never from a register
+    /// whose value may have been clobbered. The allocator may re-emit
+    /// it at a spill reload instead of loading the value back.
+    fn rematerialize(&self, _inst: &MInst) -> Option<MInst> {
         None
     }
 
