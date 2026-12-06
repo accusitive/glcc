@@ -162,7 +162,15 @@ fn should_hoist(func: &Function, inst: Inst, loop_blocks: &HashSet<Block>, uses:
         return false;
     }
     let kind = &func.insts[inst].kind;
-    if !kind.is_pure() && !hoistable_load(func, inst, loop_blocks, non_escaping) {
+    // A global's address is free to rematerialize (`lea sym(%rip)`), and
+    // keeping it in a value prevents the backend from folding it into the
+    // memory operand that uses it. Hoisting it only makes it live across
+    // the loop, so a loop with many global accesses spills them all.
+    if matches!(kind, InstKind::GlobalAddr { .. }) {
+        return false;
+    }
+    let load = hoistable_load(func, inst, loop_blocks, non_escaping);
+    if !kind.is_pure() && !load {
         return false;
     }
     let mut invariant = true;

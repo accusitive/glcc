@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::{Const, IcmpPred, InstData, InstKind, Terminator, ValueData};
+use crate::ir::{Const, Global, IcmpPred, InstData, InstKind, Terminator, ValueData};
 use crate::ty::{Signature, Ty};
 use crate::verify::verify_func;
 
@@ -108,11 +108,58 @@ fn hoists_invariants_to_the_preheader() {
     assert!(verify_func(&func).is_empty());
 }
 
+/// A global's address is free to rematerialize, and materializing it at
+/// the use lets the backend fold it into the memory operand. Hoisting it
+/// would only make it live across the loop body.
+#[test]
+fn keeps_global_addresses_in_the_loop() {
+    let sig = Signature::new(vec![Ty::Bool], Ty::Void);
+    let (mut func, entry) = Function::new("f", sig);
+    let cond = param(&mut func, entry, Ty::Bool, 0);
+    let header = func.push_block(vec![]);
+    let latch = func.push_block(vec![]);
+    let exit = func.push_block(vec![]);
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: Default::default(),
+    });
+    func.blocks[header].term = Some(Terminator::CondBr {
+        cond,
+        then_block: latch,
+        else_block: exit,
+        then_args: Default::default(),
+        else_args: Default::default(),
+    });
+    let addr = emit(
+        &mut func,
+        latch,
+        InstKind::GlobalAddr { global: Global::from_usize(0) },
+        Ty::ptr(Ty::int(32)),
+    );
+    let read = emit(
+        &mut func,
+        latch,
+        InstKind::Load { addr, flags: crate::ir::MemFlags::plain() },
+        Ty::int(32),
+    );
+    let one = func.push_const(Const::Int { bits: 32, value: 1 });
+    emit(&mut func, latch, InstKind::Add(read, one), Ty::int(32));
+    func.blocks[latch].term = Some(Terminator::Br {
+        dest: header,
+        args: Default::default(),
+    });
+    func.blocks[exit].term = Some(Terminator::Return { val: None });
+
+    Licm.run(&mut func);
+    let latch_kinds = kinds_in(&func, latch);
+    assert!(matches!(latch_kinds[0], InstKind::GlobalAddr { .. }), "{latch_kinds:?}");
+    assert!(matches!(latch_kinds[1], InstKind::Load { .. }), "{latch_kinds:?}");
+}
+
 /// Division may trap: it is not pure, so it and everything reading
 /// it stay in the loop whatever their operands are.
 #[test]
-fn keeps_trapping_arithmetic_in_the_loop() {
-    let sig = Signature::new(vec![Ty::int(32), Ty::Bool], Ty::Void);
+fn keeps_trapping_arithmetic_in_the_loop() {    let sig = Signature::new(vec![Ty::int(32), Ty::Bool], Ty::Void);
     let (mut func, entry) = Function::new("f", sig);
     let x = param(&mut func, entry, Ty::int(32), 0);
     let cond = param(&mut func, entry, Ty::Bool, 1);

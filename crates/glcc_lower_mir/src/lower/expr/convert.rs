@@ -12,7 +12,19 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         globals: &HashMap<fe::sema::DeclId, mir::Global>,
         expr: &fe::check::CheckedExpr,
     ) -> mir::Value {
+        // `&&`/`||` already decide a 0/1 truth value; lowering them
+        // straight to `Bool` keeps that value from being widened to the
+        // C result type and immediately narrowed again by the test.
+        if let fe::check::CheckedExprKind::Binary(op @ (fe::parse::BinaryOp::And | fe::parse::BinaryOp::Or), lhs, rhs) = &expr.kind {
+            return self.logical(module, func, frame, funcs, externs, globals, op, lhs, rhs, &mir::Ty::Bool);
+        }
         let value = self.expr_value(module, func, frame, funcs, externs, globals, expr);
+        // A comparison or `!` lowers to `zext (cond != 0)`. When the
+        // value is tested right away, the zero-extension and the second
+        // truth test cancel: use the `Bool` directly.
+        if let Some(inner) = bool_extension(func, value) {
+            return inner;
+        }
         self.bool_of_value(func, frame, value, &expr.ty)
     }
 
@@ -258,4 +270,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             self.emit(func, frame, mir::InstKind::And(value, mask), int_ty)
         }
     }
+}
+
+/// The `Bool` behind `value` when it is a zero/sign extension of one.
+fn bool_extension(func: &mir::Function, value: mir::Value) -> Option<mir::Value> {
+    let mir::Def::Inst(inst) = func.values[value].def else {
+        return None;
+    };
+    let inner = match func.insts[inst].kind {
+        mir::InstKind::Zext(inner) | mir::InstKind::Sext(inner) => inner,
+        _ => return None,
+    };
+    (func.values[inner].ty == mir::Ty::Bool).then_some(inner)
 }
