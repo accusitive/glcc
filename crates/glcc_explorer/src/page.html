@@ -26,6 +26,7 @@
   <span class="tag" title="the compiler runs here, in wasm; only objdump is proxied">glcc-in-wasm</span>
   <label>opt <select id="opt"><option value="0">-O0</option><option value="1">-O2</option><option value="2">-Oz</option></select></label>
   <label>target <select id="target"><option value="0" selected>x86_64</option><option value="1">aarch64</option><option value="2">riscv64</option></select></label>
+  <label title="code generator: cranelift (production) or the in-repo native backend (x86_64, aarch64; not riscv64)">backend <select id="backend"><option value="0" selected>cranelift</option><option value="1">native</option></select></label>
   <label title="-std=: parser dialect and __STDC_VERSION__">std <select id="std"><option value="0" selected>default</option><option value="1">c89</option><option value="2">c99</option><option value="3">c11</option><option value="4">c17</option><option value="5">c23</option><option value="6">c2y</option></select></label>
   <label title="-fglcc-async: __attribute__((async)) coroutines, _Future(T), __builtin_await"><input type="checkbox" id="asyncflag" checked> async</label>
   <button id="go">Compile</button>
@@ -112,6 +113,15 @@ let timer = null;
 let last = null;
 
 const schedule = () => { clearTimeout(timer); timer = setTimeout(go, 600); };
+
+// The native backend has no RISC-V support, so the target list follows
+// the selected backend instead of failing the compile after the fact.
+function syncTargets() {
+  const nativeBackend = $('backend').value === '1';
+  const riscv = $('target').querySelector('option[value="2"]');
+  riscv.disabled = nativeBackend;
+  if (nativeBackend && $('target').value === '2') $('target').value = '0';
+}
 
 const MARKER_OWNER = 'glcc';
 
@@ -260,7 +270,7 @@ async function go() {
     const ptr = wasm.glcc_alloc(bytes.length);
     try {
       new Uint8Array(memory.buffer, ptr, bytes.length).set(bytes);
-      const flags = ($('asyncflag').checked ? 1 : 0) | (Number($('std').value) << 1);
+      const flags = ($('asyncflag').checked ? 1 : 0) | (Number($('std').value) << 1) | (Number($('backend').value) << 4);
       const jsonLen = wasm.glcc_compile(ptr, bytes.length, Number($('opt').value), Number($('target').value), flags);
       json = JSON.parse(decoder.decode(wasmBytes(wasm.glcc_result_ptr(), jsonLen)));
       object = wasmBytes(wasm.glcc_object_ptr(), wasm.glcc_object_len());
@@ -362,6 +372,7 @@ function registerLanguages() {
         minimap: { enabled: false }, scrollBeyondLastLine: false, fontSize: 12,
       });
       showMir();
+      syncTargets();
       go();
     });
   };
@@ -374,6 +385,8 @@ if (hashView) $('mirview').value = hashView;
 
 $('go').onclick = go;
 $('mirview').onchange = showMir;
+$('backend').onchange = () => { syncTargets(); schedule(); };
+$('target').onchange = schedule;
 document.addEventListener('keydown', (e) => {
   if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') { e.preventDefault(); go(); }
 });

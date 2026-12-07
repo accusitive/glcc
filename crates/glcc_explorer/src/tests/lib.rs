@@ -85,6 +85,45 @@ fn options_map_to_target_and_std_flags() {
 }
 
 #[test]
+fn backend_names_and_the_wasm_flag_map_to_backends() {
+    assert_eq!(Backend::from_name("cranelift"), Some(Backend::Cranelift));
+    assert_eq!(Backend::from_name("native"), Some(Backend::Native));
+    assert_eq!(Backend::from_name("template"), None);
+    assert_eq!(Backend::default(), Backend::Cranelift);
+    assert_eq!(Backend::Native.name(), "native");
+    assert_eq!(backend_from_flag(0), Backend::Cranelift);
+    assert_eq!(backend_from_flag(1), Backend::Cranelift);
+    assert_eq!(backend_from_flag(1 << 4), Backend::Native);
+    assert_eq!(backend_from_flag((1 << 4) | 1 | (5 << 1)), Backend::Native);
+}
+
+#[test]
+fn native_backend_emits_an_object() {
+    for target in [FrontendTarget::X86_64, FrontendTarget::AARCH64] {
+        let opts = Options {
+            backend: Backend::Native,
+            target: Some(target),
+            ..opts()
+        };
+        let out = compile("int add(int a, int b) { return a + b; }", &opts);
+        assert!(out.success, "target {target:?} errors: {:?}", out.errors);
+        assert!(out.object_len > 0, "target {target:?} emitted no object");
+    }
+}
+
+#[test]
+fn native_backend_reports_an_unsupported_target() {
+    let opts = Options {
+        backend: Backend::Native,
+        target: Some(FrontendTarget::RISCV64),
+        ..opts()
+    };
+    let out = compile("int add(int a, int b) { return a + b; }", &opts);
+    assert!(!out.success);
+    assert!(out.errors.iter().any(|e| e.contains("does not support")), "errors: {:?}", out.errors);
+}
+
+#[test]
 fn native_pp_expands_object_macros_without_clang() {
     let opts = Options {
         preprocess: true,

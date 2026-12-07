@@ -40,6 +40,15 @@ for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64'], [2, 'riscv64']]) {
   check(`${name} emits object bytes`, object.length === json.object_len && object.length > 0, `${object.length} bytes`);
 }
 
+// Bit 4 of flags selects the native backend (0 = Cranelift).
+for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64']]) {
+  const { json, object } = compile('int add(int a, int b) { return a + b; }', 0, target, 1 << 4);
+  check(`native ${name} compile succeeds`, json.success, JSON.stringify(json.errors));
+  check(`native ${name} emits object bytes`, object.length === json.object_len && object.length > 0, `${object.length} bytes`);
+}
+const { json: nativeRiscvJson } = compile('int add(int a, int b) { return a + b; }', 0, 2, 1 << 4);
+check('native riscv64 reports an unsupported target', !nativeRiscvJson.success && nativeRiscvJson.errors.some((e) => e.includes('does not support')), JSON.stringify(nativeRiscvJson.errors));
+
 const { json: optJson } = compile('int add(int a, int b) { return a + b; }', 1, 0);
 check('optimized compile succeeds', optJson.success, JSON.stringify(optJson.errors));
 check('o1 optimized MIR differs from raw', optJson.mir !== optJson.mir_raw);

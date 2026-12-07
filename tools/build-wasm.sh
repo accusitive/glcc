@@ -2,9 +2,9 @@
 # Build the in-browser glcc compiler module.
 #
 # The page (crates/glcc_explorer/src/page.html) runs the whole
-# pipeline -- glcc_pp, frontend, MIR, Cranelift codegen for
-# x86_64/aarch64/riscv64 -- inside this wasm module. Only disassembly
-# stays on the server: the page POSTs the object bytes to /disasm.
+# pipeline -- glcc_pp, frontend, MIR, then Cranelift or the native
+# backend -- inside this wasm module. Only disassembly stays on the
+# server: the page POSTs the object bytes to /disasm.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

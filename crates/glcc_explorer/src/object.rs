@@ -1,33 +1,48 @@
-//! MIR → object, through the shared Cranelift backend adapter.
+//! MIR → object, through the shared backend adapters.
 //!
 //! The explorer used to drive `glcc_lower_cl` itself; `glcc_backend` now
 //! owns that pipeline (EH, `.init_array`, `__ptr32` relocations, DWARF),
-//! so this module only builds [`EmitOptions`] and contains the panic.
+//! so this module only selects an adapter, builds [`EmitOptions`], and
+//! contains the panic.
 
-use glcc_backend::{CraneliftBackend, EmitOptions, MirBackend};
+use glcc_backend::{CraneliftBackend, EmitOptions, MirBackend, NativeBackend};
 use glcc_frontend::target::Target as FrontendTarget;
 
+use crate::Backend;
 use crate::util::panic_message;
 
 /// Emit a relocatable object for inspection. Never panics: backend
 /// panics become the same `codegen error: ...` string as before.
 ///
 /// `pic` is always on (the explorer only inspects objects, it never
-/// links them), matching the old hand-rolled pipeline.
-pub(crate) fn emit(module: &glcc_mir::Module, target: FrontendTarget, opt: glcc_mir::OptLevel) -> Result<Vec<u8>, String> {
+/// links them), matching the old hand-rolled pipeline. The native
+/// backend ignores it.
+pub(crate) fn emit(module: &glcc_mir::Module, backend: Backend, target: FrontendTarget, opt: glcc_mir::OptLevel) -> Result<Vec<u8>, String> {
+    let target = match backend {
+        Backend::Cranelift => cranelift_target(target),
+        Backend::Native => target,
+    };
     let options = EmitOptions {
-        target: backend_target(target),
+        target,
         debug: false,
         pic: true,
         opt_level: opt,
         kernel_code_model: false,
     };
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| CraneliftBackend::new().emit(module, &options)));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_backend(backend, module, &options)));
     match outcome {
-        Ok(Ok(emitted)) => Ok(emitted.object),
+        Ok(Ok(object)) => Ok(object),
         Ok(Err(error)) => Err(format!("codegen error: {error}")),
         Err(payload) => Err(format!("codegen error: {}", panic_message(payload.as_ref()))),
     }
+}
+
+fn run_backend(backend: Backend, module: &glcc_mir::Module, options: &EmitOptions) -> Result<Vec<u8>, String> {
+    let emitted = match backend {
+        Backend::Cranelift => CraneliftBackend::new().emit(module, options),
+        Backend::Native => NativeBackend::new().emit(module, options),
+    };
+    emitted.map(|emitted| emitted.object)
 }
 
 /// `CraneliftBackend` asks `cranelift_native` for the ISA when the
@@ -37,7 +52,7 @@ pub(crate) fn emit(module: &glcc_mir::Module, target: FrontendTarget, opt: glcc_
 /// The backend reads only `arch`/`os`/`env` for that choice, and Linux
 /// ignores `env`, so the emitted object is unchanged.
 #[cfg(target_arch = "wasm32")]
-fn backend_target(target: FrontendTarget) -> FrontendTarget {
+fn cranelift_target(target: FrontendTarget) -> FrontendTarget {
     if target.is_native() {
         FrontendTarget {
             env: glcc_frontend::target::Env::Gnu,
@@ -49,6 +64,6 @@ fn backend_target(target: FrontendTarget) -> FrontendTarget {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn backend_target(target: FrontendTarget) -> FrontendTarget {
+fn cranelift_target(target: FrontendTarget) -> FrontendTarget {
     target
 }

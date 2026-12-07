@@ -31,11 +31,46 @@ pub use json::{escape_json, output_json};
 /// and every other consumer share one definition.
 pub use glcc_mir::OptLevel;
 
+/// Which in-tree code generator turns MIR into an object.
+///
+/// Mirrors the driver's `-fbackend=<name>` for the two backends this
+/// crate links. Cranelift is the production backend and the default;
+/// the native backend is the in-repo machine-code path (x86-64,
+/// AArch64, and ppc64 Linux, plus x86-64 Windows; not RISC-V).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Backend {
+    #[default]
+    Cranelift,
+    Native,
+}
+
+impl Backend {
+    /// The `-fbackend=` spelling, also used by the CLI and wasm flag.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Backend::Cranelift => "cranelift",
+            Backend::Native => "native",
+        }
+    }
+
+    /// Parse a `-fbackend=`/`--backend=` value.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "cranelift" => Some(Backend::Cranelift),
+            "native" => Some(Backend::Native),
+            _ => None,
+        }
+    }
+}
+
 /// What to compile and how.
 #[derive(Debug, Clone, Default)]
 pub struct Options {
     pub opt: OptLevel,
     pub target: Option<FrontendTarget>,
+    /// Which code generator to run. Defaults to Cranelift, matching the
+    /// driver's preference when both backends are available.
+    pub backend: Backend,
     /// Run the preprocessor first when the source has preprocessor
     /// lines. On by default; disable for pure-language inputs or
     /// offline use.
@@ -155,7 +190,7 @@ pub fn prepare(source: &str, opts: &Options) -> Result<Prepared, Output> {
     let mir = glcc_mir::display::dump_module(&module);
     let mir_full = glcc_mir::display::dump_module_full(&module);
 
-    let object = match object::emit(&module, target, opts.opt) {
+    let object = match object::emit(&module, opts.backend, target, opts.opt) {
         Ok(object) => object,
         Err(e) => {
             return Err(Output {
@@ -230,6 +265,12 @@ pub fn target_from_code(code: u32) -> FrontendTarget {
         2 => FrontendTarget::RISCV64,
         _ => FrontendTarget::X86_64,
     }
+}
+
+/// Backend carried in bit 4 of `glcc_compile`'s `flags`: 0 = Cranelift,
+/// 1 = native.
+pub fn backend_from_flag(flags: u32) -> Backend {
+    if flags & (1 << 4) != 0 { Backend::Native } else { Backend::Cranelift }
 }
 
 /// Optimization code used across the wasm ABI: 0 = -O0, 1 = -O2-ish
