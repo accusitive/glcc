@@ -414,6 +414,26 @@ fn native_asm_goto_side_section_relocation_targets_the_jump_field() {
     assert_eq!(addends.len(), 2, "each side-section copy needs its own target: {addends:?}");
 }
 
+/// A naked function is exactly its asm: no prologue, no epilogue, and no
+/// compiler-generated return. The runtime's setjmp/longjmp rely on the
+/// first instruction running with the caller's `%rsp`.
+#[cfg(feature = "native")]
+#[test]
+fn naked_function_emits_its_asm_verbatim() {
+    let src = r#"
+        __attribute__((naked)) int inc(int x) {
+            __asm__("leal 1(%rdi), %eax\n\tret");
+        }
+    "#;
+    let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles")
+        .0;
+    use object::{Object as _, ObjectSection as _};
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let text = obj.section_by_name(".text").expect(".text").data().expect(".text data");
+    assert_eq!(text, [0x8d, 0x47, 0x01, 0xc3], "naked body was rewritten: {text:02x?}");
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn kernel_code_model_uses_absolute_address_constants() {
@@ -1391,6 +1411,16 @@ fn link_command_places_runtime_first() {
     assert_eq!(s, expect);
 }
 
+/// The mingw runtime is an archive, which the linker scans in order:
+/// it has to follow the objects that call into it, not precede them.
+#[test]
+fn link_command_places_runtime_archive_after_objects() {
+    let job = parse(&["--target=x86_64-w64-mingw32", "a.c"]);
+    let (_, args) = link_command(&job, &|_| OsString::from("a.o"), OsStr::new("a.exe"), false, Some(OsStr::new("/r/glccrt-mingw.a")), &[]);
+    let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    assert_eq!(s, ["-o", "a.exe", "a.o", "/r/glccrt-mingw.a"]);
+}
+
 /// AArch64 and RISC-V quad trampolines branch to libm's `sqrtl`
 /// and get a `-lm` right after the runtime; x86-64's combined
 /// runtime is self-contained and its link line carries none.
@@ -1602,8 +1632,7 @@ std::fs::write(
 )
 .unwrap();
 let obj = dir.join("ia.o");
-let job = parse(&["-fintegrated-as", "-c"]);
-let out = assemble_in_process(s.as_os_str(), &obj, glasm::Arch::X86_64);
+let out = assemble_in_process(s.as_os_str(), &obj, Target::X86_64);
 assert!(out.is_ok(), "{out:?}");
 let bytes = std::fs::read(&obj).unwrap();
 assert_eq!(&bytes[..4], &[

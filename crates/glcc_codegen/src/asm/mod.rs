@@ -1209,6 +1209,17 @@ mod tests {
     }
 
     #[test]
+    fn x87_naked_text_assembles() {
+        let text = "fldt (%rsi)\n\tfldt (%rdx)\n\tfaddp %st, %st(1)\n\tfstpt (%rdi)\n\tret\n";
+        match glasm::gas::assemble_to_elf(text, GArch::X86_64) {
+            Ok(_) => eprintln!("assemble_to_elf OK"),
+            Err(e) => panic!("assemble_to_elf failed: {e:?}"),
+        }
+        let (bytes, ..) = assemble_x86_64(text).expect("x87 text assembles");
+        assert_eq!(bytes, [0xdb, 0x2e, 0xdb, 0x2a, 0xde, 0xc1, 0xdb, 0x3f, 0xc3]);
+    }
+
+    #[test]
     fn renders_and_assembles_a_blob() {
         // Two register operands at stand-in r11: %0 is the output.
         let slots = vec![

@@ -871,6 +871,11 @@ pub struct Function {
     /// `__attribute__((noinline))`: the inline pass never inlines this
     /// function at its call sites.
     pub noinline: bool,
+    /// `__attribute__((naked))`: the body is a single basic-asm block and
+    /// the backend emits no prologue, epilogue, or implicit return. Only
+    /// backends that encode the asm in place (the native backend) lower
+    /// these; the others keep the per-TU assembler-text path.
+    pub naked: bool,
     /// Contains a call site that may return twice (`setjmp`): `longjmp`
     /// re-enters the function there with the registers of the first
     /// return, so slot promotion must leave locals in memory.
@@ -916,6 +921,7 @@ impl Function {
             inline: false,
             force_inline: false,
             noinline: false,
+            naked: false,
             returns_twice: false,
             coroutine: None,
             personality: None,

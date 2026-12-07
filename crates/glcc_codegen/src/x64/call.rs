@@ -291,7 +291,14 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             }
             let v = sel.value_vreg(mir, *arg);
             let (store_op, width) = if matches!(ty, glcc_mir::Ty::Float(_)) {
-                (if matches!(ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F64)) { Op::MovsdS } else { Op::MovssS }, Width::W64)
+                let op = if crate::sel::is_wide_float(ty) {
+                    Op::MovupsS
+                } else if matches!(ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F64)) {
+                    Op::MovsdS
+                } else {
+                    Op::MovssS
+                };
+                (op, Width::W64)
             } else {
                 (Op::Store, value_width(ty))
             };

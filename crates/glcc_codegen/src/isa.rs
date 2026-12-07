@@ -220,6 +220,15 @@ pub trait TargetIsa: Sync {
         None
     }
 
+    /// Opcode that loads a 16-byte F80/F128 value from memory into a
+    /// vector register (x86-64: `movups`). Wide-float constants have no
+    /// immediate form, so the framework fills a frame image and reads it
+    /// back through this. Targets without wide-float support leave it
+    /// `None` and reject the constant.
+    fn wide_float_load_op(&self) -> Option<OpId> {
+        None
+    }
+
     /// Operand index that this instruction's encoding reads directly
     /// from an `r/m` field, when it is a use and may hold a `Mem`
     /// operand in place of a register. The load-fold peephole rewrites

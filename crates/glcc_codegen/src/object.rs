@@ -310,7 +310,9 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
         p.function(&mf, isa);
         eprintln!("=== before RA ==={}", p.finish());
     }
-    if isa.needs_ra() {
+    // A naked body has no operands to allocate (its template names
+    // registers directly) and no control flow to colour.
+    if isa.needs_ra() && !f.naked {
         ra::allocate(&mut mf, isa);
         crate::peephole::drop_self_moves(&mut mf, isa);
         crate::peephole::drop_self_tests(&mut mf, isa);
@@ -320,7 +322,11 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
     if trace {
         eprintln!("TRACE: frame {}", f.name);
     }
-    frame::expand(&mut mf, isa);
+    // A naked function is exactly the asm its body names: no prologue,
+    // no epilogue, no frame.
+    if !f.naked {
+        frame::expand(&mut mf, isa);
+    }
     if trace {
         eprintln!("TRACE: done {}", f.name);
     }

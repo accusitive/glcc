@@ -67,6 +67,9 @@ impl AbiImpl for SysV {
                 }
             }
             Ty::Bool => self.param_loc(gp_used, fp_used, &Ty::Int { bits: 8 }),
+            // SysV passes `long double` wholly on the stack, 16-byte
+            // aligned; it never occupies an XMM argument register.
+            Ty::Float(glcc_mir::FloatKind::F80) => ParamLoc::Stack,
             Ty::Float(_) => {
                 if fp_used < regs::VEC_ARG_REGS.len() {
                     ParamLoc::Reg(regs::VEC_ARG_REGS[fp_used])

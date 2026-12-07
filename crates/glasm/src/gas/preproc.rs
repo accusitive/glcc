@@ -253,7 +253,7 @@ impl Preproc {
                     // GAS splits statements on top-level `;` before
                     // anything else: a macro call followed by more
                     // statements must not swallow them as arguments.
-                    let stmts = split_statements(&code);
+                    let stmts = split_statements(&code, self.mode);
                     if stmts.len() > 1 {
                         let rest: Vec<PPLine> = stmts[1..].iter().map(|s| (s.to_string(), line)).collect();
                         let mut first_stmts: Vec<PPLine> = vec![(stmts[0].to_string(), line)];
@@ -505,7 +505,7 @@ impl Preproc {
     /// expression, body, index to resume at, statements after a
     /// same-line `.endr` to re-queue).
     fn rept_block(&self, lines: &[PPLine], i: usize, code: &str, line: u32) -> PPResult<(String, Vec<PPLine>, usize, Vec<PPLine>)> {
-        let stmts = split_statements(code);
+        let stmts = split_statements(code, self.mode);
         if let Some(ep) = stmts.iter().position(|s| first_word(s).as_deref() == Some("endr")) {
             let count_text = stmts[0].trim()[".rept".len()..].trim().to_string();
             let body = stmts[1..ep].iter().filter(|s| !s.trim().is_empty()).map(|s| (s.to_string(), line)).collect();
@@ -521,7 +521,7 @@ impl Preproc {
     /// `.irp`/`.irpc` block layout, same split as `rept_block`.
     fn irp_block(&self, lines: &[PPLine], i: usize, code: &str, word: &str, line: u32) -> PPResult<(String, Vec<PPLine>, usize, Vec<PPLine>)> {
         let wlen = word.len() + 1; // the mnemonic plus its leading dot
-        let stmts = split_statements(code);
+        let stmts = split_statements(code, self.mode);
         if let Some(ep) = stmts.iter().position(|s| first_word(s).as_deref() == Some("endr")) {
             let header = stmts[0].trim()[wlen..].trim().to_string();
             let body = stmts[1..ep].iter().filter(|s| !s.trim().is_empty()).map(|s| (s.to_string(), line)).collect();

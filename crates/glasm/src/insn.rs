@@ -17,6 +17,8 @@ pub mod op {
     pub const BITS16: u64 = 1 << 33;
     pub const BITS32: u64 = 1 << 34;
     pub const BITS64: u64 = 1 << 35;
+    /// x87 80-bit extended-precision memory operands (`fldt`, `fstpt`).
+    pub const BITS80: u64 = 1 << 36;
     pub const BITS128: u64 = 1 << 37;
     pub const BITS256: u64 = 1 << 38;
     pub const BITS512: u64 = 1 << 39;

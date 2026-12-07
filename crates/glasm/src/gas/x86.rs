@@ -146,6 +146,13 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
     if SIZED_NO_OPERAND.contains(&mn) && crate::parse::opcode_index(mn).is_some() {
         return insn(leak(mn), None, None, false);
     }
+    // x87 memory forms carry GAS size suffixes whose meaning is not the
+    // generic b/w/l/q one: `fldl` loads a 64-bit double (not a 32-bit
+    // dword), `fldt` an 80-bit extended value, and the integer forms
+    // (`fild`/`fist`/`fistp`) use s/l/q for 16/32/64 bits.
+    if let Some((base, size)) = x87_size_suffix(mn) {
+        return insn(leak(base), Some(size), None, false);
+    }
     // Integer forms take precedence over same-named SSE mnemonics
     // (movq the SSE move vs movq the integer alias).
     if let Some((base, size)) = strip_size_suffix(mn) {
@@ -176,6 +183,27 @@ fn parse_two_suffixes(rest: &str) -> (u64, u64) {
     let src = it.next().map(bits).unwrap_or(op::BITS8);
     let dst = it.next().map(bits).unwrap_or(op::BITS64);
     (src, dst)
+}
+
+/// x87 memory-form suffix decode. Float forms use `s`/`l`/`t` for
+/// 32/64/80 bits; integer forms use `s`/`l`/`q` for 16/32/64 bits.
+fn x87_size_suffix(mn: &str) -> Option<(&str, u64)> {
+    let (base, suffix) = mn.split_at(mn.len().checked_sub(1)?);
+    let integer = matches!(base, "fild" | "fist" | "fistp" | "fisttp");
+    let float_form = matches!(
+        base,
+        "fld" | "fst" | "fstp" | "fadd" | "fsub" | "fsubr" | "fmul" | "fdiv" | "fdivr" | "fcom" | "fcomp"
+    );
+    let size = match (suffix, integer, float_form) {
+        ("s", true, _) => op::BITS16,
+        ("l", true, _) => op::BITS32,
+        ("q", true, _) => op::BITS64,
+        ("s", false, true) => op::BITS32,
+        ("l", false, true) => op::BITS64,
+        ("t", false, true) => op::BITS80,
+        _ => return None,
+    };
+    crate::parse::opcode_index(base).map(|_| (base, size))
 }
 
 fn strip_size_suffix(mn: &str) -> Option<(&str, u64)> {

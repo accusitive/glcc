@@ -14,7 +14,7 @@ use glcc_frontend::span::take_diagnostic_emitted;
 use glcc_frontend::target::Target;
 use glcc_mir::OptLevel;
 
-use super::asm::{assemble_asm_text, assemble_cmd, assemble_in_process, integrated_as_arch, integrated_as_ok, merge_objects};
+use super::asm::{assemble_asm_text, assemble_cmd, assemble_in_process, integrated_as_ok, merge_objects};
 use super::backend::{emit_object, Backend};
 use super::edg::{edg_backend, fe_translate, EdgBackend};
 use super::job::{has_compilable, language, warn_unused_link_inputs, Action, ErrorFormat, Flavor, Input, Job, Lang, OrderItem};
@@ -84,18 +84,25 @@ pub(crate) fn lower_source_to_mir(
 ) -> std::result::Result<(glcc_mir::Module, String), ()> {
     let arena = glcc_frontend::bumpalo::Bump::new();
     let (sema, interner, tu) = parse_source(src, &arena, flavor, target, async_enabled, lang, error_format)?;
+    // The native x86-64 backend encodes inline asm in place, so a naked
+    // body becomes an ordinary MIR function there. Cranelift (and the
+    // other native targets, whose asm planner is not written yet) cannot,
+    // so their naked definitions stay in the per-TU `.s`.
+    let naked_in_place = backend == Backend::Native && target.arch == glcc_frontend::target::Arch::X86_64;
     // File-scope asm becomes assembler text for the per-TU `.s`
-    // pipeline: the Cranelift object cannot carry raw text.
+    // pipeline: neither object format carries raw text.
     let mut asm_text = String::new();
     for (template, _) in &sema.toplevel_asm {
         asm_text.push_str(template);
         asm_text.push('\n');
     }
-    asm_text.push_str(&glcc_lower_mir::naked_asm_text(&sema, &interner, &tu));
+    if !naked_in_place {
+        asm_text.push_str(&glcc_lower_mir::naked_asm_text(&sema, &interner, &tu));
+    }
     if let Some(path) = std::env::var_os("GLCC_TOPASM_DUMP") {
         let _ = std::fs::write(path, &asm_text);
     }
-    let mut mir_module = glcc_lower_mir::lower_translation_unit(&sema, &interner, &tu);
+    let mut mir_module = glcc_lower_mir::lower_translation_unit_with(&sema, &interner, &tu, glcc_lower_mir::LowerOptions { naked_in_place });
     // Coroutines become start/resume pairs before any optimization,
     // and regardless of the opt level: `await` has no lowering of
     // its own, and the pass is inert without `-fglcc-async` (no
@@ -781,7 +788,7 @@ pub(crate) fn do_compile(ctx: &Ctx, job: &Job, scratch: Option<&TempDir>) -> Out
                         } else {
                             (PathBuf::from(&input.path), None)
                         };
-                        assemble_in_process(asm_path.as_os_str(), &out, integrated_as_arch(job.target).expect("checked by integrated_as_ok")).inspect_err(|_| {
+                        assemble_in_process(asm_path.as_os_str(), &out, job.target).inspect_err(|_| {
                             if std::env::var_os("GLCC_DUMP_FAILED_ASM").is_some() {
                                 let _ = std::fs::copy(&asm_path, "/tmp/glcc-failed.s");
                             }

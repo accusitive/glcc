@@ -46,6 +46,17 @@ pub(crate) fn split_global_relocs(relocs: GlobalRelocs) -> (Vec<(u64, mir::DataR
     (native, narrow)
 }
 
+/// Lowering switches the caller picks. The defaults preserve the
+/// historic behaviour of emitting naked bodies as per-TU assembler text.
+#[derive(Clone, Copy, Default)]
+pub struct LowerOptions {
+    /// Lower `__attribute__((naked))` definitions as an in-place basic-asm
+    /// block in the emitted function instead of leaving them for the
+    /// per-TU assembler text. Only a backend that encodes inline asm in
+    /// place (the native backend) may set this.
+    pub naked_in_place: bool,
+}
+
 /// Shared lowering context: checked semantic facts plus global symbols.
 /// Everything else (the MIR function under construction and its frame)
 /// threads through as explicit arguments, so nothing aliases.
@@ -249,6 +260,11 @@ fn skips_extern_inline(sema: &fe::sema::Sema, id: fe::sema::DeclId, binding: &fe
 
 /// Lower a whole checked translation unit to a MIR module.
 pub fn lower_translation_unit(sema: &fe::sema::Sema, interner: &fe::lexer::Interner, tu: &fe::parse::TranslationUnit) -> mir::Module {
+    lower_translation_unit_with(sema, interner, tu, LowerOptions::default())
+}
+
+/// Lower a whole checked translation unit, with backend-selected options.
+pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::Interner, tu: &fe::parse::TranslationUnit, opts: LowerOptions) -> mir::Module {
     let lx = Lowerer {
         sema,
         interner,
@@ -295,9 +311,10 @@ pub fn lower_translation_unit(sema: &fe::sema::Sema, interner: &fe::lexer::Inter
                         }
                         continue;
                     }
-                    if binding.naked {
-                        // Naked definitions are emitted as assembler
-                        // text; callers link against the symbol.
+                    if binding.naked && !opts.naked_in_place {
+                        // The backend cannot encode a naked body in
+                        // place, so it is emitted as assembler text and
+                        // callers link against the symbol.
                         if !externs.contains_key(id) {
                             let sig = lx.func_sig(binding);
                             let name = lx.symbol_name(binding, *id);
@@ -432,8 +449,22 @@ pub fn lower_translation_unit(sema: &fe::sema::Sema, interner: &fe::lexer::Inter
     let mut lowered: HashSet<fe::sema::DeclId> = HashSet::new();
     for decl in &tu.external_declarations {
         if let fe::parse::ExternalDeclaration::Func(id) = decl {
-            // Naked definitions come from the per-TU assembler text.
             if sema.decls[id.0 as usize].naked {
+                // A backend without in-place asm encodes the body as
+                // per-TU assembler text (see `naked_asm_text`).
+                if !opts.naked_in_place {
+                    continue;
+                }
+                if sema.bodies.contains_key(id) && lowered.insert(*id) {
+                    let binding = &sema.decls[id.0 as usize];
+                    let name = lx.symbol_name(binding, *id);
+                    let (mut func, _) = mir::Function::new(&name, lx.func_sig(binding));
+                    func.local = binding.linkage == fe::sema::Linkage::Internal;
+                    func.weak = binding.weak;
+                    func.naked = true;
+                    lx.lower_naked_function(&mut func, *id);
+                    module.module.funcs[funcs[id]] = func;
+                }
                 continue;
             }
             // MSVC header `__inline` bodies were dropped at declaration

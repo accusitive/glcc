@@ -2,15 +2,18 @@ use glcc_mir::{Const, Def, Function, Inst, InstKind};
 
 use crate::machine::{MInst, Operand, PReg, Reg, SymOperand, SymTarget, Width};
 use crate::sel::{
-    FuncSel, is_f64, result_vreg, result_width, scalar_bits_of, single_operand, single_value,
-    value_width,
+    FuncSel, is_f64, is_wide_float, result_vreg, result_width, scalar_bits_of, single_operand,
+    single_value, value_width,
 };
 
 use super::arith::{divide, mulh};
 use super::asm::select_asm;
 use super::call::call;
 use super::cond::{emit_icmp, select_cc};
-use super::float::{fcmp, fneg, load_float, store_float, widen_sse};
+use super::float::{
+    fcmp, fneg, load_float, store_float, widen_sse, wide_float_binop, wide_float_conv,
+    wide_float_fcmp, wide_float_unop,
+};
 use super::mem::{addr, copy_bytes, gep, mem_intrinsic};
 use super::regs;
 use super::tables::{Op, op_id};
@@ -339,6 +342,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             // Baseline x86-64 has no rounding instruction (SSE4.1's
             // roundss is not assumed), so these go through libm.
             let src = single_value(mir, inst);
+            if is_wide_float(&mir.values[src].ty) {
+                return wide_float_unop(sel, mir, inst);
+            }
             let dst = result_vreg(sel, mir, inst);
             let arg = sel.value_vreg(mir, src);
             let name = match (kind, is_f64(mir, src)) {
@@ -358,6 +364,13 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::FAdd(..) | InstKind::FSub(..) | InstKind::FMul(..) | InstKind::FDiv(..) | InstKind::FNeg(_) => {
+            if is_wide_float(&mir.values[single_value(mir, inst)].ty) {
+                return if matches!(kind, InstKind::FNeg(_)) {
+                    fneg(sel, mir, inst)
+                } else {
+                    wide_float_binop(sel, mir, inst)
+                };
+            }
             let (op, a, b) = match kind {
                 InstKind::FAdd(a, b) => (Op::AddSS, *a, *b),
                 InstKind::FSub(a, b) => (Op::SubSS, *a, *b),
@@ -375,6 +388,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Sqrt(_) => {
             let src_v = single_value(mir, inst);
+            if is_wide_float(&mir.values[src_v].ty) {
+                return wide_float_unop(sel, mir, inst);
+            }
             let src = single_operand(sel, mir, inst);
             let op = if is_f64(mir, src_v) { Op::SqrtSD } else { Op::SqrtSS };
             let dst = result_vreg(sel, mir, inst);
@@ -382,10 +398,19 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::Fcmp { .. } => {
+            let mut operands: Vec<glcc_mir::Value> = Vec::new();
+            mir.insts[inst].kind.for_each_operand(&mut |v| operands.push(v));
+            if is_wide_float(&mir.values[operands[0]].ty) {
+                return wide_float_fcmp(sel, mir, inst);
+            }
             fcmp(sel, mir, inst);
             true
         }
         InstKind::SItoF(_) | InstKind::UItoF(_) => {
+            let res = mir.insts[inst].result.expect("cast has a result");
+            if is_wide_float(&mir.values[res].ty) {
+                return wide_float_conv(sel, mir, inst);
+            }
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
             let to_f64 = matches!(mir.values[mir.insts[inst].result.expect("cast has a result")].ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F64));
             let bits = scalar_bits_of(mir, single_value(mir, inst));
@@ -435,6 +460,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             }
         }
         InstKind::SFtoI(_) | InstKind::UFtoI(_) => {
+            if is_wide_float(&mir.values[single_value(mir, inst)].ty) {
+                return wide_float_conv(sel, mir, inst);
+            }
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
             let op = if is_f64(mir, single_value(mir, inst)) { Op::CvtSD2si } else { Op::CvtSS2si };
             let dst_bits = scalar_bits_of(mir, mir.insts[inst].result.expect("cast has a result"));
@@ -443,6 +471,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::Fptrunc(_) | InstKind::Fpext(_) => {
+            let res = mir.insts[inst].result.expect("cast has a result");
+            if is_wide_float(&mir.values[res].ty) || is_wide_float(&mir.values[single_value(mir, inst)].ty) {
+                return wide_float_conv(sel, mir, inst);
+            }
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
             let op = match kind {
                 InstKind::Fptrunc(_) => Op::CvtSD2ss, // f64 -> f32
@@ -513,7 +545,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 // Scalar field: load from agg_addr + offset.
                 let dst = result_vreg(sel, mir, inst);
                 let base = sel.mem_of(mir, *agg);
-                let (op, width) = if matches!(field_ty, glcc_mir::Ty::Float(_)) {
+                let (op, width) = if crate::sel::is_wide_float(&field_ty) {
+                    (Op::MovupsL, Width::W64)
+                } else if matches!(field_ty, glcc_mir::Ty::Float(_)) {
                     (if matches!(field_ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F64)) { Op::MovsdL } else { Op::MovssL }, Width::W64)
                 } else {
                     (Op::Load, value_width(&field_ty))
@@ -542,7 +576,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 copy_bytes(sel, &field_dst, &field_src, field_ty.size_bytes(), glcc_mir::ty::ty_align(&field_ty).max(1) as u64);
             } else {
                 let v = sel.value_vreg(mir, *elem);
-                let (op, width) = if matches!(field_ty, glcc_mir::Ty::Float(_)) {
+                let (op, width) = if crate::sel::is_wide_float(&field_ty) {
+                    (Op::MovupsS, Width::W64)
+                } else if matches!(field_ty, glcc_mir::Ty::Float(_)) {
                     (if matches!(field_ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F64)) { Op::MovsdS } else { Op::MovssS }, Width::W64)
                 } else {
                     (Op::Store, value_width(&field_ty))

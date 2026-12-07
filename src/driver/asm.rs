@@ -11,13 +11,19 @@ use super::job::Job;
 use super::process::{fail, run_cmd, Ctx, Outcome};
 
 /// Assembles GAS-syntax text with the built-in glasm assembler
-/// (`-fintegrated-as`). Only native ELF targets are supported;
-/// anything else returns an error so the caller can fall back to the
-/// external assembler.
-pub(crate) fn assemble_in_process(input: &OsStr, output: &Path, arch: glasm::Arch) -> Result<(), String> {
+/// (`-fintegrated-as`) into the object format `target` uses: ELF on
+/// Linux, COFF on Windows. Anything else returns an error so the caller
+/// can fall back to the external assembler.
+pub(crate) fn assemble_in_process(input: &OsStr, output: &Path, target: Target) -> Result<(), String> {
+    let arch = integrated_as_arch(target).ok_or_else(|| format!("glasm has no assembler for {}", target.triple()))?;
     let src = std::fs::read_to_string(input)
         .map_err(|e| format!("cannot read '{}': {e}", Path::new(input).display()))?;
-    let bytes = glasm::gas::assemble_to_elf(&src, arch).map_err(|errs| {
+    let assembled = if target.os == Os::Windows {
+        glasm::gas::assemble_to_coff(&src, arch)
+    } else {
+        glasm::gas::assemble_to_elf(&src, arch)
+    };
+    let bytes = assembled.map_err(|errs| {
         errs.iter()
             .map(|e| format!("line {}: {}", e.line, e.msg))
             .collect::<Vec<_>>()
@@ -38,10 +44,14 @@ pub(crate) fn integrated_as_arch(target: Target) -> Option<glasm::Arch> {
     }
 }
 
-/// Whether `-fintegrated-as` can serve this job: glasm emits ELF64
-/// objects, so Linux targets only.
+/// Whether `-fintegrated-as` can serve this job: glasm emits ELF64 for
+/// Linux targets and x86-64 COFF for Windows targets.
 pub(crate) fn integrated_as_ok(job: &Job) -> bool {
-    job.integrated_as && job.target.os == Os::Linux && integrated_as_arch(job.target).is_some()
+    let format_ok = match job.target.os {
+        Os::Linux => true,
+        Os::Windows => job.target.arch == Arch::X86_64,
+    };
+    job.integrated_as && format_ok && integrated_as_arch(job.target).is_some()
 }
 
 /// Dedicated assembler for raw `.s` input and glcc's generated asm
@@ -111,7 +121,7 @@ pub(crate) fn assemble_asm_text(ctx: &Ctx, job: &Job, text: &str, stem: &str, di
     }
     std::fs::write(&s_path, text).map_err(|e| fail(format!("cannot write '{}': {e}", s_path.display())))?;
     if integrated_as_ok(job) {
-        assemble_in_process(s_path.as_os_str(), &o_path, integrated_as_arch(job.target).expect("checked by integrated_as_ok"))
+        assemble_in_process(s_path.as_os_str(), &o_path, job.target)
             .map_err(|e| fail(format!("assembling '{}' failed:\n{e}", s_path.display())))?;
         if let Some(dir) = std::env::var_os("GLCC_ASMOBJ_DUMP") {
             let _ = std::fs::copy(&o_path, std::path::Path::new(&dir).join(format!("{stem}.o")));

@@ -226,8 +226,25 @@ mod native_adapter {
         assert!(backend.supports(&Target::AARCH64));
         assert!(backend.supports(&Target::PPC64));
         assert!(backend.supports(&Target::WINDOWS_X86_64_GNU));
+        // Both Win64 toolchain flavors share the codegen; only the C++
+        // EH personality differs (see `rejects_msvc_cxx_eh`).
+        assert!(backend.supports(&Target::WINDOWS_X86_64));
         assert!(!backend.supports(&Target::RISCV64));
-        assert!(!backend.supports(&Target::WINDOWS_X86_64));
+    }
+
+    #[test]
+    fn emits_coff_object_for_msvc() {
+        let emitted = NativeBackend.emit(&trivial_module(), &EmitOptions::new(Target::WINDOWS_X86_64)).expect("native MSVC emit");
+        let sections = coff_sections(&emitted);
+        assert!(sections.iter().any(|s| s == ".text"), "{sections:?}");
+    }
+
+    #[test]
+    fn rejects_msvc_cxx_eh() {
+        let error = NativeBackend
+            .emit(&eh_module(), &EmitOptions::new(Target::WINDOWS_X86_64))
+            .expect_err("MSVC C++ EH is unsupported");
+        assert!(error.contains("MSVC"), "{error}");
     }
 
     #[test]

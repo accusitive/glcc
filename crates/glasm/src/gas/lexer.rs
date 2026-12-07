@@ -330,8 +330,10 @@ fn lex_string(line: &str, at: usize) -> Result<(Vec<u8>, usize), String> {
     Ok((out, i - at + 1))
 }
 
-/// Splits on `;` outside string literals.
-pub(crate) fn split_statements(line: &str) -> Vec<&str> {
+/// Splits on `;` outside string literals and comments. `;` inside a
+/// `#`/`//` comment is comment text (GAS: `movl %eax,%ebx # a; b`), so
+/// the scan stops at the comment start for the active dialect.
+pub(crate) fn split_statements(line: &str, mode: LexMode) -> Vec<&str> {
     let b = line.as_bytes();
     let mut parts = Vec::new();
     let mut start = 0;
@@ -341,6 +343,8 @@ pub(crate) fn split_statements(line: &str) -> Vec<&str> {
     let mut depth = 0u32;
     while i < b.len() {
         match b[i] {
+            b'#' if mode != LexMode::A64 => break,
+            b'/' if mode == LexMode::A64 && b.get(i + 1) == Some(&b'/') => break,
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth = depth.saturating_sub(1),
             b'"' | b'\'' => {

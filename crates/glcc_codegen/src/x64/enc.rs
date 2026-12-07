@@ -625,12 +625,13 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
     };
     match (dst, src) {
         (Reg::P(d), Reg::P(s)) if d == s => {}
-        // Vector-class moves (floats): movss/movsd, register or
-        // spill-slot forms. A spill of a float moves the full 8-byte
-        // spill unit; consumers only ever read the active low lane.
+        // Vector-class moves (floats): 16-byte movups, register or
+        // spill-slot forms. A float lives in the low lane, but F80/F128
+        // occupy the whole register, so the move must carry all 16
+        // bytes; the allocator gives a Float/Vector value a two-unit
+        // spill set, which the slot forms span (see wide_spill_disp),
+        // and consumers of F32/F64 only read the low lane.
         (Reg::P(d), Reg::P(s)) if d.class == crate::machine::RegClass::Vec => {
-            let prefix = if inst.width == Width::W32 { 0xF3 } else { 0xF2 };
-            out.bytes.push(prefix);
             emit_rex_f(out, false, rex_bit(d.hw), false, rex_bit(s.hw), false);
             out.bytes.extend_from_slice(&[0x0F, 0x10]);
             // Unlike the integer move (0x89: reg = source), SSE moves
@@ -638,16 +639,14 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             out.bytes.push(modrm(d.hw & 7, 0b11, s.hw & 7));
         }
         (Reg::P(d), Reg::Spill(s)) if d.class == crate::machine::RegClass::Vec => {
-            let off = spill_disp(f, s);
-            out.bytes.push(if inst.width == Width::W32 { 0xF3 } else { 0xF2 });
+            let off = wide_spill_disp(f, s);
             emit_rex_f(out, false, rex_bit(d.hw), false, false, false);
             out.bytes.extend_from_slice(&[0x0F, 0x10]);
             out.bytes.push(modrm(d.hw & 7, 0b10, regs::RBP & 7));
             out.bytes.extend_from_slice(&off.to_le_bytes()[..4]);
         }
         (Reg::Spill(s), Reg::P(src)) if src.class == crate::machine::RegClass::Vec => {
-            let off = spill_disp(f, s);
-            out.bytes.push(if inst.width == Width::W32 { 0xF3 } else { 0xF2 });
+            let off = wide_spill_disp(f, s);
             emit_rex_f(out, false, rex_bit(src.hw), false, false, false);
             out.bytes.extend_from_slice(&[0x0F, 0x11]);
             out.bytes.push(modrm(src.hw & 7, 0b10, regs::RBP & 7));
@@ -691,4 +690,82 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
 fn spill_disp(f: &MFunction, slot: u32) -> i64 {
     let index = f.frame.spill_start as usize + slot as usize;
     -(f.frame.slots[index].offset as i64)
+}
+
+/// Displacement for a 16-byte Vec-class spill. regalloc2 hands out
+/// `spillslot_size` 8-byte units per Float/Vector spill and names the
+/// first of the pair; `frame::layout` stacks slots downward, so the
+/// pair's *lower* half is the unit after the named one. A 16-byte access
+/// anchored there covers both units without reaching the neighboring
+/// spill slot.
+fn wide_spill_disp(f: &MFunction, slot: u32) -> i64 {
+    let index = f.frame.spill_start as usize + slot as usize + 1;
+    -(f.frame.slots[index].offset as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isa::EncOut;
+    use crate::machine::{MInst, OpId, PReg};
+
+    fn f() -> MFunction {
+        MFunction {
+            name: "t".into(),
+            local: true,
+            weak: false,
+            blocks: vec![Default::default()],
+            frame: Default::default(),
+            num_vregs: 0,
+            vreg_class: Vec::new(),
+            value_slots: Vec::new(),
+            personality: None,
+            eh_type_table: Vec::new(),
+            refptrs: Vec::new(),
+        }
+    }
+
+    /// One Float-class spill set: regalloc2 names the first of the two
+    /// 8-byte units, which `frame::layout` places at [rbp-16, rbp-8) and
+    /// [rbp-24, rbp-16).
+    fn one_vec_spill() -> MFunction {
+        let mut func = f();
+        func.frame.slots = vec![
+            crate::machine::Slot { size: 8, align: 8, offset: 16 },
+            crate::machine::Slot { size: 8, align: 8, offset: 24 },
+        ];
+        func
+    }
+
+    fn vec(hw: u8) -> Operand {
+        Operand::Reg(Reg::P(PReg::vec(hw)))
+    }
+
+    fn gpr(hw: u8) -> Operand {
+        Operand::Reg(Reg::P(PReg::gpr(hw)))
+    }
+
+    #[test]
+    fn vec_spill_moves_span_the_whole_slot_pair() {
+        let func = one_vec_spill();
+        let mut out = EncOut::new();
+        encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![vec(0), Operand::Reg(Reg::Spill(0))]), &mut out);
+        encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::Spill(0)), vec(0)]), &mut out);
+        // movups xmm0, [rbp-24]; movups [rbp-24], xmm0
+        assert_eq!(
+            out.bytes,
+            vec![
+                0x0F, 0x10, 0x85, 0xE8, 0xFF, 0xFF, 0xFF, 0x0F, 0x11, 0x85, 0xE8, 0xFF, 0xFF, 0xFF
+            ]
+        );
+    }
+
+    #[test]
+    fn int_spill_moves_use_the_named_slot() {
+        let func = one_vec_spill();
+        let mut out = EncOut::new();
+        encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![gpr(0), Operand::Reg(Reg::Spill(0))]), &mut out);
+        // mov rax, [rbp-16]
+        assert_eq!(out.bytes, vec![0x48, 0x8B, 0x85, 0xF0, 0xFF, 0xFF, 0xFF]);
+    }
 }

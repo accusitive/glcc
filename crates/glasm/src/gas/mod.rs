@@ -59,9 +59,22 @@ impl LexMode {
 
 /// Assembles GAS-syntax source (any arch) into an ELF64 object.
 pub fn assemble_to_elf(src: &str, arch: Arch) -> Result<Vec<u8>, Vec<AsmError>> {
-    let stmts = parse_module(src, arch).map_err(|errs| errs.into_iter().map(|e| AsmError { line: e.line, msg: e.msg }).collect::<Vec<_>>())?;
-    let module = assemble::assemble(&stmts, arch)?;
+    let module = assemble_module(src, arch)?;
     crate::elf::write_module_elf(&module, arch).map_err(|e| vec![AsmError { line: 0, msg: e }])
+}
+
+/// Assembles GAS-syntax source into a Win64 COFF object. The syntax is
+/// the subset the Windows-target runtime asm uses: plain `.text`/`.data`
+/// sections, `.globl`, alignment and data directives (COFF has no
+/// `.type`/`.size`, and GAS's COFF dialect omits them too).
+pub fn assemble_to_coff(src: &str, arch: Arch) -> Result<Vec<u8>, Vec<AsmError>> {
+    let module = assemble_module(src, arch)?;
+    crate::coff::write_module_coff(&module, arch).map_err(|e| vec![AsmError { line: 0, msg: e }])
+}
+
+fn assemble_module(src: &str, arch: Arch) -> Result<assemble::Module, Vec<AsmError>> {
+    let stmts = parse_module(src, arch).map_err(|errs| errs.into_iter().map(|e| AsmError { line: e.line, msg: e.msg }).collect::<Vec<_>>())?;
+    assemble::assemble(&stmts, arch)
 }
 
 pub fn parse_module(src: &str, arch: Arch) -> Result<Vec<Stmt>, Vec<ParseError>> {
@@ -83,12 +96,12 @@ pub fn parse_module(src: &str, arch: Arch) -> Result<Vec<Stmt>, Vec<ParseError>>
     };
     let texts: Vec<&str> = expanded.iter().map(|(text, _)| text.as_str()).collect();
     let numlabels = NumLabels::scan(&texts);
-    let aliases = scan_reg_aliases(&texts);
+    let aliases = scan_reg_aliases(&texts, mode);
     let mut stmts = Vec::new();
     let mut errors = Vec::new();
     for (lineno, (text, src_line)) in expanded.iter().enumerate() {
         // GAS `;` separates statements on a line.
-        for part in split_statements(text) {
+        for part in split_statements(text, mode) {
             match parse_line(part, *src_line, lineno, &numlabels, arch, &aliases) {
                 Ok(ss) => stmts.extend(ss),
                 Err(msg) => errors.push(ParseError { line: *src_line, msg }),

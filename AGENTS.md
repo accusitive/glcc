@@ -118,13 +118,15 @@ glcc_lower_mir: CheckedExpr/Sema → glcc_mir (SSA IR with aggregate types)
 │      (Both backends feed the same writer; native adds the sections to
 │      its glasm module and anchors `DW_OP_fbreg` at the frame pointer.)
 │
-└─ BACKEND B (`-fbackend=native`, x86-64 Linux + Windows mingw,
-     aarch64/ppc64 Linux; the `native` feature, on by default):
+└─ BACKEND B (`-fbackend=native`, x86-64 Linux + Windows (MSVC and
+     mingw), aarch64/ppc64 Linux; the `native` feature, on by default):
      glcc_codegen: MIR → machine IR (machine.rs) → instruction selection
        (sel/, declarative Pattern tables) → regalloc2 register allocation
        (ra.rs) → frame layout (frame.rs) → x86-64 encoding (x64/)
-       → ELF (or COFF on Windows) via glasm. No Cranelift involved;
-       F80/F128 unsupported here.
+       → ELF (or COFF on Windows) via glasm. No Cranelift involved.
+       x86-64 carries F80/F128 as 16-byte Vec values and routes
+       arithmetic/compare/conversion to helper libcalls
+       (`__glcc_*tf3`, `__glccrt_f80_*`); aarch64/ppc64 reject them.
        Inline asm lowers in place (asm/ planner + OpId::ASM pseudo-inst,
        template rendered post-RA and assembled by glasm; see
        docs/inline-asm.md).
@@ -217,14 +219,19 @@ glcc_toolchain ─► glcc_pp ─► glcc_frontend ─► glcc_lower_mir ─► 
 - **Floats**: F32/F64 everywhere; `long double` is F80 on x86-64, F128 on
   aarch64/riscv64. The Cranelift backend carries F80/F128 as Clif `F128`
   with software support (`glcc_lower_cl/src/quad/` + `rt/softfloat/` +
-  x87 asm in `rt/glccrt.c`); the native backend panics on them (on
-  aarch64 that means `long double`/F128 — the next milestone routes it
-  through `__*tf3` libcalls).
+  x87 asm in `rt/glccrt.c`); the native backend does the same on x86-64
+  (16-byte Vec values, arithmetic/compare/conversion via `__glcc_*tf3`
+  and `__glccrt_f80_*`), except F80↔F128, 128-bit-int↔wide-float, and
+  F128 `sqrt`/`ceil`/`floor`, which have no helper yet and panic. On
+  aarch64/ppc64 the native backend still rejects wide floats (routing
+  them through `__*tf3` libcalls is the next milestone).
 - **Runtime**: `rt/glccrt.c` (x87 f80, variadic trampolines, setjmp,
   quad trampolines) is compiled by root `build.rs` into
   `~/.local/lib/glcc/glccrt.o` (and `glccrt-win64.lib` / `glccrt-mingw.a`
-  on Windows hosts). The driver appends it unless `-nostdlib`. Headers in
-  `include/` are staged next to it and shadow toolchain headers.
+  on Windows hosts; those two are compiled by glcc itself with
+  `-fbackend=native -fintegrated-as`, so staging them needs neither
+  Cranelift nor clang). The driver appends it unless `-nostdlib`. Headers
+  in `include/` are staged next to it and shadow toolchain headers.
 - **Inline asm**: two paths in glcc_lower_cl — blocks fitting the fork's
   `inline_asm` Clif instruction (x86-64, `asm_native.rs`) vs out-of-line
   wrapper functions emitted as assembler text (`asm/mod.rs`). The

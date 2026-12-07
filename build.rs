@@ -7,11 +7,12 @@
 //     renamed `__glcc_*`, see rt/softfloat/glcc-fe.c) relocatably linked
 //     in; needs `cc` and `ld`.
 //   - x86-64 Windows hosts: `~/.local/lib/glcc/glccrt-win64.lib`, the
-//     Win64 flavor. Clang assembles rt/glccrt.c's setjmp/longjmp block
-//     (LLVM's integrated assembler emits COFF; there is no GAS), glcc
-//     itself compiles the quad soft-float subset for the Windows target
-//     (`$GLCC`, else the binary a previous `cargo build` left behind),
-//     and MSVC's lib.exe combines the objects.
+//     Win64 flavor. glcc itself compiles rt/glccrt.c (its naked
+//     setjmp/longjmp bodies are assembled in place) and the quad
+//     soft-float subset for the Windows target (`$GLCC`, else the binary
+//     a previous `cargo build` left behind), and MSVC's lib.exe combines
+//     the objects. The mingw-w64 flavor (`glccrt-mingw.a`) is staged the
+//     same way with the mingw `ar` when that install is present.
 //
 // Missing tools warn rather than fail: the compiler binary is useful
 // without a runtime, and on hosts with neither layout it still builds.
@@ -22,8 +23,10 @@ use std::process::{Command, Stdio};
 const CC_FLAGS: [&str; 6] = ["-c", "-Os", "-fPIC", "-ftls-model=initial-exec", "-fno-asynchronous-unwind-tables", "-fno-stack-protector"];
 
 /// `__glcc_*` renames keeping the vendored soft-float off the toolchain
-/// runtime's names, as install.sh does.
-const RENAMES: [&str; 11] = [
+/// runtime's names, as install.sh does. Every entry the backends can
+/// lower a quad operation to is renamed, so neither a glcc object nor
+/// the runtime ever depends on (or shadows) a toolchain's copy.
+const RENAMES: [&str; 23] = [
     "-D__addtf3=__glcc_addtf3",
     "-D__subtf3=__glcc_subtf3",
     "-D__multf3=__glcc_multf3",
@@ -35,13 +38,67 @@ const RENAMES: [&str; 11] = [
     "-D__fixxfti=__glcc_fixxfti",
     "-D__fixunsxfti=__glcc_fixunsxfti",
     "-D__clzti2=__glcc_clzti2",
+    "-D__extenddftf2=__glcc_extenddftf2",
+    "-D__extendsftf2=__glcc_extendsftf2",
+    "-D__trunctfdf2=__glcc_trunctfdf2",
+    "-D__trunctfsf2=__glcc_trunctfsf2",
+    "-D__floatsitf=__glcc_floatsitf",
+    "-D__floatunsitf=__glcc_floatunsitf",
+    "-D__floatditf=__glcc_floatditf",
+    "-D__floatunditf=__glcc_floatunditf",
+    "-D__fixtfsi=__glcc_fixtfsi",
+    "-D__fixunstfsi=__glcc_fixunstfsi",
+    "-D__fixtfdi=__glcc_fixtfdi",
+    "-D__fixunstfdi=__glcc_fixunstfdi",
 ];
 
-/// Whether this build has the Cranelift backend: the Windows-target
-/// runtime TUs are compiled with glcc itself, and only Cranelift emits COFF.
-fn cranelift_enabled() -> bool {
-    std::env::var_os("CARGO_FEATURE_CRANELIFT").is_some()
-}
+/// The quad subset the Windows runtimes carry. `long double` is a
+/// double there, so the x87 TUs stay out and `glcc-fe-win.c` replaces
+/// the x87 `glcc-fe.c`; the rest is what the native backend's F128
+/// lowering calls.
+const QUAD_TUS: [&str; 19] = [
+    "addtf3",
+    "subtf3",
+    "multf3",
+    "divtf3",
+    "extenddftf2",
+    "extendsftf2",
+    "trunctfdf2",
+    "trunctfsf2",
+    "floatsitf",
+    "floatunsitf",
+    "floatditf",
+    "floatunditf",
+    "fixtfsi",
+    "fixunstfsi",
+    "fixtfdi",
+    "fixunstfdi",
+    "clzti2",
+    "glcc-quad-cmp",
+    "glcc-fe-win",
+];
+
+/// `QUAD_TUS` renames; the two glcc-authored TUs already spell their
+/// entries `__glcc_*`.
+const QUAD_RENAMES: [&str; 17] = [
+    "-D__addtf3=__glcc_addtf3",
+    "-D__subtf3=__glcc_subtf3",
+    "-D__multf3=__glcc_multf3",
+    "-D__divtf3=__glcc_divtf3",
+    "-D__extenddftf2=__glcc_extenddftf2",
+    "-D__extendsftf2=__glcc_extendsftf2",
+    "-D__trunctfdf2=__glcc_trunctfdf2",
+    "-D__trunctfsf2=__glcc_trunctfsf2",
+    "-D__floatsitf=__glcc_floatsitf",
+    "-D__floatunsitf=__glcc_floatunsitf",
+    "-D__floatditf=__glcc_floatditf",
+    "-D__floatunditf=__glcc_floatunditf",
+    "-D__fixtfsi=__glcc_fixtfsi",
+    "-D__fixunstfsi=__glcc_fixunstfsi",
+    "-D__fixtfdi=__glcc_fixtfdi",
+    "-D__fixunstfdi=__glcc_fixunstfdi",
+    "-D__clzti2=__glcc_clzti2",
+];
 
 fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
@@ -115,35 +172,28 @@ fn stage_elf(root: &Path) {
     }
 }
 
-/// The Win64 runtime: rt/glccrt.c's `_WIN32` asm block plus the parts of
-/// the vendored soft-float the Windows target can reach (`__glcc_*` quad
-/// arithmetic; the x87/`long double` TUs are SysV-only and glcc-fe-win.c
-/// replaces the x87 glcc-fe.c), combined into one library.
+/// The Win64 runtime: rt/glccrt.c's `_WIN32` C/naked-asm block plus the
+/// parts of the vendored soft-float the Windows target can reach
+/// (`__glcc_*` quad arithmetic; the x87/`long double` TUs are SysV-only
+/// and glcc-fe-win.c replaces the x87 glcc-fe.c), combined into one
+/// library. Everything is built by glcc itself: the native backend now
+/// encodes naked inline asm in place, so no clang and no Cranelift are
+/// needed.
 fn stage_windows(root: &Path) {
-    if !cranelift_enabled() {
-        println!("cargo:warning=the Win64 runtime needs the cranelift feature; skipping glccrt-win64.lib staging");
-        return;
-    }
     let out = home_dir().join(".local/lib/glcc/glccrt-win64.lib");
     if is_fresh(&out, root) {
         return;
     }
-    let Some(clang) = glcc_toolchain::find_clang() else {
-        println!("cargo:warning=no clang to assemble the Win64 runtime; skipping glccrt-win64.lib staging");
-        return;
-    };
     let Some(glcc) = find_glcc(root) else {
         println!("cargo:warning=glcc not found ($GLCC unset, no binary under target/); run `cargo build` again to stage glccrt-win64.lib");
         return;
     };
-    if !glcc_has_cranelift(&glcc) {
+    if !glcc_has_native(&glcc, root) {
         println!(
-            "cargo:warning=glcc at {} predates the cranelift feature; \
+            "cargo:warning=glcc at {} has no native backend; \
              run `cargo build` again to stage glccrt-win64.lib",
             glcc.display()
         );
-        // The binary this build links replaces the stale one, so track it:
-        // the next build script run then stages the runtime with it.
         println!("cargo:rerun-if-changed={}", glcc.display());
         return;
     }
@@ -166,33 +216,29 @@ fn stage_windows(root: &Path) {
     let rt_obj = objdir.join("glccrt-win64.obj");
     let args: Vec<OsString> = vec![
         "-c".into(),
-        "--target=x86_64-pc-windows-msvc".into(),
+        "--target=x86_64-windows".into(),
+        "-fbackend=native".into(),
+        "-fintegrated-as".into(),
         root.join("rt/glccrt.c").into(),
         "-o".into(),
         rt_obj.clone().into(),
     ];
-    run(&clang, &args, "clang assembly of rt/glccrt.c");
+    run(&glcc, &args, "glcc compile of rt/glccrt.c");
 
-    // glcc needs no clang predefines here: rt/softfloat keys off
-    // `__SIZEOF_FLOAT128__` (int_types.h) and `__clang_major__` (the
-    // complex-quad typedef is dead weight for these TUs); grumbling
-    // about `__glccrt_f80_*` cannot arise because those TUs stay out.
-    const TUS: [&str; 6] = ["addtf3", "subtf3", "multf3", "divtf3", "clzti2", "glcc-fe-win"];
-    const WIN_RENAMES: [&str; 5] = [
-        "-D__addtf3=__glcc_addtf3",
-        "-D__subtf3=__glcc_subtf3",
-        "-D__multf3=__glcc_multf3",
-        "-D__divtf3=__glcc_divtf3",
-        "-D__clzti2=__glcc_clzti2",
-    ];
+    // glcc needs no clang predefines beyond `__clang__`: rt/softfloat
+    // keys the 128-bit integer types off `_MSC_VER && !__clang__`
+    // (int_types.h), and glcc predefines `_MSC_VER` for this target
+    // without `__clang__`, so without the define every quad TU compiles
+    // to an empty object.
     let softfloat = root.join("rt/softfloat");
     let mut objects = vec![rt_obj];
-    for tu in TUS {
+    for tu in QUAD_TUS {
         let obj = objdir.join(format!("{tu}.obj"));
         let mut args: Vec<OsString> = vec!["--target=x86_64-windows".into(), "-c".into(), "-Os".into(), format!("-I{}", softfloat.display()).into()];
+        args.push("-D__clang__=1".into());
         args.push("-U__clang_major__".into());
         args.push("-D__SIZEOF_FLOAT128__=16".into());
-        args.extend(WIN_RENAMES.map(OsString::from));
+        args.extend(QUAD_RENAMES.map(OsString::from));
         args.push(softfloat.join(format!("{tu}.c")).into());
         args.push("-o".into());
         args.push(obj.clone().into());
@@ -212,11 +258,6 @@ fn stage_windows(root: &Path) {
 /// mingw-w64), and the driver warns at link time if a mingw job needs the
 /// runtime and it is missing.
 fn stage_mingw(root: &Path) {
-    // Only Cranelift emits COFF, so a native-only build cannot stage this
-    // cross runtime; skip like the missing-toolchain case.
-    if !cranelift_enabled() {
-        return;
-    }
     let out = home_dir().join(".local/lib/glcc/glccrt-mingw.a");
     let Some(dirs) = glcc_toolchain::mingw_dirs("x86_64-w64-mingw32") else {
         return;
@@ -232,9 +273,9 @@ fn stage_mingw(root: &Path) {
     let Some(glcc) = find_glcc(root) else {
         return;
     };
-    if !glcc_has_cranelift(&glcc) {
+    if !glcc_has_native(&glcc, root) {
         println!(
-            "cargo:warning=glcc at {} predates the cranelift feature; \
+            "cargo:warning=glcc at {} has no native backend; \
              run `cargo build` again to stage glccrt-mingw.a",
             glcc.display()
         );
@@ -265,6 +306,8 @@ fn stage_mingw(root: &Path) {
     let args: Vec<OsString> = vec![
         "-c".into(),
         "--target=x86_64-w64-mingw32".into(),
+        "-fbackend=native".into(),
+        "-fintegrated-as".into(),
         root.join("rt/glccrt.c").into(),
         "-o".into(),
         rt_obj.clone().into(),
@@ -272,23 +315,16 @@ fn stage_mingw(root: &Path) {
     run(&glcc, &args, "glcc compile of rt/glccrt.c for mingw");
 
     // Same subset and renames as the Win64 library (see stage_windows;
-    // the predefine note there applies here too).
-    const TUS: [&str; 6] = ["addtf3", "subtf3", "multf3", "divtf3", "clzti2", "glcc-fe-win"];
-    const WIN_RENAMES: [&str; 5] = [
-        "-D__addtf3=__glcc_addtf3",
-        "-D__subtf3=__glcc_subtf3",
-        "-D__multf3=__glcc_multf3",
-        "-D__divtf3=__glcc_divtf3",
-        "-D__clzti2=__glcc_clzti2",
-    ];
+    // the `__clang__` note there applies here too).
     let softfloat = root.join("rt/softfloat");
     let mut objects = vec![rt_obj];
-    for tu in TUS {
+    for tu in QUAD_TUS {
         let obj = objdir.join(format!("{tu}.obj"));
         let mut args: Vec<OsString> = vec!["--target=x86_64-w64-mingw32".into(), "-c".into(), "-Os".into(), format!("-I{}", softfloat.display()).into()];
+        args.push("-D__clang__=1".into());
         args.push("-U__clang_major__".into());
         args.push("-D__SIZEOF_FLOAT128__=16".into());
-        args.extend(WIN_RENAMES.map(OsString::from));
+        args.extend(QUAD_RENAMES.map(OsString::from));
         args.push(softfloat.join(format!("{tu}.c")).into());
         args.push("-o".into());
         args.push(obj.clone().into());
@@ -317,15 +353,18 @@ fn find_glcc(root: &Path) -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
-/// Whether `glcc` advertises the Cranelift backend. The Windows-target
-/// runtime TUs need COFF from Cranelift, and the binary a previous build
-/// left behind can be an older native-only one; staging then waits for the
-/// build that replaces it, like the missing-tool cases.
-fn glcc_has_cranelift(glcc: &Path) -> bool {
+/// Whether `glcc` was built with the native backend. The Windows-target
+/// runtime is compiled with it, and the binary a previous build left
+/// behind can be an older Cranelift-only one; staging then waits for the
+/// build that replaces it, like the missing-tool cases. Argument parsing
+/// rejects an unavailable `-fbackend=` before any code generation, so a
+/// syntax-only run is enough to ask.
+fn glcc_has_native(glcc: &Path, root: &Path) -> bool {
     Command::new(glcc)
-        .arg("--version")
-        .output()
-        .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).contains("Cranelift"))
+        .args(["-fbackend=native", "-fsyntax-only"])
+        .arg(root.join("rt/glccrt.c"))
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 /// Run a tool to completion; build-script staging fails loudly.
@@ -423,18 +462,31 @@ fn compile(cc: &OsString, src: &Path, out: &Path) {
 /// the asm runtime; entries are renamed `__glcc_*` so they never
 /// collide with (or depend on) toolchain runtimes.
 fn combine_softfloat(cc: &OsString, ld: &OsString, root: &Path, out: &Path) {
-    const TUS: [&str; 12] = [
+    const TUS: [&str; 25] = [
         "addtf3",
         "subtf3",
         "multf3",
         "divtf3",
+        "extenddftf2",
+        "extendsftf2",
+        "trunctfdf2",
+        "trunctfsf2",
         "extendxftf2",
         "trunctfxf2",
+        "floatsitf",
+        "floatunsitf",
+        "floatditf",
+        "floatunditf",
+        "fixtfsi",
+        "fixunstfsi",
+        "fixtfdi",
+        "fixunstfdi",
         "floattixf",
         "floatuntixf",
         "fixxfti",
         "fixunsxfti",
         "clzti2",
+        "glcc-quad-cmp",
         "glcc-fe",
     ];
     let dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("softfloat");

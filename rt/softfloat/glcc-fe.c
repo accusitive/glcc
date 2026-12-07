@@ -10,25 +10,37 @@
 // (release 19.1, Apache-2.0 WITH LLVM-exception; per-file license
 // notices intact, files otherwise byte-identical upstream) for the
 // operations with no hardware path on x86-64: quad add/sub/mul/div
-// (`addtf3`, `subtf3`, `multf3`, `divtf3`), x87<->quad
-// (`extendxftf2`, `trunctfxf2`), int128<->x87 (`floattixf`,
-// `floatuntixf`, `fixxfti`, `fixunsxfti`), and 128-bit clz
-// (`clzti2`).
+// (`addtf3`, `subtf3`, `multf3`, `divtf3`), f32/f64<->quad
+// (`extenddftf2`, `extendsftf2`, `trunctfdf2`, `trunctfsf2`),
+// int32/int64<->quad (`floatsitf`, `floatunsitf`, `floatditf`,
+// `floatunditf`, `fixtfsi`, `fixunstfsi`, `fixtfdi`, `fixunstfdi`),
+// x87<->quad (`extendxftf2`, `trunctfxf2`), int128<->x87 (`floattixf`,
+// `floatuntixf`, `fixxfti`, `fixunsxfti`), 128-bit clz (`clzti2`), and
+// the quad comparison bodies (`fp_compare_impl.inc`, exported by the
+// glcc-authored `glcc-quad-cmp.c` as `__glcc_letf2`/`__glcc_getf2`/
+// `__glcc_unordtf2`).
 //
 // Entries are renamed to `__glcc_*` at compile time so our objects
 // never collide with (or depend on) toolchain runtimes:
 //
 //   -D__addtf3=__glcc_addtf3 -D__subtf3=__glcc_subtf3
 //   -D__multf3=__glcc_multf3 -D__divtf3=__glcc_divtf3
+//   -D__extenddftf2=__glcc_extenddftf2 -D__extendsftf2=__glcc_extendsftf2
+//   -D__trunctfdf2=__glcc_trunctfdf2 -D__trunctfsf2=__glcc_trunctfsf2
+//   -D__floatsitf=__glcc_floatsitf -D__floatunsitf=__glcc_floatunsitf
+//   -D__floatditf=__glcc_floatditf -D__floatunditf=__glcc_floatunditf
+//   -D__fixtfsi=__glcc_fixtfsi -D__fixunstfsi=__glcc_fixunstfsi
+//   -D__fixtfdi=__glcc_fixtfdi -D__fixunstfdi=__glcc_fixunstfdi
 //   -D__extendxftf2=__glcc_extendxftf2 -D__trunctfxf2=__glcc_trunctfxf2
 //   -D__floattixf=__glcc_floattixf -D__floatuntixf=__glcc_floatuntixf
 //   -D__fixxfti=__glcc_fixxfti -D__fixunsxfti=__glcc_fixunsxfti
 //   -D__clzti2=__glcc_clzti2
 //
 // (Internal cross-calls, e.g. `subtf3` -> `addtf3`, follow the same
-// renames automatically.) Compile each `.c` plus this file with the
-// target clang (`-Irt/softfloat` for the headers) and combine behind
-// the `glccrt.o` runtime object; see `install.sh`.
+// renames automatically.) ELF hosts compile each `.c` plus this file
+// with the host C compiler and `ld -r` them behind the `glccrt.o`
+// runtime (`build.rs`, `install.sh`); the Windows runtimes compile the
+// same subset with glcc itself (`QUAD_TUS` in `build.rs`).
 #include "fp_mode.h"
 
 __attribute__((visibility("hidden"))) CRT_FE_ROUND_MODE __fe_getround(void) {

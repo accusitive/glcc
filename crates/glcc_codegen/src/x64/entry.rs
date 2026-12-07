@@ -287,7 +287,14 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             let vr = sel.value_vreg(mir, p);
             let is_float = matches!(ty, glcc_mir::Ty::Float(_));
             let (op, width) = if is_float {
-                (if is_f64(mir, p) { Op::MovsdL } else { Op::MovssL }, Width::W64)
+                let op = if crate::sel::is_wide_float(&ty) {
+                    Op::MovupsL
+                } else if is_f64(mir, p) {
+                    Op::MovsdL
+                } else {
+                    Op::MovssL
+                };
+                (op, Width::W64)
             } else {
                 (Op::Load, value_width(&ty))
             };

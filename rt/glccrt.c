@@ -546,105 +546,96 @@
 
 #elif defined(__x86_64__)
 
-  /* Win64: COFF dialect of the same hand-written assembly, assembled
-     by clang's integrated assembler (GNU syntax; no GAS needed):
-       clang --target=x86_64-pc-windows-msvc -c rt/glccrt.c
-
-     Only the builtin-setjmp state capture has no C equivalent here.
+  /* Win64: only the builtin-setjmp state capture has no C equivalent.
      The x87 helpers above are SysV devices (Win64 `long double` is a
      double), quad arithmetic calls the vendored soft-float directly,
      and the variadic trampoline is a SysV `%al` device, so this block
-     is just setjmp/longjmp plus their context pool. */
-  __asm__(
-  "	# int __glccrt_setjmp(void *buf) and\n"
-  "	# void __glccrt_longjmp(void *buf, int val):\n"
-  "	# __builtin_setjmp/__builtin_longjmp. The buffer is opaque to C\n"
-  "	# (GCC documents it as 5 words; tests size it that way), too small\n"
-  "	# for the full callee-saved state, so word 0 holds a pointer to a\n"
-  "	# context in a static pool. A context is the calling function's\n"
-  "	# continuation: return address, stack pointer as after the call,\n"
-  "	# frame pointer, then the callee-saved registers of the Win64 ABI\n"
-  "	# (rbx, rdi, rsi, r12-r15, mxcsr, xmm6-xmm15), so longjmp resumes\n"
-  "	# exactly like a return from the setjmp call with 1 as its result\n"
-  "	# (the ELF block ignores `val` the same way). The pool wraps; only\n"
-  "	# programs with hundreds of live builtin-setjmp buffers at once\n"
-  "	# can tell.\n"
-  "	.text\n"
-  "\n"
-  "	.globl	__glccrt_setjmp\n"
-  "__glccrt_setjmp:\n"
-  "	movq	%rcx, %rdi\n"
-  "	movq	__glccrt_jmp_next(%rip), %rax\n"
-  "	leaq	1(%rax), %rcx\n"
-  "	movq	%rcx, __glccrt_jmp_next(%rip)\n"
-  "	andq	$63, %rax\n"
-  "	shlq	$8, %rax\n"
-  "	leaq	__glccrt_jmp_pool(%rip), %rcx\n"
-  "	addq	%rax, %rcx\n"
-  "	movq	(%rsp), %rax\n"
-  "	movq	%rax, 0(%rcx)\n"
-  "	leaq	8(%rsp), %rax\n"
-  "	movq	%rax, 8(%rcx)\n"
-  "	movq	%rbp, 16(%rcx)\n"
-  "	movq	%rbx, 24(%rcx)\n"
-  "	movq	%rdi, 32(%rcx)\n"
-  "	movq	%rsi, 40(%rcx)\n"
-  "	movq	%r12, 48(%rcx)\n"
-  "	movq	%r13, 56(%rcx)\n"
-  "	movq	%r14, 64(%rcx)\n"
-  "	movq	%r15, 72(%rcx)\n"
-  "	stmxcsr	80(%rcx)\n"
-  "	movups	%xmm6, 96(%rcx)\n"
-  "	movups	%xmm7, 112(%rcx)\n"
-  "	movups	%xmm8, 128(%rcx)\n"
-  "	movups	%xmm9, 144(%rcx)\n"
-  "	movups	%xmm10, 160(%rcx)\n"
-  "	movups	%xmm11, 176(%rcx)\n"
-  "	movups	%xmm12, 192(%rcx)\n"
-  "	movups	%xmm13, 208(%rcx)\n"
-  "	movups	%xmm14, 224(%rcx)\n"
-  "	movups	%xmm15, 240(%rcx)\n"
-  "	movq	%rcx, (%rdi)\n"
-  "	xorl	%eax, %eax\n"
-  "	ret\n"
-  "\n"
-  "	.globl	__glccrt_longjmp\n"
-  "__glccrt_longjmp:\n"
-  "	movq	(%rcx), %rcx\n"
-  "	movq	0(%rcx), %rdx\n"
-  "	movq	24(%rcx), %rbx\n"
-  "	movq	32(%rcx), %rdi\n"
-  "	movq	40(%rcx), %rsi\n"
-  "	movq	48(%rcx), %r12\n"
-  "	movq	56(%rcx), %r13\n"
-  "	movq	64(%rcx), %r14\n"
-  "	movq	72(%rcx), %r15\n"
-  "	movq	16(%rcx), %rbp\n"
-  "	ldmxcsr	80(%rcx)\n"
-  "	movups	96(%rcx), %xmm6\n"
-  "	movups	112(%rcx), %xmm7\n"
-  "	movups	128(%rcx), %xmm8\n"
-  "	movups	144(%rcx), %xmm9\n"
-  "	movups	160(%rcx), %xmm10\n"
-  "	movups	176(%rcx), %xmm11\n"
-  "	movups	192(%rcx), %xmm12\n"
-  "	movups	208(%rcx), %xmm13\n"
-  "	movups	224(%rcx), %xmm14\n"
-  "	movups	240(%rcx), %xmm15\n"
-  "	movq	8(%rcx), %rsp\n"
-  "	movl	$1, %eax\n"
-  "	jmp	*%rdx\n"
-  "\n"
-  "	# Builtin-setjmp context pool: 64 contexts of 16 words plus the\n"
-  "	# XMM halves (256 bytes each, 16-aligned), and its bump counter;\n"
-  "	# see __glccrt_setjmp above.\n"
-  "	.data\n"
-  "	.p2align	4\n"
-  "__glccrt_jmp_pool:\n"
-  "	.zero	16384\n"
-  "__glccrt_jmp_next:\n"
-  "	.zero	8\n"
-  );
+     is just setjmp/longjmp plus their context pool.
+
+     The bodies are naked so the asm is the whole function: reading
+     `(%rsp)` for the return address and resuming through `jmp *%rdx`
+     only works without a compiler prologue. */
+
+  /* Builtin-setjmp context pool: 64 contexts of 16 words plus the XMM
+     halves (256 bytes each, 16-aligned), and its bump counter. */
+  unsigned char __glccrt_jmp_pool[16384] __attribute__((aligned(16)));
+  unsigned long __glccrt_jmp_next;
+
+  /* int __glccrt_setjmp(void *buf): the buffer is opaque to C (GCC
+     documents it as 5 words; tests size it that way), too small for the
+     full callee-saved state, so word 0 holds a pointer to a context in
+     the static pool. A context is the calling function's continuation:
+     return address, stack pointer as after the call, frame pointer, then
+     the callee-saved registers of the Win64 ABI (rbx, rdi, rsi, r12-r15,
+     mxcsr, xmm6-xmm15), so longjmp resumes exactly like a return from
+     the setjmp call with 1 as its result (the ELF block ignores `val`
+     the same way). The pool wraps; only programs with hundreds of live
+     builtin-setjmp buffers at once can tell. */
+  __attribute__((naked)) int __glccrt_setjmp(void *buf) {
+    __asm__(
+      "movq %rcx, %rdi\n\t"
+      "movq __glccrt_jmp_next(%rip), %rax\n\t"
+      "leaq 1(%rax), %rcx\n\t"
+      "movq %rcx, __glccrt_jmp_next(%rip)\n\t"
+      "andq $63, %rax\n\t"
+      "shlq $8, %rax\n\t"
+      "leaq __glccrt_jmp_pool(%rip), %rcx\n\t"
+      "addq %rax, %rcx\n\t"
+      "movq (%rsp), %rax\n\t"
+      "movq %rax, 0(%rcx)\n\t"
+      "leaq 8(%rsp), %rax\n\t"
+      "movq %rax, 8(%rcx)\n\t"
+      "movq %rbp, 16(%rcx)\n\t"
+      "movq %rbx, 24(%rcx)\n\t"
+      "movq %rdi, 32(%rcx)\n\t"
+      "movq %rsi, 40(%rcx)\n\t"
+      "movq %r12, 48(%rcx)\n\t"
+      "movq %r13, 56(%rcx)\n\t"
+      "movq %r14, 64(%rcx)\n\t"
+      "movq %r15, 72(%rcx)\n\t"
+      "stmxcsr 80(%rcx)\n\t"
+      "movups %xmm6, 96(%rcx)\n\t"
+      "movups %xmm7, 112(%rcx)\n\t"
+      "movups %xmm8, 128(%rcx)\n\t"
+      "movups %xmm9, 144(%rcx)\n\t"
+      "movups %xmm10, 160(%rcx)\n\t"
+      "movups %xmm11, 176(%rcx)\n\t"
+      "movups %xmm12, 192(%rcx)\n\t"
+      "movups %xmm13, 208(%rcx)\n\t"
+      "movups %xmm14, 224(%rcx)\n\t"
+      "movups %xmm15, 240(%rcx)\n\t"
+      "movq %rcx, (%rdi)\n\t"
+      "xorl %eax, %eax\n\t"
+      "ret");
+  }
+
+  __attribute__((naked)) void __glccrt_longjmp(void *buf, int val) {
+    __asm__(
+      "movq (%rcx), %rcx\n\t"
+      "movq 0(%rcx), %rdx\n\t"
+      "movq 24(%rcx), %rbx\n\t"
+      "movq 32(%rcx), %rdi\n\t"
+      "movq 40(%rcx), %rsi\n\t"
+      "movq 48(%rcx), %r12\n\t"
+      "movq 56(%rcx), %r13\n\t"
+      "movq 64(%rcx), %r14\n\t"
+      "movq 72(%rcx), %r15\n\t"
+      "movq 16(%rcx), %rbp\n\t"
+      "ldmxcsr 80(%rcx)\n\t"
+      "movups 96(%rcx), %xmm6\n\t"
+      "movups 112(%rcx), %xmm7\n\t"
+      "movups 128(%rcx), %xmm8\n\t"
+      "movups 144(%rcx), %xmm9\n\t"
+      "movups 160(%rcx), %xmm10\n\t"
+      "movups 176(%rcx), %xmm11\n\t"
+      "movups 192(%rcx), %xmm12\n\t"
+      "movups 208(%rcx), %xmm13\n\t"
+      "movups 224(%rcx), %xmm14\n\t"
+      "movups 240(%rcx), %xmm15\n\t"
+      "movq 8(%rcx), %rsp\n\t"
+      "movl $1, %eax\n\t"
+      "jmp *%rdx");
+  }
 
 
 #elif defined(__aarch64__)
@@ -844,11 +835,13 @@
 #error "unsupported platform"
 #endif
 
-/* The per-architecture blocks above may leave the assembler in a data
-   section (the x86-64 block ends in `.bss`), and GCC keeps that section
-   for the C code that follows, silently emitting these helpers as
-   non-executable data. Put it back before the shared definitions. */
+/* The SysV x86-64 block ends in `.bss`, and GCC keeps that section for
+   the C code that follows, silently emitting these helpers as
+   non-executable data. Put it back before the shared definitions. The
+   other blocks (and the Win64 C setjmp) already leave `.text`. */
+#if defined(__x86_64__) && !defined(_WIN32)
 __asm__(".text");
+#endif
 
 /* `_Float16` helpers. The MIR legalization pass rewrites every half
    operation and conversion into a call to one of these, exchanging raw

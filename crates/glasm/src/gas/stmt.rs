@@ -20,10 +20,10 @@ pub type RegAliases = std::collections::HashMap<String, i32>;
 
 /// Scan the expanded statements for `.set name, %reg` /
 /// `name = %reg` register aliases.
-pub(crate) fn scan_reg_aliases(texts: &[&str]) -> RegAliases {
+pub(crate) fn scan_reg_aliases(texts: &[&str], mode: LexMode) -> RegAliases {
     let mut out = RegAliases::new();
     for text in texts {
-        for part in split_statements(text) {
+        for part in split_statements(text, mode) {
             let part = part.trim();
             let (name, value) = if let Some((n, v)) = part.split_once('=') {
                 (n.trim(), v.trim())

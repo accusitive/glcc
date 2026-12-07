@@ -17,4 +17,4 @@ pub mod debug;
 pub mod lower;
 pub mod ty;
 
-pub use lower::{Lowerer, lower_translation_unit, naked_asm_text};
+pub use lower::{LowerOptions, Lowerer, lower_translation_unit, lower_translation_unit_with, naked_asm_text};

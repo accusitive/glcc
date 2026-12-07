@@ -8,9 +8,11 @@ use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target, support};
 /// MIR → machine IR → regalloc2 → encoded object, without Cranelift.
 ///
 /// x86-64, AArch64, and big-endian PowerPC64 Linux, integer and F32/F64
-/// code, plus Windows x86-64 (Win64 calling convention, COFF objects,
-/// Itanium-style SEH for the mingw toolchain). RISC-V is not wired up.
-/// `pic` and `opt_level` are accepted but have no effect: register
+/// code, plus Windows x86-64 (Win64 calling convention, COFF objects).
+/// C code works for both Windows flavors; C++ exception handling only
+/// works on mingw, whose Itanium ABI personality the SEH metadata names
+/// (MSVC needs its own `__CxxFrameHandler` tables). RISC-V is not wired
+/// up. `pic` and `opt_level` are accepted but have no effect: register
 /// allocation and encoding are already position-independent where they
 /// can be, and MIR optimization happens before the backend runs.
 #[derive(Debug, Default, Clone, Copy)]
@@ -45,9 +47,10 @@ impl MirBackend for NativeBackend {
     fn supports(&self, target: &Target) -> bool {
         let os_supported = match (target.os, target.arch) {
             (Os::Linux, _) => true,
-            // Win64 codegen exists for x86-64 only, and the SEH
-            // personality is the mingw (Itanium-ABI) one.
-            (Os::Windows, Arch::X86_64) => target.env == Env::Gnu,
+            // Win64 codegen exists for x86-64 only. Both toolchain
+            // flavors use the same calling convention and COFF object
+            // format; only the unwind personality differs.
+            (Os::Windows, Arch::X86_64) => true,
             (Os::Windows, _) => false,
         };
         os_supported && codegen_arch(target).is_some()
@@ -64,8 +67,15 @@ impl MirBackend for NativeBackend {
         if !self.supports(&options.target) {
             return Err(support::unsupported("this target"));
         }
-        if support::has_personality(module) && !matches!(arch, glcc_codegen::Arch::X86_64 | glcc_codegen::Arch::X86_64Win) {
-            return Err(support::unsupported("exception handling on this target"));
+        if support::has_personality(module) {
+            if !matches!(arch, glcc_codegen::Arch::X86_64 | glcc_codegen::Arch::X86_64Win) {
+                return Err(support::unsupported("exception handling on this target"));
+            }
+            // The Windows SEH metadata names the mingw Itanium-ABI
+            // personality; MSVC's C++ EH uses its own handler tables.
+            if options.target.os == Os::Windows && options.target.env == Env::Msvc {
+                return Err(support::unsupported("C++ exception handling with the MSVC toolchain"));
+            }
         }
         // want_asm=false: the driver discards the printer's listing,
         // so object::emit skips building it. GLCC_NATIVE_DUMP still

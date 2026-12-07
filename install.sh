@@ -41,13 +41,25 @@ if [ "$(uname -m)" = "x86_64" ]; then
   # variable) so any Bourne shell splits them correctly.
   SF_D="$LIB/softfloat-tmp"
   mkdir -p "$SF_D"
-  for src in addtf3 subtf3 multf3 divtf3 extendxftf2 trunctfxf2 floattixf floatuntixf fixxfti fixunsxfti clzti2 glcc-fe; do
+  for src in addtf3 subtf3 multf3 divtf3 \
+             extenddftf2 extendsftf2 trunctfdf2 trunctfsf2 \
+             extendxftf2 trunctfxf2 \
+             floatsitf floatunsitf floatditf floatunditf \
+             fixtfsi fixunstfsi fixtfdi fixunstfdi \
+             floattixf floatuntixf fixxfti fixunsxfti clzti2 \
+             glcc-quad-cmp glcc-fe; do
     cc -c -Os -fPIC -ftls-model=initial-exec \
       -fno-asynchronous-unwind-tables -fno-stack-protector \
       -I"$ROOT/rt/softfloat" \
       -D__addtf3=__glcc_addtf3 -D__subtf3=__glcc_subtf3 \
       -D__multf3=__glcc_multf3 -D__divtf3=__glcc_divtf3 \
+      -D__extenddftf2=__glcc_extenddftf2 -D__extendsftf2=__glcc_extendsftf2 \
+      -D__trunctfdf2=__glcc_trunctfdf2 -D__trunctfsf2=__glcc_trunctfsf2 \
       -D__extendxftf2=__glcc_extendxftf2 -D__trunctfxf2=__glcc_trunctfxf2 \
+      -D__floatsitf=__glcc_floatsitf -D__floatunsitf=__glcc_floatunsitf \
+      -D__floatditf=__glcc_floatditf -D__floatunditf=__glcc_floatunditf \
+      -D__fixtfsi=__glcc_fixtfsi -D__fixunstfsi=__glcc_fixunstfsi \
+      -D__fixtfdi=__glcc_fixtfdi -D__fixunstfdi=__glcc_fixunstfdi \
       -D__floattixf=__glcc_floattixf -D__floatuntixf=__glcc_floatuntixf \
       -D__fixxfti=__glcc_fixxfti -D__fixunsxfti=__glcc_fixunsxfti \
       -D__clzti2=__glcc_clzti2 \

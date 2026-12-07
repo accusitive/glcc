@@ -238,6 +238,49 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         })
     }
 
+    /// Lower a `__attribute__((naked))` definition as one basic-asm
+    /// block: the parser guarantees the body holds only asm statements,
+    /// so concatenating them yields the function's entire text. The
+    /// backend emits it without a prologue or implicit return.
+    pub(crate) fn lower_naked_function(&self, func: &mut mir::Function, id: fe::sema::DeclId) {
+        let body = self.sema.bodies[&id].block.clone();
+        let mut template = String::new();
+        for item in body.items {
+            match item {
+                fe::parse::BlockItem::Stmt(fe::parse::Stmt::Asm(asm)) => {
+                    template.push_str(&asm.template);
+                    if !template.ends_with('\n') {
+                        template.push('\n');
+                    }
+                }
+                fe::parse::BlockItem::Stmt(fe::parse::Stmt::Empty { .. }) => {}
+                _ => panic!("naked function body may only contain basic asm statements"),
+            }
+        }
+        let block = mir::AsmBlock {
+            template,
+            operands: Vec::new(),
+            outputs: 0,
+            clobbers: Vec::new(),
+            labels: Vec::new(),
+            is_volatile: true,
+            is_basic: true,
+        };
+        let entry = func.entry;
+        let inst = func.insts.push(mir::InstData {
+            block: entry,
+            kind: mir::InstKind::InlineAsm { block: Box::new(block) },
+            result: None,
+            loc: None,
+        });
+        func.blocks[entry].insts.push(inst);
+        // The verifier requires a value for a non-void signature even
+        // though the backend never encodes this return.
+        let ret = func.sig.ret.clone();
+        let val = if ret.is_void() { None } else { Some(self.undef_value(func, ret)) };
+        func.blocks[entry].term = Some(mir::Terminator::Return { val });
+    }
+
     /// Lower one `asm` statement into a [`mir::InstKind::InlineAsm`]
     /// block: inputs evaluate in order, then output addresses. The
     /// backend turns the block into a call to a generated wrapper that

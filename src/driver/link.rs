@@ -171,9 +171,11 @@ pub(crate) fn decide_artifact(job: &Job) -> std::result::Result<Artifact, String
     Ok(Artifact::Executable)
 }
 
-/// Link command. The glcc runtime (when given) goes right after
-/// `-o <out>`, before user objects, so it precedes anything that might
-/// reference its symbols; `use_mold` is decided by the caller.
+/// Link command. A plain-object runtime goes right after `-o <out>`, so
+/// it precedes anything that might reference its symbols and its
+/// definitions win over the C library's; an archive runtime is appended
+/// after the objects instead, since archives are scanned in
+/// command-line order. `use_mold` is decided by the caller.
 pub(crate) fn link_command(job: &Job, objects: &dyn Fn(usize) -> OsString, out: &OsStr, use_mold: bool, runtime: Option<&OsStr>, asm_objects: &[PathBuf]) -> (OsString, Vec<OsString>) {
     let mut args = Vec::new();
     if !link_driver_implies_target(&job.target) {
@@ -184,7 +186,12 @@ pub(crate) fn link_command(job: &Job, objects: &dyn Fn(usize) -> OsString, out: 
     }
     args.push(OsString::from("-o"));
     args.push(out.to_os_string());
-    if let Some(rt) = runtime {
+    // A plain object is always loaded, so it goes first and its
+    // definitions win over the C library's. An archive is scanned in
+    // command-line order instead, so it has to follow the objects that
+    // reference it.
+    let is_archive = |rt: &OsStr| Path::new(rt).extension().and_then(|e| e.to_str()) == Some("a");
+    if let Some(rt) = runtime.filter(|rt| !is_archive(rt)) {
         args.push(rt.to_os_string());
         if quad_runtime_needs_libm(job.target.arch) {
             args.push(OsString::from("-lm"));
@@ -198,6 +205,9 @@ pub(crate) fn link_command(job: &Job, objects: &dyn Fn(usize) -> OsString, out: 
     }
     for obj in asm_objects {
         args.push(obj.as_os_str().to_os_string());
+    }
+    if let Some(rt) = runtime.filter(|rt| is_archive(rt)) {
+        args.push(rt.to_os_string());
     }
     for l in &job.link_libs {
         args.push(l.clone());

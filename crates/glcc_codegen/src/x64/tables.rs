@@ -100,9 +100,14 @@ pub enum Op {
     Bsr,
     MovSym32S,
     Cmpxchg,
+    /// Unaligned 16-byte vector load/store. F80/F128 live whole in one
+    /// XMM register, so a load or store must move all 16 bytes (the
+    /// scalar movss/movsd forms touch only the low lane).
+    MovupsL,
+    MovupsS,
 }
 
-pub const OP_COUNT: u32 = Op::Cmpxchg as u32 + 1;
+pub const OP_COUNT: u32 = Op::MovupsS as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -295,6 +300,8 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
             reg(false, Constraint::Reg),
             mem_slot(),
         ]),                                                                                     // Cmpxchg
+        plain("movups.l", vec![vreg(true, Constraint::Reg), vslot()]),  // MovupsL
+        plain("movups.s", vec![vreg(false, Constraint::Reg), vslot()]), // MovupsS
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -521,5 +528,7 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
         Enc::Rm2 { opc: 0xBD, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Bsr
         Enc::GrpSym32S { opc: 0xC7, digit: 0, rm_slot: 0, sym_slot: 1 },                     // MovSym32S
         Enc::LockRm { opc: 0xB1, opc8: 0xB0, dir: Dir::ToRm, reg_slot: 2, rm_slot: 3 },      // Cmpxchg
+        Enc::Sse { prefix: 0x00, opc: 0x10, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovupsL
+        Enc::Sse { prefix: 0x00, opc: 0x11, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovupsS
     ]
 });

@@ -120,6 +120,10 @@ pub struct FuncSel<'a> {
     /// Slot addresses already materialized in the current block, by
     /// value (see `value_vreg`).
     block_slot_addrs: HashMap<Value, VReg>,
+    /// Wide-float constants (F80/F128) have no immediate form: each one
+    /// gets a 16-byte frame image filled in the entry block, and its
+    /// materialization is a `movups` load from that slot.
+    wide_const_slots: HashMap<Value, u32>,
     /// Variadic definitions: frame slot of the 176-byte register save
     /// area (6*8 GP + 8*16 FP), set by the Entry hook.
     pub va_save_slot: Option<u32>,
@@ -226,6 +230,7 @@ impl<'a> FuncSel<'a> {
             mir_entry: mir.entry.index() as BlockId,
             block_consts: HashMap::new(),
             block_slot_addrs: HashMap::new(),
+            wide_const_slots: HashMap::new(),
             va_save_slot: None,
             va_overflow_disp: 0,
             va_gp_off: 0,
@@ -346,6 +351,21 @@ impl<'a> FuncSel<'a> {
 
     fn materialize_const(&mut self, mir: &Function, v: Value, dst: VReg) {
         let ty = &mir.values[v].ty;
+        // Wide floats have no immediate form: read the pre-filled
+        // 16-byte frame image (see `prepare_aggregate_constants`).
+        if is_wide_float(ty) {
+            let slot = self.wide_const_slots.get(&v).copied().expect("wide-float constant slot prepared");
+            let op = self.isa.wide_float_load_op().expect("target has no wide-float load");
+            self.emit(MInst::new(
+                op,
+                Width::W64,
+                smallvec![
+                    Operand::Reg(Reg::V(dst)),
+                    Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None }),
+                ],
+            ));
+            return;
+        }
         // Float constants ride an integer immediate into a GPR, then a
         // GPR→vector-register bitcast move; there is no SSE immediate
         // form. The width follows the value's precision: on PowerPC the
@@ -523,6 +543,43 @@ impl<'a> FuncSel<'a> {
         let saved = self.cur;
         self.cur = mir.entry.index() as BlockId;
         for (v, data) in mir.values.iter_enumerated() {
+            if is_wide_float(&data.ty) {
+                let Def::Const(c) = &data.def else { continue };
+                let bits = match c {
+                    Const::Float { bits, .. } => *bits,
+                    Const::Zero | Const::Null | Const::Undef => 0,
+                    other => panic!("glcc native backend: wide-float constant {other:?} in {}", mir.name),
+                };
+                // The MIR bit pattern is the little-endian memory image
+                // for both F80 (80 bits padded to 128) and F128.
+                let image = bits.to_le_bytes();
+                let slot = self.slot(16, 16);
+                for i in 0..2 {
+                    let mut chunk = [0u8; 8];
+                    chunk.copy_from_slice(&image[i * 8..i * 8 + 8]);
+                    let value = if self.isa.big_endian() {
+                        i64::from_be_bytes(chunk)
+                    } else {
+                        i64::from_le_bytes(chunk)
+                    };
+                    let vr = self.alloc_vreg();
+                    self.emit(MInst::new(
+                        self.isa.const_move_op(value),
+                        Width::W64,
+                        smallvec![Operand::Reg(Reg::V(vr)), Operand::Imm(value)],
+                    ));
+                    self.emit(MInst::new(
+                        self.isa.store_op(),
+                        Width::W64,
+                        smallvec![
+                            Operand::Reg(Reg::V(vr)),
+                            Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: (i * 8) as i64, sym: None }),
+                        ],
+                    ));
+                }
+                self.wide_const_slots.insert(v, slot);
+                continue;
+            }
             if !data.ty.is_aggregate() {
                 continue;
             }
@@ -697,7 +754,9 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
         }
     }
 
-    isa.select_custom(&mut sel, mir, crate::isa::SelItem::Entry);
+    if !mir.naked {
+        isa.select_custom(&mut sel, mir, crate::isa::SelItem::Entry);
+    }
     // Entry parameters only get a register in the entry hook, so alias
     // their casts to that register afterwards; doing it first would
     // give every `ptrtoint p` its own copy of the incoming argument.
@@ -738,7 +797,9 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
         // Terminators carry no location of their own; attribute the
         // branch and its fused condition to the block's last instruction.
         sel.cur_loc = data.insts.last().and_then(|inst| mir.insts[*inst].loc);
-        if !isa.select_custom(&mut sel, mir, crate::isa::SelItem::Term(b)) {
+        // A naked function's asm is its whole body; the MIR return is a
+        // verifier formality and must not become a `ret` instruction.
+        if !mir.naked && !isa.select_custom(&mut sel, mir, crate::isa::SelItem::Term(b)) {
             panic!("glcc native backend: unhandled terminator in block {b:?}");
         }
     }
@@ -956,14 +1017,24 @@ fn shape_matches(mir: &Function, v: Option<Value>, shape: &Shape) -> bool {
 }
 
 /// Bits of a scalar integer/pointer/bool type, 0 for anything else.
+/// F80/F128 report their full 16-byte register width; `value_width`
+/// deliberately maps them to `W64` because no x86 width class is 128
+/// bits — callers that move or address one check `is_wide_float`.
 pub fn scalar_bits(ty: &glcc_mir::Ty) -> u32 {
     match ty {
         glcc_mir::Ty::Int { bits } | glcc_mir::Ty::Ptr { bits, .. } => *bits,
         glcc_mir::Ty::Bool => 8,
         glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) => 32,
         glcc_mir::Ty::Float(glcc_mir::FloatKind::F64) => 64,
+        glcc_mir::Ty::Float(glcc_mir::FloatKind::F80 | glcc_mir::FloatKind::F128) => 128,
         _ => 0,
     }
+}
+
+/// F80 (`long double` on x86-64) and F128 (`__float128`) are held whole
+/// in one 16-byte vector register.
+pub fn is_wide_float(ty: &glcc_mir::Ty) -> bool {
+    matches!(ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F80 | glcc_mir::FloatKind::F128))
 }
 
 pub fn value_width(ty: &glcc_mir::Ty) -> crate::machine::Width {
@@ -971,6 +1042,9 @@ pub fn value_width(ty: &glcc_mir::Ty) -> crate::machine::Width {
     // reaching selection has no arithmetic left (legalization split
     // it), only inserts, extracts, and copies.
     if ty.is_aggregate() {
+        return crate::machine::Width::W64;
+    }
+    if is_wide_float(ty) {
         return crate::machine::Width::W64;
     }
     match scalar_bits(ty) {

@@ -209,6 +209,10 @@ impl TargetIsa for X64 {
         Some(op_id(Op::Load))
     }
 
+    fn wide_float_load_op(&self) -> Option<OpId> {
+        Some(op_id(Op::MovupsL))
+    }
+
     fn memory_source_slot(&self, inst: &MInst) -> Option<usize> {
         if inst.op.is_pseudo() {
             return None;

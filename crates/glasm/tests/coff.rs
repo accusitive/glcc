@@ -55,6 +55,39 @@ fn bss_is_uninitialized_and_sized() {
 }
 
 #[test]
+fn gas_source_assembles_to_coff() {
+    let src = r"
+        # Win64 runtime shape: GAS text with no ELF-only directives.
+        .text
+        .globl __glccrt_setjmp
+__glccrt_setjmp:
+        movq %rcx, %rdi
+        movq __glccrt_jmp_next(%rip), %rax
+        stmxcsr 80(%rcx)
+        movups %xmm6, 96(%rcx)
+        ret
+
+        .data
+        .p2align 4
+__glccrt_jmp_pool:
+        .zero 16
+__glccrt_jmp_next:
+        .zero 8
+";
+    let bytes = glasm::gas::assemble_to_coff(src, glasm::Arch::X86_64).expect("assemble to COFF");
+    assert_eq!(object::FileKind::parse(&bytes[..]).expect("file kind"), object::FileKind::Coff);
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let text = obj.section_by_name(".text").expect(".text");
+    assert_eq!(text.kind(), object::SectionKind::Text);
+    let data = obj.section_by_name(".data").expect(".data");
+    assert_eq!(data.size(), 24);
+    let names: Vec<_> = obj.symbols().map(|s| s.name().unwrap_or("").to_string()).collect();
+    assert!(names.iter().any(|n| n == "__glccrt_setjmp"));
+    let relocs: Vec<_> = text.relocations().collect();
+    assert!(relocs.iter().any(|(_, r)| r.kind() == object::RelocationKind::Relative));
+}
+
+#[test]
 fn relocations_carry_their_implicit_addend() {
     let bytes = build(SOURCE);
     let obj = object::File::parse(&*bytes).expect("parse object");
