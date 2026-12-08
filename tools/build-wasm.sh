@@ -3,8 +3,9 @@
 #
 # The page (crates/glcc_explorer/src/page.html) runs the whole
 # pipeline -- glcc_pp, frontend, MIR, then Cranelift or the native
-# backend -- inside this wasm module. Only disassembly stays on the
-# server: the page POSTs the object bytes to /disasm.
+# backend -- inside this wasm module. Disassembly runs in a second wasm
+# module (Capstone); `tools/fetch-capstone.sh` stages it next to the
+# page, and the page falls back to /disasm only when that path fails.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -22,3 +23,4 @@ fi
 cp "$wasm" "crates/glcc_explorer/glcc-explorer.wasm"
 ls -la "crates/glcc_explorer/glcc-explorer.wasm"
 echo "smoke test: node crates/glcc_explorer/wasm-smoke.mjs"
+echo "in-browser disassembly: ./tools/fetch-capstone.sh (the page falls back to jsDelivr without it)"

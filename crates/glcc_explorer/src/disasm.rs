@@ -1,5 +1,9 @@
-//! The assembly panel: disassemble emitted object bytes with the host's
-//! objdump, falling back to `llvm-objdump` for non-host architectures.
+//! The server-side assembly path: disassemble emitted object bytes with the
+//! host's objdump, falling back to `llvm-objdump` for non-host architectures.
+//!
+//! The browser page uses `disasm.js` and Capstone's wasm build instead; this
+//! module remains for the CLI and as the `/disasm` fallback for object
+//! formats the browser parser does not handle.
 
 use std::path::Path;
 use std::process::Command;

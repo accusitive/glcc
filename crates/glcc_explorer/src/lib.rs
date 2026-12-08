@@ -6,7 +6,8 @@
 //! HTTP server so this crate adds no new dependencies.
 //!
 //! Internally the stages live in `pipeline` (source → verified MIR),
-//! `object` (MIR → object via `glcc_backend`), `disasm` (objdump), and
+//! `object` (MIR → object via `glcc_backend`), `disasm` (the server-side
+//! objdump fallback; the browser uses `disasm.js` and Capstone), and
 //! `json` (server/wasm payloads). This module is the facade that ties
 //! them together and keeps the public paths stable.
 
@@ -126,7 +127,7 @@ pub struct Output {
     pub diagnostics: String,
     pub object_len: usize,
     /// Emitted object (relocatable ELF) bytes. Empty when codegen did
-    /// not run; the wasm build ships these to the disassembly endpoint.
+    /// not run; the wasm page parses these for in-browser disassembly.
     pub object: Vec<u8>,
 }
 
@@ -237,8 +238,7 @@ pub fn compile(source: &str, opts: &Options) -> Output {
 }
 
 /// [`prepare`] wrapped as an [`Output`], with the assembly panel left
-/// empty: the wasm page asks the server's disassembly endpoint for it
-/// after shipping the object bytes out.
+/// empty: the wasm page disassembles the returned object in the browser.
 pub fn compile_object(source: &str, opts: &Options) -> Output {
     match prepare(source, opts) {
         Ok(p) => Output {

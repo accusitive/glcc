@@ -2,9 +2,9 @@
 //!
 //! The page copies source bytes into a [`glcc_alloc`] buffer and calls
 //! [`glcc_compile`]; the JSON lands behind [`glcc_result_ptr`] and the
-//! emitted object behind [`glcc_object_ptr`] for the server's
-//! disassembly endpoint. There is no filesystem and no `clang`: the
-//! native `glcc_pp` preprocessor always runs.
+//! emitted object behind [`glcc_object_ptr`] for the page's in-browser
+//! disassembler. There is no filesystem and no `clang`: the native
+//! `glcc_pp` preprocessor always runs.
 //!
 //! Rust panics abort inside wasm, so the exporter installs a panic
 //! hook that stashes the message in linear memory; the page reads it

@@ -51,6 +51,7 @@ the inline-asm notes as appropriate.
 | Document | What it is |
 |---|---|
 | [ci-plan.md](ci-plan.md) | What CI runs (Linux x86-64/AArch64, Windows), what it deliberately does not run, and the rationale. |
+| [explorer-disasm.md](explorer-disasm.md) | How the browser explorer disassembles objects without a server: the ELF parser, the pinned Capstone wasm build, and the rebuild/fetch steps. |
 | [gnumake.md](gnumake.md) | `glccmake`, the in-tree GNU make-compatible runner, and how its GPL test suite is fetched and run without vendoring it. |
 | [../examples/README.md](../examples/README.md) | The runnable demos and their Makefile conventions (not cargo tests). |
 

@@ -23,7 +23,7 @@
 <body>
 <header>
   <h1>glcc explorer</h1>
-  <span class="tag" title="the compiler runs here, in wasm; only objdump is proxied">glcc-in-wasm</span>
+  <span class="tag" title="the compiler and disassembler both run here, in wasm">glcc-in-wasm</span>
   <label>opt <select id="opt"><option value="0">-O0</option><option value="1">-O2</option><option value="2">-Oz</option></select></label>
   <label>target <select id="target"><option value="0" selected>x86_64</option><option value="1">aarch64</option><option value="2">riscv64</option></select></label>
   <label title="code generator: cranelift (production) or the in-repo native backend (x86_64, aarch64; not riscv64)">backend <select id="backend"><option value="0" selected>cranelift</option><option value="1">native</option></select></label>
@@ -50,6 +50,7 @@
   </section>
   <section><h2>Assembly</h2><div id="asmHost" class="code-host"></div></section>
 </main>
+<script src="disasm.js"></script>
 <script>
 const DEFAULT_SOURCE = `int add(int a, int b) {
     return a + b;
@@ -72,6 +73,44 @@ const $ = (id) => document.getElementById(id);
 let modulePromise = null;
 let wasm = null;
 let memory = null;
+
+const CAPSTONE_CDN = 'https://cdn.jsdelivr.net/npm/@alexaltea/capstone-js@5.0.9/dist/capstone.js';
+
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = src;
+    script.onload = () => resolve();
+    script.onerror = () => reject(new Error('cannot load ' + src));
+    document.head.appendChild(script);
+  });
+}
+
+// Capstone is a second wasm module: glcc_explorer is built for
+// wasm32-unknown-unknown, which has no libc for the C library. Prefer the
+// pinned copy next to the page; jsDelivr keeps local serving working when
+// tools/fetch-capstone.sh has not been run.
+let capstonePromise = null;
+function ensureCapstone() {
+  if (!capstonePromise) {
+    capstonePromise = (async () => {
+      let lastError = null;
+      for (const src of ['capstone.js', CAPSTONE_CDN]) {
+        try {
+          await loadScript(src);
+          if (!globalThis.MCapstone) throw new Error(src + ' did not define MCapstone');
+          return await globalThis.MCapstone();
+        } catch (e) {
+          lastError = e;
+        }
+      }
+      throw lastError || new Error('Capstone is not available');
+    })();
+  }
+  return capstonePromise;
+}
+
+ensureCapstone().catch(() => {});
 
 async function ensureWasm() {
   if (wasm) return;
@@ -294,12 +333,26 @@ async function go() {
     err.textContent += (err.textContent ? '\n' : '') + 'MIR panel failed: ' + (e && e.stack || String(e));
   }
   if (object.length) {
+    let text = null;
+    let browserError = null;
     try {
-      const r = await fetchWithTimeout('/disasm', 30000, { method: 'POST', body: object });
-      asmEditor.setValue(await r.text());
+      if (!globalThis.GlccDisasm) throw new Error('disasm.js is not loaded');
+      text = globalThis.GlccDisasm.disassembleObject(object, await ensureCapstone());
     } catch (e) {
-      asmEditor.setValue('disassembly request failed: ' + e + '\n(the compiler ran in wasm; only objdump is server-side)');
+      browserError = e;
     }
+    if (text === null) {
+      try {
+        const r = await fetchWithTimeout('/disasm', 30000, { method: 'POST', body: object });
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        text = await r.text();
+      } catch (e) {
+        const reason = browserError ? (browserError.message || String(browserError)) : String(e);
+        text = 'disassembly failed: ' + reason +
+          '\nThe browser path needs capstone.js and capstone.wasm next to the page; run ./tools/fetch-capstone.sh for local serving.';
+      }
+    }
+    asmEditor.setValue(text);
   } else {
     asmEditor.setValue('(no object)');
   }
@@ -332,8 +385,10 @@ function registerLanguages() {
     tokenizer: {
       root: [
         [/^\s*[0-9a-f]+ <[^>]*>:/, 'type.identifier'],
+        [/^(\s*[0-9a-f]+:)(\s*)(R_[A-Z0-9_]+)/, ['number', 'white', 'type.identifier']],
         [/^(\s*[0-9a-f]+:)(\s*)([a-z][\w.]*)/, ['number', 'white', 'keyword']],
         [/\/\/.*$/, 'comment'],
+        [/\.(?:byte|word|long|quad)\b/, 'keyword'],
         [/\.[A-Za-z_]\w*/, 'variable'],
         [/%[A-Za-z][\w$]*/, 'variable'],
         [/\b(?:r[abcd]x|r[89]|r1[0-5])[dwb]?|\b[er]?(?:ax|bx|cx|dx|si|di|sp|bp|ip)\b|\b[abcd][hl]\b/, 'variable'],

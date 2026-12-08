@@ -5,6 +5,8 @@
 // then feeds it a syntax error and a warning and checks that both come
 // back through the JSON diagnostics used by the editor.
 import { readFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 
 const path = process.argv[2] ?? new URL('glcc-explorer.wasm', import.meta.url);
 const bytes = await readFile(path);
@@ -107,5 +109,36 @@ check('warnings share the diagnostics payload', warnings.length > 0, JSON.string
 
 const { json: recoveredJson } = compile('int ok(void) { return 1; }', 0, 0);
 check('instance keeps compiling after a recovered error', recoveredJson.success, JSON.stringify(recoveredJson.errors));
+
+// Disassembly runs in Capstone's separate wasm module. Skip this locally when
+// tools/fetch-capstone.sh has not staged it; CI stages it before this script.
+const capstonePath = new URL('vendor/capstone.js', import.meta.url);
+if (existsSync(capstonePath)) {
+  const require = createRequire(import.meta.url);
+  const MCapstone = require('./vendor/capstone.js');
+  const { disassembleObject } = require('./src/disasm.js');
+  const capstone = await MCapstone();
+  const DISASM_SRC = 'extern int ext(int);\nint twice(int x) { return ext(x) * 2; }';
+  for (const [target, name, format] of [
+    [0, 'x86_64', 'elf64-x86-64'],
+    [1, 'aarch64', 'elf64-littleaarch64'],
+    [2, 'riscv64', 'elf64-littleriscv'],
+  ]) {
+    const { json, object } = compile(DISASM_SRC, 0, target);
+    check(`${name} disasm compile succeeds`, json.success, JSON.stringify(json.errors));
+    let text = '';
+    try {
+      text = disassembleObject(object, capstone);
+    } catch (e) {
+      text = 'ERROR: ' + e;
+    }
+    const disassembled = text.includes('file format ' + format) && text.includes('ret');
+    check(`${name} disassembles in wasm`, disassembled, disassembled ? undefined : text.slice(0, 400));
+    const resolved = text.includes('ext');
+    check(`${name} resolves the external call`, resolved, resolved ? undefined : text.slice(0, 400));
+  }
+} else {
+  console.log('skip disassembly checks: run ./tools/fetch-capstone.sh first');
+}
 
 process.exit(failures ? 1 : 0);

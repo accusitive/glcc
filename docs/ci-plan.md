@@ -85,12 +85,17 @@ browser build of `glcc_explorer` to GitHub Pages. It is a separate workflow
 rather than a `ci.yml` job: the site needs only the wasm module to build and
 pass `crates/glcc_explorer/wasm-smoke.mjs`, while the platform jobs take much
 longer and the SQLite Windows path is allowed to fail. Deploys run on pushes
-to `master` that touch `crates/**`, the manifests, or
-`tools/build-wasm.sh`, plus manual dispatch; `concurrency: pages` serializes
-publishes instead of cancelling them. Repository Settings must point Pages at
-"GitHub Actions" once, since `GITHUB_TOKEN` cannot enable it. The asm panel's
-`/disasm` POST has no static equivalent yet and reports the failed request in
-the panel.
+to `master` that touch `crates/**`, the manifests, `tools/build-wasm.sh`, or
+`tools/fetch-capstone.sh`, plus manual dispatch; `concurrency: pages`
+serializes publishes instead of cancelling them. Repository Settings must
+point Pages at "GitHub Actions" once, since `GITHUB_TOKEN` cannot enable it.
+
+The Assembly panel no longer needs a server. `tools/fetch-capstone.sh` stages
+the pinned Capstone wasm build in `crates/glcc_explorer/vendor/`, the workflow
+copies it next to the page, and `wasm-smoke.mjs` disassembles an object for
+every target through it. `POST /disasm` remains only as the native server's
+fallback for object formats the browser parser does not handle; see
+[explorer-disasm.md](explorer-disasm.md).
 
 ## What is deliberately not in CI
 

@@ -5,8 +5,9 @@ edition = "2024"
 
 # Godbolt-style inspector: C source in, MIR and assembly out.
 # Native: library + `glcc-explorer` binary (CLI and HTTP server).
-# wasm32: library only; `tools/build-wasm.sh` produces the browser module
-# whose page asks the server for objdump output over /disasm.
+# wasm32: library only; `tools/build-wasm.sh` produces the browser module.
+# The page disassembles emitted objects with Capstone's wasm build
+# (`tools/fetch-capstone.sh`); /disasm remains a server-side fallback.
 
 [features]
 default = ["server"]

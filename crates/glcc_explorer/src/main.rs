@@ -2,14 +2,15 @@
 //!
 //! - `glcc-explorer file.c` prints MIR then assembly.
 //! - `glcc-explorer --serve [--port N] [--wasm module.wasm]` serves
-//!   the page, the wasm compiler module, and the objdump endpoint.
+//!   the page, the wasm compiler module, the browser disassembler, and
+//!   the objdump fallback endpoint.
 //! - `glcc-explorer --mir/--asm file.c` prints one panel only.
 //!
 //! `--serve` does not compile: the page loads `glcc-explorer.wasm`
 //! (built by `tools/build-wasm.sh`) and runs the whole pipeline in the
-//! browser. The server only provides the static page plus
-//! `POST /disasm`, which runs local objdump on object bytes the page
-//! uploads.
+//! browser, then disassembles the object with Capstone's wasm build.
+//! `POST /disasm` remains as a fallback for objects the browser parser
+//! does not handle (non-ELF, unsupported machine) and for CLI parity.
 
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -18,6 +19,7 @@ use std::path::PathBuf;
 use glcc_explorer::{Backend, OptLevel, Options, compile};
 
 const PAGE: &str = include_str!("page.html");
+const DISASM_JS: &str = include_str!("disasm.js");
 const WASM_NAME: &str = "glcc-explorer.wasm";
 
 fn main() {
@@ -274,12 +276,43 @@ fn handle_conn(stream: std::net::TcpStream, wasm: Option<PathBuf>) {
                 format!("{WASM_NAME} is not built; run ./tools/build-wasm.sh (restart this server if it started before the build)").as_bytes(),
             ),
         }
+    } else if method_owned == "GET" && path_owned == "/disasm.js" {
+        respond(&mut stream, "200 OK", "text/javascript; charset=utf-8", DISASM_JS.as_bytes());
+    } else if method_owned == "GET" && (path_owned == "/capstone.js" || path_owned == "/capstone.wasm") {
+        let name = &path_owned[1..];
+        match capstone_file(name) {
+            Some(bytes) => {
+                let content_type = if name.ends_with(".wasm") { "application/wasm" } else { "text/javascript; charset=utf-8" };
+                respond(&mut stream, "200 OK", content_type, &bytes);
+            }
+            None => respond(
+                &mut stream,
+                "404 Not Found",
+                "text/plain",
+                format!("{name} is not vendored; run ./tools/fetch-capstone.sh, or let the page use the pinned CDN build").as_bytes(),
+            ),
+        }
     } else if method_owned == "POST" && path_owned.starts_with("/disasm") {
         let text = glcc_explorer::disassemble(&body);
         respond(&mut stream, "200 OK", "text/plain; charset=utf-8", text.as_bytes());
     } else {
         respond(&mut stream, "404 Not Found", "text/plain", b"not found");
     }
+}
+
+/// Locate a vendored Capstone file (`tools/fetch-capstone.sh`). The crate
+/// directory covers `cargo run`; the other candidates cover a binary started
+/// from the workspace or from a directory containing the files.
+fn capstone_file(name: &str) -> Option<Vec<u8>> {
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    [
+        crate_dir.join("vendor").join(name),
+        PathBuf::from("crates/glcc_explorer/vendor").join(name),
+        PathBuf::from("vendor").join(name),
+        PathBuf::from(name),
+    ]
+    .into_iter()
+    .find_map(|path| std::fs::read(path).ok())
 }
 
 fn read_http_request(reader: &mut impl BufRead) -> Option<(String, String, Vec<u8>)> {
