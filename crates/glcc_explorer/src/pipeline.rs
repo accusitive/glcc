@@ -84,6 +84,10 @@ fn run_preprocessor(source: &str, target: FrontendTarget, extra: &[String], nati
         popts.predefined = glcc_pp::predefines(&target, std);
         if !popts.no_std_includes {
             popts.include_paths.extend(glcc_pp::include_paths(&target));
+            // Filesystem-less builds (wasm) have no system headers at
+            // all; on native hosts the embedded set only fills gaps
+            // the host search misses.
+            popts.embedded_headers = true;
         }
         return glcc_pp::preprocess(source, "input.c", &popts).map_err(|e| e.to_string());
     }

@@ -790,6 +790,36 @@ fn va_opt_pastes_and_keeps_line_starts() {
 }
 
 #[test]
+fn embedded_headers_resolve_without_a_filesystem() {
+    // No include paths at all (the wasm situation): the embedded set
+    // must serve the basic hosted/freestanding headers, and report
+    // them to __has_include.
+    let mut o = opts();
+    o.embedded_headers = true;
+    o.linemarkers = true;
+    let src = "\
+        #include <stdio.h>\n\
+        #include <stdlib.h>\n\
+        #include <string.h>\n\
+        #include <stddef.h>\n\
+        #include <stdint.h>\n\
+        #include <tgmath.h>\n\
+        #if !__has_include(<stdio.h>)\n\
+        #error missing\n\
+        #endif\n\
+        int f(void) { return printf(\"x\") + (int)strlen(\"y\"); }\n";
+    let got = preprocess(src, "t.c", &o).unwrap();
+    assert!(got.contains("printf"), "{got}");
+    assert!(got.contains("__glcc_embedded__/stdio.h"), "{got}");
+}
+
+#[test]
+fn embedded_headers_are_off_by_default() {
+    let e = pp("#include <stdio.h>\nint x;\n").unwrap_err();
+    assert!(e.to_string().contains("not found"), "{e}");
+}
+
+#[test]
 fn nostdinc_flag_recorded() {
     let cpp = vec![OsString::from("-nostdinc")];
     assert!(cpp_flags_to_opts(&cpp, "t.c").no_std_includes);

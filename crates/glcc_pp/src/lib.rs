@@ -38,6 +38,7 @@
 //! `clang -E`; `#if` garbage selects `#else` instead of erroring.
 
 mod classify;
+mod embedded;
 mod expand;
 mod includes;
 mod macros;
@@ -439,6 +440,10 @@ pub struct PpOptions {
     pub include_paths: Vec<PathBuf>,
     /// `-nostdinc`: callers do not append [`include_paths`].
     pub no_std_includes: bool,
+    /// Serve [`embedded`] minimal headers when no include path has
+    /// the name. For filesystem-less consumers (the wasm explorer);
+    /// the driver leaves this off and uses the host's headers.
+    pub embedded_headers: bool,
     /// Raw `-std=`/`-ansi` flag when the driver was given one (selects
     /// `__STDC_VERSION__` in [`predefines`] and gates `__has_feature`
     /// answers).
@@ -527,6 +532,8 @@ pub(crate) enum FoundKind {
     QuoterDir,
     /// At `include_paths[i]`: resume after it.
     Index(usize),
+    /// An embedded header: nothing follows it.
+    Embedded,
 }
 
 /// Driver file layer: include search, marker output, `#pragma once`
@@ -549,7 +556,7 @@ impl Ctx {
     /// resume past the current file (`#include_next`).
     pub fn resolve_header(&mut self, name: &str, quoted: bool, after: Option<FoundKind>, dir: &Path, loc: &str) -> Result<(PathBuf, FoundKind), PpError> {
         let start = match after {
-            None | Some(FoundKind::Start) | Some(FoundKind::QuoterDir) => None,
+            None | Some(FoundKind::Start) | Some(FoundKind::QuoterDir) | Some(FoundKind::Embedded) => None,
             Some(FoundKind::Index(i)) => Some(i + 1),
         };
         if quoted && after.is_none() {
@@ -576,6 +583,14 @@ impl Ctx {
                 return Ok((cand, FoundKind::Index(i)));
             }
         }
+        if self.opts.embedded_headers
+            && !matches!(after, Some(FoundKind::Embedded))
+            && embedded::lookup(name).is_some()
+        {
+            let cand = embedded::path(name);
+            self.deps.push(cand.clone());
+            return Ok((cand, FoundKind::Embedded));
+        }
         Err(err(format!("{loc}: #include '{name}' not found")))
     }
 
@@ -590,6 +605,16 @@ impl Ctx {
     pub fn record_once(&mut self, path: &Path) {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         self.once.insert(canon);
+    }
+
+    /// Read a resolved header, embedded or on disk.
+    pub fn read_header(&self, path: &Path) -> std::io::Result<String> {
+        embedded::read(path)
+    }
+
+    /// [`Ctx::read_header`] as bytes, for `#embed`.
+    pub fn read_header_bytes(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        embedded::read_bytes(path)
     }
 }
 
@@ -756,7 +781,7 @@ pub fn preprocess_with_all(source: &str, filename: &str, opts: &PpOptions) -> Re
         if ctx.once.contains(&canon) {
             continue;
         }
-        let text = std::fs::read_to_string(&target).map_err(|_| err(format!("{filename}: cannot read '{}'", target.display())))?;
+        let text = ctx.read_header(&target).map_err(|_| err(format!("{filename}: cannot read '{}'", target.display())))?;
         let text = translate_source(&text, opts);
         // An `-include` file reports include level 1 (as if included).
         ctx.depth = 1;

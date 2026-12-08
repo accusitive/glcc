@@ -61,6 +61,12 @@ check('o0 optimized MIR equals raw', o0Json.mir === o0Json.mir_raw, JSON.stringi
 const { json: commentJson } = compile('// leading\nint add(int a, int b) {\n  /* sum */ return a + b; // tail\n}', 0, 0);
 check('comments compile', commentJson.success, JSON.stringify(commentJson.errors));
 
+// System headers come from glcc_pp's embedded set: there is no
+// filesystem in wasm to find /usr/include/stdio.h in.
+const STDIO_SRC = '#include <stdio.h>\n#include <string.h>\nint f(void) { return printf("x") + (int)strlen("y"); }';
+const { json: stdioJson } = compile(STDIO_SRC, 0, 0);
+check('stdio.h includes compile in wasm', stdioJson.success, JSON.stringify(stdioJson.errors));
+
 // `-fglcc-async` (flags bit 0): the async function is split into a
 // start/resume pair on the way to the optimized MIR, while the raw MIR
 // still carries the await. Without the flag the attribute is ignored.

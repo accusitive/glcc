@@ -135,6 +135,24 @@ fn native_pp_expands_object_macros_without_clang() {
     assert!(out.mir.contains("42") || out.object_len > 0, "mir was:\n{}", out.mir);
 }
 
+/// `#include <stdio.h>` and friends compile through the native
+/// preprocessor: host headers natively, the embedded set where the
+/// host has none (wasm). The embedded-only path is pinned in
+/// `glcc_pp`'s tests.
+#[test]
+fn system_header_includes_compile() {
+    let opts = Options {
+        preprocess: true,
+        pp_native: Some(true),
+        ..Options::default()
+    };
+    let src = "\
+        #include <stdio.h>\n#include <string.h>\n\
+        int f(void) { return printf(\"x\") + (int)strlen(\"y\"); }\n";
+    let out = compile(src, &opts);
+    assert!(out.success, "errors: {:?}", out.errors);
+}
+
 #[test]
 fn output_json_escapes() {
     let o = Output {

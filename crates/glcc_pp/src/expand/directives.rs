@@ -648,7 +648,7 @@ impl<'a, 'b> Expander<'a, 'b> {
             .files
             .resolve_header(&name, quoted, None, &dir, loc)
             .ok()
-            .and_then(|(target, _)| std::fs::read(target).ok());
+            .and_then(|(target, _)| self.files.read_header_bytes(&target).ok());
         Ok((name, quoted, data))
     }
 
@@ -813,7 +813,7 @@ impl<'a, 'b> Expander<'a, 'b> {
         if self.files.once.contains(&canon) {
             return Ok(false);
         }
-        let text = std::fs::read_to_string(path).map_err(|_| err(format!("{}: cannot read '{}'", self.display(), path.display())))?;
+        let text = self.files.read_header(path).map_err(|_| err(format!("{}: cannot read '{}'", self.display(), path.display())))?;
         let text = crate::translate_source(&text, &self.files.opts);
         let display = self.interner.get_or_intern(path.display().to_string());
         if self.files.opts.linemarkers {
