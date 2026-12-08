@@ -44,7 +44,9 @@ impl FunctionPass for SimplifyCfg {
         // arm; fold the fork into selects in the same run.
         changed |= fold_redundant_successors(func);
         changed |= sink_pure_instructions(func);
-        changed |= rotate_loops(func);
+        // Loop rotation is a separate late pass (see RotateLoops):
+        // running it here would reshape counted loops before the
+        // vectorizer's reruns get to them.
         changed
     }
 }
@@ -702,6 +704,23 @@ fn sink_pure_instructions(func: &mut Function) -> bool {
 // Loop rotation
 // ---------------------------------------------------------------------------
 
+/// Loop rotation as a standalone late pass (see `optimize_with`):
+/// bottom-testing counted loops reshapes them out of the form the
+/// vectorizer recognizes, so this runs only after LoopVec's reruns
+/// have settled.
+#[derive(Default)]
+pub struct RotateLoops;
+
+impl FunctionPass for RotateLoops {
+    fn name(&self) -> &'static str {
+        "rotate-loops"
+    }
+
+    fn run(&mut self, func: &mut Function) -> bool {
+        rotate_loops(func)
+    }
+}
+
 /// Rotate top-tested two-block loops into bottom-tested ones.
 ///
 /// The frontend's loop shape is `header: icmp; brif body, exit` with
@@ -745,6 +764,22 @@ fn rotate_one(func: &mut Function) -> bool {
 
 fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::collections::HashSet<Block>) -> bool {
     if header == func.entry || func.blocks[header].lpad.is_some() || set.len() != 2 {
+        return false;
+    }
+    // Vector loops (LoopVec's product) keep their top-tested shape:
+    // rotating them gains nothing (the test is one compare against a
+    // trip count) and the synthesized body parameters would disturb
+    // the vectorizer's block structure on pipeline reruns. A
+    // reduction-free vector loop has no vector parameters, so scan
+    // the loop's instructions for vector results too.
+    let is_vector_loop = func.blocks[header].params.iter().any(|&p| matches!(func.values[p].ty, Ty::Vector { .. }))
+        || set.iter().any(|&b| {
+            func.blocks[b]
+                .insts
+                .iter()
+                .any(|&i| func.insts[i].result.is_some_and(|r| matches!(func.values[r].ty, Ty::Vector { .. })))
+        });
+    if is_vector_loop {
         return false;
     }
     let latch = *set.iter().find(|b| **b != header).unwrap();

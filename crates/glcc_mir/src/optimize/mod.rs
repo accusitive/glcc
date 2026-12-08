@@ -132,6 +132,19 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
     // removed), so sweep module liveness once more after they settle.
     let mut settle = PassManager::new().add_module_pass(passes::DeadModuleItems);
     report.extend(settle.run(module));
+    // Loop rotation and strength reduction run last, after the
+    // rerun loop above has settled: both reshape counted loops
+    // (bottom-tested headers, pointer-phi addresses) in ways the
+    // vectorizer's analysis cannot recognize, so running them
+    // inside the rerun loop would block LoopVec from ever firing
+    // on loops it did not reach in an earlier iteration.
+    let mut late = PassManager::new()
+        .add_func_pass(passes::RotateLoops)
+        .add_func_pass(passes::StrengthReduce)
+        .add_func_pass(passes::DeadCodeElim);
+    report.extend(late.run(module));
+    let mut settle = PassManager::new().add_module_pass(passes::DeadModuleItems);
+    report.extend(settle.run(module));
     report
 }
 
@@ -160,7 +173,6 @@ fn function_pipeline(cfg: OptConfig) -> PassManager {
             .add_func_pass(passes::Cse)
             .add_func_pass(passes::Licm)
             .add_func_pass(passes::SimplifyCfg)
-            .add_func_pass(passes::StrengthReduce)
             .add_func_pass(passes::DeadCodeElim)
     } else {
         pm.add_func_pass(passes::InsertPreheaders)
@@ -177,7 +189,6 @@ fn function_pipeline(cfg: OptConfig) -> PassManager {
             .add_func_pass(passes::Cse)
             .add_func_pass(passes::Licm)
             .add_func_pass(passes::SimplifyCfg)
-            .add_func_pass(passes::StrengthReduce)
             .add_func_pass(passes::DeadCodeElim)
     }
 }

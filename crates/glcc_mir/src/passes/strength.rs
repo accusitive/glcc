@@ -90,6 +90,19 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
     if func.blocks[header].lpad.is_some() || func.blocks[header].params.is_empty() {
         return false;
     }
+    // Vector loops already address from a swept base the vectorizer
+    // chose; pointer phis there only add live ranges the allocator
+    // must carry across the vector body.
+    let is_vector_loop = func.blocks[header].params.iter().any(|&p| matches!(func.values[p].ty, Ty::Vector { .. }))
+        || set.iter().any(|&b| {
+            func.blocks[b]
+                .insts
+                .iter()
+                .any(|&i| func.insts[i].result.is_some_and(|r| matches!(func.values[r].ty, Ty::Vector { .. })))
+        });
+    if is_vector_loop {
+        return false;
+    }
     // Exactly one latch: the unique in-loop predecessor of the header.
     let mut latches: Vec<Block> = Vec::new();
     for &pred in &dom.preds[header.index()] {

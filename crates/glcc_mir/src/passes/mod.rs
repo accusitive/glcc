@@ -53,7 +53,7 @@ pub use memforward::ForwardAggregateCopy;
 pub use memory::escaping_addresses;
 pub use preheader::InsertPreheaders;
 pub use sccp::Sccp;
-pub use simplifycfg::SimplifyCfg;
+pub use simplifycfg::{RotateLoops, SimplifyCfg};
 pub use slp::Slp;
 pub use sroa::Sroa;
 pub use strength::StrengthReduce;

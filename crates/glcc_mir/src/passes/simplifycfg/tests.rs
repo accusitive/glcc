@@ -59,7 +59,7 @@ fn rotates_top_tested_loop() {
     let eparam = func.blocks[exit].params[0];
     func.blocks[exit].term = Some(Terminator::Return { val: Some(eparam) });
 
-    let mut pass = SimplifyCfg;
+    let mut pass = RotateLoops;
     assert!(pass.run(&mut func));
     let errors = verify_func(&func);
     assert!(errors.is_empty(), "verifier: {errors:?}");
@@ -82,7 +82,7 @@ fn rotates_top_tested_loop() {
     }
     // Rotation itself is idempotent (the rotated loop's header is the
     // old body, which starts with computation, not a lone test).
-    assert!(!rotate_loops(&mut func));
+    assert!(!pass.run(&mut func));
     let _ = &pass;
 }
 
@@ -116,7 +116,7 @@ fn rotates_body_using_header_param_directly() {
     let eparam = func.blocks[exit].params[0];
     func.blocks[exit].term = Some(Terminator::Return { val: Some(eparam) });
 
-    let mut pass = SimplifyCfg;
+    let mut pass = RotateLoops;
     let _ = pass.run(&mut func);
     let errors = verify_func(&func);
     assert!(errors.is_empty(), "verifier: {errors:?}");

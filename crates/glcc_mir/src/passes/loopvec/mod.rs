@@ -54,6 +54,27 @@ impl FunctionPass for LoopVec {
         if func.blocks.is_empty() {
             return false;
         }
+        // Vectorize to a fixpoint within this invocation: `apply`
+        // rewires the CFG, so dominators and the loop list are
+        // recomputed after each success. (Relying on a later
+        // pipeline rerun for the remaining loops breaks when an
+        // intervening pass -- loop rotation, say -- reshapes a
+        // not-yet-vectorized loop out of the counted form.)
+        let mut changed = false;
+        for _ in 0..64 {
+            if !self.try_one(func) {
+                return changed;
+            }
+            changed = true;
+        }
+        changed
+    }
+}
+
+impl LoopVec {
+    /// Vectorize the first loop (smallest first) that analyzes and
+    /// plans; dominators are recomputed by the caller per success.
+    fn try_one(&mut self, func: &mut Function) -> bool {
         let reachable = func.reachable_blocks();
         let dom = DomInfo::compute(func, &reachable);
         let mut loops = super::licm::natural_loops(func, &dom);
