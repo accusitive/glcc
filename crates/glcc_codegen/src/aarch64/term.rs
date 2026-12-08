@@ -5,7 +5,7 @@ use crate::machine::{BlockId, JumpTable, MInst, OpId, Operand, PReg, Reg, VReg, 
 use crate::sel::{FuncSel, case_bits, value_width};
 
 use super::cond::{cond_cc, icc};
-use super::helpers::{canonicalize, check_no_quad, piece_stride};
+use super::helpers::{canonicalize, piece_stride};
 use super::mem::copy_bytes;
 use super::regs;
 use super::tables::{Op, op_id};
@@ -151,7 +151,6 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
             match val {
                 Some(v) => {
                     let ty = mir.values[v].ty.clone();
-                    check_no_quad(&ty);
                     if ty.is_aggregate() {
                         match sel.isa.abi().ret_loc(&ty) {
                             RetLoc::Regs(pregs, n) => {

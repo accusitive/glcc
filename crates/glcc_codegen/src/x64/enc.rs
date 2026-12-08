@@ -294,7 +294,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             emit_rex_f(out, inst.width == Width::W64, false, false, rex_bit(hw), false);
             out.bytes.push(opc + (hw & 7));
             let size = match inst.width {
-                Width::W64 => 8,
+                Width::W64 | Width::W128 => 8,
                 Width::W32 => 4,
                 Width::W16 => 2,
                 Width::W8 => 1,

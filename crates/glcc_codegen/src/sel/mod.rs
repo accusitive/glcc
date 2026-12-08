@@ -1153,7 +1153,7 @@ pub fn case_bits(value: i128, width: Width) -> u64 {
         Width::W8 => value as u8 as u64,
         Width::W16 => value as u16 as u64,
         Width::W32 => value as u32 as u64,
-        Width::W64 => value as u64,
+        Width::W64 | Width::W128 => value as u64,
     }
 }
 

@@ -47,9 +47,7 @@ driver and make-runner tests find them next to their test executables.
   driver once per backend (`-fbackend=cranelift` and `-fbackend=native`).
 - **c-testsuite, both backends** — each runner tests its own architecture
   natively: `--targets=x86_64` on x86-64 and `--targets=aarch64` on aarch64
-  (the script runs aarch64 on an aarch64 host without zig/qemu). Test
-  `00204` is explicitly allowed only on aarch64 (native `va_arg` gap
-  there); x86-64 passes it on both backends.
+  (the script runs aarch64 on an aarch64 host without zig/qemu).
 - **Browser module (wasm32, x86-64)** — `tools/build-wasm.sh` builds
   `glcc_explorer` for `wasm32-unknown-unknown` and `wasm-smoke.mjs` compiles
   a program for every target. This is the same build Pages publishes, so

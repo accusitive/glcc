@@ -114,6 +114,11 @@ pub enum Width {
     W16,
     W32,
     W64,
+    /// 128-bit carrier, for wide-float (F80/F128) values that ride a
+    /// full vector register. Only the encodings that move 16 bytes
+    /// (wide loads/stores, register copies) interpret it; arithmetic
+    /// stays at W32/W64 on targets whose wide floats are libcalls.
+    W128,
 }
 
 impl Width {
@@ -123,6 +128,7 @@ impl Width {
             Width::W16 => 2,
             Width::W32 => 4,
             Width::W64 => 8,
+            Width::W128 => 16,
         }
     }
 }

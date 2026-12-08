@@ -14,15 +14,16 @@ pub(super) fn piece_stride(ty: &glcc_mir::Ty) -> u64 {
 }
 
 pub(super) fn float_width(mir: &Function, v: Value) -> Width {
-    if is_f64(mir, v) {
-        Width::W64
-    } else {
-        Width::W32
+    match mir.values[v].ty {
+        Ty::Float(FloatKind::F128) => Width::W128,
+        _ if is_f64(mir, v) => Width::W64,
+        _ => Width::W32,
     }
 }
 
-/// F128 (long double on this target) panics loudly until the quad
-/// libcall pass; F80 never appears on aarch64.
+/// F128 arithmetic/conversion panics loudly until the quad libcall
+/// pass; loads, stores, calls, returns, and va_arg of F128 values
+/// ride the 128-bit register moves instead. F80 never appears here.
 pub(super) fn check_no_quad(ty: &Ty) {
     if matches!(ty, Ty::Float(FloatKind::F128 | FloatKind::F80)) {
         panic!("glcc native backend: {ty:?} arithmetic is not yet supported on aarch64");

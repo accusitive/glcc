@@ -42,7 +42,7 @@ fn gpr_name(hw: u8, modifier: Option<char>, width: Width) -> &'static str {
             Width::W8 => GPR_B[hw as usize],
             Width::W16 => GPR_W[hw as usize],
             Width::W32 => GPR_K[hw as usize],
-            Width::W64 => GPR_Q[hw as usize],
+            Width::W64 | Width::W128 => GPR_Q[hw as usize],
         },
         Some('b') => GPR_B[hw as usize],
         Some('w') => GPR_W[hw as usize],

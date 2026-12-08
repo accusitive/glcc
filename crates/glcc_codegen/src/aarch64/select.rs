@@ -223,6 +223,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::FAdd(..) | InstKind::FSub(..) | InstKind::FMul(..) | InstKind::FDiv(..) | InstKind::FNeg(_) => {
+            check_no_quad(&mir.values[single_value(mir, inst)].ty);
             let (op, a, b) = match kind {
                 InstKind::FAdd(a, b) => (Op::FAddRR, *a, *b),
                 InstKind::FSub(a, b) => (Op::FSubRR, *a, *b),
@@ -245,6 +246,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::Sqrt(_) => {
+            check_no_quad(&mir.values[single_value(mir, inst)].ty);
             let src_v = single_value(mir, inst);
             let src = single_operand(sel, mir, inst);
             let dst = result_vreg(sel, mir, inst);
@@ -257,6 +259,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::SItoF(_) | InstKind::UItoF(_) => {
+            check_no_quad(&mir.values[mir.insts[inst].result.expect("cast has a result")].ty);
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
             let to_f64 = matches!(mir.values[mir.insts[inst].result.expect("cast has a result")].ty, Ty::Float(FloatKind::F64));
             let bits = scalar_bits_of(mir, single_value(mir, inst));
@@ -272,6 +275,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::SFtoI(_) | InstKind::UFtoI(_) => {
+            check_no_quad(&mir.values[single_value(mir, inst)].ty);
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
             let op = if matches!(kind, InstKind::SFtoI(_)) { Op::Fcvtzs } else { Op::Fcvtzu };
             let dst_bits = scalar_bits_of(mir, mir.insts[inst].result.expect("cast has a result"));
@@ -287,6 +291,8 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::Fptrunc(_) | InstKind::Fpext(_) => {
+            check_no_quad(&mir.values[mir.insts[inst].result.expect("cast has a result")].ty);
+            check_no_quad(&mir.values[single_value(mir, inst)].ty);
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
             let op = match kind {
                 InstKind::Fptrunc(_) => Op::FCvtDS, // f64 -> f32
@@ -298,7 +304,6 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::Load { addr, .. } => {
             let res = mir.insts[inst].result.expect("load has a result");
             let ty = mir.values[res].ty.clone();
-            check_no_quad(&ty);
             if matches!(ty, Ty::Float(_)) {
                 let dst = result_vreg(sel, mir, inst);
                 let mem = sel.mem_of(mir, *addr);
@@ -323,7 +328,6 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Store { addr, val, .. } => {
             let ty = mir.values[*val].ty.clone();
-            check_no_quad(&ty);
             if matches!(ty, Ty::Float(_)) {
                 let v = sel.value_vreg(mir, *val);
                 let mem = sel.mem_of(mir, *addr);
@@ -346,7 +350,6 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let res = mir.insts[inst].result.expect("extractvalue has a result");
             let agg_ty = mir.values[*agg].ty.clone();
             let (off, field_ty) = crate::sel::aggregate_field(&agg_ty, *index);
-            check_no_quad(&field_ty);
             if field_ty.is_aggregate() {
                 let slot = sel.slot(field_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&field_ty).max(1) as u32);
                 sel.set_slot(res, slot);
@@ -358,6 +361,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 let base = sel.mem_of(mir, *agg);
                 if matches!(field_ty, Ty::Float(_)) {
                     let width = match field_ty {
+                        Ty::Float(FloatKind::F128) => Width::W128,
                         Ty::Float(FloatKind::F64) => Width::W64,
                         _ => Width::W32,
                     };
@@ -380,7 +384,6 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let res = mir.insts[inst].result.expect("insertvalue has a result");
             let agg_ty = mir.values[*agg].ty.clone();
             let (off, field_ty) = crate::sel::aggregate_field(&agg_ty, *index);
-            check_no_quad(&field_ty);
             let slot = sel.slot(agg_ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&agg_ty).max(1) as u32);
             sel.set_slot(res, slot);
             let src = sel.mem_of(mir, *agg);
@@ -396,6 +399,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 let v = sel.value_vreg(mir, *elem);
                 if matches!(field_ty, Ty::Float(_)) {
                     let width = match field_ty {
+                        Ty::Float(FloatKind::F128) => Width::W128,
                         Ty::Float(FloatKind::F64) => Width::W64,
                         _ => Width::W32,
                     };
@@ -456,6 +460,7 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let then_vr = sel.value_vreg(mir, then_val);
     let else_vr = sel.value_vreg(mir, else_val);
     if matches!(mir.values[mir.insts[inst].result.expect("select has a result")].ty, Ty::Float(_)) {
+        check_no_quad(&mir.values[then_val].ty);
         let width = float_width(mir, then_val);
         let mut cc: Option<u8> = None;
         if let Some((pred, a, b)) = fusable_fcmp(sel, mir, cond) {

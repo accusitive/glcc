@@ -4,7 +4,7 @@ use crate::machine::{MInst, Operand, Reg, Width};
 use crate::sel::{FuncSel, result_vreg};
 
 use super::enc;
-use super::helpers::float_width;
+use super::helpers::{check_no_quad, float_width};
 use super::tables::{Op, op_id};
 
 pub(super) fn fusable_fcmp(sel: &mut FuncSel, mir: &Function, cond: Value) -> Option<(glcc_mir::FcmpPred, Value, Value)> {
@@ -43,6 +43,7 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let mut ops: Vec<Value> = Vec::new();
     mir.insts[inst].kind.for_each_operand(&mut |v| ops.push(v));
     let (a, b) = (ops[0], ops[1]);
+    check_no_quad(&mir.values[a].ty);
     let width = float_width(mir, a);
     let a = sel.value_vreg(mir, a);
     let b = sel.value_vreg(mir, b);

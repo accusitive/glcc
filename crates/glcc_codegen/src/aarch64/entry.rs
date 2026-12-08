@@ -56,8 +56,8 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             ParamLoc::Regs(pregs, n) => {
                 for preg in pregs.iter().take(n as usize) {
                     match preg.class {
-                        crate::machine::RegClass::Gpr => gp += 1,
-                        crate::machine::RegClass::Vec => fp += 1,
+                        crate::machine::RegClass::Gpr => gp = preg.hw as usize + 1,
+                        crate::machine::RegClass::Vec => fp = preg.hw as usize + 1,
                     }
                 }
             }
@@ -117,8 +117,14 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                     ));
                     piece_stores.push((pv, preg.class, stride, slot, i as u64 * stride, preg.class == crate::machine::RegClass::Vec));
                     match preg.class {
-                        crate::machine::RegClass::Gpr => gp += 1,
-                        crate::machine::RegClass::Vec => fp += 1,
+                        crate::machine::RegClass::Gpr => {
+                            gp = preg.hw as usize + 1;
+                            gp_off += 8;
+                        }
+                        crate::machine::RegClass::Vec => {
+                            fp = preg.hw as usize + 1;
+                            fp_off += 16;
+                        }
                     }
                 }
             }

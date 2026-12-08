@@ -123,7 +123,7 @@ jobs:
         run: ./tools/ctestsuite.bash --targets=aarch64 --no-build
       - name: C test suite (native, aarch64)
         if: matrix.name == 'linux-aarch64'
-        run: ./tools/ctestsuite.bash --targets=aarch64 --no-build --allow=00204
+        run: ./tools/ctestsuite.bash --targets=aarch64 --no-build
         env:
           CFLAGS_EXTRA: -fbackend=native
 

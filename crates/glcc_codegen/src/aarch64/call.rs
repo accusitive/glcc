@@ -5,7 +5,7 @@ use crate::machine::{MInst, Operand, PReg, Reg, SymOperand, SymTarget, Width};
 use crate::sel::{FuncSel, ValLoc, value_width};
 
 use super::abi;
-use super::helpers::{check_no_quad, piece_stride};
+use super::helpers::piece_stride;
 use super::mem::copy_bytes;
 use super::regs;
 use super::tables::{Op, op_id};
@@ -22,7 +22,6 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     let mut ops: smallvec::SmallVec<[Operand; 4]> = smallvec::SmallVec::new();
     let mut ret_pieces: Option<(smallvec::SmallVec<[crate::machine::VReg; 2]>, u64)> = None;
     if let Some(res) = result {
-        check_no_quad(&sig.ret);
         match sel.isa.abi().ret_loc(&sig.ret) {
             RetLoc::Void => {}
             RetLoc::Reg(preg) => {
@@ -95,7 +94,6 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     for arg in args.iter() {
         let ty = sig.params.get(idx).unwrap_or(&mir.values[*arg].ty).clone();
         idx += 1;
-        check_no_quad(&ty);
         match sel.isa.abi().param_loc(gp, fp, &ty) {
             ParamLoc::Reg(preg) => {
                 match preg.class {
@@ -137,8 +135,8 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                         sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })]));
                     }
                     match preg.class {
-                        crate::machine::RegClass::Gpr => gp += 1,
-                        crate::machine::RegClass::Vec => fp += 1,
+                        crate::machine::RegClass::Gpr => gp = preg.hw as usize + 1,
+                        crate::machine::RegClass::Vec => fp = preg.hw as usize + 1,
                     }
                     ops.push(Operand::FixedReg(Reg::V(tmp), *preg));
                 }
@@ -171,7 +169,11 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             }
             let v = sel.value_vreg(mir, *arg);
             if matches!(ty, Ty::Float(_)) {
-                let width = if matches!(ty, Ty::Float(FloatKind::F64)) { Width::W64 } else { Width::W32 };
+                let width = match ty {
+                    Ty::Float(FloatKind::F128) => Width::W128,
+                    Ty::Float(FloatKind::F64) => Width::W64,
+                    _ => Width::W32,
+                };
                 sel.emit(MInst::new(
                     op_id(Op::FStore),
                     width,

@@ -140,9 +140,13 @@ pub enum Op {
     /// Indirect jump through an embedded table of 32-bit offsets
     /// relative to the table base. Operand: the zero-based index.
     JmpTable,
+    /// Wide-float constant load (`ldr q`): the generic selection
+    /// layer's 16-byte constant path. Slots: [def vec, mem]; the
+    /// instruction width is ignored (always 128-bit).
+    FLoadQ,
 }
 
-pub const OP_COUNT: u32 = Op::JmpTable as u32 + 1;
+pub const OP_COUNT: u32 = Op::FLoadQ as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -290,6 +294,7 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("ldp", vec![reg(true, Constraint::Reg), reg(true, Constraint::Reg), mem_slot()]), // LdpI
         plain("ldp.post", vec![reg(true, Constraint::Reg), reg(true, Constraint::Reg), mem_slot()]), // LdpPost
         branchy("jmp.table", vec![reg(false, Constraint::Reg)]),                       // JmpTable
+        plain("fldq", vec![vreg(true, Constraint::Reg), mem_slot()]),                    // FLoadQ
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }

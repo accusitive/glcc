@@ -81,6 +81,10 @@ impl TargetIsa for A64 {
         op_id(Op::Lea)
     }
 
+    fn wide_float_load_op(&self) -> Option<OpId> {
+        Some(op_id(Op::FLoadQ))
+    }
+
     fn select_custom(&self, sel: &mut FuncSel, mir: &Function, item: SelItem) -> bool {
         match item {
             SelItem::Entry => entry::entry(sel, mir),

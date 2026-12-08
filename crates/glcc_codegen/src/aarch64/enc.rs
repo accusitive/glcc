@@ -134,6 +134,13 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: load without a memory operand") };
             load_store(inst, out, rt, m, false, op_of(inst.op) == Op::FLoad);
         }
+        Op::FLoadQ => {
+            let rt = ops_reg(inst, 0);
+            let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: load without a memory operand") };
+            let mut q = inst.clone();
+            q.width = Width::W128;
+            load_store(&q, out, rt, m, false, true);
+        }
         Op::Store | Op::FStore => {
             let rt = ops_reg(inst, 0);
             let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: store without a memory operand") };
@@ -183,6 +190,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 Width::W16 => 0x5AC00400 | (s as u32) << 5 | d as u32,          // rev16 w
                 Width::W32 => 0x5AC00800 | (s as u32) << 5 | d as u32,          // rev w
                 Width::W64 => 0xDAC00C00 | (s as u32) << 5 | d as u32,          // rev x
+                Width::W128 => panic!("glcc native backend: bswap at width W128"),
             };
             word(out, encoded);
         }
@@ -612,17 +620,21 @@ fn load_store(
         (Width::W64, false) => (3, 0),
         (Width::W32, true) => (2, 1),
         (Width::W64, true) => (3, 1),
+        (Width::W128, true) => (4, 1),
         (w, f) => panic!("glcc native backend: load/store at width {w:?} float {f}"),
     };
     let opc = if is_store { 0b00 } else { 0b01 };
     let size = 1u32 << size_log2;
     let disp = m.disp;
+    // 128-bit transfers encode size as 00 with bit 23 set; the
+    // shifted-out size bit would otherwise vanish.
+    let qbit = if size_log2 == 4 { 1 << 23 } else { 0 };
     let unsigned_word = |imm12: u32, base: u8| {
-        (size_log2 << 30) | 0b111 << 27 | (v << 26) | 0b01 << 24 | opc << 22 | (imm12 & 0xFFF) << 10 | (base as u32) << 5 | rt as u32
+        (size_log2 << 30) | qbit | 0b111 << 27 | (v << 26) | 0b01 << 24 | opc << 22 | (imm12 & 0xFFF) << 10 | (base as u32) << 5 | rt as u32
     };
     let unscaled_word = |imm9: i64, base: u8| {
         assert!((-256..=255).contains(&imm9));
-        (size_log2 << 30) | 0b111 << 27 | (v << 26) | 0b00 << 24 | opc << 22 | ((imm9 & 0x1FF) as u32) << 12 | (base as u32) << 5 | rt as u32
+        (size_log2 << 30) | qbit | 0b111 << 27 | (v << 26) | 0b00 << 24 | opc << 22 | ((imm9 & 0x1FF) as u32) << 12 | (base as u32) << 5 | rt as u32
     };
     if disp >= 0 && (disp as u32) % size == 0 && (disp as u32) / size < 4096 {
         word(out, unsigned_word((disp as u32) / size, base));
@@ -646,10 +658,13 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
     };
     match (dst, src) {
         (Reg::P(d), Reg::P(s)) if d == s => {}
-        // Vector-class moves: fmov s/d, register or spill-slot forms.
+        // Vector-class moves copy the whole register (`orr` Q form,
+        // the `mov vd.16b, vn.16b` alias): scalar S/D values keep
+        // their low lanes, and wide-float values move intact. The
+        // allocator's moves all arrive at W64, so the width cannot
+        // distinguish those cases here.
         (Reg::P(d), Reg::P(s)) if d.class == crate::machine::RegClass::Vec => {
-            let base = f_base(inst.width, 0x1E204000, 0x1E604000);
-            word(out, base | (s.hw as u32) << 5 | d.hw as u32);
+            word(out, 0x4EA01C00 | (s.hw as u32) << 16 | (s.hw as u32) << 5 | d.hw as u32);
         }
         (Reg::P(d), Reg::Spill(s)) if d.class == crate::machine::RegClass::Vec => {
             spill_move(f, inst, out, s, d.hw, false);
@@ -673,8 +688,13 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
 }
 
 fn spill_move(f: &MFunction, inst: &MInst, out: &mut EncOut, slot: u32, hw: u8, is_store: bool) {
-    let m = fp_spill(f, slot);
-    load_store(inst, out, hw, &m, is_store, true);
+    // Vec-class spills own a two-slot (16-byte) pair; access both
+    // slots as one Q load/store at the pair's low address (slot + 1),
+    // mirroring the full-register copies above.
+    let m = fp_spill(f, slot + 1);
+    let mut q = inst.clone();
+    q.width = Width::W128;
+    load_store(&q, out, hw, &m, is_store, true);
 }
 
 fn fp_spill(f: &MFunction, slot: u32) -> crate::machine::MemOperand {
@@ -715,7 +735,10 @@ mod tests {
 
     fn f_with_spill() -> MFunction {
         let mut func = f();
-        func.frame.slots = vec![crate::machine::Slot { size: 8, align: 8, offset: 16 }];
+        func.frame.slots = vec![
+            crate::machine::Slot { size: 8, align: 8, offset: 16 },
+            crate::machine::Slot { size: 8, align: 8, offset: 24 },
+        ];
         func
     }
 
@@ -831,8 +854,9 @@ mod tests {
         encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![v(0), Operand::Reg(Reg::Spill(0))]), &mut out);
         encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::Spill(0)), v(0)]), &mut out);
         let words: Vec<u32> = out.bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
-        // ldur/stur x0, [x29, #-16]; ldur/stur d0, [x29, #-16]
-        expect(&words, &[0xF85F_03A0, 0xF81F_03A0, 0xFC5F_03A0, 0xFC1F_03A0]);
+        // ldur/stur x0, [x29, #-16]; ldur/stur q0, [x29, #-24]
+        // (Vec spills span the two-slot pair at slot 0..1).
+        expect(&words, &[0xF85F_03A0, 0xF81F_03A0, 0x3CDE_83A0, 0x3C9E_83A0]);
     }
 
     #[test]
@@ -854,6 +878,9 @@ mod tests {
         expect(&enc1(m(Op::FStore, Width::W64, vec![v(0), mem(1, 0)])), &[0xFD00_0020]);
         expect(&enc1(m(Op::FLoad, Width::W32, vec![v(0), mem(1, 0)])), &[0xBD40_0020]);
         expect(&enc1(m(Op::FStore, Width::W32, vec![v(0), mem(1, 0)])), &[0xBD00_0020]);
+        expect(&enc1(m(Op::FLoad, Width::W128, vec![v(0), mem(1, 0)])), &[0x3DC0_0020]);
+        expect(&enc1(m(Op::FStore, Width::W128, vec![v(0), mem(1, 0)])), &[0x3D80_0020]);
+        expect(&enc1(m(Op::FLoadQ, Width::W64, vec![v(0), mem(1, 0)])), &[0x3DC0_0020]);
     }
 
     #[test]

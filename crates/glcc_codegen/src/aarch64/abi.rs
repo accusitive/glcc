@@ -82,12 +82,21 @@ impl AbiImpl for Aapcs64 {
                     return ParamLoc::Regs(pregs, pieces.len() as u8);
                 }
                 let chunks = ty.size_bytes().div_ceil(8) as usize;
-                if gp_used + chunks > regs::ARG_REGS.len() {
+                // A 16-byte-aligned composite takes an even register
+                // pair (mirrored by va_gp_align16 on the callee side);
+                // the skipped register is consumed, which the callers'
+                // counters recover from the returned indices.
+                let start = if glcc_mir::ty::ty_align(ty) == 16 && chunks > 1 {
+                    gp_used.next_multiple_of(2)
+                } else {
+                    gp_used
+                };
+                if start + chunks > regs::ARG_REGS.len() {
                     return ParamLoc::Stack;
                 }
                 let mut pregs = [regs::ARG_REGS[0]; 4];
                 for i in 0..chunks {
-                    pregs[i] = regs::ARG_REGS[gp_used + i];
+                    pregs[i] = regs::ARG_REGS[start + i];
                 }
                 ParamLoc::Regs(pregs, chunks as u8)
             }

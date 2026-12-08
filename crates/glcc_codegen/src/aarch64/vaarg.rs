@@ -5,7 +5,7 @@ use crate::sel::{FuncSel, result_vreg, value_width};
 
 use super::abi;
 use super::enc;
-use super::helpers::{check_no_quad, float_width};
+use super::helpers::float_width;
 use super::mem::copy_bytes;
 use super::regs;
 use super::tables::{Op, op_id};
@@ -120,10 +120,11 @@ fn va_scalar_path(sel: &mut FuncSel, mir: &Function, ap: Value, off_field: i64, 
     off_m.disp += off_field;
     sel.emit(MInst::new(op_id(Op::Store), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(new_offs)), Operand::Mem(off_m)]));
     let stack8 = sel.alloc_vreg();
+    let stack_step = if width == Width::W128 { 16 } else { 8 };
     sel.emit(MInst::new(
         op_id(Op::AddI),
         Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(stack8)), Operand::Reg(Reg::V(stack)), Operand::Imm(8)],
+        smallvec::smallvec![Operand::Reg(Reg::V(stack8)), Operand::Reg(Reg::V(stack)), Operand::Imm(stack_step)],
     ));
     let new_stack = sel.alloc_vreg();
     sel.emit(MInst::new(
@@ -189,7 +190,6 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     let InstKind::VaArg { ap } = mir.insts[inst].kind else { unreachable!() };
     let res = mir.insts[inst].result.expect("va_arg has a result");
     let res_ty = mir.values[res].ty.clone();
-    check_no_quad(&res_ty);
     if matches!(res_ty, Ty::WideInt { .. }) {
         panic!("glcc native backend: va_arg of {res_ty:?} is not yet supported");
     }
@@ -225,8 +225,9 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
         copy_bytes(sel, &dst, &src, size, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
         return true;
     }
-    // 16-byte-aligned composites start at an even X register.
-    if glcc_mir::ty::ty_align(&ty) == 16 {
+    // 16-byte-aligned multi-chunk composites start at an even X
+    // register (single-chunk and HFA pieces need no pair).
+    if glcc_mir::ty::ty_align(&ty) == 16 && size > 8 {
         va_gp_align16(sel, mir, ap);
     }
     // Piece layout: HFA members at member width, else 8-byte chunks.
@@ -309,6 +310,10 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
         Width::W32,
         smallvec::smallvec![Operand::Reg(Reg::V(in_regs)), Operand::Reg(Reg::V(gp_ok)), Operand::Reg(Reg::V(fp_ok))],
     ));
+    // The AND above does not set flags (S=0): the csels below consume
+    // NE from this compare. The flag-preserving adds/loads between
+    // here and the cursor updates keep it live.
+    sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(in_regs)), Operand::Imm(0)]));
     // Fetch each piece into the home slot from either path.
     let mut gp_at = 0i64;
     let mut fp_at = 0i64;
