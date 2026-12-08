@@ -129,7 +129,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     let off = addr.disp + (i as i64) * stride as i64;
                     let tmp = sel.alloc_vreg_class(preg.class);
                     if preg.class == crate::machine::RegClass::Vec {
-                        let width = if stride >= 8 { Width::W64 } else { Width::W32 };
+                        let width = if stride >= 16 { Width::W128 } else if stride >= 8 { Width::W64 } else { Width::W32 };
                         sel.emit(MInst::new(op_id(Op::FLoad), width, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })]));
                     } else {
                         sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })]));
@@ -207,7 +207,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: (i as i64) * stride as i64, sym: None };
             let is_vec = matches!(sel.isa.abi().ret_loc(&sig.ret), RetLoc::Regs(p, _) if p[i].class == crate::machine::RegClass::Vec);
             if is_vec {
-                let width = if stride >= 8 { Width::W64 } else { Width::W32 };
+                let width = if stride >= 16 { Width::W128 } else if stride >= 8 { Width::W64 } else { Width::W32 };
                 sel.emit(MInst::new(op_id(Op::FStore), width, smallvec::smallvec![Operand::Reg(Reg::V(*tmp)), Operand::Mem(dst)]));
             } else {
                 sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(*tmp)), Operand::Mem(dst)]));

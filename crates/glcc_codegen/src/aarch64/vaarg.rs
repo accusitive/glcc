@@ -206,15 +206,16 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
 
 /// Aggregate va_arg: multi-piece arguments follow the whole-argument
 /// rule (one fit check gates every piece and the cursor updates
-/// together); single pieces read through the scalar path. By-reference
-/// aggregates (over 16 bytes) read the pointer from the GP path and
-/// copy.
+/// together); single pieces read through the scalar path. HFAs read
+/// their V-register pieces at any size; other aggregates over
+/// 16 bytes cross by reference (the pointer rides the GP path).
 fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) -> bool {
     let res = mir.insts[inst].result.expect("va_arg has a result");
     let ty = mir.values[res].ty.clone();
     let size = ty.size_bytes();
     let ap_addr = sel.value_vreg(mir, ap);
-    if size > 16 {
+    let hfa = abi::hfa_pieces(&ty);
+    if size > 16 && hfa.is_none() {
         // By reference: the pointer rides the GP path.
         let ptr = sel.alloc_vreg();
         va_scalar_path(sel, mir, ap, 24, 8, 8, ptr, Width::W64, false);
@@ -225,13 +226,13 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
         copy_bytes(sel, &dst, &src, size, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
         return true;
     }
+    // Piece layout: HFA members at member width, else 8-byte chunks.
     // 16-byte-aligned multi-chunk composites start at an even X
     // register (single-chunk and HFA pieces need no pair).
-    if glcc_mir::ty::ty_align(&ty) == 16 && size > 8 {
+    if hfa.is_none() && glcc_mir::ty::ty_align(&ty) == 16 && size > 8 {
         va_gp_align16(sel, mir, ap);
     }
-    // Piece layout: HFA members at member width, else 8-byte chunks.
-    let pieces: Vec<(u64, bool, u64)> = match abi::hfa_pieces(&ty) {
+    let pieces: Vec<(u64, bool, u64)> = match hfa {
         Some(widths) => {
             let mut off = 0u64;
             widths.iter().map(|&w| { let p = (off, true, w); off += w; p }).collect()
@@ -243,15 +244,20 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
     };
     let slot = sel.slot(size.max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
     sel.set_slot(res, slot);
+    let piece_width = |w: u64| match w {
+        16 => Width::W128,
+        8 => Width::W64,
+        _ => Width::W32,
+    };
     if pieces.len() == 1 {
         // One piece: the scalar path reads it whole.
         let (off, float, width) = pieces[0];
         let tmp = sel.alloc_vreg_class(if float { crate::machine::RegClass::Vec } else { crate::machine::RegClass::Gpr });
         let (off_field, top_field, step) = if float { (28i64, 16i64, 16i64) } else { (24, 8, 8) };
-        va_scalar_path(sel, mir, ap, off_field, top_field, step, tmp, if width == 8 { Width::W64 } else { Width::W32 }, float);
+        va_scalar_path(sel, mir, ap, off_field, top_field, step, tmp, piece_width(width), float);
         let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: off as i64, sym: None };
         let (op, w) = if float {
-            (Op::FStore, if width == 8 { Width::W64 } else { Width::W32 })
+            (Op::FStore, piece_width(width))
         } else {
             (Op::Store, Width::W64)
         };
@@ -363,7 +369,7 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
         ));
         let tmp = sel.alloc_vreg_class(if *float { crate::machine::RegClass::Vec } else { crate::machine::RegClass::Gpr });
         let (lop, lw) = if *float {
-            (Op::FLoad, if *width == 8 { Width::W64 } else { Width::W32 })
+            (Op::FLoad, piece_width(*width))
         } else {
             (Op::Load, Width::W64)
         };
@@ -373,7 +379,7 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
             smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(addr)), index: None, scale: 0, disp: 0, sym: None })],
         ));
         let (sop, sw) = if *float {
-            (Op::FStore, if *width == 8 { Width::W64 } else { Width::W32 })
+            (Op::FStore, piece_width(*width))
         } else {
             (Op::Store, Width::W64)
         };

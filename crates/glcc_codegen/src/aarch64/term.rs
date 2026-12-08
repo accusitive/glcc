@@ -164,7 +164,7 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
                                     let off = addr.disp + (i as i64) * stride as i64;
                                     let tmp = sel.alloc_vreg_class(preg.class);
                                     if preg.class == crate::machine::RegClass::Vec {
-                                        let width = if stride >= 8 { Width::W64 } else { Width::W32 };
+                                        let width = if stride >= 16 { Width::W128 } else if stride >= 8 { Width::W64 } else { Width::W32 };
                                         sel.emit(MInst::new(op_id(Op::FLoad), width, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })]));
                                     } else {
                                         sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })]));

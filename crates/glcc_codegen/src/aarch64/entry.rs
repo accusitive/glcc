@@ -169,6 +169,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         // HFA members store at member width; integer chunks whole.
         let (op, width) = match class {
             crate::machine::RegClass::Vec if stride == 4 => (Op::FStore, Width::W32),
+            crate::machine::RegClass::Vec if stride == 16 => (Op::FStore, Width::W128),
             crate::machine::RegClass::Vec => (Op::FStore, Width::W64),
             _ => (Op::Store, Width::W64),
         };
@@ -226,7 +227,10 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
 /// member width, integer chunks at 8.
 
 fn spill_save_area(sel: &mut FuncSel, save_slot: u32, disp: i64, vr: crate::machine::VReg, float: bool) {
-    let (op, width) = if float { (Op::FStore, Width::W64) } else { (Op::Store, Width::W64) };
+    // FP slots are 16 bytes wide in the save area: store the whole
+    // register so quad arguments survive; S/D readers only take
+    // their low lanes back out.
+    let (op, width) = if float { (Op::FStore, Width::W128) } else { (Op::Store, Width::W64) };
     sel.emit(MInst::new(
         op_id(op),
         width,

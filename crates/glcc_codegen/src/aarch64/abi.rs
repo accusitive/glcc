@@ -24,14 +24,15 @@ impl AbiImpl for Aapcs64 {
             // F128 returns in v0 per AAPCS64; its arithmetic panics
             // elsewhere until the quad libcall pass.
             Ty::Float(_) => RetLoc::Reg(PReg::vec(0)),
-            Ty::Struct { .. } if ty.size_bytes() <= 16 => {
-                if let Some(pieces) = hfa_pieces(ty) {
-                    let mut pregs = [PReg::vec(0); 4];
-                    for (i, _) in pieces.iter().enumerate() {
-                        pregs[i] = PReg::vec(i as u8);
-                    }
-                    return RetLoc::Regs(pregs, pieces.len() as u8);
+            Ty::Struct { .. } if hfa_pieces(ty).is_some() => {
+                let pieces = hfa_pieces(ty).expect("checked above");
+                let mut pregs = [PReg::vec(0); 4];
+                for (i, _) in pieces.iter().enumerate() {
+                    pregs[i] = PReg::vec(i as u8);
                 }
+                RetLoc::Regs(pregs, pieces.len() as u8)
+            }
+            Ty::Struct { .. } if ty.size_bytes() <= 16 => {
                 let n = ty.size_bytes().div_ceil(8) as usize;
                 let mut pregs = [PReg::gpr(0); 4];
                 for i in 0..n {
@@ -70,17 +71,20 @@ impl AbiImpl for Aapcs64 {
                     ParamLoc::Stack
                 }
             }
-            Ty::Struct { .. } if ty.size_bytes() <= 16 => {
-                if let Some(pieces) = hfa_pieces(ty) {
-                    if fp_used + pieces.len() > regs::VEC_ARG_REGS.len() {
-                        return ParamLoc::Stack;
-                    }
-                    let mut pregs = [regs::VEC_ARG_REGS[0]; 4];
-                    for i in 0..pieces.len() {
-                        pregs[i] = regs::VEC_ARG_REGS[fp_used + i];
-                    }
-                    return ParamLoc::Regs(pregs, pieces.len() as u8);
+            // HFAs cross in V registers at member count, whatever
+            // their total size (four quads are 64 bytes in q0-q3).
+            Ty::Struct { .. } if hfa_pieces(ty).is_some() => {
+                let pieces = hfa_pieces(ty).expect("checked above");
+                if fp_used + pieces.len() > regs::VEC_ARG_REGS.len() {
+                    return ParamLoc::Stack;
                 }
+                let mut pregs = [regs::VEC_ARG_REGS[0]; 4];
+                for i in 0..pieces.len() {
+                    pregs[i] = regs::VEC_ARG_REGS[fp_used + i];
+                }
+                ParamLoc::Regs(pregs, pieces.len() as u8)
+            }
+            Ty::Struct { .. } if ty.size_bytes() <= 16 => {
                 let chunks = ty.size_bytes().div_ceil(8) as usize;
                 // A 16-byte-aligned composite takes an even register
                 // pair (mirrored by va_gp_align16 on the callee side);
@@ -290,19 +294,23 @@ fn used_callee_saved(f: &MFunction) -> Vec<PReg> {
     regs::CALLEE_SAVED.iter().copied().filter(|p| used.contains(&(p.hw, p.class as u8))).collect()
 }
 
-/// HFA member pieces (up to four same-width float members, 16-byte
-/// alignment defeats it), or `None`. Returns the member byte widths.
+/// HFA member pieces (up to four same-width float members of width
+/// 4, 8, or 16), or `None`. Returns the member byte widths. The
+/// aggregate's alignment must be the natural member alignment:
+/// over-aligned aggregates (e.g. `_Alignas(16)` doubles) are not
+/// HFAs in AAPCS64, while quad members are — their natural alignment
+/// is 16, so a `{long double}` struct is an HFA in a q register.
 pub(crate) fn hfa_pieces(ty: &Ty) -> Option<Vec<u64>> {
-    if glcc_mir::ty::ty_align(ty) == 16 {
-        return None;
-    }
     let mut leaves: Vec<(u64, u64, bool)> = Vec::new(); // (offset, size, float)
     leaves_of(ty, 0, &mut leaves);
     if leaves.is_empty() || leaves.len() > 4 {
         return None;
     }
     let width = leaves[0].1;
-    if width != 4 && width != 8 {
+    if width != 4 && width != 8 && width != 16 {
+        return None;
+    }
+    if glcc_mir::ty::ty_align(ty) != width {
         return None;
     }
     let mut off = 0u64;
@@ -332,11 +340,60 @@ fn leaves_of(ty: &Ty, base: u64, out: &mut Vec<(u64, u64, bool)>) {
                 leaves_of(elem, base + i * stride, out);
             }
         }
-        t => out.push((base, t.size_bytes(), matches!(t, Ty::Float(glcc_mir::FloatKind::F32 | glcc_mir::FloatKind::F64)))),
+        t => out.push((base, t.size_bytes(), matches!(t, Ty::Float(glcc_mir::FloatKind::F32 | glcc_mir::FloatKind::F64 | glcc_mir::FloatKind::F128)))),
     }
 }
 
 /// Whether `ty` is an aggregate crossing by reference (>16 bytes).
 pub(crate) fn by_reference(ty: &Ty) -> bool {
-    matches!(ty, Ty::Struct { .. }) && ty.size_bytes() > 16
+    matches!(ty, Ty::Struct { .. }) && ty.size_bytes() > 16 && hfa_pieces(ty).is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glcc_mir::{FloatKind, Ty};
+
+    fn strukt(fields: Vec<Ty>, offsets: Vec<u64>, size: u64) -> Ty {
+        Ty::Struct { fields, offsets, size }
+    }
+
+    fn quad() -> Ty {
+        Ty::Float(FloatKind::F128)
+    }
+
+    #[test]
+    fn quad_structs_classify_as_hfa_in_v_registers() {
+        // A single quad (possibly nested or behind a 1-element array
+        // leaf) crosses in one q register, like Clang.
+        let one = strukt(vec![quad()], vec![0], 16);
+        assert_eq!(hfa_pieces(&one), Some(vec![16]));
+        assert_eq!(Aapcs64.param_loc(0, 0, &one), ParamLoc::Regs([PReg::vec(0); 4], 1));
+        assert_eq!(Aapcs64.ret_loc(&one), RetLoc::Regs([PReg::vec(0); 4], 1));
+
+        let nested = strukt(vec![strukt(vec![quad()], vec![0], 16)], vec![0], 16);
+        assert_eq!(hfa_pieces(&nested), Some(vec![16]));
+
+        // Two and four quads stay HFAs (q0/q1..., past 16 bytes);
+        // five members cross by reference and return through memory.
+        let two = strukt(vec![quad(), quad()], vec![0, 16], 32);
+        assert_eq!(hfa_pieces(&two), Some(vec![16, 16]));
+        assert_eq!(
+            Aapcs64.param_loc(1, 0, &two),
+            ParamLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::vec(0), PReg::vec(0)], 2)
+        );
+        assert_eq!(
+            Aapcs64.ret_loc(&two),
+            RetLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::vec(0), PReg::vec(0)], 2)
+        );
+        let five = strukt(vec![quad(), quad(), quad(), quad(), quad()], vec![0, 16, 32, 48, 64], 80);
+        assert_eq!(hfa_pieces(&five), None);
+        assert!(by_reference(&five));
+        assert_eq!(Aapcs64.ret_loc(&five), RetLoc::Memory);
+
+        // Mixed contents are not HFAs even with a quad member.
+        let mixed = strukt(vec![Ty::int(32), quad()], vec![0, 16], 32);
+        assert_eq!(hfa_pieces(&mixed), None);
+        assert!(by_reference(&mixed));
+    }
 }
