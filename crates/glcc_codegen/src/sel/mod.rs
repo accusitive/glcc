@@ -818,9 +818,13 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     }
     // Only after the entry hook has moved the ABI arguments out of
     // their incoming registers: the slot initialization below is
-    // ordinary code and may be allocated to any of them.
-    sel.prepare_aggregate_constants(mir);
-    sel.prepare_float_constants(mir);
+    // ordinary code and may be allocated to any of them. A naked
+    // function is exactly its asm — no compiler-generated entry code
+    // may be emitted there.
+    if !mir.naked {
+        sel.prepare_aggregate_constants(mir);
+        sel.prepare_float_constants(mir);
+    }
     premark_fused_compares(&mut sel, mir);
 
     for (b, data) in mir.blocks.iter_enumerated() {
