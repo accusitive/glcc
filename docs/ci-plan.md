@@ -50,6 +50,10 @@ driver and make-runner tests find them next to their test executables.
   (the script runs aarch64 on an aarch64 host without zig/qemu). Test
   `00204` is a known `va_arg` gap in the native backend and is explicitly
   allowed on both.
+- **Browser module (wasm32, x86-64)** — `tools/build-wasm.sh` builds
+  `glcc_explorer` for `wasm32-unknown-unknown` and `wasm-smoke.mjs` compiles
+  a program for every target. This is the same build Pages publishes, so
+  wasm-only breakage fails a PR instead of the next deploy.
 - **glccmake example build** — `cargo build -p glcc_make`, then build, run,
   and clean `examples/hello` with `target/debug/glccmake`. This is the
   in-tree replacement for the old ad-hoc make runner and exercises the
@@ -73,6 +77,20 @@ MSVC testfixture, recompiles the amalgamation with glcc, and runs veryquick.
 It stays on Cranelift because the native backend emits COFF only for the
 mingw target, which the MSVC testfixture cannot link. It is
 `continue-on-error` until the hosted-image path is proven green.
+
+## Pages deployment
+
+[../.github/workflows/pages.yml](../.github/workflows/pages.yml) publishes the
+browser build of `glcc_explorer` to GitHub Pages. It is a separate workflow
+rather than a `ci.yml` job: the site needs only the wasm module to build and
+pass `crates/glcc_explorer/wasm-smoke.mjs`, while the platform jobs take much
+longer and the SQLite Windows path is allowed to fail. Deploys run on pushes
+to `master` that touch `crates/**`, the manifests, or
+`tools/build-wasm.sh`, plus manual dispatch; `concurrency: pages` serializes
+publishes instead of cancelling them. Repository Settings must point Pages at
+"GitHub Actions" once, since `GITHUB_TOKEN` cannot enable it. The asm panel's
+`/disasm` POST has no static equivalent yet and reports the failed request in
+the panel.
 
 ## What is deliberately not in CI
 
