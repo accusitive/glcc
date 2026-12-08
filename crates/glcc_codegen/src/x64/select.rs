@@ -1,4 +1,4 @@
-use glcc_mir::{Const, Def, Function, Inst, InstKind};
+use glcc_mir::{Const, Def, Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, Operand, PReg, Reg, SymOperand, SymTarget, Width};
 use crate::sel::{
@@ -602,23 +602,41 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
 
 fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let InstKind::Select { cond, then_val, else_val } = mir.insts[inst].kind else { unreachable!() };
+    let result_ty = &mir.values[mir.insts[inst].result.expect("select has a result")].ty;
+    if let glcc_mir::Ty::Float(kind) = result_ty {
+        // Two constant arms need no vector registers: materialize each as
+        // an integer immediate, `cmov` the winner in a GPR, and move it
+        // into the destination once.
+        if let (Some(then_bits), Some(else_bits)) = (float_const_bits(mir, then_val), float_const_bits(mir, else_val)) {
+            let width = match kind {
+                glcc_mir::FloatKind::F32 => Width::W32,
+                glcc_mir::FloatKind::F64 => Width::W64,
+                _ => return select_via_bitcasts(sel, mir, inst, then_val, else_val, cond),
+            };
+            let dst = result_vreg(sel, mir, inst);
+            let g_then = sel.alloc_vreg();
+            let g_else = sel.alloc_vreg();
+            for (g, bits) in [(g_then, then_bits), (g_else, else_bits)] {
+                sel.emit(MInst::new(
+                    sel.isa.const_move_op(bits as i64),
+                    width,
+                    smallvec::smallvec![Operand::Reg(Reg::V(g)), Operand::Imm(bits as i64)],
+                ));
+            }
+            let cc = select_cc(sel, mir, cond);
+            let g_res = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::Cmov), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(g_res)), Operand::Reg(Reg::V(g_else)), Operand::Reg(Reg::V(g_then)), Operand::Imm(cc as i64)]));
+            sel.emit(MInst::new(sel.isa.gpr_to_vec_op(), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(g_res))]));
+            return;
+        }
+    }
+    if matches!(result_ty, glcc_mir::Ty::Float(_)) {
+        select_via_bitcasts(sel, mir, inst, then_val, else_val, cond);
+        return;
+    }
     let dst = result_vreg(sel, mir, inst);
     let then_vr = sel.value_vreg(mir, then_val);
     let else_vr = sel.value_vreg(mir, else_val);
-    if matches!(mir.values[mir.insts[inst].result.expect("select has a result")].ty, glcc_mir::Ty::Float(_)) {
-        // CMOV is integer-only: move both values through GPRs, cmov,
-        // and move the winner back. The upper bits are don't-care for
-        // the losing lane.
-        let g_else = sel.alloc_vreg();
-        let g_then = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::MovqX2G), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(g_else)), Operand::Reg(Reg::V(else_vr))]));
-        sel.emit(MInst::new(op_id(Op::MovqX2G), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(g_then)), Operand::Reg(Reg::V(then_vr))]));
-        let cc = select_cc(sel, mir, cond);
-        let g_res = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::Cmov), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(g_res)), Operand::Reg(Reg::V(g_else)), Operand::Reg(Reg::V(g_then)), Operand::Imm(cc as i64)]));
-        sel.emit(MInst::new(op_id(Op::MovqG2X), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(g_res))]));
-        return;
-    }
     let cc = select_cc(sel, mir, cond);
     // dst is defined once, tied to the false path's register: the
     // cmov overwrites it only when the condition holds.
@@ -627,4 +645,28 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         result_width(mir, inst),
         smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(else_vr)), Operand::Reg(Reg::V(then_vr)), Operand::Imm(cc as i64)],
     ));
+}
+
+/// Integer bits of a float constant operand, if it is one.
+fn float_const_bits(mir: &Function, v: Value) -> Option<u128> {
+    match mir.values[v].def {
+        Def::Const(Const::Float { bits, .. }) => Some(bits),
+        _ => None,
+    }
+}
+
+/// CMOV is integer-only: move both values through GPRs, cmov, and move
+/// the winner back. The upper bits are don't-care for the losing lane.
+fn select_via_bitcasts(sel: &mut FuncSel, mir: &Function, inst: Inst, then_val: Value, else_val: Value, cond: Value) {
+    let dst = result_vreg(sel, mir, inst);
+    let then_vr = sel.value_vreg(mir, then_val);
+    let else_vr = sel.value_vreg(mir, else_val);
+    let g_else = sel.alloc_vreg();
+    let g_then = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::MovqX2G), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(g_else)), Operand::Reg(Reg::V(else_vr))]));
+    sel.emit(MInst::new(op_id(Op::MovqX2G), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(g_then)), Operand::Reg(Reg::V(then_vr))]));
+    let cc = select_cc(sel, mir, cond);
+    let g_res = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::Cmov), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(g_res)), Operand::Reg(Reg::V(g_else)), Operand::Reg(Reg::V(g_then)), Operand::Imm(cc as i64)]));
+    sel.emit(MInst::new(op_id(Op::MovqG2X), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(g_res))]));
 }

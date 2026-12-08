@@ -15,8 +15,7 @@
 
 use crate::ir::{Block, Const, Def, FcmpPred, Function, IcmpPred, Inst, InstData, InstKind, Value, ValueData};
 use crate::pass::FunctionPass;
-use crate::ty::{GepIndex, Ty};
-
+use crate::ty::{FloatKind, GepIndex, Ty};
 use super::{eval_icmp, int_ty_bits, mask, wrap};
 
 mod magic;
@@ -106,6 +105,13 @@ enum Plan {
     MulConst(Value, i128),
     /// `!v` for a `Bool`-typed `v`, as `icmp.Eq v, 0`.
     BoolNot(Value),
+    /// `fptrunc` of a select over two float constants, rebuilt as the
+    /// select of the narrowed constants at the destination width.
+    TruncSelect {
+        cond: Value,
+        then_bits: u128,
+        else_bits: u128,
+    },
     /// Compare `v` against zero (`Eq` when `equal`, otherwise `Ne`).
     CompareZero { value: Value, equal: bool },
     /// Signed division (or remainder when `remainder`) by a positive
@@ -261,6 +267,7 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
         InstKind::Shl(a, b) => plan_shift(func, result_ty, *a, *b, ShiftMode::Left, use_counts),
         InstKind::LShr(a, b) => plan_shift(func, result_ty, *a, *b, ShiftMode::LogicalRight, use_counts),
         InstKind::AShr(a, b) => plan_shift(func, result_ty, *a, *b, ShiftMode::ArithmeticRight, use_counts),
+        InstKind::Fptrunc(a) => plan_fptrunc_select(func, result_ty, *a),
         InstKind::Neg(a) => nested_operand(func, *a, DoubleOp::Neg).map(Plan::Value),
         InstKind::Not(a) => nested_operand(func, *a, DoubleOp::Not).map(Plan::Value),
         InstKind::FNeg(a) => nested_operand(func, *a, DoubleOp::FNeg).map(Plan::Value),
@@ -508,6 +515,18 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
                 rhs: zero,
             })
         }
+        Plan::TruncSelect { cond, then_bits, else_bits } => {
+            let ty = func.values[result].ty.clone();
+            let then_val = func.values.push(ValueData {
+                ty: ty.clone(),
+                def: Def::Const(Const::Float { kind: FloatKind::F32, bits: then_bits }),
+            });
+            let else_val = func.values.push(ValueData {
+                ty,
+                def: Def::Const(Const::Float { kind: FloatKind::F32, bits: else_bits }),
+            });
+            Plan::Inst(InstKind::Select { cond, then_val, else_val })
+        }
         Plan::ShlBy(v, amount) => {
             let ty = func.values[result].ty.clone();
             Plan::Inst(InstKind::Shl(v, push_int_const(func, &ty, amount as i128)))
@@ -751,6 +770,7 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
             }
         }
         Plan::BoolNot(_)
+        | Plan::TruncSelect { .. }
         | Plan::ShlBy(..)
         | Plan::LshrBy(..)
         | Plan::AshrBy(..)
@@ -788,6 +808,33 @@ fn def_inst(func: &Function, v: Value) -> Option<Inst> {
         Def::Inst(i) if i.index() < func.insts.len() => Some(*i),
         _ => None,
     }
+}
+
+/// `fptrunc` of a select between two `f64` constants. Narrowing the
+/// constants first moves the select to the final width; the backend can
+/// then pick between two immediates with an integer `cmov` instead of
+/// materializing both doubles, selecting them, and converting.
+fn plan_fptrunc_select(func: &Function, result_ty: &Ty, sel: Value) -> Option<Plan> {
+    if *result_ty != Ty::Float(FloatKind::F32) {
+        return None;
+    }
+    let inner = def_inst(func, sel)?;
+    let InstKind::Select { cond, then_val, else_val } = func.insts[inner].kind else {
+        return None;
+    };
+    Some(Plan::TruncSelect {
+        cond,
+        then_bits: narrow_f64_const(func, then_val)?,
+        else_bits: narrow_f64_const(func, else_val)?,
+    })
+}
+
+/// The `f32` bits an `f64` constant rounds to.
+fn narrow_f64_const(func: &Function, v: Value) -> Option<u128> {
+    let Def::Const(Const::Float { kind: FloatKind::F64, bits }) = func.values[v].def else {
+        return None;
+    };
+    Some(u128::from((f64::from_bits(bits as u64) as f32).to_bits()))
 }
 
 /// The `Bool` value a `Zext` promotes, if `v` is one.

@@ -4482,6 +4482,26 @@ fn vector_float_arithmetic_and_compound_literals() {
 }
 
 #[test]
+fn vector_initializer_progression() {
+    assert_eq!(
+        run_main(
+            "typedef float v4sf __attribute__((vector_size(16)));\n\
+             typedef int v4si __attribute__((vector_size(16)));\n\
+             int main(void) {\n\
+                 float x = 1.5f;\n\
+                 v4sf a = {x, x + 1.0f, x + 2.0f, x + 3.0f};\n\
+                 if (a[0] != 1.5f || a[1] != 2.5f || a[2] != 3.5f || a[3] != 4.5f) return 1;\n\
+                 int n = 4;\n\
+                 v4si b = {n, n + 1, n + 2, n + 3};\n\
+                 if (b[0] != 4 || b[1] != 5 || b[2] != 6 || b[3] != 7) return 2;\n\
+                 return 0;\n\
+             }"
+        ),
+        0
+    );
+}
+
+#[test]
 fn vector_bitwise_ops_and_masks() {
     assert_eq!(
         run_main(

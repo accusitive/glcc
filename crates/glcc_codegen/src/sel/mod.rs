@@ -424,8 +424,15 @@ impl<'a> FuncSel<'a> {
             b if b <= 32 => crate::machine::Width::W32,
             _ => crate::machine::Width::W64,
         };
-        let op = self.isa.const_move_op(value);
-        self.emit(MInst::new(op, width, smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(value)]));
+        let zero = self.isa.zero_reg_op();
+        let (op, ops) = match zero {
+            Some(zero) if value == 0 => (zero, smallvec![Operand::Reg(Reg::V(dst))]),
+            _ => (
+                self.isa.const_move_op(value),
+                smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(value)],
+            ),
+        };
+        self.emit(MInst::new(op, width, ops));
     }
 
     /// Append to the current block.

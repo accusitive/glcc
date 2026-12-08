@@ -314,8 +314,13 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
     // registers directly) and no control flow to colour.
     if isa.needs_ra() && !f.naked {
         ra::allocate(&mut mf, isa);
+        // Self-moves first: a `mov r, r` the allocator inserted between
+        // a copy and its uses would otherwise read as a redefinition
+        // that ends the copied value's life and block forwarding.
+        crate::peephole::drop_self_moves(&mut mf, isa);
         crate::peephole::forward_copies(&mut mf, isa);
         crate::peephole::drop_self_moves(&mut mf, isa);
+        crate::peephole::drop_redundant_vec_copies(&mut mf, isa);
         crate::peephole::drop_self_tests(&mut mf, isa);
         crate::peephole::bypass_forwarding_blocks(&mut mf);
         sel::set_fallthrough(&mut mf);

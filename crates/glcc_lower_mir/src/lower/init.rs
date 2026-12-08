@@ -67,6 +67,134 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         }
     }
 
+    /// Build a vector initializer list written as an arithmetic
+    /// progression over one lvalue — `{x, x+1, x+2, x+3}` — as
+    /// `splat(x) + {0, 1, 2, 3}` rather than one scalar store per lane.
+    /// The register form avoids the scalar-store/vector-load
+    /// forwarding stall the lane stores would otherwise leave for the
+    /// whole-vector consumer.
+    ///
+    /// Only a plain, non-`volatile` `Ident` base qualifies: the source
+    /// reading it once per lane has no side effects to preserve.
+    #[allow(clippy::too_many_arguments)]
+    fn vector_progression(
+        &self,
+        module: &mut mir::ModuleBuilder,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        funcs: &HashMap<fe::sema::DeclId, mir::Func>,
+        externs: &HashMap<fe::sema::DeclId, mir::Extern>,
+        globals: &HashMap<fe::sema::DeclId, mir::Global>,
+        fe_ty: &fe::parse::Ty,
+        items: &[fe::parse::InitItem],
+    ) -> Option<mir::Value> {
+        let shape = self.vector_shape(fe_ty);
+        if !shape.first_class || items.len() != shape.lanes as usize || items.is_empty() {
+            return None;
+        }
+        let mir_ty = lower_ty(fe_ty, self.sema, self.interner);
+        if !matches!(mir_ty, mir::Ty::Vector { .. }) {
+            return None;
+        }
+        let first_orig = match items[0].init {
+            fe::parse::Initializer::Expr(e) => e,
+            _ => return None,
+        };
+        let fe::check::CheckedExprKind::Ident(id) = &strip_convert(first_orig).kind else {
+            return None;
+        };
+        if ty_is_volatile(&self.sema.decls[id.0 as usize].ty) {
+            return None;
+        }
+        let first = strip_convert(first_orig);
+        let elem_bytes = shape.elem_mir.size_bytes() as usize;
+        let mut image = vec![0u8; shape.bytes as usize];
+        for (i, item) in items.iter().enumerate().skip(1) {
+            let fe::parse::Initializer::Expr(e) = item.init else { return None };
+            let fe::check::CheckedExprKind::Binary(fe::parse::BinaryOp::Add, a, b) = &strip_convert(e).kind else {
+                return None;
+            };
+            let off = if same_ident_base(a, first) {
+                b
+            } else if same_ident_base(b, first) {
+                a
+            } else {
+                return None;
+            };
+            if !matches!(
+                strip_convert(off).kind,
+                fe::check::CheckedExprKind::Int(_) | fe::check::CheckedExprKind::Float(_) | fe::check::CheckedExprKind::Char(_)
+            ) {
+                return None;
+            }
+            let value = self.expr_value(module, func, frame, funcs, externs, globals, off);
+            let mir::Def::Const(c) = &func.values[value].def else { return None };
+            let bytes = match c {
+                mir::Const::Float { bits, .. } => bits.to_le_bytes(),
+                mir::Const::Int { value, .. } => value.to_le_bytes(),
+                mir::Const::Zero | mir::Const::Null | mir::Const::Undef => [0u8; 16],
+                _ => return None,
+            };
+            let at = i * elem_bytes;
+            image[at..at + elem_bytes].copy_from_slice(&bytes[..elem_bytes]);
+        }
+        let base = self.expr_value(module, func, frame, funcs, externs, globals, first_orig);
+        let const_vec = self.const_vector_value(module, func, frame, mir_ty.clone(), image);
+        let splat = self.emit(func, frame, mir::InstKind::Splat(base), mir_ty.clone());
+        let kind = if matches!(shape.elem_mir, mir::Ty::Float(_)) {
+            mir::InstKind::FAdd(splat, const_vec)
+        } else {
+            mir::InstKind::Add(splat, const_vec)
+        };
+        Some(self.emit(func, frame, kind, mir_ty))
+    }
+
+    /// An initializer list whose lane values are all integer or float
+    /// constant expressions: fold it to a byte image the backend can load
+    /// as one vector constant. `None` when any lane needs code to
+    /// compute, so the caller can fall back to per-lane stores.
+    fn vector_constant_image(&self, fe_ty: &fe::parse::Ty, items: &[fe::parse::InitItem]) -> Option<(mir::Ty, Vec<u8>)> {
+        let shape = self.vector_shape(fe_ty);
+        if !shape.first_class || items.is_empty() || items.len() > shape.lanes as usize {
+            return None;
+        }
+        let mir_ty = lower_ty(fe_ty, self.sema, self.interner);
+        if !matches!(mir_ty, mir::Ty::Vector { .. }) {
+            return None;
+        }
+        let elem_bytes = shape.elem_mir.size_bytes() as usize;
+        let mut image = vec![0u8; shape.bytes as usize];
+        for (i, item) in items.iter().enumerate() {
+            let fe::parse::Initializer::Expr(e) = item.init else { return None };
+            if !item.designators.is_empty() {
+                return None;
+            }
+            let bytes = match fe::eval::eval_const(e, self.sema, self.interner)? {
+                fe::eval::Value::Int(n) => n.to_le_bytes(),
+                fe::eval::Value::Float(f) => float_bits(f, &shape.elem_mir).to_le_bytes(),
+                _ => return None,
+            };
+            let at = i * elem_bytes;
+            image[at..at + elem_bytes].copy_from_slice(&bytes[..elem_bytes]);
+        }
+        Some((mir_ty, image))
+    }
+
+    /// Emit a read-only vector constant image and load it into a
+    /// register. Keeping the image in `.rodata` mirrors GCC's constant
+    /// pool and lets the whole vector arrive in one load.
+    fn const_vector_value(&self, module: &mut mir::ModuleBuilder, func: &mut mir::Function, frame: &mut Frame, mir_ty: mir::Ty, image: Vec<u8>) -> mir::Value {
+        let n = self.str_count.get();
+        self.str_count.set(n + 1);
+        let gid = module.module.push_global(&format!("__vconst.{n}"), mir_ty.clone(), Some(mir::Const::Bytes(image)));
+        let global = &mut module.module.globals[gid];
+        global.local = true;
+        global.writable = false;
+        global.align = Some(glcc_mir::ty::ty_align(&mir_ty).max(1));
+        let addr = self.emit(func, frame, mir::InstKind::GlobalAddr { global: gid }, mir::Ty::ptr(mir_ty.clone()));
+        self.load(func, frame, addr, mir_ty, false)
+    }
+
     /// Initialize a local slot from an initializer: zero the whole
     /// object first (C's remainder rule, covering padding too), then
     /// store each provided element.
@@ -156,10 +284,25 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     // the count at the lane number); a partial list
                     // zero-fills through the memset above.
                     fe::parse::Ty::Vector { elem, .. } => {
+                        if let Some((mir_ty, image)) = self.vector_constant_image(fe_ty, items) {
+                            let vec = self.const_vector_value(module, func, frame, mir_ty, image);
+                            self.store(func, frame, slot, vec, ty_is_volatile(fe_ty));
+                            return;
+                        }
+                        if let Some(vec) = self.vector_progression(module, func, frame, funcs, externs, globals, fe_ty, items) {
+                            self.store(func, frame, slot, vec, ty_is_volatile(fe_ty));
+                            return;
+                        }
                         let shape = self.vector_shape(fe_ty);
+                        // One base for every lane: taking the address
+                        // once keeps the backend's address folding from
+                        // emitting a fresh `lea`/copy per lane.
+                        let base_int = self.emit(func, frame, mir::InstKind::PtrToInt(slot), mir::Ty::int(64));
+                        let elem_bytes = shape.elem_mir.size_bytes();
                         for (i, item) in items.iter().enumerate() {
-                            let idx = self.iconst(func, 64, i as i128);
-                            let addr = self.vector_lane_addr(func, frame, slot, idx, &fe::parse::Ty::LongLong, &shape);
+                            let off = self.iconst(func, 64, (i as u64 * elem_bytes) as i128);
+                            let sum = self.emit(func, frame, mir::InstKind::Add(base_int, off), mir::Ty::int(64));
+                            let addr = self.emit(func, frame, mir::InstKind::IntToPtr(sum), mir::Ty::ptr(shape.elem_mir.clone()));
                             self.lower_init(module, func, frame, funcs, externs, globals, addr, elem, item.init);
                         }
                     }
@@ -454,4 +597,21 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         next
     }
 
+}
+
+/// Peel implicit-conversion wrappers from an expression.
+fn strip_convert<'a>(e: &'a fe::check::CheckedExpr<'a>) -> &'a fe::check::CheckedExpr<'a> {
+    let mut cur = e;
+    while let fe::check::CheckedExprKind::Convert { expr, .. } = &cur.kind {
+        cur = expr;
+    }
+    cur
+}
+
+/// Whether two expressions name the same variable, modulo conversions.
+fn same_ident_base(a: &fe::check::CheckedExpr, b: &fe::check::CheckedExpr) -> bool {
+    match (&strip_convert(a).kind, &strip_convert(b).kind) {
+        (fe::check::CheckedExprKind::Ident(x), fe::check::CheckedExprKind::Ident(y)) => x == y,
+        _ => false,
+    }
 }

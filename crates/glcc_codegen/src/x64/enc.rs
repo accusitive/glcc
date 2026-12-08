@@ -781,6 +781,19 @@ mod tests {
     }
 
     #[test]
+    fn xor_self_zeroes_at_the_instruction_width() {
+        for (width, bytes) in [
+            (Width::W32, vec![0x31, 0xC0]),
+            (Width::W64, vec![0x48, 0x31, 0xC0]),
+        ] {
+            let func = f();
+            let mut out = EncOut::new();
+            encode(&func, &MInst::new(OpId(16 + Op::XorSelf as u32), width, vec![gpr(0)]), &mut out);
+            assert_eq!(out.bytes, bytes, "{width:?}");
+        }
+    }
+
+    #[test]
     fn int_spill_moves_use_the_named_slot() {
         let func = one_vec_spill();
         let mut out = EncOut::new();

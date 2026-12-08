@@ -150,9 +150,12 @@ pub enum Op {
     /// `cmppd`), producing a 0/-1 lane mask.
     CmpPS,
     CmpPD,
+    /// `xor r, r`: zero a register in two bytes instead of a five-byte
+    /// `mov r, 0`.
+    XorSelf,
 }
 
-pub const OP_COUNT: u32 = Op::CmpPD as u32 + 1;
+pub const OP_COUNT: u32 = Op::XorSelf as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -383,6 +386,7 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("pcmpeqd", f2addr()),                                     // PCmpEqD
         plain("cmpps", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // CmpPS
         plain("cmppd", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // CmpPD
+        plain("xor.self", vec![reg(true, Constraint::Reg)]), // XorSelf
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -422,10 +426,17 @@ fn build_reginfo(gpr_callee_saved: fn(u8) -> bool, vec_scratch: u8) -> RegInfo {
     }));
     let allocatable: Vec<PReg> = pregs.iter().filter(|p| p.allocatable && p.preg.class == RegClass::Gpr).map(|p| p.preg).collect();
     let vec_allocatable: Vec<PReg> = (0..vec_scratch).map(PReg::vec).collect();
+    // regalloc2's preferred set is tried before the non-preferred one, so
+    // keep the volatile registers there: a value that does not cross a
+    // call should not cost a push/pop pair.
+    let (caller_saved, callee_saved): (Vec<PReg>, Vec<PReg>) = allocatable
+        .iter()
+        .copied()
+        .partition(|p| !pregs[p.hw as usize].callee_saved);
     RegInfo {
         pregs,
-        preferred: [allocatable.clone(), vec_allocatable],
-        non_preferred: [Vec::new(), Vec::new()],
+        preferred: [caller_saved, vec_allocatable],
+        non_preferred: [callee_saved, Vec::new()],
         scratch: [Some(PReg::gpr(regs::R11)), Some(PReg::vec(vec_scratch)), None],
         stack_ptr: PReg::gpr(regs::RSP),
         frame_ptr: PReg::gpr(regs::RBP),
@@ -646,5 +657,6 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
         Enc::Sse { prefix: 0x66, opc: 0x76, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PCmpEqD
         Enc::SseImm { prefix: 0x00, opc: 0xC2, reg_slot: 0, rm_slot: 2, imm_slot: 3 },       // CmpPS
         Enc::SseImm { prefix: 0x66, opc: 0xC2, reg_slot: 0, rm_slot: 2, imm_slot: 3 },       // CmpPD
+        Enc::Rm { opc: 0x31, opc8: 0x30, dir: Dir::ToReg, reg_slot: 0, rm_slot: 0 },         // XorSelf
     ]
 });

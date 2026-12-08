@@ -145,8 +145,8 @@ pub fn forward_copies(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                 i += 1;
                 continue;
             };
-            if foldable_copy(f, isa, bi, i, dst, src) {
-                for inst in f.blocks[bi].insts.iter_mut().skip(i + 1) {
+            if let Some(end) = foldable_copy(f, isa, bi, i, dst, src) {
+                for inst in f.blocks[bi].insts.iter_mut().skip(i + 1).take(end - i - 1) {
                     for op in inst.ops.iter_mut() {
                         rename_use(op, dst, src);
                     }
@@ -156,6 +156,67 @@ pub fn forward_copies(f: &mut MFunction, isa: &'static dyn TargetIsa) {
             }
             i += 1;
         }
+    }
+}
+
+/// Drop a copy whose destination already holds the source's value.
+///
+/// The allocator introduces copies around fixed-register boundaries and
+/// `Reuse` operands. When both the source and destination registers are
+/// known to hold one value (the destination was never overwritten since
+/// it received the same value), the copy is redundant. Only vector
+/// registers are tracked: their copies all model an explicit def slot,
+/// so the invalidation below is exhaustive.
+pub fn drop_redundant_vec_copies(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    if f.blocks.iter().any(|b| b.insts.iter().any(|i| i.asm.is_some())) {
+        return;
+    }
+    let mut next_id = 0u32;
+    for block in &mut f.blocks {
+        // Equality is only trusted inside one block: a successor can be
+        // reached with different register contents.
+        let mut vals: std::collections::HashMap<u8, u32> = std::collections::HashMap::new();
+        for hw in 0..16u8 {
+            next_id += 1;
+            vals.insert(hw, next_id);
+        }
+        let mut fresh = || {
+            next_id += 1;
+            next_id
+        };
+        block.insts.retain(|inst| {
+            if inst.op == crate::machine::OpId::MOVE || inst.op == crate::machine::OpId::RELOAD {
+                if let [Operand::Reg(Reg::P(dst)), Operand::Reg(Reg::P(src))] = &inst.ops[..] {
+                    if dst.class == crate::machine::RegClass::Vec && src.class == crate::machine::RegClass::Vec {
+                        let (d, s) = (dst.hw, src.hw);
+                        let equal = matches!((vals.get(&d), vals.get(&s)), (Some(a), Some(b)) if a == b);
+                        let from = vals[&s];
+                        vals.insert(d, from);
+                        return !equal;
+                    }
+                }
+            }
+            // Any other instruction writes its def slots (and, for a
+            // call, every volatile register it lists).
+            if !inst.op.is_pseudo() && isa.opcodes().spec(inst.op).flags.call {
+                for op in isa.opcodes().spec(inst.op).flags.clobbers {
+                    if op.class == crate::machine::RegClass::Vec {
+                        vals.insert(op.hw, fresh());
+                    }
+                }
+            }
+            for (k, op) in inst.ops.iter().enumerate() {
+                let dst = match op {
+                    Operand::Reg(Reg::P(p)) if p.class == crate::machine::RegClass::Vec => Some(p.hw),
+                    Operand::FixedReg(Reg::P(p), _) if p.class == crate::machine::RegClass::Vec => Some(p.hw),
+                    _ => None,
+                };
+                if let Some(hw) = dst.filter(|_| operand_is_def(isa, inst, k)) {
+                    vals.insert(hw, fresh());
+                }
+            }
+            true
+        });
     }
 }
 
@@ -186,11 +247,15 @@ fn rename_use(op: &mut Operand, dst: crate::machine::PReg, src: crate::machine::
     }
 }
 
-/// Whether the copy at `(bi, i)` can be folded away. The destination
-/// may only appear as an ordinary use later in the same block, and the
-/// source must not be written (or destroyed by a call) before the last
-/// such use.
-fn foldable_copy(f: &MFunction, isa: &'static dyn TargetIsa, bi: usize, i: usize, dst: crate::machine::PReg, src: crate::machine::PReg) -> bool {
+/// Whether the copy at `(bi, i)` can be folded away, and the exclusive
+/// end of the range of instructions whose uses may be renamed.
+///
+/// The copied value is only live until the block redefines the
+/// destination: uses before that redefinition read the copy, later ones
+/// read the new value. The source must not be written (or destroyed by
+/// a call) before the last renamed use.
+fn foldable_copy(f: &MFunction, isa: &'static dyn TargetIsa, bi: usize, i: usize, dst: crate::machine::PReg, src: crate::machine::PReg) -> Option<usize> {
+    let mut end = f.blocks[bi].insts.len();
     let mut last_use = i;
     for (b, block) in f.blocks.iter().enumerate() {
         for (j, inst) in block.insts.iter().enumerate() {
@@ -200,19 +265,32 @@ fn foldable_copy(f: &MFunction, isa: &'static dyn TargetIsa, bi: usize, i: usize
                         if b == bi && j == i && k == 0 {
                             continue;
                         }
-                        if b != bi || j <= i || operand_is_def(isa, inst, k) {
-                            return false;
+                        if b != bi || j <= i {
+                            return None;
                         }
-                        last_use = last_use.max(j);
+                        if operand_is_def(isa, inst, k) {
+                            // A redefinition ends the copied value's
+                            // life. Keep the copy if the same
+                            // instruction also reads the old value.
+                            if j < end {
+                                end = j;
+                            }
+                            continue;
+                        }
+                        if j < end {
+                            last_use = last_use.max(j);
+                        }
                     }
-                    Operand::FixedReg(Reg::P(p), _) if *p == dst => return false,
+                    Operand::FixedReg(Reg::P(p), _) if *p == dst => return None,
                     Operand::Mem(m) => {
                         for r in [m.base, m.index] {
                             if r == Some(Reg::P(dst)) {
                                 if b != bi || j <= i {
-                                    return false;
+                                    return None;
                                 }
-                                last_use = last_use.max(j);
+                                if j < end {
+                                    last_use = last_use.max(j);
+                                }
                             }
                         }
                     }
@@ -221,9 +299,23 @@ fn foldable_copy(f: &MFunction, isa: &'static dyn TargetIsa, bi: usize, i: usize
             }
         }
     }
+    // A definition of the destination at the end of the renamed range
+    // that also reads it (a two-address instruction) still reads the
+    // old value there.
+    if end < f.blocks[bi].insts.len() {
+        let inst = &f.blocks[bi].insts[end];
+        if inst.ops.iter().enumerate().any(|(k, op)| {
+            matches!(op, Operand::Reg(Reg::P(p)) if *p == dst) && !operand_is_def(isa, inst, k)
+        }) {
+            last_use = last_use.max(end);
+        }
+    }
+    if last_use >= end {
+        return None;
+    }
     for (j, inst) in f.blocks[bi].insts.iter().enumerate().take(last_use + 1).skip(i + 1) {
         if isa.opcodes().spec(inst.op).flags.call {
-            return false;
+            return None;
         }
         let defines_src = inst.ops.iter().enumerate().any(|(k, op)| {
             let is_src = matches!(op, Operand::Reg(Reg::P(p)) | Operand::FixedReg(Reg::P(p), _) if *p == src);
@@ -233,10 +325,10 @@ fn foldable_copy(f: &MFunction, isa: &'static dyn TargetIsa, bi: usize, i: usize
         // precede defs), so a definition of the source there is safe;
         // an earlier one would change the value later uses would see.
         if defines_src && j < last_use {
-            return false;
+            return None;
         }
     }
-    true
+    Some(end)
 }
 
 /// Remove a `test r, r` whose flags the preceding instruction already

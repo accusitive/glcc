@@ -76,6 +76,10 @@ impl TargetIsa for X64 {
         }
     }
 
+    fn zero_reg_op(&self) -> Option<OpId> {
+        Some(op_id(Op::XorSelf))
+    }
+
     fn store_op(&self) -> OpId {
         op_id(Op::Store)
     }

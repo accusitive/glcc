@@ -202,6 +202,14 @@ pub trait TargetIsa: Sync {
     /// lets targets pick a narrower form when possible.
     fn const_move_op(&self, value: i64) -> OpId;
 
+    /// Opcode that zeroes a register in place, given only its
+    /// destination slot (x86-64 `xor r, r`). Selecting it over
+    /// [`Self::const_move_op`] for a zero constant saves the immediate
+    /// bytes; targets without a shorter zeroing form return `None`.
+    fn zero_reg_op(&self) -> Option<OpId> {
+        None
+    }
+
     /// Opcode that stores a register into memory. The framework uses it
     /// to initialize the frame slot behind an aggregate constant.
     fn store_op(&self) -> OpId;

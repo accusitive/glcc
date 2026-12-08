@@ -556,6 +556,67 @@ fn zext_of_a_boolean_comparison_uses_the_boolean_value() {
 }
 
 #[test]
+fn fptrunc_of_a_select_over_constants_narrows_the_arms() {
+    let (mut func, entry, x) = int_func();
+    let zero = iconst(&mut func, 32, 0);
+    let cond = emit(
+        &mut func,
+        entry,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: x,
+            rhs: zero,
+        },
+        Ty::Bool,
+    );
+    let then = func.push_const(Const::Float {
+        kind: FloatKind::F64,
+        bits: u128::from(5.0f64.to_bits()),
+    });
+    let els = func.push_const(Const::Float {
+        kind: FloatKind::F64,
+        bits: u128::from(2.0f64.to_bits()),
+    });
+    let sel = emit(
+        &mut func,
+        entry,
+        InstKind::Select {
+            cond,
+            then_val: then,
+            else_val: els,
+        },
+        Ty::Float(FloatKind::F64),
+    );
+    let trunc = emit(&mut func, entry, InstKind::Fptrunc(sel), Ty::Float(FloatKind::F32));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(trunc) });
+    assert!(run(&mut func));
+    let r = returned(&func);
+    let inst = def_inst(&func, r).expect("narrowed select defines the result");
+    let InstKind::Select {
+        then_val,
+        else_val,
+        ..
+    } = &func.insts[inst].kind
+    else {
+        panic!("expected a select, got {:?}", func.insts[inst].kind);
+    };
+    assert_eq!(
+        func.values[*then_val].def,
+        Def::Const(Const::Float {
+            kind: FloatKind::F32,
+            bits: u128::from(5.0f32.to_bits()),
+        })
+    );
+    assert_eq!(
+        func.values[*else_val].def,
+        Def::Const(Const::Float {
+            kind: FloatKind::F32,
+            bits: u128::from(2.0f32.to_bits()),
+        })
+    );
+}
+
+#[test]
 fn select_with_constant_condition_picks_an_arm() {
     let (mut func, entry, x) = int_func();
     let cond = iconst(&mut func, 1, 1);
