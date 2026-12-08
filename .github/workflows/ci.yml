@@ -162,5 +162,10 @@ jobs:
         # run-windows.ps1 builds Tcl 8.6 and the MSVC testfixture, then
         # recompiles the amalgamation with glcc and runs veryquick. It is
         # tolerated until the hosted-image path is proven green.
+        # SQLITE_WORKDIR pins the work dir under runner.temp so the Tcl
+        # cache path above matches where the script actually builds
+        # (its default %TEMP% differs from runner.temp on the runner).
+        env:
+          SQLITE_WORKDIR: ${{ runner.temp }}\glcc-sqlite
         continue-on-error: true
         run: tests/sqlite/run-windows.ps1

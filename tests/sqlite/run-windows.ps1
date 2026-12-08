@@ -233,7 +233,9 @@ try {
   Write-Host "Compiling $($jobs.Count) testfixture sources in parallel"
   $jobs | ForEach-Object -Parallel {
     $flags = $using:compileFlags
-    & cl.exe -nologo @flags "/Fo$($_.Object)" /c $_.Source
+    # /FS: parallel cl processes must not contend for the shared PDB
+    # (C1041); each writes it serially.
+    & cl.exe -nologo @flags /FS "/Fo$($_.Object)" /c $_.Source
     if ($LASTEXITCODE -ne 0) { throw "cl failed for $($_.Source) (exit $LASTEXITCODE)" }
   } -ThrottleLimit ([Environment]::ProcessorCount)
   if (-not (Test-Path sqlite3-glcc.obj)) { throw "glcc did not produce sqlite3-glcc.obj" }
