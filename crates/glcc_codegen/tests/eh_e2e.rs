@@ -127,7 +127,8 @@ int main() {
     fn run_object(name: &str, mir: &str, debug: bool, opt: glcc_mir::OptLevel) {
         let mut module = glcc_mir::parse_module(mir).expect("EH module parses");
         // The driver always runs the shared pass pipeline, even at -O0;
-        // vectorization stays off for the native backend.
+        // this helper pins the non-vectorizing config so the EH cases do
+        // not depend on x86-64 SIMD selection.
         glcc_mir::optimize_with(&mut module, opt, glcc_mir::OptConfig::native());
         let out = glcc_codegen::emit_module_with_debug(&module, glcc_codegen::Arch::X86_64, debug).expect("native object");
         let out_dir = std::env::temp_dir().join(format!("glcc-native-eh-{name}"));

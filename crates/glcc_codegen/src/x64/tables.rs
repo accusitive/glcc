@@ -105,9 +105,54 @@ pub enum Op {
     /// scalar movss/movsd forms touch only the low lane).
     MovupsL,
     MovupsS,
+    /// SIMD vector arithmetic. Every value fills one XMM register;
+    /// the opcode selects the lane shape.
+    AddPS,
+    AddPD,
+    SubPS,
+    SubPD,
+    MulPS,
+    MulPD,
+    DivPS,
+    DivPD,
+    PAddB,
+    PAddW,
+    PAddD,
+    PAddQ,
+    PSubB,
+    PSubW,
+    PSubD,
+    PSubQ,
+    PAnd,
+    POr,
+    PXor,
+    PMulLW,
+    PMulUDQ,
+    /// Broadcast lane 0 of the source into all four 32-bit lanes.
+    PShufD,
+    /// In-place lane interleaves used to broadcast a scalar.
+    PUnpckLBW,
+    PUnpckLWD,
+    PUnpckLDQ,
+    PUnpckLQDQ,
+    /// Shift each lane left by an immediate.
+    PSllWImm,
+    PSllDImm,
+    PSllQImm,
+    /// Shift each lane left by the matching lane of another vector.
+    PSllW,
+    PSllD,
+    PSllQ,
+    /// Compare packed integer lanes for equality (`pcmpeqd`), used to
+    /// materialize an all-ones mask.
+    PCmpEqD,
+    /// Packed float comparison with a predicate immediate (`cmpps` /
+    /// `cmppd`), producing a 0/-1 lane mask.
+    CmpPS,
+    CmpPD,
 }
 
-pub const OP_COUNT: u32 = Op::MovupsS as u32 + 1;
+pub const OP_COUNT: u32 = Op::CmpPD as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -145,6 +190,7 @@ const fn vslot() -> SlotSpec {
 fn f2addr() -> Vec<SlotSpec> {
     vec![vreg(true, Constraint::Reuse(1)), vreg(false, Constraint::Reg), vreg(false, Constraint::Reg)]
 }
+
 const fn sym() -> SlotSpec {
     SlotSpec { kind: SlotKind::Sym, def: false, constraint: Constraint::Any }
 }
@@ -302,6 +348,41 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         ]),                                                                                     // Cmpxchg
         plain("movups.l", vec![vreg(true, Constraint::Reg), vslot()]),  // MovupsL
         plain("movups.s", vec![vreg(false, Constraint::Reg), vslot()]), // MovupsS
+        plain("addps", f2addr()),                                       // AddPS
+        plain("addpd", f2addr()),                                       // AddPD
+        plain("subps", f2addr()),                                       // SubPS
+        plain("subpd", f2addr()),                                       // SubPD
+        plain("mulps", f2addr()),                                       // MulPS
+        plain("mulpd", f2addr()),                                       // MulPD
+        plain("divps", f2addr()),                                       // DivPS
+        plain("divpd", f2addr()),                                       // DivPD
+        plain("paddb", f2addr()),                                       // PAddB
+        plain("paddw", f2addr()),                                       // PAddW
+        plain("paddd", f2addr()),                                       // PAddD
+        plain("paddq", f2addr()),                                       // PAddQ
+        plain("psubb", f2addr()),                                       // PSubB
+        plain("psubw", f2addr()),                                       // PSubW
+        plain("psubd", f2addr()),                                       // PSubD
+        plain("psubq", f2addr()),                                       // PSubQ
+        plain("pand", f2addr()),                                        // PAnd
+        plain("por", f2addr()),                                         // POr
+        plain("pxor", f2addr()),                                        // PXor
+        plain("pmullw", f2addr()),                                      // PMulLW
+        plain("pmuludq", f2addr()),                                     // PMulUDQ
+        plain("pshufd", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]), // PShufD
+        plain("punpcklbw", f2addr()),                                   // PUnpckLBW
+        plain("punpcklwd", f2addr()),                                   // PUnpckLWD
+        plain("punpckldq", f2addr()),                                   // PUnpckLDQ
+        plain("punpcklqdq", f2addr()),                                  // PUnpckLQDQ
+        plain("psllw.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]), // PSllWImm
+        plain("pslld.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]), // PSllDImm
+        plain("psllq.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]), // PSllQImm
+        plain("psllw", f2addr()),                                       // PSllW
+        plain("pslld", f2addr()),                                       // PSllD
+        plain("psllq", f2addr()),                                       // PSllQ
+        plain("pcmpeqd", f2addr()),                                     // PCmpEqD
+        plain("cmpps", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // CmpPS
+        plain("cmppd", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // CmpPD
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -530,5 +611,40 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
         Enc::LockRm { opc: 0xB1, opc8: 0xB0, dir: Dir::ToRm, reg_slot: 2, rm_slot: 3 },      // Cmpxchg
         Enc::Sse { prefix: 0x00, opc: 0x10, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovupsL
         Enc::Sse { prefix: 0x00, opc: 0x11, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovupsS
+        Enc::Sse { prefix: 0x00, opc: 0x58, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // AddPS
+        Enc::Sse { prefix: 0x66, opc: 0x58, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // AddPD
+        Enc::Sse { prefix: 0x00, opc: 0x5C, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // SubPS
+        Enc::Sse { prefix: 0x66, opc: 0x5C, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // SubPD
+        Enc::Sse { prefix: 0x00, opc: 0x59, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // MulPS
+        Enc::Sse { prefix: 0x66, opc: 0x59, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // MulPD
+        Enc::Sse { prefix: 0x00, opc: 0x5E, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // DivPS
+        Enc::Sse { prefix: 0x66, opc: 0x5E, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // DivPD
+        Enc::Sse { prefix: 0x66, opc: 0xFC, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PAddB
+        Enc::Sse { prefix: 0x66, opc: 0xFD, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PAddW
+        Enc::Sse { prefix: 0x66, opc: 0xFE, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PAddD
+        Enc::Sse { prefix: 0x66, opc: 0xD4, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PAddQ
+        Enc::Sse { prefix: 0x66, opc: 0xF8, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSubB
+        Enc::Sse { prefix: 0x66, opc: 0xF9, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSubW
+        Enc::Sse { prefix: 0x66, opc: 0xFA, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSubD
+        Enc::Sse { prefix: 0x66, opc: 0xFB, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSubQ
+        Enc::Sse { prefix: 0x66, opc: 0xDB, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PAnd
+        Enc::Sse { prefix: 0x66, opc: 0xEB, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // POr
+        Enc::Sse { prefix: 0x66, opc: 0xEF, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PXor
+        Enc::Sse { prefix: 0x66, opc: 0xD5, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PMulLW
+        Enc::Sse { prefix: 0x66, opc: 0xF4, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PMulUDQ
+        Enc::SseImm { prefix: 0x66, opc: 0x70, reg_slot: 0, rm_slot: 1, imm_slot: 2 },       // PShufD
+        Enc::Sse { prefix: 0x66, opc: 0x60, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PUnpckLBW
+        Enc::Sse { prefix: 0x66, opc: 0x61, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PUnpckLWD
+        Enc::Sse { prefix: 0x66, opc: 0x62, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PUnpckLDQ
+        Enc::Sse { prefix: 0x66, opc: 0x6C, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PUnpckLQDQ
+        Enc::SseGrpI { prefix: 0x66, opc: 0x71, digit: 6, rm_slot: 1, imm_slot: 2 },         // PSllWImm
+        Enc::SseGrpI { prefix: 0x66, opc: 0x72, digit: 6, rm_slot: 1, imm_slot: 2 },         // PSllDImm
+        Enc::SseGrpI { prefix: 0x66, opc: 0x73, digit: 6, rm_slot: 1, imm_slot: 2 },         // PSllQImm
+        Enc::Sse { prefix: 0x66, opc: 0xF1, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSllW
+        Enc::Sse { prefix: 0x66, opc: 0xF2, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSllD
+        Enc::Sse { prefix: 0x66, opc: 0xF3, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSllQ
+        Enc::Sse { prefix: 0x66, opc: 0x76, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PCmpEqD
+        Enc::SseImm { prefix: 0x00, opc: 0xC2, reg_slot: 0, rm_slot: 2, imm_slot: 3 },       // CmpPS
+        Enc::SseImm { prefix: 0x66, opc: 0xC2, reg_slot: 0, rm_slot: 2, imm_slot: 3 },       // CmpPD
     ]
 });

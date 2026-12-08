@@ -1,0 +1,619 @@
+//! 128-bit SIMD selection. MIR vectors only exist as SSA values (the
+//! vectorizer never stores them in memory), so each one lives whole in
+//! an xmm register and Load/Store move all 16 bytes.
+//!
+//! The baseline x86-64 ISA is SSE2. Everything the vectorizer emits has
+//! an SSE2 form except byte shifts and 8/64-bit lane multiplies, which
+//! fall back to per-lane scalar code through a stack image.
+
+use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, Ty, Value};
+
+use crate::machine::{MemOperand, MInst, Operand, Reg, RegClass, VReg, Width};
+use crate::sel::{FuncSel, result_vreg, single_value};
+
+use super::tables::{Op, op_id};
+
+/// Width carried by vector instructions: the 32-bit form adds no
+/// operand-size or REX.W prefix, and SSE encodes the real 128-bit
+/// operation in its opcode.
+const VW: Width = Width::W32;
+
+/// A vector value's element type and lane count.
+fn vector_ty(ty: &Ty) -> Option<(&Ty, u32)> {
+    match ty {
+        Ty::Vector { elem, lanes } => Some((elem, *lanes)),
+        _ => None,
+    }
+}
+
+fn lane_bytes(elem: &Ty) -> i64 {
+    elem.size_bytes() as i64
+}
+
+fn int_width(bits: u32) -> Width {
+    match bits {
+        8 => Width::W8,
+        16 => Width::W16,
+        32 => Width::W32,
+        _ => Width::W64,
+    }
+}
+
+fn is_float(ty: &Ty) -> bool {
+    matches!(ty, Ty::Float(_))
+}
+
+fn is_f64(ty: &Ty) -> bool {
+    matches!(ty, Ty::Float(FloatKind::F64))
+}
+
+fn int_bits(ty: &Ty) -> Option<u32> {
+    match ty {
+        Ty::Int { bits } => Some(*bits),
+        _ => None,
+    }
+}
+
+fn alloc_vec(sel: &mut FuncSel) -> VReg {
+    sel.alloc_vreg_class(RegClass::Vec)
+}
+
+fn move_vec(sel: &mut FuncSel, dst: VReg, src: VReg) {
+    sel.emit(MInst::new(op_id(Op::MovupsL), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+}
+
+fn emit2(sel: &mut FuncSel, op: Op, dst: VReg, a: VReg, b: VReg) {
+    sel.emit(MInst::new(op_id(op), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
+}
+
+fn emit_imm_op(sel: &mut FuncSel, op: Op, dst: VReg, src: VReg, imm: i64) {
+    sel.emit(MInst::new(
+        op_id(op),
+        VW,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(imm)],
+    ));
+}
+
+fn slot_mem(slot: u32, disp: i64) -> MemOperand {
+    MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp, sym: None }
+}
+
+/// Copy a vector into a fresh 16-byte frame slot so individual lanes can
+/// be read as scalars.
+fn spill_vec(sel: &mut FuncSel, v: VReg) -> u32 {
+    let slot = sel.slot(16, 16);
+    sel.emit(MInst::new(op_id(Op::MovupsS), VW, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(slot_mem(slot, 0))]));
+    slot
+}
+
+fn load_vec(sel: &mut FuncSel, dst: VReg, slot: u32, disp: i64) {
+    sel.emit(MInst::new(op_id(Op::MovupsL), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, disp))]));
+}
+
+/// Load one lane from a stack image as a scalar.
+fn load_lane(sel: &mut FuncSel, elem: &Ty, slot: u32, disp: i64) -> VReg {
+    if is_float(elem) {
+        let dst = alloc_vec(sel);
+        let op = if is_f64(elem) { Op::MovsdL } else { Op::MovssL };
+        sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, disp))]));
+        dst
+    } else {
+        let bits = int_bits(elem).unwrap_or(32);
+        let dst = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            int_width(bits),
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, disp))],
+        ));
+        dst
+    }
+}
+
+fn store_lane(sel: &mut FuncSel, elem: &Ty, slot: u32, disp: i64, src: VReg) {
+    if is_float(elem) {
+        let op = if is_f64(elem) { Op::MovsdS } else { Op::MovssS };
+        sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(slot_mem(slot, disp))]));
+    } else {
+        let bits = int_bits(elem).unwrap_or(32);
+        sel.emit(MInst::new(
+            op_id(Op::Store),
+            int_width(bits),
+            smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(slot_mem(slot, disp))],
+        ));
+    }
+}
+
+/// Whether this instruction produces or consumes a vector value. Such
+/// instructions bypass the scalar pattern table.
+pub(super) fn handles(mir: &Function, inst: Inst) -> bool {
+    if mir.insts[inst].result.is_some_and(|r| vector_ty(&mir.values[r].ty).is_some()) {
+        return true;
+    }
+    let mut found = false;
+    mir.insts[inst].kind.for_each_operand(&mut |v| found |= vector_ty(&mir.values[v].ty).is_some());
+    found
+}
+
+/// Lower one vector instruction. Panics for shapes the vectorizer cannot
+/// produce.
+pub(super) fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
+    match &mir.insts[inst].kind {
+        InstKind::Load { addr, .. } => {
+            let res = mir.insts[inst].result.expect("vector load has a result");
+            let dst = result_vreg(sel, mir, inst);
+            let mem = sel.mem_of(mir, *addr);
+            let op = if vector_ty(&mir.values[res].ty).is_some() { Op::MovupsL } else { Op::Load };
+            let width = if op == Op::MovupsL { VW } else { crate::sel::value_width(&mir.values[res].ty) };
+            sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+        }
+        InstKind::Store { addr, val, .. } => {
+            let src = sel.value_vreg(mir, *val);
+            let mem = sel.mem_of(mir, *addr);
+            let op = if vector_ty(&mir.values[*val].ty).is_some() { Op::MovupsS } else { Op::Store };
+            let width = if op == Op::MovupsS { VW } else { crate::sel::value_width(&mir.values[*val].ty) };
+            sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(mem)]));
+        }
+        InstKind::Splat(v) => splat(sel, mir, inst, *v),
+        InstKind::ExtractLane { vec, lane } => extract_lane(sel, mir, inst, *vec, *lane),
+        InstKind::ShuffleVector { lhs, rhs, lanes } => shuffle(sel, mir, inst, *lhs, *rhs, lanes),
+        InstKind::Add(a, b) | InstKind::Sub(a, b) | InstKind::And(a, b) | InstKind::Or(a, b) | InstKind::Xor(a, b) => {
+            let op = match &mir.insts[inst].kind {
+                InstKind::Add(..) => Elem::Add,
+                InstKind::Sub(..) => Elem::Sub,
+                InstKind::And(..) => Elem::And,
+                InstKind::Or(..) => Elem::Or,
+                InstKind::Xor(..) => Elem::Xor,
+                _ => unreachable!(),
+            };
+            integer_binop(sel, mir, inst, op, *a, *b);
+        }
+        InstKind::Shl(a, b) => shift(sel, mir, inst, *a, *b),
+        InstKind::Mul(a, b) => multiply(sel, mir, inst, *a, *b),
+        InstKind::Icmp { pred, lhs, rhs } => int_icmp(sel, mir, inst, *pred, *lhs, *rhs),
+        InstKind::Fcmp { pred, lhs, rhs } => float_cmp(sel, mir, inst, *pred, *lhs, *rhs),
+        InstKind::FNeg(v) => float_neg(sel, mir, inst, *v),
+        InstKind::FAdd(a, b) | InstKind::FSub(a, b) | InstKind::FMul(a, b) | InstKind::FDiv(a, b) => {
+            let op = match &mir.insts[inst].kind {
+                InstKind::FAdd(..) => Elem::FAdd,
+                InstKind::FSub(..) => Elem::FSub,
+                InstKind::FMul(..) => Elem::FMul,
+                InstKind::FDiv(..) => Elem::FDiv,
+                _ => unreachable!(),
+            };
+            float_binop(sel, mir, inst, op, *a, *b);
+        }
+        InstKind::Bitcast(_) => {
+            let (src, dst) = (single_value(mir, inst), result_vreg(sel, mir, inst));
+            // A vector-to-vector bitcast is a 128-bit move; a
+            // scalar-to-vector one would need a lane arrangement this
+            // module cannot infer.
+            let src_ty = &mir.values[src].ty;
+            let dst_ty = &mir.values[mir.insts[inst].result.expect("bitcast has a result")].ty;
+            if vector_ty(src_ty).is_none() || vector_ty(dst_ty).is_none() {
+                panic!(
+                    "glcc native backend: vector bitcast from {:?} to {:?} in function {}",
+                    src_ty, dst_ty, mir.name
+                );
+            }
+            let src_v = sel.value_vreg(mir, src);
+            move_vec(sel, dst, src_v);
+        }
+        other => panic!(
+            "glcc native backend: vector lowering for {other:?} in function {}",
+            mir.name
+        ),
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+enum Elem {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    FAdd,
+    FSub,
+    FMul,
+    FDiv,
+}
+
+fn float_op(op: Elem, elem: &Ty) -> Op {
+    let double = is_f64(elem);
+    match (op, double) {
+        (Elem::FAdd, false) => Op::AddPS,
+        (Elem::FAdd, true) => Op::AddPD,
+        (Elem::FSub, false) => Op::SubPS,
+        (Elem::FSub, true) => Op::SubPD,
+        (Elem::FMul, false) => Op::MulPS,
+        (Elem::FMul, true) => Op::MulPD,
+        (Elem::FDiv, false) => Op::DivPS,
+        (Elem::FDiv, true) => Op::DivPD,
+        _ => unreachable!("not a float op"),
+    }
+}
+
+fn float_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Value, b: Value) {
+    let (elem, _) = vector_ty(&mir.values[a].ty).expect("float vector operand");
+    let dst = result_vreg(sel, mir, inst);
+    let av = sel.value_vreg(mir, a);
+    let bv = sel.value_vreg(mir, b);
+    emit2(sel, float_op(op, elem), dst, av, bv);
+}
+
+fn integer_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Value, b: Value) {
+    let (elem, _) = vector_ty(&mir.values[a].ty).expect("integer vector operand");
+    let dst = result_vreg(sel, mir, inst);
+    let av = sel.value_vreg(mir, a);
+    let bv = sel.value_vreg(mir, b);
+    let op = match op {
+        Elem::Add if is_float(elem) => return float_binop(sel, mir, inst, Elem::FAdd, a, b),
+        Elem::Sub if is_float(elem) => return float_binop(sel, mir, inst, Elem::FSub, a, b),
+        _ => match (op, int_bits(elem).expect("integer vector lane")) {
+            (Elem::Add, 8) => Op::PAddB,
+            (Elem::Add, 16) => Op::PAddW,
+            (Elem::Add, 32) => Op::PAddD,
+            (Elem::Add, 64) => Op::PAddQ,
+            (Elem::Sub, 8) => Op::PSubB,
+            (Elem::Sub, 16) => Op::PSubW,
+            (Elem::Sub, 32) => Op::PSubD,
+            (Elem::Sub, 64) => Op::PSubQ,
+            (Elem::And, _) => Op::PAnd,
+            (Elem::Or, _) => Op::POr,
+            (Elem::Xor, _) => Op::PXor,
+            _ => unreachable!("not an integer vector op"),
+        },
+    };
+    emit2(sel, op, dst, av, bv);
+}
+
+fn splat(sel: &mut FuncSel, mir: &Function, inst: Inst, src: Value) {
+    let dst = result_vreg(sel, mir, inst);
+    let (elem, _) = vector_ty(&mir.values[mir.insts[inst].result.expect("splat has a result")].ty).expect("splat result vector");
+    let src_v = sel.value_vreg(mir, src);
+    match elem {
+        Ty::Float(k) if *k == FloatKind::F32 => {
+            emit_imm_op(sel, Op::PShufD, dst, src_v, 0);
+        }
+        Ty::Float(_) => {
+            let tmp = alloc_vec(sel);
+            move_vec(sel, tmp, src_v);
+            emit2(sel, Op::PUnpckLQDQ, dst, tmp, tmp);
+        }
+        Ty::Int { bits } => match *bits {
+            64 => {
+                let tmp = alloc_vec(sel);
+                sel.emit(MInst::new(
+                    op_id(Op::MovqG2X),
+                    Width::W64,
+                    smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Reg(Reg::V(src_v))],
+                ));
+                emit2(sel, Op::PUnpckLQDQ, dst, tmp, tmp);
+            }
+            _ => {
+                // movd gives lane 0 (and zeros); interleave it upward to
+                // fill the register, then broadcast the dword.
+                let mut cur = alloc_vec(sel);
+                sel.emit(MInst::new(
+                    op_id(Op::MovqG2X),
+                    Width::W32,
+                    smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Reg(Reg::V(src_v))],
+                ));
+                let steps: &[Op] = match bits {
+                    8 => &[Op::PUnpckLBW, Op::PUnpckLWD, Op::PUnpckLDQ],
+                    16 => &[Op::PUnpckLWD, Op::PUnpckLDQ],
+                    _ => &[],
+                };
+                for op in steps {
+                    let next = alloc_vec(sel);
+                    emit2(sel, *op, next, cur, cur);
+                    cur = next;
+                }
+                emit_imm_op(sel, Op::PShufD, dst, cur, 0);
+            }
+        },
+        other => panic!("glcc native backend: splat of {other:?}"),
+    }
+}
+
+fn extract_lane(sel: &mut FuncSel, mir: &Function, inst: Inst, vec: Value, lane: u8) {
+    let (elem, _) = vector_ty(&mir.values[vec].ty).expect("extractlane vector operand");
+    let src = sel.value_vreg(mir, vec);
+    let dst = result_vreg(sel, mir, inst);
+    let slot = spill_vec(sel, src);
+    let tmp = load_lane(sel, elem, slot, lane as i64 * lane_bytes(elem));
+    if is_float(elem) {
+        move_vec(sel, dst, tmp);
+    } else {
+        sel.emit(MInst::new(op_id(Op::MovRR), crate::sel::value_width(&mir.values[mir.insts[inst].result.unwrap()].ty), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(tmp))]));
+    }
+}
+
+/// Constant scalar a vector value broadcasts, if it is a `Splat`.
+fn splat_const(mir: &Function, v: Value) -> Option<i64> {
+    let Def::Inst(inst) = mir.values[v].def else { return None };
+    let InstKind::Splat(src) = mir.insts[inst].kind else { return None };
+    match &mir.values[src].def {
+        Def::Const(Const::Int { value, .. }) => i64::try_from(*value).ok(),
+        _ => None,
+    }
+}
+
+/// Whether every lane of `v` broadcasts one scalar (`Splat`).
+fn is_splat(mir: &Function, v: Value) -> bool {
+    matches!(mir.values[v].def, Def::Inst(inst) if matches!(mir.insts[inst].kind, InstKind::Splat(_)))
+}
+
+fn shift(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Value) {
+    let (elem, _) = vector_ty(&mir.values[a].ty).expect("shift vector operand");
+    let bits = int_bits(elem).expect("integer vector shift");
+    let dst = result_vreg(sel, mir, inst);
+    let av = sel.value_vreg(mir, a);
+    // A register shift count must be uniform across lanes for the packed
+    // form; a non-splat count (and byte lanes, which have no SSE2 shift)
+    // go lane by lane.
+    if bits == 8 || !is_splat(mir, b) {
+        scalar_shift(sel, mir, inst, a, b);
+        return;
+    }
+    let (imm_op, var_op) = match bits {
+        16 => (Op::PSllWImm, Op::PSllW),
+        32 => (Op::PSllDImm, Op::PSllD),
+        _ => (Op::PSllQImm, Op::PSllQ),
+    };
+    if let Some(count) = splat_const(mir, b) {
+        emit_imm_op(sel, imm_op, dst, av, count);
+    } else {
+        let bv = sel.value_vreg(mir, b);
+        emit2(sel, var_op, dst, av, bv);
+    }
+}
+
+/// Apply the shift count lane by lane through a stack image.
+fn scalar_shift(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Value) {
+    let (elem, lanes) = vector_ty(&mir.values[a].ty).expect("shift vector operand");
+    let bits = int_bits(elem).expect("integer vector shift");
+    let dst = result_vreg(sel, mir, inst);
+    let av = sel.value_vreg(mir, a);
+    let a_slot = spill_vec(sel, av);
+    let b_scalar = match mir.values[b].def {
+        Def::Inst(si) => match mir.insts[si].kind {
+            InstKind::Splat(src) => Some(sel.value_vreg(mir, src)),
+            _ => None,
+        },
+        _ => None,
+    };
+    let b_slot = if b_scalar.is_none() {
+        let bv = sel.value_vreg(mir, b);
+        Some(spill_vec(sel, bv))
+    } else {
+        None
+    };
+    // Left-shifting a lane only moves bits upward within the 32- or
+    // 64-bit register, so garbage above the lane width cannot reach the
+    // stored low bits.
+    let width = if bits == 64 { Width::W64 } else { Width::W32 };
+    let out = sel.slot(16, 16);
+    for i in 0..lanes {
+        let off = i as i64 * lane_bytes(elem);
+        let src = load_lane(sel, elem, a_slot, off);
+        let count = b_scalar.unwrap_or_else(|| {
+            let slot = b_slot.expect("non-splat shift count spilled");
+            load_lane(sel, elem, slot, off)
+        });
+        let shifted = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::ShlCl),
+            width,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(shifted)),
+                Operand::Reg(Reg::V(src)),
+                Operand::Reg(Reg::V(count)),
+            ],
+        ));
+        store_lane(sel, elem, out, off, shifted);
+    }
+    load_vec(sel, dst, out, 0);
+}
+
+fn multiply(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Value) {
+    let (elem, _) = vector_ty(&mir.values[a].ty).expect("multiply vector operand");
+    if is_float(elem) {
+        float_binop(sel, mir, inst, Elem::FMul, a, b);
+        return;
+    }
+    let bits = int_bits(elem).expect("integer vector multiply");
+    let dst = result_vreg(sel, mir, inst);
+    let av = sel.value_vreg(mir, a);
+    let bv = sel.value_vreg(mir, b);
+    match bits {
+        16 => emit2(sel, Op::PMulLW, dst, av, bv),
+        // pmuludq multiplies the low 32 bits of each 64-bit lane, so
+        // even and odd dwords are handled separately and re-interleaved.
+        32 => {
+            let a_swap = alloc_vec(sel);
+            let b_swap = alloc_vec(sel);
+            let even = alloc_vec(sel);
+            let odd = alloc_vec(sel);
+            let even_lo = alloc_vec(sel);
+            let odd_lo = alloc_vec(sel);
+            emit_imm_op(sel, Op::PShufD, a_swap, av, 0xB1);
+            emit_imm_op(sel, Op::PShufD, b_swap, bv, 0xB1);
+            emit2(sel, Op::PMulUDQ, even, av, bv);
+            emit2(sel, Op::PMulUDQ, odd, a_swap, b_swap);
+            emit_imm_op(sel, Op::PShufD, even_lo, even, 0x08);
+            emit_imm_op(sel, Op::PShufD, odd_lo, odd, 0x08);
+            emit2(sel, Op::PUnpckLDQ, dst, even_lo, odd_lo);
+        }
+        _ => scalar_multiply(sel, mir, inst, elem, lanes_of(mir, a), a, b),
+    }
+}
+
+fn lanes_of(mir: &Function, v: Value) -> u32 {
+    vector_ty(&mir.values[v].ty).expect("vector").1
+}
+
+fn scalar_multiply(sel: &mut FuncSel, mir: &Function, inst: Inst, elem: &Ty, lanes: u32, a: Value, b: Value) {
+    let av = sel.value_vreg(mir, a);
+    let bv = sel.value_vreg(mir, b);
+    let a_slot = spill_vec(sel, av);
+    let b_slot = spill_vec(sel, bv);
+    let out = sel.slot(16, 16);
+    let bits = int_bits(elem).unwrap_or(32);
+    for i in 0..lanes {
+        let off = i as i64 * lane_bytes(elem);
+        let mut x = load_lane(sel, elem, a_slot, off);
+        let mut y = load_lane(sel, elem, b_slot, off);
+        if bits < 32 {
+            // The low half of the product depends only on the low lane
+            // bits, so widening the operands and keeping the low byte
+            // or word is exact.
+            let (xw, yw) = (sel.alloc_vreg(), sel.alloc_vreg());
+            let (op_x, op_y) = if bits == 8 { (Op::Movzx8, Op::Movzx8) } else { (Op::Movzx16, Op::Movzx16) };
+            sel.emit(MInst::new(op_id(op_x), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(xw)), Operand::Reg(Reg::V(x))]));
+            sel.emit(MInst::new(op_id(op_y), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(yw)), Operand::Reg(Reg::V(y))]));
+            x = xw;
+            y = yw;
+        }
+        let width = if bits <= 32 { Width::W32 } else { Width::W64 };
+        let product = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::ImulRR), width, smallvec::smallvec![Operand::Reg(Reg::V(product)), Operand::Reg(Reg::V(x)), Operand::Reg(Reg::V(y))]));
+        store_lane(sel, elem, out, off, product);
+    }
+    let dst = result_vreg(sel, mir, inst);
+    load_vec(sel, dst, out, 0);
+}
+
+/// Materialize an all-ones vector by comparing a copy of `seed` with
+/// itself.
+fn all_ones(sel: &mut FuncSel, seed: VReg) -> VReg {
+    let tmp = alloc_vec(sel);
+    move_vec(sel, tmp, seed);
+    let ones = alloc_vec(sel);
+    emit2(sel, Op::PCmpEqD, ones, tmp, tmp);
+    ones
+}
+
+fn emit_cmp_packed(sel: &mut FuncSel, op: Op, dst: VReg, a: VReg, b: VReg, imm: i64) {
+    sel.emit(MInst::new(
+        op_id(op),
+        VW,
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(dst)),
+            Operand::Reg(Reg::V(a)),
+            Operand::Reg(Reg::V(b)),
+            Operand::Imm(imm),
+        ],
+    ));
+}
+
+/// Integer vector compare: a lane mask of 0/-1. x86-64 has no packed
+/// 8- or 64-bit compare pair we can use uniformly, so this walks the
+/// lanes through a stack image and reuses the scalar condition codes.
+fn int_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::IcmpPred, lhs: Value, rhs: Value) {
+    use glcc_mir::IcmpPred;
+    let (elem, lanes) = vector_ty(&mir.values[lhs].ty).expect("icmp vector operand");
+    let bits = int_bits(elem).expect("integer vector compare");
+    let signed = matches!(pred, IcmpPred::Slt | IcmpPred::Sle | IcmpPred::Sgt | IcmpPred::Sge);
+    let cc = super::cond::icc(pred) as i64;
+    let av = sel.value_vreg(mir, lhs);
+    let bv = sel.value_vreg(mir, rhs);
+    let a_slot = spill_vec(sel, av);
+    let b_slot = spill_vec(sel, bv);
+    let out = sel.slot(16, 16);
+    let cmp_width = if bits == 64 { Width::W64 } else { Width::W32 };
+    for i in 0..lanes {
+        let off = i as i64 * lane_bytes(elem);
+        let mut x = load_lane(sel, elem, a_slot, off);
+        let mut y = load_lane(sel, elem, b_slot, off);
+        if bits < 32 {
+            let (xw, yw) = (sel.alloc_vreg(), sel.alloc_vreg());
+            let op = match (signed, bits) {
+                (true, 8) => Op::Movsx8,
+                (true, _) => Op::Movsx16,
+                (false, 8) => Op::Movzx8,
+                (false, _) => Op::Movzx16,
+            };
+            sel.emit(MInst::new(op_id(op), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(xw)), Operand::Reg(Reg::V(x))]));
+            sel.emit(MInst::new(op_id(op), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(yw)), Operand::Reg(Reg::V(y))]));
+            x = xw;
+            y = yw;
+        }
+        sel.emit(MInst::new(
+            op_id(Op::CmpRR),
+            cmp_width,
+            smallvec::smallvec![Operand::Reg(Reg::V(x)), Operand::Reg(Reg::V(y))],
+        ));
+        let byte = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(byte)), Operand::Imm(cc)]));
+        let wide = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::Movzx8), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(wide)), Operand::Reg(Reg::V(byte))]));
+        let mask = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::Neg), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(mask)), Operand::Reg(Reg::V(wide))]));
+        store_lane(sel, elem, out, off, mask);
+    }
+    let dst = result_vreg(sel, mir, inst);
+    load_vec(sel, dst, out, 0);
+}
+
+/// Float vector compare: `cmpps`/`cmppd` with a predicate immediate.
+/// Swapping the operands turns `>`/`>=` into the ordered `<`/`<=`
+/// forms (there is no ordered greater predicate).
+fn float_cmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::FcmpPred, lhs: Value, rhs: Value) {
+    use glcc_mir::FcmpPred;
+    let (elem, _) = vector_ty(&mir.values[lhs].ty).expect("fcmp vector operand");
+    let double = is_f64(elem);
+    let (imm, swapped) = match pred {
+        FcmpPred::Eq => (0, false),
+        FcmpPred::Lt => (1, false),
+        FcmpPred::Le => (2, false),
+        FcmpPred::Uno => (3, false),
+        FcmpPred::Ne => (4, false),
+        FcmpPred::Gt => (1, true),
+        FcmpPred::Ge => (2, true),
+        FcmpPred::Ord => (7, false),
+    };
+    let (a, b) = if swapped { (rhs, lhs) } else { (lhs, rhs) };
+    let op = if double { Op::CmpPD } else { Op::CmpPS };
+    let av = sel.value_vreg(mir, a);
+    let bv = sel.value_vreg(mir, b);
+    let dst = result_vreg(sel, mir, inst);
+    emit_cmp_packed(sel, op, dst, av, bv, imm);
+}
+
+/// Float vector negation flips the sign bit of every lane.
+fn float_neg(sel: &mut FuncSel, mir: &Function, inst: Inst, v: Value) {
+    let (elem, _) = vector_ty(&mir.values[v].ty).expect("fneg vector operand");
+    let src = sel.value_vreg(mir, v);
+    let ones = all_ones(sel, src);
+    let sign = alloc_vec(sel);
+    let (op, shift) = if is_f64(elem) { (Op::PSllQImm, 63) } else { (Op::PSllDImm, 31) };
+    emit_imm_op(sel, op, sign, ones, shift);
+    let dst = result_vreg(sel, mir, inst);
+    emit2(sel, Op::PXor, dst, src, sign);
+}
+
+fn shuffle(sel: &mut FuncSel, mir: &Function, inst: Inst, lhs: Value, rhs: Value, lanes: &[u8]) {
+    let (elem, lhs_lanes) = vector_ty(&mir.values[lhs].ty).expect("shufflevector lhs");
+    let rhs_lanes = vector_ty(&mir.values[rhs].ty).expect("shufflevector rhs").1;
+    let dst = result_vreg(sel, mir, inst);
+    let lhs_v = sel.value_vreg(mir, lhs);
+    let rhs_v = sel.value_vreg(mir, rhs);
+    let lhs_slot = spill_vec(sel, lhs_v);
+    let rhs_slot = spill_vec(sel, rhs_v);
+    let out = sel.slot(16, 16);
+    for (i, &index) in lanes.iter().enumerate() {
+        let (slot, lane) = if u32::from(index) < lhs_lanes {
+            (lhs_slot, index)
+        } else {
+            // LLVM puts indices past the inputs in the poison domain;
+            // none of our producers emit them, so take lane 0 of the
+            // rhs rather than fail on undefined IR.
+            (rhs_slot, index.wrapping_sub(lhs_lanes as u8) % rhs_lanes as u8)
+        };
+        let value = load_lane(sel, elem, slot, i64::from(lane) * lane_bytes(elem));
+        store_lane(sel, elem, out, i as i64 * lane_bytes(elem), value);
+    }
+    load_vec(sel, dst, out, 0);
+}

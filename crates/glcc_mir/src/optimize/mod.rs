@@ -45,17 +45,11 @@ impl OptLevel {
     }
 }
 
-/// Run the canonical MIR optimization pipeline at `level`.
-///
-/// Legalization is not an optimization. `_Float16` becomes 16-bit
-/// integers plus runtime calls first (no backend lowers binary16
-/// arithmetic), then wide-integer legalization runs: the backend only
-/// lowers scalars, so both run at every level, before any pass that
-/// assumes a register-sized `Ty::Int`.
 /// Pipeline configuration knobs. `vectorize` gates the passes that
-/// mint `Ty::Vector` values (`LoopVec`, `Slp`): backends without
-/// vector codegen (the native machine-code backend) must not receive
-/// vector-typed IR.
+/// mint `Ty::Vector` values (`LoopVec`, `Slp`): a backend without
+/// vector codegen must not receive vector-typed IR. Native x86-64
+/// selects them (see [`OptConfig::native_with_vectors`]); the other
+/// native targets still reject them.
 #[derive(Clone, Copy)]
 pub struct OptConfig {
     pub vectorize: bool,
@@ -75,13 +69,21 @@ impl Default for OptConfig {
 }
 
 impl OptConfig {
-    /// Configuration for the native machine-code backend: no vector
-    /// codegen, and `i128` legalized to limbs.
+    /// Configuration for the native machine-code backend on targets
+    /// without vector instruction selection (aarch64, ppc64): no
+    /// vectors, and `i128` legalized to limbs.
     pub fn native() -> OptConfig {
         OptConfig {
             vectorize: false,
             max_scalar_int_bits: crate::ty::LIMB_BITS,
         }
+    }
+
+    /// Native x86-64: instruction selection lowers the 128-bit shapes
+    /// both vectorizers produce, so they stay enabled. `i128` still
+    /// legalizes to limbs.
+    pub fn native_with_vectors() -> OptConfig {
+        OptConfig { vectorize: true, ..OptConfig::native() }
     }
 }
 
@@ -89,6 +91,13 @@ pub fn optimize(module: &mut Module, level: OptLevel) -> Vec<(&'static str, bool
     optimize_with(module, level, OptConfig::default())
 }
 
+/// Run the canonical MIR optimization pipeline at `level`.
+///
+/// Legalization is not an optimization. `_Float16` becomes 16-bit
+/// integers plus runtime calls first (no backend lowers binary16
+/// arithmetic), then wide-integer legalization runs: the backend only
+/// lowers scalars, so both run at every level, before any pass that
+/// assumes a register-sized `Ty::Int`.
 pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Vec<(&'static str, bool)> {
     let mut report = PassManager::new()
         .add_module_pass(passes::LegalizeFloat16)

@@ -62,6 +62,12 @@ pub enum Enc {
     /// `0F opc /r`. The REX.W bit follows the instruction width (set
     /// only by the gpr/xmm bit moves and 64-bit int conversions).
     Sse { prefix: u8, opc: u8, dir: Dir, reg_slot: u8, rm_slot: u8 },
+    /// SSE opcode with a trailing immediate byte (`0F opc /r ib`), such
+    /// as `pshufd`.
+    SseImm { prefix: u8, opc: u8, reg_slot: u8, rm_slot: u8, imm_slot: u8 },
+    /// SSE opcode group with an immediate (`0F opc /digit ib`): the
+    /// shift-by-immediate family.
+    SseGrpI { prefix: u8, opc: u8, digit: u8, rm_slot: u8, imm_slot: u8 },
     /// FF /2 through the register callee. Call operands are dynamic
     /// (result/argument pins around the target), so the callee cannot
     /// live at a fixed slot: it is the one plain `Reg` operand.
@@ -339,6 +345,20 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 _ => ops_reg(inst, reg_slot),
             };
             emit_rm(f, inst, out, &[0x0F, opc], reg_field, rm_slot);
+        }
+        Enc::SseImm { prefix, opc, reg_slot, rm_slot, imm_slot } => {
+            if prefix != 0 {
+                out.bytes.push(prefix);
+            }
+            emit_rm(f, inst, out, &[0x0F, opc], ops_reg(inst, reg_slot), rm_slot);
+            emit_imm(out, ops_imm(inst, imm_slot), 1);
+        }
+        Enc::SseGrpI { prefix, opc, digit, rm_slot, imm_slot } => {
+            if prefix != 0 {
+                out.bytes.push(prefix);
+            }
+            emit_rm(f, inst, out, &[0x0F, opc], digit, rm_slot);
+            emit_imm(out, ops_imm(inst, imm_slot), 1);
         }
         Enc::Rel32 { call } => {
             out.bytes.push(if call { 0xE8 } else { 0xE9 });

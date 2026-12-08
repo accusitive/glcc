@@ -17,6 +17,7 @@ mod mem;
 mod select;
 mod term;
 mod vaarg;
+mod vector;
 
 use glcc_mir::Function;
 

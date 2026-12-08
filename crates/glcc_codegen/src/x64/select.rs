@@ -20,6 +20,9 @@ use super::tables::{Op, op_id};
 use super::vaarg::{va_arg, va_start};
 
 pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
+    if super::vector::handles(mir, inst) {
+        return super::vector::select(sel, mir, inst);
+    }
     let kind = &mir.insts[inst].kind;
     match kind {
         // The slot is preassigned in `FuncSel::new`; the address is

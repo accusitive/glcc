@@ -263,7 +263,7 @@ impl<'a> FuncSel<'a> {
 
     fn value_class(ty: &glcc_mir::Ty) -> crate::machine::RegClass {
         match ty {
-            glcc_mir::Ty::Float(_) => crate::machine::RegClass::Vec,
+            glcc_mir::Ty::Float(_) | glcc_mir::Ty::Vector { .. } => crate::machine::RegClass::Vec,
             _ => crate::machine::RegClass::Gpr,
         }
     }
@@ -1046,6 +1046,13 @@ pub fn value_width(ty: &glcc_mir::Ty) -> crate::machine::Width {
     }
     if is_wide_float(ty) {
         return crate::machine::Width::W64;
+    }
+    // A vector fills one xmm register. The machine Width enum stops at
+    // 64 bits, so vector moves and arithmetic use the 32-bit carrier
+    // form (no operand-size or REX.W prefix); the SSE opcode itself
+    // selects the 128-bit operation.
+    if matches!(ty, glcc_mir::Ty::Vector { .. }) {
+        return crate::machine::Width::W32;
     }
     match scalar_bits(ty) {
         b if (1..=8).contains(&b) => crate::machine::Width::W8,

@@ -112,12 +112,15 @@ pub(crate) fn lower_source_to_mir(
         .run(&mut mir_module);
     // The canonical pipeline shared with every other consumer. It always
     // runs wide-integer legalization; at `-O0` that is the only pass
-    // (best debug fidelity). The native backend has no vector codegen
-    // and lowers `i128` to 64-bit limbs; Cranelift carries both natively.
-    let config = if backend == Backend::Native {
-        glcc_mir::OptConfig::native()
-    } else {
-        glcc_mir::OptConfig::default()
+    // (best debug fidelity). The native backend's x86-64 selection
+    // lowers vectors; the other native targets still reject them, and
+    // Cranelift carries vectors and `i128` natively.
+    let config = match backend {
+        Backend::Native if target.arch == glcc_frontend::target::Arch::X86_64 => {
+            glcc_mir::OptConfig::native_with_vectors()
+        }
+        Backend::Native => glcc_mir::OptConfig::native(),
+        _ => glcc_mir::OptConfig::default(),
     };
     glcc_mir::optimize_with(&mut mir_module, opt_level, config);
     let errors = glcc_mir::verify::verify_module(&mir_module);
