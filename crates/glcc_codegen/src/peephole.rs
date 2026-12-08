@@ -309,13 +309,19 @@ fn foldable_copy(f: &MFunction, isa: &'static dyn TargetIsa, bi: usize, i: usize
         }
     }
     // A definition of the destination at the end of the renamed range
-    // that also reads it (a two-address instruction) still reads the
-    // old value there.
+    // that also reads it still reads the old value there: a
+    // two-address register operand, or a memory operand naming it as
+    // base/index (`load rcx, (%rcx)`). The mem case is easy to miss
+    // because the destination slot is scanned first and sets `end`
+    // before the mem operand's use is seen.
     if end < f.blocks[bi].insts.len() {
         let inst = &f.blocks[bi].insts[end];
-        if inst.ops.iter().enumerate().any(|(k, op)| {
-            matches!(op, Operand::Reg(Reg::P(p)) if *p == dst) && !operand_is_def(isa, inst, k)
-        }) {
+        let reads_dst = inst.ops.iter().enumerate().any(|(k, op)| match op {
+            Operand::Reg(Reg::P(p)) => *p == dst && !operand_is_def(isa, inst, k),
+            Operand::Mem(m) => m.base == Some(Reg::P(dst)) || m.index == Some(Reg::P(dst)),
+            _ => false,
+        });
+        if reads_dst {
             last_use = last_use.max(end);
         }
     }
