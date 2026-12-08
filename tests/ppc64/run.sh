@@ -23,11 +23,11 @@ tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
 clang --target=powerpc64-linux-gnu -c "$here/entry.s" -o "$tmp/entry.o"
-"$GLCC" --target=ppc64 -c "$here/runtime.c" -o "$tmp/runtime.o"
+"$GLCC" --target=powerpc64-unknown-linux-gnu -c "$here/runtime.c" -o "$tmp/runtime.o"
 
 status=0
 for opt in -O0 -O2; do
-    "$GLCC" --target=ppc64 "$opt" -c "$here/smoke.c" -o "$tmp/smoke$opt.o"
+    "$GLCC" --target=powerpc64-unknown-linux-gnu "$opt" -c "$here/smoke.c" -o "$tmp/smoke$opt.o"
     python3 "$here/link.py" "$tmp/entry.o" "$tmp/runtime.o" "$tmp/smoke$opt.o" "$tmp/smoke$opt"
     chmod +x "$tmp/smoke$opt"
     if "$qemu" "$tmp/smoke$opt"; then

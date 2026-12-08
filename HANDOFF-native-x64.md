@@ -45,7 +45,7 @@ does this automatically):
 cargo build --release          # debug codegen is too slow for big TUs
 GLCC_CC=x86_64-linux-gnu-gcc \
 GLCC_RT=/tmp/native-test/rt/glccrt-x64.o \
-  ./target/release/glcc -w --target=x86_64 -fbackend=native FILE.c -o out -lm
+  ./target/release/glcc -w --target=x86_64-unknown-linux-gnu -fbackend=native FILE.c -o out -lm
 qemu-x86_64 -L /usr/x86_64-linux-gnu ./out
 ```
 

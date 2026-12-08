@@ -24,8 +24,11 @@ const CC_FLAGS: [&str; 6] = ["-c", "-Os", "-fPIC", "-ftls-model=initial-exec", "
 
 /// The two Windows runtime flavors: MSVC's COFF library and the
 /// mingw-w64 archive. Each is compiled by glcc for its own triple.
-const WIN64_TARGET: &str = "x86_64-windows";
+const WIN64_TARGET: &str = "x86_64-pc-windows-msvc";
 const MINGW_TARGET: &str = "x86_64-w64-mingw32";
+/// The mingw-w64 flavor's Rust triple, for glcc's `--target`; the
+/// binutils spelling above still names the installed mingw tools.
+const MINGW_RUST_TARGET: &str = "x86_64-pc-windows-gnu";
 
 /// `__glcc_*` renames keeping the vendored soft-float off the toolchain
 /// runtime's names, as install.sh does. Every entry the backends can
@@ -259,7 +262,7 @@ fn stage_windows(root: &Path) {
     run(&lib_exe, &args, "lib.exe combining the Win64 runtime");
 }
 
-/// The mingw-w64 runtime for `--target=x86_64-w64-mingw32`: rt/glccrt.c's
+/// The mingw-w64 runtime for `--target=x86_64-pc-windows-gnu`: rt/glccrt.c's
 /// `_WIN32` setjmp block plus the soft-float subset, archived with the
 /// cross binutils. Everything comes from the discovered mingw-w64 install;
 /// the staging is skipped silently when it is absent (most hosts have no
@@ -281,7 +284,7 @@ fn stage_mingw(root: &Path) {
     let Some(glcc) = find_glcc(root) else {
         return;
     };
-    if !glcc_can_stage_runtime(&glcc, root, MINGW_TARGET) {
+    if !glcc_can_stage_runtime(&glcc, root, MINGW_RUST_TARGET) {
         println!(
             "cargo:warning=glcc at {} cannot compile the mingw runtime yet (stale binary or \
              unsupported target); run `cargo build` again to stage glccrt-mingw.a",
@@ -313,7 +316,7 @@ fn stage_mingw(root: &Path) {
     let rt_obj = objdir.join("glccrt-mingw.obj");
     let args: Vec<OsString> = vec![
         "-c".into(),
-        format!("--target={MINGW_TARGET}").into(),
+        format!("--target={MINGW_RUST_TARGET}").into(),
         "-fbackend=native".into(),
         "-fintegrated-as".into(),
         root.join("rt/glccrt.c").into(),
@@ -328,7 +331,7 @@ fn stage_mingw(root: &Path) {
     let mut objects = vec![rt_obj];
     for tu in QUAD_TUS {
         let obj = objdir.join(format!("{tu}.obj"));
-        let mut args: Vec<OsString> = vec![format!("--target={MINGW_TARGET}").into(), "-c".into(), "-Os".into(), format!("-I{}", softfloat.display()).into()];
+        let mut args: Vec<OsString> = vec![format!("--target={MINGW_RUST_TARGET}").into(), "-c".into(), "-Os".into(), format!("-I{}", softfloat.display()).into()];
         args.push("-D__clang__=1".into());
         args.push("-U__clang_major__".into());
         args.push("-D__SIZEOF_FLOAT128__=16".into());

@@ -1,20 +1,48 @@
 use super::*;
 
 #[test]
-fn short_names_and_triples_parse() {
-    assert_eq!(Target::from_name("x86_64"), Some(Target::X86_64));
-    assert_eq!(Target::from_name("aarch64"), Some(Target::AARCH64));
-    assert_eq!(Target::from_name("riscv64"), Some(Target::RISCV64));
-    assert_eq!(Target::from_name("x86_64-linux-gnu"), Some(Target::X86_64));
-    assert_eq!(Target::from_name("aarch64-linux-gnu"), Some(Target::AARCH64));
-    assert_eq!(Target::from_name("riscv64-linux-gnu"), Some(Target::RISCV64));
-    assert_eq!(Target::from_name("ppc64"), Some(Target::PPC64));
-    assert_eq!(Target::from_name("powerpc64-linux-gnu"), Some(Target::PPC64));
-    assert_eq!(Target::from_name("ppc64le"), None);
-    assert_eq!(Target::from_name("arm64"), Some(Target::AARCH64));
-    assert_eq!(Target::from_name("amd64"), Some(Target::X86_64));
-    assert_eq!(Target::from_name("mips"), None);
-    assert_eq!(Target::from_name(""), None);
+fn rust_triples_parse() {
+    assert_eq!(Target::from_rust_triple("x86_64-unknown-linux-gnu"), Some(Target::X86_64));
+    assert_eq!(Target::from_rust_triple("aarch64-unknown-linux-gnu"), Some(Target::AARCH64));
+    assert_eq!(Target::from_rust_triple("riscv64gc-unknown-linux-gnu"), Some(Target::RISCV64));
+    assert_eq!(Target::from_rust_triple("powerpc64-unknown-linux-gnu"), Some(Target::PPC64));
+    assert_eq!(Target::from_rust_triple("x86_64-pc-windows-msvc"), Some(Target::WINDOWS_X86_64));
+    assert_eq!(Target::from_rust_triple("x86_64-pc-windows-gnu"), Some(Target::WINDOWS_X86_64_GNU));
+    for t in Target::SUPPORTED {
+        assert_eq!(Target::from_rust_triple(t.rust_triple()), Some(*t), "{}", t.rust_triple());
+    }
+}
+
+#[test]
+fn non_rust_triple_spellings_rejected() {
+    // Short names, aliases, clang/binutils spellings, case variants,
+    // and Rust triples with no glcc target are all rejected.
+    for name in [
+        "x86_64",
+        "aarch64",
+        "riscv64",
+        "ppc64",
+        "ppc64le",
+        "arm64",
+        "amd64",
+        "x64",
+        "x86_64-linux-gnu",
+        "aarch64-linux-gnu",
+        "riscv64-linux-gnu",
+        "powerpc64-linux-gnu",
+        "riscv64-unknown-linux-gnu",
+        "x86_64-w64-mingw32",
+        "x86_64-windows",
+        "x86_64-windows-gnu",
+        "X86_64-UNKNOWN-LINUX-GNU",
+        "x86_64-unknown-linux-musl",
+        "aarch64-apple-darwin",
+        "mips64-unknown-linux-gnu",
+        "mips",
+        "",
+    ] {
+        assert_eq!(Target::from_rust_triple(name), None, "{name:?}");
+    }
 }
 
 #[test]
@@ -42,7 +70,7 @@ fn ppc64_is_big_endian_elfv1_shape() {
     assert_eq!((t.va_list_size, t.va_list_align), (8, 8));
     assert_eq!((t.wchar_size, t.wchar_signed), (4, true));
     assert!(!t.char_signed);
-    assert_eq!(t.name(), "ppc64");
+    assert_eq!(t.rust_triple(), "powerpc64-unknown-linux-gnu");
     assert_eq!(t.triple(), "powerpc64-linux-gnu");
 }
 
@@ -116,13 +144,11 @@ fn wchar_shapes_match_clang() {
 #[test]
 fn windows_target_name_triple_and_size_type() {
     let t = Target::WINDOWS_X86_64;
-    assert_eq!(t.name(), "x86_64-windows");
+    assert_eq!(t.rust_triple(), "x86_64-pc-windows-msvc");
     assert_eq!(t.triple(), "x86_64-pc-windows-msvc");
     assert_eq!(t.size_type(), crate::parse::Ty::UnsignedLongLong);
     assert_eq!(Target::X86_64.size_type(), crate::parse::Ty::UnsignedLong);
-    for name in ["x86_64-windows", "x86_64-pc-windows-msvc", "AMD64-MSVC"] {
-        assert_eq!(Target::from_name(name), Some(t), "{name}");
-    }
+    assert_eq!(Target::from_rust_triple("x86_64-pc-windows-msvc"), Some(t));
 }
 
 #[test]
@@ -134,14 +160,12 @@ fn windows_gnu_flavor_matches_mingw() {
     assert_eq!(t.os, Os::Windows);
     assert_eq!(t.env, Env::Gnu);
     assert_eq!(t.long_size, 4);
-    assert_eq!(t.name(), "x86_64-windows-gnu");
-    // binutils spelling for cross tools, Rust spelling for --target,
+    // Rust spelling for --target, binutils spelling for cross tools,
     // and the data-model-free isa triple for Cranelift.
+    assert_eq!(t.rust_triple(), "x86_64-pc-windows-gnu");
     assert_eq!(t.triple(), "x86_64-w64-mingw32");
     assert_eq!(t.isa_triple(), "x86_64-pc-windows-gnu");
-    for name in ["x86_64-w64-mingw32", "x86_64-windows-gnu", "x86_64-pc-windows-gnu", "x86_64-windows-mingw32"] {
-        assert_eq!(Target::from_name(name), Some(t), "{name}");
-    }
+    assert_eq!(Target::from_rust_triple("x86_64-pc-windows-gnu"), Some(t));
     assert_eq!(t.size_type(), Target::WINDOWS_X86_64.size_type());
 }
 

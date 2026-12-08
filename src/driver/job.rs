@@ -314,12 +314,12 @@ impl Default for Job {
 
 /// The extra runtime libraries a flavor always links when producing
 /// executables (on top of the user's `-l` list and system defaults).
-/// `Cpp` mirrors g++/clang++, which append `-lstdc++ -lm`; the MSVC
-/// environment links `link.exe`, whose CRT already carries the C++ runtime.
+/// `Cpp` mirrors g++/clang++, which append `-lstdc++ -lm`. The MSVC
+/// Windows target never reaches here for `Cpp`: argument parsing
+/// declines it.
 pub(crate) fn default_link_libs(flavor: Flavor, target: Target) -> Vec<OsString> {
     match flavor {
         Flavor::C => Vec::new(),
-        Flavor::Cpp if target.os == Os::Windows && target.env == Env::Msvc => Vec::new(),
         // mingw's gcc specs already append `-lgcc -lgcc_eh -lmingwex
         // -lmsvcrt` and `-lpthread`, and the math functions come from the
         // CRT, so only the C++ runtime needs naming. An explicit `-lgcc_s`

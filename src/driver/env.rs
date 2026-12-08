@@ -45,7 +45,8 @@ pub(crate) fn link_driver_implies_target(target: &Target) -> bool {
         return true;
     }
     // A GLCC_CC prefixed with the target triple names the same kind of
-    // cross driver (`GLCC_CC=x86_64-linux-gnu-gcc` for `--target=x86_64`):
+    // cross driver (`GLCC_CC=x86_64-linux-gnu-gcc` for
+    // `--target=x86_64-unknown-linux-gnu`):
     // its name selects the target, and GCC has no `--target=` flag.
     std::env::var_os("GLCC_CC").is_some_and(|cc| {
         cc.to_string_lossy().starts_with(&format!("{}-", target.triple()))

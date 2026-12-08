@@ -24,7 +24,7 @@
 #             C++ compiler instead.
 # Env:   GLCPP       (default target/debug/glcpp)
 #        STAGE2_OUT  (default target/stage2)
-#        STAGE2_TARGET (default x86_64-w64-mingw32 on Windows hosts,
+#        STAGE2_TARGET (default x86_64-pc-windows-gnu on Windows hosts,
 #                       x86_64-unknown-linux-gnu elsewhere)
 #        STAGE2_BACKEND (default native)
 #        STAGE2_RUST_TARGET (default x86_64-pc-windows-gnu on Windows,
@@ -103,7 +103,7 @@ host_windows() {
 }
 
 if host_windows; then
-  TARGET=${STAGE2_TARGET:-x86_64-w64-mingw32}
+  TARGET=${STAGE2_TARGET:-x86_64-pc-windows-gnu}
 else
   TARGET=${STAGE2_TARGET:-x86_64-unknown-linux-gnu}
 fi

@@ -27,7 +27,16 @@ fn parse(words: &[&str]) -> Job {
 }
 
 fn parse_cpp(words: &[&str]) -> Job {
-    parse_args_flavor(&args(words), Flavor::Cpp).expect("parse failed")
+    // The native target of a Windows host is the MSVC ABI, which C++
+    // compilation declines; start from the mingw-w64 triple so an
+    // explicit `--target` in `words` still wins (last one wins).
+    if cfg!(windows) {
+        let mut all = vec!["--target=x86_64-pc-windows-gnu"];
+        all.extend(words);
+        parse_args_flavor(&args(&all), Flavor::Cpp).expect("parse failed")
+    } else {
+        parse_args_flavor(&args(words), Flavor::Cpp).expect("parse failed")
+    }
 }
 
 fn order_kind(job: &Job) -> Vec<String> {
@@ -612,7 +621,7 @@ fn debug_optimized_out_variables_keep_their_die() {
     assert!(!local.flags.contains(&DW_AT_declaration), "local marked a declaration");
 }
 
-/// Windows unwind tables: compiling for x86_64-windows appends
+/// Windows unwind tables: compiling for x86_64-pc-windows-msvc appends
 /// `.pdata` (one 12-byte RUNTIME_FUNCTION per defined function, in
 /// ascending `.text` order, every field
 /// `IMAGE_REL_AMD64_ADDR32NB`) and `.xdata` (serialized
@@ -986,25 +995,51 @@ fn target_flag() {
     use glcc_frontend::target::Target;
     // Native by default.
     assert_eq!(parse(&["a.c"]).target, Target::native());
-    // Attached and separate spellings, short names and triples.
-    assert_eq!(parse(&["--target=aarch64", "a.c"]).target, Target::AARCH64);
-    assert_eq!(parse(&["--target", "riscv64", "a.c"]).target, Target::RISCV64);
-    assert_eq!(parse(&["--target=aarch64-linux-gnu", "a.c"]).target, Target::AARCH64);
-    assert_eq!(parse(&["--target=ppc64", "a.c"]).target, Target::PPC64);
-    assert_eq!(parse(&["--target=powerpc64-linux-gnu", "a.c"]).target, Target::PPC64);
-    assert_eq!(parse(&["--target=x86_64", "a.c"]).target, Target::X86_64);
-    assert!(parse_args(&args(&["--target=ppc64le", "a.c"])).is_err());
+    // Attached and separate spellings of the exact Rust triples.
+    assert_eq!(parse(&["--target=aarch64-unknown-linux-gnu", "a.c"]).target, Target::AARCH64);
+    assert_eq!(parse(&["--target", "riscv64gc-unknown-linux-gnu", "a.c"]).target, Target::RISCV64);
+    assert_eq!(parse(&["--target=powerpc64-unknown-linux-gnu", "a.c"]).target, Target::PPC64);
+    assert_eq!(parse(&["--target=x86_64-unknown-linux-gnu", "a.c"]).target, Target::X86_64);
+    assert_eq!(parse(&["--target=x86_64-pc-windows-msvc", "a.c"]).target, Target::WINDOWS_X86_64);
+    assert_eq!(parse(&["--target=x86_64-pc-windows-gnu", "a.c"]).target, Target::WINDOWS_X86_64_GNU);
     // Last wins, like -O.
-    assert_eq!(parse(&["--target=aarch64", "--target=riscv64", "a.c"]).target, Target::RISCV64);
-    // Unknown targets are hard errors.
-    assert!(parse_args(&args(&["--target=mips", "a.c"])).is_err());
-    assert!(parse_args(&args(&["--target", "bogus", "a.c"])).is_err());
+    assert_eq!(
+        parse(&["--target=aarch64-unknown-linux-gnu", "--target=riscv64gc-unknown-linux-gnu", "a.c"]).target,
+        Target::RISCV64
+    );
+    // Anything but an exact Rust triple is a hard error: short names,
+    // aliases, clang/binutils spellings, case variants, other targets.
+    for bad in [
+        "aarch64",
+        "riscv64",
+        "x86_64",
+        "ppc64",
+        "ppc64le",
+        "arm64",
+        "amd64",
+        "x86_64-linux-gnu",
+        "aarch64-linux-gnu",
+        "riscv64-linux-gnu",
+        "powerpc64-linux-gnu",
+        "riscv64-unknown-linux-gnu",
+        "x86_64-w64-mingw32",
+        "x86_64-windows",
+        "X86_64-UNKNOWN-LINUX-GNU",
+        "x86_64-unknown-linux-musl",
+        "mips",
+        "bogus",
+        "",
+    ] {
+        let flag = format!("--target={bad}");
+        assert!(parse_args(&args(&[&flag, "a.c"])).is_err(), "{flag}");
+        assert!(parse_args(&args(&["--target", bad, "a.c"])).is_err(), "--target {bad}");
+    }
     // Native forwards nothing; cross forwards the triple. The suite
     // runs on x86_64 and aarch64 hosts, so use a target that is
     // cross relative to this host.
     assert!(parse(&["a.c"]).target_args().is_empty());
     let cross = if Target::native() == Target::AARCH64 { Target::RISCV64 } else { Target::AARCH64 };
-    let flag = format!("--target={}", cross.name());
+    let flag = format!("--target={}", cross.rust_triple());
     let expected = format!("--target={}", cross.triple());
     assert_eq!(parse(&[flag.as_str(), "a.c"]).target_args(), [expected.as_str()]);
     let (_, pp) = preprocess_cmd(&parse(&[flag.as_str(), "a.c"]), OsStr::new("a.c"));
@@ -1015,6 +1050,24 @@ fn target_flag() {
         let dir = dir.to_string_lossy();
         assert!(s.windows(2).any(|w| w[0] == "-I" && w[1] == dir), "was: {s:?}");
     }
+}
+
+#[test]
+fn cpp_declines_msvc_target() {
+    // C++ compilation refuses the MSVC ABI outright and points at the
+    // mingw-w64 spelling; C compilation keeps the target.
+    let err = parse_args_flavor(&args(&["--target=x86_64-pc-windows-msvc", "a.cpp"]), Flavor::Cpp).unwrap_err();
+    assert!(err.contains("MSVC"), "{err}");
+    assert!(err.contains("--target=x86_64-pc-windows-gnu"), "{err}");
+    assert!(parse_args_flavor(&args(&["--target=x86_64-pc-windows-msvc", "a.c"]), Flavor::Cpp).is_err());
+    assert_eq!(parse(&["--target=x86_64-pc-windows-msvc", "a.c"]).target, Target::WINDOWS_X86_64);
+    // The mingw-w64 target and last-wins overrides are accepted.
+    assert_eq!(parse_cpp(&["--target=x86_64-pc-windows-gnu", "a.cpp"]).target, Target::WINDOWS_X86_64_GNU);
+    assert_eq!(
+        parse_cpp(&["--target=x86_64-pc-windows-msvc", "--target=x86_64-pc-windows-gnu", "a.cpp"]).target,
+        Target::WINDOWS_X86_64_GNU
+    );
+    assert!(parse_args_flavor(&args(&["--target=x86_64-pc-windows-gnu", "--target=x86_64-pc-windows-msvc", "a.cpp"]), Flavor::Cpp).is_err());
 }
 
 #[test]
@@ -1415,7 +1468,7 @@ fn link_command_places_runtime_first() {
 /// it has to follow the objects that call into it, not precede them.
 #[test]
 fn link_command_places_runtime_archive_after_objects() {
-    let job = parse(&["--target=x86_64-w64-mingw32", "a.c"]);
+    let job = parse(&["--target=x86_64-pc-windows-gnu", "a.c"]);
     let (_, args) = link_command(&job, &|_| OsString::from("a.o"), OsStr::new("a.exe"), false, Some(OsStr::new("/r/glccrt-mingw.a")), &[]);
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     assert_eq!(s, ["-o", "a.exe", "a.o", "/r/glccrt-mingw.a"]);
@@ -1426,7 +1479,7 @@ fn link_command_places_runtime_archive_after_objects() {
 /// runtime is self-contained and its link line carries none.
 #[test]
 fn link_command_adds_libm_for_quad_runtime() {
-    for target in ["aarch64", "riscv64"] {
+    for target in ["aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"] {
         let job = parse(&["--target", target, "a.c"]);
         let (_, args) = link_command(&job, &|_| OsString::from("a.o"), OsStr::new("a.out"), false, Some(OsStr::new("/r/glccrt.o")), &[]);
         let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -1434,7 +1487,7 @@ fn link_command_adds_libm_for_quad_runtime() {
         assert_eq!(&s[rt + 1], "-lm", "{target} link line: {s:?}");
     }
 
-    let job = parse(&["--target", "x86_64", "a.c"]);
+    let job = parse(&["--target", "x86_64-unknown-linux-gnu", "a.c"]);
     let (_, args) = link_command(&job, &|_| OsString::from("a.o"), OsStr::new("a.out"), false, Some(OsStr::new("/r/glccrt.o")), &[]);
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(!s.contains(&"-lm".to_string()), "x86-64 link line: {s:?}");
@@ -1445,7 +1498,7 @@ fn link_command_adds_libm_for_quad_runtime() {
 /// such flag) and no mold (ELF-only).
 #[test]
 fn mingw_link_drives_the_cross_gcc() {
-    let job = parse(&["--target=x86_64-w64-mingw32", "a.c"]);
+    let job = parse(&["--target=x86_64-pc-windows-gnu", "a.c"]);
     assert!(link_driver_implies_target(&job.target));
     // The driver may be a bare name or the discovered install's absolute
     // path; only the tool's own name is fixed.
@@ -1466,9 +1519,9 @@ fn mingw_link_drives_the_cross_gcc() {
 /// `-static`/`-static-libgcc` (g++'s spec does add it; gcc's does not).
 #[test]
 fn mingw_cpp_links_only_the_cpp_runtime() {
-    let job = parse_cpp(&["--target=x86_64-w64-mingw32", "a.cpp"]);
+    let job = parse_cpp(&["--target=x86_64-pc-windows-gnu", "a.cpp"]);
     assert_eq!(job.link_libs, vec![OsString::from("-lstdc++")]);
-    let native = parse_cpp(&["--target=x86_64-linux-gnu", "a.cpp"]);
+    let native = parse_cpp(&["--target=x86_64-unknown-linux-gnu", "a.cpp"]);
     assert!(native.link_libs.iter().any(|lib| lib == "-lgcc_s"), "native C++ keeps g++'s library set: {:?}", native.link_libs);
 }
 
@@ -1477,14 +1530,14 @@ fn mingw_cpp_links_only_the_cpp_runtime() {
 /// instead of being swallowed with the machine flags.
 #[test]
 fn mingw_subsystem_flags_reach_the_link_driver() {
-    let job = parse_cpp(&["--target=x86_64-w64-mingw32", "-mwindows", "a.cpp"]);
+    let job = parse_cpp(&["--target=x86_64-pc-windows-gnu", "-mwindows", "a.cpp"]);
     let (_, args) = link_command(&job, &|_| OsString::from("a.o"), OsStr::new("a.exe"), false, None, &[]);
     assert!(args.iter().any(|a| a == OsStr::new("-mwindows")), "{args:?}");
-    let console = parse_cpp(&["--target=x86_64-w64-mingw32", "-mconsole", "a.cpp"]);
+    let console = parse_cpp(&["--target=x86_64-pc-windows-gnu", "-mconsole", "a.cpp"]);
     let (_, args) = link_command(&console, &|_| OsString::from("a.o"), OsStr::new("a.exe"), false, None, &[]);
     assert!(args.iter().any(|a| a == OsStr::new("-mconsole")), "{args:?}");
     // The fixed LP64 machine flags are still ignored.
-    let machine = parse_cpp(&["--target=x86_64-w64-mingw32", "-m64", "-mavx", "a.cpp"]);
+    let machine = parse_cpp(&["--target=x86_64-pc-windows-gnu", "-m64", "-mavx", "a.cpp"]);
     let (_, args) = link_command(&machine, &|_| OsString::from("a.o"), OsStr::new("a.exe"), false, None, &[]);
     assert!(!args.iter().any(|a| a == OsStr::new("-m64") || a == OsStr::new("-mavx")), "{args:?}");
 }
@@ -1494,7 +1547,7 @@ fn mingw_subsystem_flags_reach_the_link_driver() {
 /// pairs become `/entry:`/`/include:`, and gcc-only flags drop out.
 #[test]
 fn msvc_link_command_translates_gcc_flags() {
-    let job = parse(&["--target=x86_64-windows", "pre.obj", "-lm", "-lfoo", "-Ldir", "-e", "winstart", "-o", "x.exe"]);
+    let job = parse(&["--target=x86_64-pc-windows-msvc", "pre.obj", "-lm", "-lfoo", "-Ldir", "-e", "winstart", "-o", "x.exe"]);
     let (prog, args) = msvc_link_command_with(&job, &|_| OsString::from("a.obj"), OsStr::new("x.exe"), &[], OsString::from("link.exe"), &[]);
     assert_eq!(prog, OsString::from("link.exe"));
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
@@ -1519,14 +1572,14 @@ fn msvc_link_command_translates_gcc_flags() {
 /// drops the CRT defaults like it drops the gcc-side runtime.
 #[test]
 fn msvc_link_command_subsystem_and_defaults() {
-    let job = parse(&["--target=x86_64-windows", "-shared", "a.c"]);
+    let job = parse(&["--target=x86_64-pc-windows-msvc", "-shared", "a.c"]);
     let (_, args) = msvc_link_command_with(&job, &|_| OsString::from("a.obj"), OsStr::new("a.dll"), &[], OsString::from("link.exe"), &[]);
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     assert_eq!(
         s,
         ["/nologo", "/dll", "/out:a.dll", "/subsystem:windows", "a.obj", "libcmt.lib", "kernel32.lib", "user32.lib"]
     );
-    let bare = parse(&["--target=x86_64-windows", "-nostdlib", "a.c"]);
+    let bare = parse(&["--target=x86_64-pc-windows-msvc", "-nostdlib", "a.c"]);
     let (_, args) = msvc_link_command_with(&bare, &|_| OsString::from("a.obj"), OsStr::new("a.exe"), &[], OsString::from("link.exe"), &[]);
     assert!(!args.iter().any(|a| a == OsStr::new("libcmt.lib")));
 }
@@ -1535,7 +1588,7 @@ fn msvc_link_command_subsystem_and_defaults() {
 /// gcc-only spelling is not passed through.
 #[test]
 fn msvc_gui_flag_selects_the_windows_subsystem() {
-    let job = parse(&["--target=x86_64-windows", "-mwindows", "a.c"]);
+    let job = parse(&["--target=x86_64-pc-windows-msvc", "-mwindows", "a.c"]);
     let (_, args) = msvc_link_command_with(&job, &|_| OsString::from("a.obj"), OsStr::new("a.exe"), &[], OsString::from("link.exe"), &[]);
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     assert!(s.contains(&"/subsystem:windows".to_string()), "{s:?}");

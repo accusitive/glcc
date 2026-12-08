@@ -45,7 +45,7 @@ This host **is** aarch64, so native binaries run directly — no qemu:
 
 ```bash
 cargo build --release
-./target/release/glcc -w --target=aarch64 -fbackend=native t.c -o out -lm
+./target/release/glcc -w --target=aarch64-unknown-linux-gnu -fbackend=native t.c -o out -lm
 ./out                     # links via host cc + ~/.local/lib/glcc/glccrt.o
 ```
 

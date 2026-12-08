@@ -86,7 +86,7 @@ write_shim() {
 #!/bin/bash
 echo "ARGS: \$*" >> \${GLCC_SHIM_LOG:-/dev/null}
 # kbuild shim for glcc. Workarounds, all fixable in glcc itself:
-# - --target=x86_64/-fbackend=native/-fintegrated-as forced (kbuild's
+# - --target=x86_64-unknown-linux-gnu/-fbackend=native/-fintegrated-as forced (kbuild's
 #   CC= takes one word; the build host arch is irrelevant)
 # - stdin: kbuild probes pipe snippets to the compiler ("-" input),
 #   which glcc does not support; splice into a temp file
@@ -139,7 +139,7 @@ done
 # file in the build log) instead of dragging the whole build into the
 # OOM killer. 3GB virtual is generous for any healthy TU.
 ulimit -v 3000000
-exec env GLCC_NO_SSE=1 GLCC_CC=\${GLCC_CC:-x86_64-linux-gnu-gcc} GLCC_NATIVE_CENSUS=\${GLCC_NATIVE_CENSUS:-0} $glcc --target=x86_64 -fbackend=native -fintegrated-as \\
+exec env GLCC_NO_SSE=1 GLCC_CC=\${GLCC_CC:-x86_64-linux-gnu-gcc} GLCC_NATIVE_CENSUS=\${GLCC_NATIVE_CENSUS:-0} $glcc --target=x86_64-unknown-linux-gnu -fbackend=native -fintegrated-as \\
 	-D__GNUC__=8 -D__GNUC_MINOR__=2 -D__GNUC_PATCHLEVEL__=0 \\
 	"\${args[@]}"
 EOF

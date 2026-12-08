@@ -155,7 +155,7 @@ fn is_supported_target(target: &Target) -> bool {
 /// object image.
 fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendError> {
     if !is_supported_target(&options.target) {
-        return Err("only emits x86-64 System V ELF for Linux; use --target=x86_64 or pick another backend".into());
+        return Err("only emits x86-64 System V ELF for Linux; use --target=x86_64-unknown-linux-gnu or pick another backend".into());
     }
     if !module.init_funcs.is_empty() {
         return Err(support::unsupported("module constructors (.init_array)"));

@@ -3,7 +3,7 @@
 //! The native code generator encodes instruction words directly; this
 //! module only supplies the target identity (PowerPC64, big-endian) to
 //! the ELF writer. The GAS frontend for PowerPC is not implemented yet:
-//! `-fintegrated-as` stays unavailable for `--target=ppc64`.
+//! `-fintegrated-as` stays unavailable for `--target=powerpc64-unknown-linux-gnu`.
 
 use object::{Architecture, Endianness};
 

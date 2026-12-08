@@ -93,10 +93,15 @@ fn main() {
                     }
                 }
             }
-            s if s.starts_with("--target=") => match glcc_frontend::target::Target::from_name(&s["--target=".len()..]) {
+            s if s.starts_with("--target=") => match glcc_frontend::target::Target::from_rust_triple(&s["--target=".len()..]) {
                 Some(t) => target = Some(t),
                 None => {
-                    eprintln!("glcc-explorer: unsupported target '{}'", &s["--target=".len()..]);
+                    let triples: Vec<&str> = glcc_frontend::target::Target::SUPPORTED.iter().map(|t| t.rust_triple()).collect();
+                    eprintln!(
+                        "glcc-explorer: unsupported target '{}' (expected a Rust triple: {})",
+                        &s["--target=".len()..],
+                        triples.join(", ")
+                    );
                     std::process::exit(1);
                 }
             },
@@ -224,7 +229,9 @@ Godbolt-like inspector: C source in, MIR and assembly out.
   -std=<std>        C standard (e.g. c89, c99, c11, c17, c23, c2y, or
                     the gnu variants). Also selects `__STDC_VERSION__`
                     (default: no flag, C17 with every extension family)
-  --target=T        x86_64, aarch64, riscv64, or x86_64-windows (default native)
+  --target=T        a Rust triple: x86_64-unknown-linux-gnu,
+                    aarch64-unknown-linux-gnu, or
+                    riscv64gc-unknown-linux-gnu (default native)
   -fbackend=NAME    cranelift (default) or native (no riscv64; not all
                     source constructs are supported yet)
   --serve [--port N]  serve the browser page on 0.0.0.0:N (default 7666)

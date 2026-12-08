@@ -416,24 +416,31 @@ impl Target {
         return Target::X86_64;
     }
 
-    /// Short name used by `--target`: `x86_64`, `aarch64`, `riscv64`
-    /// (plus `x86_64-windows` and `x86_64-windows-gnu`).
-    pub fn name(&self) -> &'static str {
+    /// Every target `--target` accepts, in the order error messages
+    /// list them.
+    pub const SUPPORTED: &[Target] = &[Target::X86_64, Target::AARCH64, Target::RISCV64, Target::PPC64, Target::WINDOWS_X86_64, Target::WINDOWS_X86_64_GNU];
+
+    /// Rust triple (`rustc --target` spelling) naming this target: the
+    /// only spelling `--target` accepts, e.g. `x86_64-unknown-linux-gnu`
+    /// or `x86_64-pc-windows-gnu`. Distinct from [`Target::triple`],
+    /// which names installed cross tools and clang drivers.
+    pub fn rust_triple(&self) -> &'static str {
         match (self.arch, self.os, self.env) {
-            (Arch::X86_64, Os::Windows, Env::Gnu) => "x86_64-windows-gnu",
-            (Arch::X86_64, Os::Windows, Env::Msvc) => "x86_64-windows",
-            (Arch::X86_64, Os::Linux, _) => "x86_64",
-            (Arch::Aarch64, _, _) => "aarch64",
-            (Arch::Riscv64, _, _) => "riscv64",
-            (Arch::Ppc64, _, _) => "ppc64",
+            (Arch::X86_64, Os::Windows, Env::Gnu) => "x86_64-pc-windows-gnu",
+            (Arch::X86_64, Os::Windows, Env::Msvc) => "x86_64-pc-windows-msvc",
+            (Arch::X86_64, Os::Linux, _) => "x86_64-unknown-linux-gnu",
+            (Arch::Aarch64, _, _) => "aarch64-unknown-linux-gnu",
+            (Arch::Riscv64, _, _) => "riscv64gc-unknown-linux-gnu",
+            (Arch::Ppc64, _, _) => "powerpc64-unknown-linux-gnu",
         }
     }
 
-    /// Triple forwarded to `clang --target=`, the system link driver,
-    /// and cross tool names. The mingw flavor uses binutils' canonical
-    /// `x86_64-w64-mingw32` spelling: it names the installed cross
-    /// tools (`x86_64-w64-mingw32-gcc`) and is what clang's MinGW
-    /// driver expects when finding the sysroot.
+    /// Toolchain triple forwarded to `clang --target=`, the system link
+    /// driver, and cross tool names. The mingw flavor uses binutils'
+    /// canonical `x86_64-w64-mingw32` spelling: it names the installed
+    /// cross tools (`x86_64-w64-mingw32-gcc`) and is what clang's MinGW
+    /// driver expects when finding the sysroot. This is not a user
+    /// spelling: `--target` takes [`Target::rust_triple`] instead.
     pub fn triple(&self) -> &'static str {
         match (self.arch, self.os, self.env) {
             (Arch::X86_64, Os::Windows, Env::Gnu) => "x86_64-w64-mingw32",
@@ -458,44 +465,20 @@ impl Target {
         }
     }
 
-    /// Parse a `--target` value: a short name (`x86_64`, `aarch64`,
-    /// `riscv64`, plus `x64`/`arm64` aliases) or a full triple
-    /// starting with one (`aarch64-linux-gnu`, `riscv64-linux-gnueabihf`
-    /// style spellings all map to the same `Target`). A triple naming
-    /// Windows selects the LLP64 Windows target, with the flavor from
-    /// its environment: `...-mingw32`/`...-gnu` is mingw-w64
-    /// ([`Target::WINDOWS_X86_64_GNU`]), everything else
-    /// (`...-msvc`, plain `x86_64-windows`) is MSVC
-    /// ([`Target::WINDOWS_X86_64`]).
-    pub fn from_name(name: &str) -> Option<Target> {
-        let lower = name.to_ascii_lowercase();
-        let os = if lower.contains("windows") || lower.contains("msvc") || lower.contains("mingw") {
-            Os::Windows
-        } else {
-            Os::Linux
-        };
-        let env = if os == Os::Windows && (lower.contains("mingw") || lower.contains("gnu")) {
-            Env::Gnu
-        } else {
-            Env::Msvc
-        };
-        let prefix = lower.split('-').next().unwrap_or(&lower);
-        let arch = match prefix {
-            "x86_64" | "x64" | "amd64" => Arch::X86_64,
-            "aarch64" | "arm64" => Arch::Aarch64,
-            "riscv64" => Arch::Riscv64,
-            // Little-endian `ppc64le` is a different ABI (ELFv2) and is
-            // deliberately not accepted here.
-            "ppc64" | "powerpc64" => Arch::Ppc64,
+    /// Parse a `--target` value. Only the exact Rust triples in
+    /// [`Target::SUPPORTED`] are accepted, case-sensitively: short
+    /// names (`x86_64`), aliases (`amd64`, `arm64`), and clang/binutils
+    /// spellings (`x86_64-linux-gnu`, `x86_64-w64-mingw32`) are all
+    /// rejected, as is every other Rust triple glcc has no target for.
+    pub fn from_rust_triple(triple: &str) -> Option<Target> {
+        Some(match triple {
+            "x86_64-unknown-linux-gnu" => Target::X86_64,
+            "aarch64-unknown-linux-gnu" => Target::AARCH64,
+            "riscv64gc-unknown-linux-gnu" => Target::RISCV64,
+            "powerpc64-unknown-linux-gnu" => Target::PPC64,
+            "x86_64-pc-windows-msvc" => Target::WINDOWS_X86_64,
+            "x86_64-pc-windows-gnu" => Target::WINDOWS_X86_64_GNU,
             _ => return None,
-        };
-        Some(match (arch, os, env) {
-            (Arch::X86_64, Os::Windows, Env::Gnu) => Target::WINDOWS_X86_64_GNU,
-            (Arch::X86_64, Os::Windows, Env::Msvc) => Target::WINDOWS_X86_64,
-            (Arch::X86_64, Os::Linux, _) => Target::X86_64,
-            (Arch::Aarch64, _, _) => Target::AARCH64,
-            (Arch::Riscv64, _, _) => Target::RISCV64,
-            (Arch::Ppc64, _, _) => Target::PPC64,
         })
     }
 

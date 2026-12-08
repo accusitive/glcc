@@ -74,8 +74,9 @@ Tests:
 - Torture subset: `./tools/torture.bash --no-build <basename-substring...>`.
 - Cross-target recipe (from prior work): `clang --target=$t-linux-gnu -c
   rt/glccrt.c -o rt-$t.o`; `GLCC_CC=$ROOT/tools/zig-cc
-  GLCC_RT=rt-$t.o target/debug/glcc --target=$t -w src.c -lm -o bin -static`;
-  `qemu-$t-static bin`.
+  GLCC_RT=rt-$t.o target/debug/glcc --target=$arch-$vendor-linux-gnu -w src.c
+  -lm -o bin -static` (glcc's `--target` takes the exact Rust triple,
+  e.g. `aarch64-unknown-linux-gnu`); `qemu-$t-static bin`.
 
 ## P0 — parse + empty-template semantics (no backend work)
 

@@ -24,8 +24,8 @@ USER_BIN := $(BUILD)/user.bin
 USER_IMG_SRC := $(BUILD)/user_image.S
 USER_IMG := $(BUILD)/user.img.o
 
-TARGET_FLAGS := --target=riscv64 -ffreestanding -fno-pic
-LINK_FLAGS := --target=riscv64 -nostdlib -nostartfiles -static
+TARGET_FLAGS := --target=riscv64gc-unknown-linux-gnu -ffreestanding -fno-pic
+LINK_FLAGS := --target=riscv64gc-unknown-linux-gnu -nostdlib -nostartfiles -static
 
 all: kernel.elf
 

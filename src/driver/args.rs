@@ -10,6 +10,14 @@ use glcc_frontend::target::Target;
 use glcc_mir::OptLevel;
 
 use super::backend::{Backend, default_backend};
+
+/// Parse a `--target` value: only the exact Rust triples are accepted.
+fn parse_target(value: &str) -> Result<Target, String> {
+    Target::from_rust_triple(value).ok_or_else(|| {
+        let triples: Vec<&str> = Target::SUPPORTED.iter().map(|t| t.rust_triple()).collect();
+        format!("unsupported target '{value}' (expected a Rust triple: {})", triples.join(", "))
+    })
+}
 use super::job::{Action, ErrorFormat, Flavor, Job, Lang, OrderItem, SaveTemps, default_link_libs};
 
 /// Split `arg` after an ASCII `prefix`: the attached remainder, or
@@ -309,17 +317,10 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                         let _ = attached_or_next(args, &mut pos, s.len(), "--param")?;
                     }
                 } else if let Some(rest) = s.strip_prefix("--target=") {
-                    match Target::from_name(rest) {
-                        Some(t) => job.target = t,
-                        None => return Err(format!("unsupported target '{rest}' (expected e.g. x86_64, aarch64, riscv64, ppc64, or x86_64-windows)")),
-                    }
+                    job.target = parse_target(rest)?;
                 } else if s == "--target" {
                     let val = attached_or_next(args, &mut pos, s.len(), "--target")?;
-                    let text = val.to_string_lossy().into_owned();
-                    match Target::from_name(&text) {
-                        Some(t) => job.target = t,
-                        None => return Err(format!("unsupported target '{text}' (expected e.g. x86_64, aarch64, riscv64, ppc64, or x86_64-windows)")),
-                    }
+                    job.target = parse_target(&val.to_string_lossy())?;
                 } else if s == "--pp" {
                     let val = attached_or_next(args, &mut pos, s.len(), "--pp")?;
                     let text = val.to_string_lossy().into_owned();
@@ -514,12 +515,17 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
         }
         pos += 1;
     }
+    // The C++ front end has no MSVC-ABI support: decline that target
+    // outright instead of compiling it with the mingw-w64 EDG settings
+    // and an MSVC link. C compilation keeps the target.
+    if flavor == Flavor::Cpp && job.target == Target::WINDOWS_X86_64 {
+        return Err("C++ compilation for the MSVC ABI (x86_64-pc-windows-msvc) is not supported; use --target=x86_64-pc-windows-gnu".into());
+    }
     if !job.backend_explicit {
         job.backend = default_backend(&job.target);
     }
-    // The flavor's implicit runtime libraries depend on the target (MSVC
-    // supplies the C++ runtime itself), so they are added once the target
-    // is known, ahead of any user `-l`.
+    // The flavor's implicit runtime libraries depend on the target, so
+    // they are added once the target is known, ahead of any user `-l`.
     job.link_libs.splice(0..0, default_link_libs(job.flavor, job.target));
     if job.prism {
         // `prism.h` refuses to compile outside the dialect; both

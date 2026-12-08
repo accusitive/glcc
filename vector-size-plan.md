@@ -186,6 +186,6 @@ With types in place, the SSE1/SSE2 intrinsics xmmintrin/emmintrin
    the header set clears (one per header family, like the ia32 work).
 
 End-to-end acceptance: the mingw smoke test
-(`glcc --target=x86_64-windows-w64-mingw -I/usr/x86_64-w64-mingw32/include/
+(`glcc --target=x86_64-pc-windows-gnu -I/usr/x86_64-w64-mingw32/include/
 -fms-extension tri.c`) gets past xmmintrin/emmintrin, and the user's
 triangle example compiles.

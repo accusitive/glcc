@@ -18,11 +18,15 @@ backend that does not use Cranelift. The driver supports these targets:
 
 | Target | `--target=` spelling | ABI / data model | Cranelift | native |
 |---|---|---|---|---|
-| x86-64 Linux | `x86_64` | System V, LP64 | yes | yes |
-| x86-64 Windows | `x86_64-windows`, `x86_64-windows-gnu` | Microsoft x64, LLP64 | yes | mingw (`-gnu`) |
-| AArch64 Linux | `aarch64` | AAPCS64, LP64 | yes | yes |
-| RISC-V 64 Linux | `riscv64` | LP64D (psABI) | yes | no |
-| PowerPC64 Linux | `ppc64` | ELFv1, big-endian, PS3-era 2.02 + AltiVec | no | yes |
+| x86-64 Linux | `x86_64-unknown-linux-gnu` | System V, LP64 | yes | yes |
+| x86-64 Windows | `x86_64-pc-windows-msvc`, `x86_64-pc-windows-gnu` | Microsoft x64, LLP64 | yes | mingw (`-gnu`) |
+| AArch64 Linux | `aarch64-unknown-linux-gnu` | AAPCS64, LP64 | yes | yes |
+| RISC-V 64 Linux | `riscv64gc-unknown-linux-gnu` | LP64D (psABI) | yes | no |
+| PowerPC64 Linux | `powerpc64-unknown-linux-gnu` | ELFv1, big-endian, PS3-era 2.02 + AltiVec | no | yes |
+
+`--target=` takes exactly these Rust triples; no short names or
+aliases. C++ compilation declines `x86_64-pc-windows-msvc` (use
+`x86_64-pc-windows-gnu`).
 
 The C++ path needs the `edg/` submodule and the `cxx` feature. The native
 backend is the small default (no Cranelift dependency); Cranelift is the

@@ -195,16 +195,21 @@ run_one() {
   expected="$src.expected"
   label="$t/$base"
   local flag="" extra="" qemu="" qemu_flags=() cc_env=()
-  local cc_status run_status
+  local cc_status run_status rust_triple=""
+  case "$t" in
+    x86_64) rust_triple="x86_64-unknown-linux-gnu" ;;
+    aarch64) rust_triple="aarch64-unknown-linux-gnu" ;;
+    riscv64) rust_triple="riscv64gc-unknown-linux-gnu" ;;
+  esac
 
   if [[ "$t" == aarch64 && "$(uname -m)" == aarch64 ]]; then
     # Native run on an aarch64 host: host cc links dynamically and the
     # staged runtime is found in ~/.local/lib/glcc.
-    flag="--target=$t"
+    flag="--target=$rust_triple"
   elif [[ "$t" != x86_64 ]]; then
     qemu="qemu-$t-static"
     command -v "$qemu" >/dev/null 2>&1 || qemu="qemu-$t"
-    flag="--target=$t"
+    flag="--target=$rust_triple"
     extra="-static"
     cc_env=("GLCC_CC=$ZIG_CC" "GLCC_RT=$TMP/glccrt-$t.o")
   elif [[ "$(uname -m)" != x86_64 ]]; then
@@ -212,7 +217,7 @@ run_one() {
     command -v "$qemu" >/dev/null 2>&1 || qemu="qemu-$t"
     # Dynamic glibc binaries need the cross sysroot for their loader.
     [[ "$qemu" == *-static ]] || qemu_flags=(-L "/usr/$t-linux-gnu")
-    flag="--target=$t"
+    flag="--target=$rust_triple"
     cc_env=("GLCC_CC=x86_64-linux-gnu-gcc" "GLCC_RT=$TMP/glccrt-$t.o")
   fi
 

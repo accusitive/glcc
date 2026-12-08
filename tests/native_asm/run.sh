@@ -58,7 +58,7 @@ for src in "$ROOT"/tests/native_asm/*.c; do
   [[ "$(uname -m)" == x86_64 ]] && cc_env=()
 
   # shellcheck disable=SC2086
-  status=0; env "${cc_env[@]}" timeout 60 "$GLCC" -w ${CFLAGS_EXTRA:-} --target=$x86_64 -fbackend=native -fintegrated-as "$src" -lm -o "$bin" >"$log" 2>&1
+  status=0; env "${cc_env[@]}" timeout 60 "$GLCC" -w ${CFLAGS_EXTRA:-} --target=x86_64-unknown-linux-gnu -fbackend=native -fintegrated-as "$src" -lm -o "$bin" >"$log" 2>&1
   if ((status != 0)); then
     echo "COMPILE_FAIL $base  log: $log"
     fail=$((fail + 1))

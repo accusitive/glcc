@@ -170,7 +170,7 @@ still fails:
 
 ## Shim workarounds
 
-- `--target=x86_64 -fbackend=native -fintegrated-as` forced (kbuild CC=
+- `--target=x86_64-unknown-linux-gnu -fbackend=native -fintegrated-as` forced (kbuild CC=
   takes one word).
 - stdin splice (`-` inputs), GCC-8 version masquerade.
 - `-S` (asm-offsets etc.) delegates to `x86_64-linux-gnu-gcc` with a

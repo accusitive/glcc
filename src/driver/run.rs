@@ -162,14 +162,19 @@ Linking (forwarded to the link driver unless noted):
   -mwindows, -mconsole
 
 Targets:
-  --target=<triple>   also `--target <triple>`. x86_64 (or
-                      x64/amd64), aarch64 (or arm64),
-                      riscv64, ppc64 (or powerpc64; big-endian,
-                      ppc64le is rejected), x86_64 Windows
-                      (MSVC; mingw-w64 with -mingw32 or -gnu
-                      in the triple). Host target by default.
-                      Sets type sizes and forwards --target= to
-                      clang and the link driver where needed.
+  --target=<triple>   also `--target <triple>`. Exactly a Rust
+                      triple: x86_64-unknown-linux-gnu,
+                      aarch64-unknown-linux-gnu,
+                      riscv64gc-unknown-linux-gnu,
+                      powerpc64-unknown-linux-gnu (big-endian),
+                      x86_64-pc-windows-msvc, or
+                      x86_64-pc-windows-gnu. Short names and
+                      other spellings are rejected. Host target
+                      by default. C++ compilation declines the
+                      MSVC triple; use x86_64-pc-windows-gnu
+                      there. Sets type sizes and forwards
+                      --target= to clang and the link driver
+                      where needed.
                       Cross linking needs GLCC_CC naming a driver
                       for the target. Backend gaps: cranelift has
                       no ppc64, native has no riscv64.
@@ -283,12 +288,12 @@ fn argv_target(argv: &[OsString]) -> Target {
         }
         let s = a.to_string_lossy();
         if let Some(rest) = s.strip_prefix("--target=") {
-            if let Some(t) = Target::from_name(rest) {
+            if let Some(t) = Target::from_rust_triple(rest) {
                 target = t;
             }
         } else if s == "--target"
             && let Some(next) = it.next()
-            && let Some(t) = Target::from_name(&next.to_string_lossy())
+            && let Some(t) = Target::from_rust_triple(&next.to_string_lossy())
         {
             target = t;
         }
@@ -355,9 +360,10 @@ fn run_inner(argv: Vec<OsString>, flavor: Flavor) -> i32 {
         job.edg_root = resolve_edg_root();
     }
     ensure_mingw_path(&job.target);
-    // EDG's `libC.a` is built for ELF only. MSVC gets its C++ runtime from
-    // the CRT `link.exe` links, and mingw-w64 from libstdc++/libsupc++,
-    // which implement the same Itanium ABI EDG targets.
+    // EDG's `libC.a` is built for ELF only. mingw-w64 gets its C++
+    // runtime from libstdc++/libsupc++, which implement the same
+    // Itanium ABI EDG targets. (The MSVC target never reaches here for
+    // C++: argument parsing declines it.)
     if flavor == Flavor::Cpp && job.target.os == Os::Linux {
         // EDG's runtime provides exception handling, RTTI, and friends.
         // Append it after the default C++ libraries: libstdc++ also
