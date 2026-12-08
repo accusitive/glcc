@@ -147,9 +147,16 @@ if (-not $tclsh) {
       Set-Content -Path $uuid -Value "git-0000000000000000000000000000000000000000"
     }
     Write-Host "Building Tcl $tclTag"
+    # nmake has no parallel build; CL=/MP gives each cl invocation
+    # multi-processor compilation instead.
+    $prevCl = $env:CL
+    $env:CL = "$(if ($prevCl) { "$prevCl " })/MP"
     Push-Location (Join-Path $tclRoot "win")
     try { Invoke-Checked { nmake -nologo -f makefile.vc release } "building Tcl" }
-    finally { Pop-Location }
+    finally {
+      Pop-Location
+      $env:CL = $prevCl
+    }
 
     $tclsh = Get-ChildItem $tclRoot -Recurse -Filter "tclsh86t.exe" |
       Select-Object -First 1 -ExpandProperty FullName
@@ -211,18 +218,24 @@ try {
   $compileFlags = @($build.CompileFlags)
   $objects = New-Object System.Collections.Generic.List[string]
   $seen = @{}
+  $jobs = @()
   foreach ($source in $build.Sources) {
     $base = [IO.Path]::GetFileNameWithoutExtension($source)
     if ($base -eq "sqlite3") { continue }
     $object = "$base.obj"
     if ($seen.ContainsKey($object)) { throw "duplicate object name $object for $source" }
     $seen[$object] = $true
-    Write-Host "  cl $source"
-    Invoke-Checked {
-      & cl.exe -nologo @compileFlags "/Fo$object" /c $source
-    } "compiling $source"
+    $jobs += @{ Source = $source; Object = $object }
     $objects.Add($object)
   }
+  # The harness sources are independent translation units; compile
+  # them one cl process per core-owning job instead of serially.
+  Write-Host "Compiling $($jobs.Count) testfixture sources in parallel"
+  $jobs | ForEach-Object -Parallel {
+    $flags = $using:compileFlags
+    & cl.exe -nologo @flags "/Fo$($_.Object)" /c $_.Source
+    if ($LASTEXITCODE -ne 0) { throw "cl failed for $($_.Source) (exit $LASTEXITCODE)" }
+  } -ThrottleLimit ([Environment]::ProcessorCount)
   if (-not (Test-Path sqlite3-glcc.obj)) { throw "glcc did not produce sqlite3-glcc.obj" }
   $objects.Add("sqlite3-glcc.obj")
 

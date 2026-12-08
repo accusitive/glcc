@@ -144,6 +144,16 @@ jobs:
         env:
           CFLAGS_EXTRA: -fbackend=native
         run: tests/sqlite/download-sqlite.sh
+      # Building Tcl 8.6 from source with MSVC is the Windows job's
+      # long pole (~half its runtime). The built tree is reused when
+      # tclsh86t.exe is present, so cache it keyed by the pinned Tcl
+      # version (bump the key suffix when the script's $tclTag moves).
+      - name: Cache Tcl build (Windows)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/glcc-sqlite/tcl-core-8-6-16
+          key: tcl-core-8-6-16-windows-msvc-v1
       # The native backend emits COFF only for the mingw target, so the
       # MSVC testfixture path stays on Cranelift.
       - name: SQLite veryquick (Windows, Cranelift)
