@@ -904,8 +904,14 @@ fn gnu_inline_extern_inline_definitions_stay_local() {
 
 /// `(MIR module, assembler text)` for `src`.
 fn lower_with_asm(src: &str) -> (mir::Module, String) {
+    lower_with_asm_for(src, fe::target::Target::LP64)
+}
+
+/// `lower_with_asm` for another target.
+fn lower_with_asm_for(src: &str, target: fe::target::Target) -> (mir::Module, String) {
     let mut interner = fe::lexer::Interner::new();
     let mut sema = fe::sema::Sema::leak_for_tests();
+    sema.target = target;
     let tokens = fe::lexer::Lexer::new(src, &mut interner).lex_all();
     let mut parser = fe::parse::Parser::new(src, tokens, sema.arena, &mut sema, &mut interner);
     let tu = parser.parse_translation_unit();
@@ -956,11 +962,26 @@ fn asm_labels_survive_to_the_jit() {
 fn naked_functions_emit_asm_text_and_import() {
     let (module, text) = lower_with_asm("__attribute__((naked)) int f(void) { __asm__(\"mov $42, %eax\\n\\tret\"); }\nint main(void){ return f(); }");
     assert!(text.contains(".globl f\n"), "{text}");
+    assert!(text.contains(".type f, @function\n"), "{text}");
     assert!(text.contains("f:\n"), "{text}");
     assert!(text.contains("mov $42, %eax"), "{text}");
     // The C side calls an import; the body is not lowered.
     assert!(!module.funcs.iter().any(|f| f.name == "f"));
     assert!(module.externs.iter().any(|e| e.name == "f"));
+}
+
+/// COFF has no `.type`/`.size`; GNU as rejects them as junk for a PE
+/// target, so a Windows naked definition gets its symbol from `.globl`
+/// alone.
+#[test]
+fn windows_naked_text_omits_elf_symbol_directives() {
+    let (_, text) = lower_with_asm_for(
+        "__attribute__((naked)) int f(void) { __asm__(\"ret\"); }",
+        fe::target::Target::WINDOWS_X86_64,
+    );
+    assert!(text.contains(".globl f\n"), "{text}");
+    assert!(!text.contains(".type"), "{text}");
+    assert!(!text.contains(".size"), "{text}");
 }
 
 #[test]

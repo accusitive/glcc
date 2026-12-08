@@ -22,6 +22,11 @@ use std::process::{Command, Stdio};
 
 const CC_FLAGS: [&str; 6] = ["-c", "-Os", "-fPIC", "-ftls-model=initial-exec", "-fno-asynchronous-unwind-tables", "-fno-stack-protector"];
 
+/// The two Windows runtime flavors: MSVC's COFF library and the
+/// mingw-w64 archive. Each is compiled by glcc for its own triple.
+const WIN64_TARGET: &str = "x86_64-windows";
+const MINGW_TARGET: &str = "x86_64-w64-mingw32";
+
 /// `__glcc_*` renames keeping the vendored soft-float off the toolchain
 /// runtime's names, as install.sh does. Every entry the backends can
 /// lower a quad operation to is renamed, so neither a glcc object nor
@@ -104,6 +109,9 @@ fn main() {
     let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("manifest dir"));
     println!("cargo:rerun-if-changed=rt/glccrt.c");
     println!("cargo:rerun-if-changed=include");
+    // `$GLCC` selects the binary the runtimes are staged with; watching
+    // it re-runs staging when that selection changes.
+    println!("cargo:rerun-if-env-changed=GLCC");
     if cfg!(target_arch = "x86_64") {
         println!("cargo:rerun-if-changed=rt/softfloat");
     }
@@ -188,10 +196,10 @@ fn stage_windows(root: &Path) {
         println!("cargo:warning=glcc not found ($GLCC unset, no binary under target/); run `cargo build` again to stage glccrt-win64.lib");
         return;
     };
-    if !glcc_has_native(&glcc, root) {
+    if !glcc_can_stage_runtime(&glcc, root, WIN64_TARGET) {
         println!(
-            "cargo:warning=glcc at {} has no native backend; \
-             run `cargo build` again to stage glccrt-win64.lib",
+            "cargo:warning=glcc at {} cannot compile the Win64 runtime yet (stale binary or \
+             unsupported target); run `cargo build` again to stage glccrt-win64.lib",
             glcc.display()
         );
         println!("cargo:rerun-if-changed={}", glcc.display());
@@ -216,7 +224,7 @@ fn stage_windows(root: &Path) {
     let rt_obj = objdir.join("glccrt-win64.obj");
     let args: Vec<OsString> = vec![
         "-c".into(),
-        "--target=x86_64-windows".into(),
+        format!("--target={WIN64_TARGET}").into(),
         "-fbackend=native".into(),
         "-fintegrated-as".into(),
         root.join("rt/glccrt.c").into(),
@@ -234,7 +242,7 @@ fn stage_windows(root: &Path) {
     let mut objects = vec![rt_obj];
     for tu in QUAD_TUS {
         let obj = objdir.join(format!("{tu}.obj"));
-        let mut args: Vec<OsString> = vec!["--target=x86_64-windows".into(), "-c".into(), "-Os".into(), format!("-I{}", softfloat.display()).into()];
+        let mut args: Vec<OsString> = vec![format!("--target={WIN64_TARGET}").into(), "-c".into(), "-Os".into(), format!("-I{}", softfloat.display()).into()];
         args.push("-D__clang__=1".into());
         args.push("-U__clang_major__".into());
         args.push("-D__SIZEOF_FLOAT128__=16".into());
@@ -259,7 +267,7 @@ fn stage_windows(root: &Path) {
 /// runtime and it is missing.
 fn stage_mingw(root: &Path) {
     let out = home_dir().join(".local/lib/glcc/glccrt-mingw.a");
-    let Some(dirs) = glcc_toolchain::mingw_dirs("x86_64-w64-mingw32") else {
+    let Some(dirs) = glcc_toolchain::mingw_dirs(MINGW_TARGET) else {
         return;
     };
     // The mingw tools locate their DLLs, `as`, and `ld` through `PATH`
@@ -273,10 +281,10 @@ fn stage_mingw(root: &Path) {
     let Some(glcc) = find_glcc(root) else {
         return;
     };
-    if !glcc_has_native(&glcc, root) {
+    if !glcc_can_stage_runtime(&glcc, root, MINGW_TARGET) {
         println!(
-            "cargo:warning=glcc at {} has no native backend; \
-             run `cargo build` again to stage glccrt-mingw.a",
+            "cargo:warning=glcc at {} cannot compile the mingw runtime yet (stale binary or \
+             unsupported target); run `cargo build` again to stage glccrt-mingw.a",
             glcc.display()
         );
         println!("cargo:rerun-if-changed={}", glcc.display());
@@ -305,7 +313,7 @@ fn stage_mingw(root: &Path) {
     let rt_obj = objdir.join("glccrt-mingw.obj");
     let args: Vec<OsString> = vec![
         "-c".into(),
-        "--target=x86_64-w64-mingw32".into(),
+        format!("--target={MINGW_TARGET}").into(),
         "-fbackend=native".into(),
         "-fintegrated-as".into(),
         root.join("rt/glccrt.c").into(),
@@ -320,7 +328,7 @@ fn stage_mingw(root: &Path) {
     let mut objects = vec![rt_obj];
     for tu in QUAD_TUS {
         let obj = objdir.join(format!("{tu}.obj"));
-        let mut args: Vec<OsString> = vec!["--target=x86_64-w64-mingw32".into(), "-c".into(), "-Os".into(), format!("-I{}", softfloat.display()).into()];
+        let mut args: Vec<OsString> = vec![format!("--target={MINGW_TARGET}").into(), "-c".into(), "-Os".into(), format!("-I{}", softfloat.display()).into()];
         args.push("-D__clang__=1".into());
         args.push("-U__clang_major__".into());
         args.push("-D__SIZEOF_FLOAT128__=16".into());
@@ -353,18 +361,26 @@ fn find_glcc(root: &Path) -> Option<PathBuf> {
     exe.is_file().then_some(exe)
 }
 
-/// Whether `glcc` was built with the native backend. The Windows-target
-/// runtime is compiled with it, and the binary a previous build left
-/// behind can be an older Cranelift-only one; staging then waits for the
-/// build that replaces it, like the missing-tool cases. Argument parsing
-/// rejects an unavailable `-fbackend=` before any code generation, so a
-/// syntax-only run is enough to ask.
-fn glcc_has_native(glcc: &Path, root: &Path) -> bool {
-    Command::new(glcc)
-        .args(["-fbackend=native", "-fsyntax-only"])
+/// Whether `glcc` can compile the runtime for `target` with the native
+/// backend. A build script runs before the compiler it belongs to is
+/// linked, so the binary under `target/<profile>` is whatever the
+/// previous build left behind; it can predate the backend or its
+/// support for this target, and staging must then wait for the build
+/// that replaces it instead of failing. The probe performs the same
+/// compile the staging below does: `-fsyntax-only` stops before code
+/// generation and so never asks the backend about the target.
+fn glcc_can_stage_runtime(glcc: &Path, root: &Path, target: &str) -> bool {
+    let probe = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join(format!("runtime-probe-{target}.obj"));
+    let target_flag = format!("--target={target}");
+    let ok = Command::new(glcc)
+        .args(["-c", "-fbackend=native", "-fintegrated-as", target_flag.as_str()])
         .arg(root.join("rt/glccrt.c"))
-        .status()
-        .is_ok_and(|status| status.success())
+        .arg("-o")
+        .arg(&probe)
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let _ = std::fs::remove_file(&probe);
+    ok
 }
 
 /// Run a tool to completion; build-script staging fails loudly.

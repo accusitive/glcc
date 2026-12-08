@@ -29,9 +29,15 @@ mkdir -p "$LIB/include"
 cp "$ROOT"/include/*.h "$LIB/include/"
 
 # One runtime source for every host: hand-written asm blocks behind
-# target guards, so no per-architecture file juggling.
+# target guards, so no per-architecture file juggling. On a Windows host
+# the generated naked-function asm has no `as` to assemble it, so it goes
+# through glasm in-process (`-fintegrated-as`).
+AS_FLAGS=""
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) AS_FLAGS="-fintegrated-as" ;;
+esac
 "$GLCC" -c -Os -fPIC -ftls-model=initial-exec \
-  -fno-asynchronous-unwind-tables -fno-stack-protector \
+  -fno-asynchronous-unwind-tables -fno-stack-protector $AS_FLAGS \
   "$ROOT/rt/glccrt.c" -o "$LIB/glccrt.o"
 
 if [ "$(uname -m)" = "x86_64" ]; then

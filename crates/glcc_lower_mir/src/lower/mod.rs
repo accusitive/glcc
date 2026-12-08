@@ -181,6 +181,10 @@ pub fn naked_asm_text(sema: &fe::sema::Sema, interner: &fe::lexer::Interner, tu:
         str_count: Cell::new(0),
         debug_ty_cache: RefCell::new(Vec::new()),
     };
+    // COFF has no symbol type or size; `.type`/`.size` are ELF directives
+    // that GNU as rejects as junk for a PE target. There `.globl` alone
+    // gives the definition its external storage class.
+    let elf = sema.target.os != fe::target::Os::Windows;
     let mut out = String::new();
     let mut emitted: std::collections::HashSet<fe::sema::DeclId> = std::collections::HashSet::new();
     for decl in &tu.external_declarations {
@@ -204,9 +208,11 @@ pub fn naked_asm_text(sema: &fe::sema::Sema, interner: &fe::lexer::Interner, tu:
         out.push_str(".globl ");
         out.push_str(&name);
         out.push('\n');
-        out.push_str(".type ");
-        out.push_str(&name);
-        out.push_str(", @function\n");
+        if elf {
+            out.push_str(".type ");
+            out.push_str(&name);
+            out.push_str(", @function\n");
+        }
         out.push_str(&name);
         out.push_str(":\n");
         for item in body.block.items {
@@ -219,11 +225,13 @@ pub fn naked_asm_text(sema: &fe::sema::Sema, interner: &fe::lexer::Interner, tu:
                 _ => panic!("naked function body may only contain basic asm statements"),
             }
         }
-        out.push_str(".size ");
-        out.push_str(&name);
-        out.push_str(", .-");
-        out.push_str(&name);
-        out.push('\n');
+        if elf {
+            out.push_str(".size ");
+            out.push_str(&name);
+            out.push_str(", .-");
+            out.push_str(&name);
+            out.push('\n');
+        }
         if binding.section.is_some() {
             out.push_str(".previous\n");
         }
