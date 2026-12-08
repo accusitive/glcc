@@ -9,7 +9,8 @@
 //
 // The `softfloat/` directory vendors llvm-project compiler-rt
 // (release 19.1, Apache-2.0 WITH LLVM-exception; per-file license
-// notices intact, files otherwise byte-identical upstream) for the
+// notices intact, files otherwise byte-identical upstream; see
+// `LICENSE.txt` in this directory) for the
 // operations with no hardware path on x86-64: quad add/sub/mul/div
 // (`addtf3`, `subtf3`, `multf3`, `divtf3`), f32/f64<->quad
 // (`extenddftf2`, `extendsftf2`, `trunctfdf2`, `trunctfsf2`),
