@@ -24,127 +24,183 @@ fn driver_name(f: Flavor) -> &'static str {
 
 fn print_help(flavor: Flavor) {
     let prog = driver_name(flavor);
-    let edg_c_help = match flavor {
-        Flavor::C => "",
-        Flavor::Cpp => "  --edg-c            compile C inputs (.c, -x c, .i) with EDG's C\n                     frontend instead of the C++ frontend\n",
+    let cpp = flavor == Flavor::Cpp;
+    let intro = if cpp {
+        "C++ driver: EDG front end, glcc backends, system link driver."
+    } else {
+        "C driver with a gcc-compatible command line."
+    };
+    let lang_x_cpp = if cpp { ", c++" } else { "" };
+    let cpp_feature_help = if cpp {
+        "\
+  --edg-c             compile C inputs (.c, -x c, .i) with EDG's C
+                      front end instead of the native one
+  -f[no-]concepts, -f[no-]concepts-ts, -f[no-]coroutines,
+  -f[no-]aligned-new, -f[no-]char8_t, -f[no-]sized-deallocation,
+  -f[no-]signed-bitfields, -f[no-]unsigned-bitfields
+                      forwarded to EDG
+  -f[no-]contracts    accepted, with a warning: EDG has no contracts
+"
+    } else {
+        ""
+    };
+    let cpp_input_error = if cpp { "" } else { "  C++ inputs          use glcpp instead\n" };
+    let cpp_env_help = if cpp {
+        "\
+  GLCPP_EDG     EDG checkout root
+  GLCPP_LIB_DIR directory containing libC.a
+"
+    } else {
+        ""
     };
     print!(
         "\
 Usage: {prog} [options] file...
-Drop-in GCC-style driver: preprocesses C++ to C (EDG cpfe, for glcpp), preprocesses C with clang,
-compiles with the Cranelift or native backend, and links via the system driver with mold.
 
-Actions (last of -c/-E/-M/-MM/-fsyntax-only/--emit-mir/--emit-full-mir wins):
-  -c                 compile only; one .o per input (<stem>.o, or -o for one)
-  -E                 preprocess to stdout (or -o); stops before compiling
-  -M/-MM             dependency rules to stdout (or -o); -MM skips system headers
-  -MD/-MMD           with -c/link: also write <stem>.d (-MF/-MT/-MP/-MG apply)
-  -fsyntax-only      parse and check only; no output
-  --emit-mir         print the MIR of each C input to stdout (or -o) and
-                     stop; `-O*` selects how much of the pipeline runs
-                     first, so `-O0 --emit-mir` prints the raw lowering
-  --emit-full-mir    like --emit-mir, but every located instruction gets
-                     a `; file:line:column` suffix with the source position
-                     DWARF line info is generated from (much larger output)
-  -S                 not supported (assembly listing)
-  (default)          compile and link an executable (a.out, or -o)
+{intro} 64-bit only.
+
+Actions (last one wins):
+  -c                  compile only: <stem>.o per input
+                      (with -o: single input only)
+  -E                  preprocess only: stdout, or -o file
+  -M, -MM             dependency rule: stdout, or -o file
+                      (-MM leaves out system headers)
+  -MD, -MMD           also write a .d file (with -c or linking);
+                      -MF file, -MT/-MQ target, -MP, -MG as in gcc
+  -fsyntax-only       parse and check only
+  --emit-mir          print MIR instead of compiling (stdout or -o);
+                      the -O level still applies
+  --emit-full-mir     --emit-mir with a source location per instruction
+  -S                  not supported
+  (default)           compile and link: a.out, or -o file
+                      (-o x.a archives, -o x.so links shared)
+
+  -o file             output file (attached: -ofile)
+  -x lang             language of following inputs: c, cpp-output,
+                      assembler, none{lang_x_cpp}
   -save-temps[=cwd|=obj]
-                     keep intermediates: <stem>.i (preprocessed C as the
-                     frontend parses it) for C inputs, plus <stem>.int.c
-                     (raw EDG-lowered C) for C++ inputs; in cwd, or beside
-                     each -c object with =obj (link flow has no persistent
-                     objects, so =obj falls back to cwd)
-{edg_c_help}
-Output detection (link step):
-  -o FILE            output path; *.a archives via ar, *.so links shared
-  -shared            link a shared object
-  -r                 relocatable (partial) link
-  -static, -pie, -no-pie, -static-pie, -s, -nostdlib, -nostartfiles,
-  -nodefaultlibs     forwarded to the link, like gcc
+                      keep <stem>.i, plus EDG output for C++
+                      inputs. =obj: beside the -c object; linking
+                      has no objects, so =obj means cwd there
+  -v, --verbose       echo commands before running them
+  -###, --dry-run     echo commands, run nothing
+  -dumpmachine        print the --target triple
+  -dumpversion, -print-search-dirs, -print-file-name=...
+                      answered via the system driver
+  --                  rest are files, even if they start with -
+  @file               read options from a response file
 
-Preprocessor (native glcc_pp by default; clang -E fallback):
-  -I/-D/-U (joined or separate), -include/-imacros/-isystem/-idirafter/
-  -iquote/-iprefix/-iwithprefix, -nostdinc, -undef, -std=, -ansi,
-  -Wp,... (comma-split), -Xpreprocessor
-  --pp=native|--pp=clang selects glcc_pp or clang -E per invocation;
-  clang keeps -dM/-dD/-dN/-H/-C/-CC/-trigraphs jobs and GLCC_PP values
-  that name another binary
-Link (forwarded in argv order):
-  -L/-l (joined or separate), -Wl,..., -Xlinker, -e/-u/-z/-T,
-  --sysroot=, -fuse-ld= (default: mold when installed), -pthread
-Codegen (last -O* wins, like gcc; default -O0):
-  -fbackend=cranelift|native
-                     code generator: Cranelift when the build has it
-                     (default), else the in-repo native backend
-                     (x86-64/aarch64/ppc64 Linux ELF). Each backend can
-                     be compiled out with cargo features; selecting one
-                     that is not built in is an error.
-  -O0                no optimization, best debug fidelity
-  -O1/-O2/-O3/-Og/-Ofast/bare -O  optimized (Cranelift `speed`)
-  -Os/-Oz            optimize for size (Cranelift `speed_and_size`)
-  -fno-pic/-fno-pie  direct addressing instead of PIC (default); useful for
-                     freestanding or fixed-address images. -fpic/-fPIC and
-                     -fpie/-fPIE re-enable PIC; last flag wins.
-Extensions (glcc-specific):
-  -fglcc-async       stackless coroutines: `__attribute__((async))` functions
-                     return a `_Future(T)` handle, `__builtin_await` suspends
-                     on one; needs the `glcc_async` runtime (frame hooks are
-                     weak, see docs/async-abi.md)
-  --error-format=human|json
-                     frontend diagnostics: codespan on stderr (default), or
-                     one JSON object with 1-based line/column and byte
-                     offsets, for editors (Monaco and friends)
-Language level:
-  -std=<std>, -ansi  set the version the frontend parses (e.g. `-std=c11`
-                     requires `_Static_assert`, C89 rejects it); the same
-                     gcc/clang spellings are also forwarded to the
-                     preprocessor (`__STDC_VERSION__`, include search).
-                     Default: permissive C17.
+Preprocessing (built-in glcc_pp by default):
+  -I, -D, -U          include path / define / undefine,
+                      attached or separate
+  -include, -imacros, -isystem, -idirafter, -iquote, -iprefix,
+  -iwithprefix, -iwithprefixbefore
+                      attached or separate
+  -nostdinc, -nostdinc++, -undef, -P, -dM, -dD, -dN, -H, -C, -CC,
+  -trigraphs, -no-trigraphs
+  -Wp,a,b             preprocessor flags, comma-split
+  -Xpreprocessor arg  preprocessor flag
+  --pp=native|clang   preprocessor to use (separate spelling works
+                      too). Default: native, unless
+                      GLCC_PP names a program, or -dD/-dN/-H/-C/-CC
+                      is given (those use clang unless --pp=native)
+
+Language:
+  -std=<std>, -ansi   C: c89..c2y, gnu89..gnu2y (default gnu17;
+                      -ansi is c89). glcpp forwards c++98..c++26
+                      and gnu++ spellings to EDG (-ansi is c++98)
   -f[no-]gnu-extensions
   -f[no-]ms-extensions
   -f[no-]clang-extensions
-                     gate the parser's vendor spellings (GNU: `__asm__`,
-                     `__attribute__`, `__int128`; MSVC: `__declspec`,
-                     `__cdecl`, `__intN`; clang: `_Float32`/`_Float64`).
-                     All on by default.
-Target (native by default):
-  --target=T         compile for T: x86_64, aarch64, riscv64, ppc64, or
-                     x86_64-windows (short names or triples, e.g.
-                     aarch64-linux-gnu, powerpc64-linux-gnu, or
-                     x86_64-w64-mingw32); forwards
-                     --target= to clang and the link driver, and selects
-                     the frontend sizes and the Cranelift ISA. Cross
-                     linking needs a matching GLCC_CC. x86_64-windows
-                     picks the MSVC ABI and COFF objects; on a Windows
-                     host the final link drives link.exe (run from a
-                     Developer Command Prompt for its library paths).
-Debug (on by default; last -g* wins):
-  -g (any level but -g0)  DWARF line info and subprograms
-  -g0                  no debuginfo (still emits .eh_frame)
-Accepted and ignored: -W*, -f* (except as handled above or below),
-  -m64/-march=...,
-  -pedantic, -w, -pipe, --param=, -B, -specs=
-Warned and ignored: -flto*, -fsanitize*, -fprofile*, --coverage,
-  -pg, unknown -... options
-Errors: -m32/-mx32 (LP64 only), -x c-header (no PCH), C++ inputs
-Environment: GLCC_PP (native preprocessor by default; 'clang' or a
-  clang path selects clang -E, overridable per-invocation with
-  --pp=native|--pp=clang), GLCC_CC (default cc; point at
-  a cross compiler when using --target= for a foreign architecture;
-  set it to keep the gcc-shaped link even on the Windows target),
-  GLCC_LD (linker for the Windows target; default link.exe, e.g.
-  lld-link), GLCC_AR (librarian for the Windows target; default
-  lib.exe),
-  GLCC_AS (assembler for .s and generated asm; default as, or the
-  target's <triple>-as when installed for --target=; .S stays on GLCC_CC),
-  -fintegrated-as / -fno-integrated-as: use the built-in glasm
-  assembler (x86-64 ELF) instead of spawning `as` for .s inputs and
-  generated asm text; default off, like gcc
-  GLCC_RT (runtime override for either target: glccrt.o, default
-  ~/.local/lib/glcc/glccrt.o then /usr/lib/glcc/glccrt.o; or
-  glccrt-win64.lib, default ~/.local/lib/glcc/glccrt-win64.lib)
-  GLCPP_EDG (glcpp only: path to the edgcpp/compiler submodule;
-  default is the edg/ dir beside the glcc crate)
+                      vendor spellings (__asm__, __declspec,
+                      _Float32, ...); all on by default
+  -pedantic-errors    standard violations are errors
+  --error-format=human|json
+                      codespan diagnostics (default), or one JSON
+                      object with a diagnostics array. Separate
+                      spelling works too
+{cpp_feature_help}
+Code generation:
+  -O0                 no optimization (default)
+  -O, -O1..-O3, -Og, -Ofast
+                      optimized
+  -Os, -Oz            optimized for size (last -O* wins for all)
+  -g                  debug info (default); -g0 disables it.
+                      Any other -g* enables it; last -g* wins
+  -fpic/-fPIC/-fpie/-fPIE, -fno-pic/-fno-PIC/-fno-pie/-fno-PIE
+                      PIC addressing, on by default. Last wins.
+                      No effect with the native backend
+  -mcmodel=kernel     kernel addressing; another -mcmodel= undoes it
+  -fbackend=<name>    cranelift or native, if compiled into this
+                      build. Default: first built-in backend that
+                      supports the target (cranelift if built in,
+                      else native)
+  -fintegrated-as     assemble with the built-in glasm assembler
+                      (x86_64/aarch64 targets). -fno-integrated-as,
+                      the default, uses an external assembler
+  -fglcc-async        __attribute__((async)) functions,
+                      _Future(T), __builtin_await
+  -fprism             Prism shader dialect. Output goes through
+                      --emit-isa, --emit-spirv, --emit-rsx or
+                      --emit-xenos; those flags require -fprism,
+                      and -fprism cannot be combined with -c/link
+
+Linking (forwarded to the link driver unless noted):
+  -L, -l              library path / library, attached or separate
+  -Wl,a,b             linker flags, comma-split
+  -Wa,a,b             assembler flags, comma-split
+  -Xlinker arg        linker flag
+  -e, -u, -z, -T      entry symbol, undefined symbol, linker flag,
+                      linker script (each takes an argument)
+  -shared, -r, --relocatable
+  -static, -pie, -no-pie, -nopie, -static-pie, -s, -pthread,
+  -pthreads, -nostdlib, -nostartfiles, -nodefaultlibs,
+  -static-libgcc, -shared-libgcc, -static-libstdc++
+  --sysroot=<dir>     also passed to the preprocessor
+  -fuse-ld=<ld>       linker selection. Default: mold if installed,
+                      else the system default (gcc-shaped links)
+  -mwindows, -mconsole
+
+Targets:
+  --target=<triple>   also `--target <triple>`. x86_64 (or
+                      x64/amd64), aarch64 (or arm64),
+                      riscv64, ppc64 (or powerpc64; big-endian,
+                      ppc64le is rejected), x86_64 Windows
+                      (MSVC; mingw-w64 with -mingw32 or -gnu
+                      in the triple). Host target by default.
+                      Sets type sizes and forwards --target= to
+                      clang and the link driver where needed.
+                      Cross linking needs GLCC_CC naming a driver
+                      for the target. Backend gaps: cranelift has
+                      no ppc64, native has no riscv64.
+
+Accepted and ignored:
+  -W*, -pedantic, -w, -pipe, -time, -Q, --param..., -B..., -V...,
+  -specs..., -m64 and other -m... not listed above, other -f...
+Warned and ignored:
+  -flto*, -fsanitize*, -fprofile*, -ftest-coverage, --coverage,
+  -pg, -p, unrecognized options
+Errors:
+  -m32, -mx32         LP64 only
+  -x c-header / c++-header
+                      no precompiled headers
+  bad values for -std=, --target=, --pp=, --error-format=,
+  -fbackend=, -save-temps=
+{cpp_input_error}  - as input          stdin is not read; name a file
+
+Environment:
+  GLCC_PP     preprocessor program for the clang path. Unset,
+              empty or \"native\" keeps glcc_pp (see --pp)
+  GLCC_CC     link driver (default cc; the discovered mingw gcc
+              for mingw targets)
+  GLCC_LD     MSVC linker for Windows-target links on a Windows
+              host (default link.exe; e.g. lld-link)
+  GLCC_AR     MSVC librarian for -o x.a (default lib.exe)
+  GLCC_AS     assembler for .s inputs and generated asm
+  GLCC_RT     runtime file to link instead of the staged one
+              (glccrt.o, or glccrt-win64.lib/-mingw.a)
+  GLCC_INCLUDE  directory with glcc's own headers (tgmath.h)
+{cpp_env_help}
 Examples:
   glcc -O2 -Iinc -DFOO=1 -c foo.c -o foo.o
   glcc foo.o bar.o -Llib -lfoo -o prog
