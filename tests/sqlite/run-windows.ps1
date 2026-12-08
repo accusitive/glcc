@@ -28,6 +28,11 @@ $ErrorActionPreference = "Stop"
 
 function Invoke-Checked {
   param([scriptblock]$Command, [string]$What)
+  # Cmdlets (Expand-Archive, ...) never set $LASTEXITCODE; without
+  # the reset it keeps whatever stale value an earlier native
+  # command left -- or stays unset on a cache-hit run where no
+  # native command ran first, failing a successful extraction.
+  $global:LASTEXITCODE = 0
   & $Command
   if ($LASTEXITCODE -ne 0) { throw "$What failed (exit $LASTEXITCODE)" }
 }
