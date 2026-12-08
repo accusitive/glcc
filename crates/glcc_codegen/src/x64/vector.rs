@@ -126,6 +126,14 @@ fn store_lane(sel: &mut FuncSel, elem: &Ty, slot: u32, disp: i64, src: VReg) {
 /// Whether this instruction produces or consumes a vector value. Such
 /// instructions bypass the scalar pattern table.
 pub(super) fn handles(mir: &Function, inst: Inst) -> bool {
+    // Calls keep the generic selection path: the ABI now classifies
+    // vector parameters and returns, so their moves are not per-op.
+    if matches!(
+        mir.insts[inst].kind,
+        InstKind::Call { .. } | InstKind::CallExtern { .. } | InstKind::CallIndirect { .. }
+    ) {
+        return false;
+    }
     if mir.insts[inst].result.is_some_and(|r| vector_ty(&mir.values[r].ty).is_some()) {
         return true;
     }

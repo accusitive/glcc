@@ -80,7 +80,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                 // A by-value aggregate the convention passes by
                 // reference occupies a single pointer slot on the stack.
                 let by_ref = sel.isa.abi().aggregate_by_ref(&ty);
-                let align = if by_ref { 8 } else { glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64 };
+                let align = if by_ref { 8 } else { super::abi::stack_arg_align(&ty) };
                 stack_off = (stack_off + align - 1) / align * align;
                 if mir.sig.variadic {
                     sel.va_overflow_disp = incoming + stack_off + ty.size_bytes().next_multiple_of(8) as i64;
@@ -115,6 +115,9 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // ABI register would race with a later pin allocated into it
     // (physical operands are invisible to the register allocator).
     let mut piece_stores: Vec<(crate::machine::VReg, crate::machine::RegClass, u64, u32, i64)> = Vec::new();
+    // Vector-only struct parameters: pinned whole in one XMM register,
+    // then stored into the parameter's 16-byte home.
+    let mut vec_param_stores: Vec<(crate::machine::VReg, u32)> = Vec::new();
     // By-reference aggregate parameters: the pinned argument register
     // holds the address of the caller's copy, which is copied into the
     // parameter's home once every pin is in place.
@@ -136,6 +139,20 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                     crate::machine::RegClass::Gpr => gp += 1,
                     crate::machine::RegClass::Vec => fp += 1,
                 }
+            }
+            ParamLoc::Reg(preg) if preg.class == crate::machine::RegClass::Vec && ty.is_aggregate() => {
+                // A struct that is one vector arrives wholly in one XMM
+                // register and lives in memory as the parameter's home.
+                let pv = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
+                sel.emit(MInst::new(
+                    OpId::MOVE,
+                    Width::W64,
+                    smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Reg(Reg::P(preg))],
+                ));
+                let slot = sel.slot(16, 16);
+                sel.set_slot(p, slot);
+                vec_param_stores.push((pv, slot));
+                fp += 1;
             }
             ParamLoc::Reg(preg) => {
                 let vr = sel.value_vreg(mir, p);
@@ -246,6 +263,10 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             }
         }
     }
+    for (pv, slot) in vec_param_stores {
+        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+        sel.emit(MInst::new(op_id(Op::MovupsS), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Mem(dst)]));
+    }
     for (p, ty, off) in stack_params {
         // The caller stored this argument at rbp+incoming+off (after its
         // return address and saved frame pointer). Copy it into the
@@ -271,6 +292,24 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
             let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
             copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
+        } else if matches!(ty, glcc_mir::Ty::Vector { .. }) {
+            // A stack-passed vector still lives in a register value:
+            // move all 16 bytes into its home vreg.
+            let vr = sel.value_vreg(mir, p);
+            sel.emit(MInst::new(
+                op_id(Op::MovupsL),
+                Width::W64,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::V(vr)),
+                    Operand::Mem(crate::machine::MemOperand {
+                        base: Some(Reg::P(PReg::gpr(regs::RBP))),
+                        index: None,
+                        scale: 0,
+                        disp: incoming + off,
+                        sym: None,
+                    }),
+                ],
+            ));
         } else if ty.is_aggregate() {
             let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
             sel.set_slot(p, slot);

@@ -107,6 +107,14 @@ b0:
   %5:v4xi32 = fcmp.le %3, %4
   store %2, %5
   ret
+
+.func @vargret sig=(v4xf32, v4xf32) -> v4xf32
+.params %0:v4xf32, %1:v4xf32
+b0:
+  %2:v4xf32 = fmul %0, %1
+  %3:v4xf32 = fadd %2, %0
+  %4:v4xf32 = fadd %3, %1
+  ret %4
 "#;
 
 const MAIN_C: &str = r#"
@@ -124,6 +132,9 @@ void vfmul(double *a, double *b, double *o);
 void vcmp(int *a, int *b, int *o);
 void vfneg(float *a, float *o);
 void vfcmp(float *a, float *b, int *o);
+
+typedef float v4sf __attribute__((vector_size(16)));
+v4sf vargret(v4sf, v4sf);
 
 int main(void) {
     int a[4] = {1, 2, 3, 4};
@@ -173,6 +184,11 @@ int main(void) {
     float fb2[4] = {2.0f, 2.0f, 0.0f, -0.0f};
     vfcmp(fa2, fb2, co);
     printf("fcmp %d %d %d %d\n", co[0], co[1], co[2], co[3]);
+
+    v4sf va = {1.0f, 2.0f, 3.0f, 4.0f};
+    v4sf vb = {10.0f, 20.0f, 30.0f, 40.0f};
+    v4sf vr = vargret(va, vb);
+    printf("argret %.1f %.1f %.1f %.1f\n", vr[0], vr[1], vr[2], vr[3]);
     return 0;
 }
 "#;
@@ -209,6 +225,7 @@ fmul 4.5 10.0
 cmp -1 -1 -1 0
 fneg -1.5 2.5 -0.0 0.0
 fcmp -1 -1 -1 -1
+argret 21.0 62.0 123.0 204.0
 ";
     assert_eq!(text, expected);
 }

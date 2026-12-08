@@ -42,6 +42,18 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
                                 }
                                 sel.emit(MInst::new(OpId::RET, Width::W64, ops));
                             }
+                            RetLoc::Reg(preg) if preg.class == crate::machine::RegClass::Vec => {
+                                // A struct whose bytes are one vector
+                                // returns whole in one XMM register.
+                                let addr = sel.mem_of(mir, v);
+                                let tmp = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
+                                sel.emit(MInst::new(
+                                    op_id(Op::MovupsL),
+                                    Width::W64,
+                                    smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(addr)],
+                                ));
+                                sel.emit(MInst::new(OpId::RET, Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp))]));
+                            }
                             RetLoc::Memory => {
                                 let sret = sel.sret_loc.expect("sret return without the entry prelude");
                                 let src = sel.mem_of(mir, v);

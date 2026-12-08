@@ -29,6 +29,8 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     // Aggregate returns: piece temps defined by the call, unpacked
     // into a fresh home slot afterwards.
     let mut ret_pieces: Option<(smallvec::SmallVec<[crate::machine::VReg; 2]>, u64)> = None;
+    // A struct that is one vector comes back whole in one XMM register.
+    let mut ret_vec: Option<crate::machine::VReg> = None;
     // Every argument rides a fresh single-use pin vreg: a MIR value
     // reused across calls would otherwise carry fixed constraints to
     // several different registers, which the allocator resolves
@@ -38,33 +40,42 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
         match sel.isa.abi().ret_loc(&sig.ret) {
             RetLoc::Void => {}
             RetLoc::Reg(preg) => {
-                // The call defines the result value's vreg directly,
-                // pinned to the ABI return register. The vreg may
-                // already exist (uses selected before this def — MIR
-                // block order is not dominance order), in which case
-                // it is reused rather than replaced: replacing it
-                // would orphan the earlier uses' vreg.
-                let pin = if fresh {
-                    sel.alloc_vreg_class(if preg.class == crate::machine::RegClass::Vec {
-                        crate::machine::RegClass::Vec
+                if mir.values[res].ty.is_aggregate() {
+                    // Vector-only struct: the call defines one XMM, which
+                    // is unpacked into the result's home slot below.
+                    debug_assert_eq!(preg.class, crate::machine::RegClass::Vec);
+                    let tmp = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
+                    ops.push(Operand::FixedReg(Reg::V(tmp), preg));
+                    ret_vec = Some(tmp);
+                } else {
+                    // The call defines the result value's vreg directly,
+                    // pinned to the ABI return register. The vreg may
+                    // already exist (uses selected before this def — MIR
+                    // block order is not dominance order), in which case
+                    // it is reused rather than replaced: replacing it
+                    // would orphan the earlier uses' vreg.
+                    let pin = if fresh {
+                        sel.alloc_vreg_class(if preg.class == crate::machine::RegClass::Vec {
+                            crate::machine::RegClass::Vec
+                        } else {
+                            crate::machine::RegClass::Gpr
+                        })
                     } else {
-                        crate::machine::RegClass::Gpr
-                    })
-                } else {
-                    match sel.value_loc(mir, res) {
-                        ValLoc::Reg(vr) => vr,
-                        ValLoc::Slot(_) => sel.alloc_vreg_class(match preg.class {
-                            crate::machine::RegClass::Vec => crate::machine::RegClass::Vec,
-                            _ => crate::machine::RegClass::Gpr,
-                        }),
+                        match sel.value_loc(mir, res) {
+                            ValLoc::Reg(vr) => vr,
+                            ValLoc::Slot(_) => sel.alloc_vreg_class(match preg.class {
+                                crate::machine::RegClass::Vec => crate::machine::RegClass::Vec,
+                                _ => crate::machine::RegClass::Gpr,
+                            }),
+                        }
+                    };
+                    if !fresh {
+                        sel.set_reg(res, pin);
+                    } else {
+                        pin_out = Some(pin);
                     }
-                };
-                if !fresh {
-                    sel.set_reg(res, pin);
-                } else {
-                    pin_out = Some(pin);
+                    ops.push(Operand::FixedReg(Reg::V(pin), preg));
                 }
-                ops.push(Operand::FixedReg(Reg::V(pin), preg));
             }
             RetLoc::Regs(pregs, n) => {
                 let mut temps = smallvec::SmallVec::<[crate::machine::VReg; 2]>::new();
@@ -161,23 +172,37 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     crate::machine::RegClass::Gpr => gp += 1,
                     crate::machine::RegClass::Vec => fp += 1,
                 }
-                let v = sel.value_vreg(mir, *arg);
-                reg_args.push(preg);
-                ops.push(Operand::Reg(Reg::V(v)));
-                // Win64 duplicates a variadic call's floating-point
-                // arguments into their positional integer register so
-                // the callee's `va_list` (a pointer into the shadow
-                // space) can read them.
-                if sig.variadic && preg.class == crate::machine::RegClass::Vec && sel.isa.abi().shadow_space() > 0 {
-                    let gpr = sel.isa.abi().arg_regs()[position];
-                    let g = sel.alloc_vreg();
+                if ty.is_aggregate() {
+                    // A struct that is one vector rides whole in one
+                    // XMM register; load its 16 bytes from its address.
+                    let addr = sel.mem_of(mir, *arg);
+                    let v = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
                     sel.emit(MInst::new(
-                        op_id(Op::MovqX2G),
+                        op_id(Op::MovupsL),
                         Width::W64,
-                        smallvec::smallvec![Operand::Reg(Reg::V(g)), Operand::Reg(Reg::V(v))],
+                        smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(addr)],
                     ));
-                    reg_args.push(gpr);
-                    ops.push(Operand::Reg(Reg::V(g)));
+                    reg_args.push(preg);
+                    ops.push(Operand::Reg(Reg::V(v)));
+                } else {
+                    let v = sel.value_vreg(mir, *arg);
+                    reg_args.push(preg);
+                    ops.push(Operand::Reg(Reg::V(v)));
+                    // Win64 duplicates a variadic call's floating-point
+                    // arguments into their positional integer register so
+                    // the callee's `va_list` (a pointer into the shadow
+                    // space) can read them.
+                    if sig.variadic && preg.class == crate::machine::RegClass::Vec && sel.isa.abi().shadow_space() > 0 {
+                        let gpr = sel.isa.abi().arg_regs()[position];
+                        let g = sel.alloc_vreg();
+                        sel.emit(MInst::new(
+                            op_id(Op::MovqX2G),
+                            Width::W64,
+                            smallvec::smallvec![Operand::Reg(Reg::V(g)), Operand::Reg(Reg::V(v))],
+                        ));
+                        reg_args.push(gpr);
+                        ops.push(Operand::Reg(Reg::V(g)));
+                    }
                 }
             }
             ParamLoc::Regs(pregs, n) => {
@@ -214,7 +239,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 // Stack arguments consume no register slot; the
                 // parameter index advanced above.
                 let by_ref = sel.isa.abi().aggregate_by_ref(&ty);
-                let align = if by_ref { 8 } else { glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64 };
+                let align = if by_ref { 8 } else { super::abi::stack_arg_align(&ty) };
                 stack_off = (stack_off + align - 1) / align * align;
                 let slot = stack_off;
                 stack_off += if by_ref { 8 } else { ty.size_bytes().next_multiple_of(8) as i64 };
@@ -287,6 +312,22 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     sym: None,
                 };
                 copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(ty).max(1).max(8) as u64);
+                continue;
+            }
+            if matches!(ty, glcc_mir::Ty::Vector { .. }) {
+                let v = sel.value_vreg(mir, *arg);
+                let dst = crate::machine::MemOperand {
+                    base: Some(Reg::P(PReg::gpr(regs::RSP))),
+                    index: None,
+                    scale: 0,
+                    disp: shadow + *off,
+                    sym: None,
+                };
+                sel.emit(MInst::new(
+                    op_id(Op::MovupsS),
+                    Width::W64,
+                    smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(dst)],
+                ));
                 continue;
             }
             let v = sel.value_vreg(mir, *arg);
@@ -362,6 +403,12 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 }
             }
         }
+    }
+    if let (Some(res), Some(tmp)) = (result, ret_vec) {
+        let ty = mir.values[res].ty.clone();
+        let slot = sel.ensure_slot(res, ty.size_bytes().max(1) as u32, 16);
+        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+        sel.emit(MInst::new(op_id(Op::MovupsS), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(dst)]));
     }
     if stack_bytes > 0 {
         sel.emit(MInst::new(

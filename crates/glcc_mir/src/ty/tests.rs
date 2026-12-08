@@ -14,6 +14,19 @@ fn aggregates_size_and_offsets() {
 }
 
 #[test]
+fn vector_alignment_is_its_full_width() {
+    // The GNU vector extension aligns a vector to its size, so a struct
+    // holding one inherits that alignment (matching the C front end).
+    assert_eq!(ty_align(&Ty::vector(Ty::int(8), 16)), 16);
+    assert_eq!(ty_align(&Ty::vector(Ty::int(32), 4)), 16);
+    let v8i8 = Ty::Vector {
+        elem: Box::new(Ty::int(8)),
+        lanes: 8,
+    };
+    assert_eq!(ty_align(&v8i8), 8);
+}
+
+#[test]
 fn gep_steps_through_aggregates() {
     let row = Ty::Array {
         elem: Box::new(Ty::int(32)),

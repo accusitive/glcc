@@ -29,6 +29,12 @@ impl AbiImpl for SysV {
             Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => RetLoc::Reg(PReg::gpr(regs::RAX)),
             Ty::Bool => RetLoc::Reg(PReg::gpr(regs::RAX)),
             Ty::Float(_) => RetLoc::Reg(PReg::vec(0)),
+            // A 16-byte vector is SSE class: both eightbytes live in
+            // one XMM register (the psABI's `__m128` rule).
+            Ty::Vector { .. } if ty.size_bytes() <= 16 => RetLoc::Reg(PReg::vec(0)),
+            // A struct holding one vector is the same single-register
+            // SSE value (the vector's second eightbyte is SSEUP).
+            Ty::Struct { .. } if struct_is_vector(ty) => RetLoc::Reg(PReg::vec(0)),
             Ty::Struct { .. } if ty.size_bytes() <= 16 => {
                 let Some(pieces) = struct_pieces(ty) else {
                     return RetLoc::Memory;
@@ -83,6 +89,22 @@ impl AbiImpl for SysV {
             Ty::BuiltinVaList { .. } | Ty::Array { .. } => {
                 if gp_used < regs::ARG_REGS.len() {
                     ParamLoc::Reg(regs::ARG_REGS[gp_used])
+                } else {
+                    ParamLoc::Stack
+                }
+            }
+            // A vector consumes one SSE argument register whatever its
+            // lane shape; both eightbytes share the one XMM register.
+            Ty::Vector { .. } if ty.size_bytes() <= 16 => {
+                if fp_used < regs::VEC_ARG_REGS.len() {
+                    ParamLoc::Reg(regs::VEC_ARG_REGS[fp_used])
+                } else {
+                    ParamLoc::Stack
+                }
+            }
+            Ty::Struct { .. } if struct_is_vector(ty) => {
+                if fp_used < regs::VEC_ARG_REGS.len() {
+                    ParamLoc::Reg(regs::VEC_ARG_REGS[fp_used])
                 } else {
                     ParamLoc::Stack
                 }
@@ -169,6 +191,7 @@ impl AbiImpl for Win64 {
             Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => RetLoc::Reg(PReg::gpr(regs::RAX)),
             Ty::Bool => RetLoc::Reg(PReg::gpr(regs::RAX)),
             Ty::Float(_) => RetLoc::Reg(PReg::vec(0)),
+            Ty::Vector { .. } if ty.size_bytes() <= 16 => RetLoc::Reg(PReg::vec(0)),
             // Up to 8 bytes come back in rax; 16 bytes in rax:rdx. Bigger
             // aggregates go through the caller's hidden pointer. Win64
             // has no SSE return class, so a float-only aggregate still
@@ -202,6 +225,9 @@ impl AbiImpl for Win64 {
             Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             Ty::Bool => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             Ty::Float(_) => ParamLoc::Reg(regs::WIN64_VEC_ARG_REGS[position]),
+            // Win64 gives a vector its positional XMM slot, even though
+            // the positional index is shared with the integer registers.
+            Ty::Vector { .. } if ty.size_bytes() <= 16 => ParamLoc::Reg(regs::WIN64_VEC_ARG_REGS[position]),
             Ty::BuiltinVaList { .. } | Ty::Array { .. } => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             Ty::Struct { .. } if ty.size_bytes() <= 8 => {
                 ParamLoc::Regs([regs::WIN64_ARG_REGS[position]; 4], 1)
@@ -267,6 +293,16 @@ impl AbiImpl for Win64 {
         // `va_list` reads the caller's argument area directly instead of
         // a register save window.
         false
+    }
+}
+
+/// Alignment of a stack-passed argument: a vector keeps its 16-byte
+/// SSE alignment, everything else is at least 8-byte aligned.
+pub(super) fn stack_arg_align(ty: &Ty) -> i64 {
+    if matches!(ty, Ty::Vector { .. }) {
+        ty.size_bytes().clamp(8, 16) as i64
+    } else {
+        glcc_mir::ty::ty_align(ty).max(1).max(8) as i64
     }
 }
 
@@ -520,6 +556,32 @@ mod tests {
     }
 
     #[test]
+    fn sysv_passes_vectors_in_one_sse_register() {
+        let sysv = SysV;
+        let v = Ty::Vector { elem: Box::new(int(32)), lanes: 4 };
+        assert_eq!(sysv.ret_loc(&v), RetLoc::Reg(PReg::vec(0)));
+        assert_eq!(sysv.param_loc(0, 0, &v), ParamLoc::Reg(regs::VEC_ARG_REGS[0]));
+        assert_eq!(sysv.param_loc(0, 1, &v), ParamLoc::Reg(regs::VEC_ARG_REGS[1]));
+        assert_eq!(sysv.param_loc(0, regs::VEC_ARG_REGS.len(), &v), ParamLoc::Stack);
+
+        // A struct that is exactly one vector shares the single
+        // register: the vector's second eightbyte is SSEUP.
+        let s = aggregate(16, vec![v], vec![0]);
+        assert_eq!(sysv.ret_loc(&s), RetLoc::Reg(PReg::vec(0)));
+        assert_eq!(sysv.param_loc(0, 0, &s), ParamLoc::Reg(regs::VEC_ARG_REGS[0]));
+    }
+
+    #[test]
+    fn win64_passes_vectors_in_their_positional_xmm() {
+        let win = Win64;
+        let v = Ty::Vector { elem: Box::new(int(32)), lanes: 4 };
+        assert_eq!(win.ret_loc(&v), RetLoc::Reg(PReg::vec(0)));
+        assert_eq!(win.param_loc(0, 0, &v), ParamLoc::Reg(regs::VEC_ARG_REGS[0]));
+        assert_eq!(win.param_loc(1, 0, &v), ParamLoc::Reg(regs::VEC_ARG_REGS[1]));
+        assert_eq!(win.param_loc(4, 0, &v), ParamLoc::Stack);
+    }
+
+    #[test]
     fn win64_register_file_keeps_xmm6_plus_for_the_callee() {
         let info = &*tables::REGINFO_WIN64;
         assert!(info.pregs.iter().any(|p| p.preg == PReg::gpr(regs::RDI) && p.callee_saved));
@@ -529,9 +591,18 @@ mod tests {
     }
 }
 
+/// A 16-byte struct whose bytes are one vector. The psABI classifies
+/// the vector's second eightbyte SSEUP, so the whole aggregate travels
+/// in one XMM register, unlike a two-float struct (two XMM registers).
+fn struct_is_vector(ty: &Ty) -> bool {
+    let Ty::Struct { fields, size, .. } = ty else { return false };
+    *size == 16 && fields.iter().any(|f| matches!(f, Ty::Vector { .. }))
+}
+
 /// SysV eightbyte classification of a small by-value struct: for each
-/// 8-byte chunk, SSE if any floating field overlaps it, else INTEGER
-/// (integer wins ties). `None` when the layout is not representable.
+/// 8-byte chunk, SSE if any floating or vector field overlaps it, else
+/// INTEGER (integer wins ties). `None` when the layout is not
+/// representable.
 pub(crate) fn struct_pieces(ty: &Ty) -> Option<Vec<(crate::machine::RegClass, u64)>> {
     let Ty::Struct { fields, offsets, .. } = ty else { return None };
     let size = ty.size_bytes();
@@ -542,7 +613,7 @@ pub(crate) fn struct_pieces(ty: &Ty) -> Option<Vec<(crate::machine::RegClass, u6
         let mut sse = true;
         for (f, off) in fields.iter().zip(offsets.iter()) {
             let f_end = off + f.size_bytes();
-            if *off < end && f_end > base && !matches!(f, Ty::Float(_)) {
+            if *off < end && f_end > base && !matches!(f, Ty::Float(_) | Ty::Vector { .. }) {
                 sse = false;
             }
         }

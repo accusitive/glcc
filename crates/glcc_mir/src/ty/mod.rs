@@ -296,10 +296,10 @@ pub fn ty_align(ty: &Ty) -> u64 {
         },
         Ty::Ptr { bits, .. } => ((*bits as u64).max(8) / 8).min(16),
         Ty::BuiltinVaList { align, .. } => *align,
-        // Vectors are register values, never C objects, so only the lane
-        // alignment is meaningful; anything storing a whole vector uses
-        // the address the scalar accesses it replaces would have had.
-        Ty::Vector { elem, .. } => ty_align(elem),
+        // A vector is a C object when a struct or array contains one,
+        // and it keeps its full-width (capped at 16-byte) alignment, as
+        // the GNU vector extension specifies.
+        Ty::Vector { elem, lanes } => (elem.size_bytes() * (*lanes as u64)).clamp(1, 16),
         Ty::Array { elem, .. } => ty_align(elem),
         Ty::Struct { fields, .. } => fields.iter().map(ty_align).max().unwrap_or(1),
     }
