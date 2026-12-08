@@ -592,6 +592,11 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
         scale_at: (usize, usize),
     }
     let mut rewrites: Vec<Rewrite> = Vec::new();
+    // An add location can be rewritten by only one candidate: when
+    // both operands are scaled results, the loser's lea would use
+    // the winner's scaled operand as its base while the winner's
+    // scaling instruction is deleted -- a dangling use.
+    let mut claimed: HashSet<(usize, usize)> = HashSet::new();
     for (bi, block) in f.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
             let Some((scaled, source, scale)) = isa.scaled_index(inst) else { continue };
@@ -617,12 +622,17 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
                     ok = false;
                     break;
                 };
+                if claimed.contains(&(ubi, uii)) {
+                    ok = false;
+                    break;
+                }
                 if pending.iter().any(|r: &Rewrite| r.at == (ubi, uii)) {
                     continue;
                 }
                 pending.push(Rewrite { at: (ubi, uii), dst, base, index: source, scale, scale_at: (bi, ii) });
             }
             if ok {
+                claimed.extend(pending.iter().map(|r| r.at));
                 rewrites.extend(pending);
             }
         }

@@ -67,6 +67,33 @@ b0:
     assert!(load.contains("*4"), "expected a scaled index memory operand:\n{asm}");
 }
 
+/// Regression: an add whose *both* operands are scaled index values
+/// (`(a << 3) + (b << 1)`) was claimed by two fold candidates. The
+/// second rewrite overwrote the first's lea but left the first's
+/// scaled operand as its base while that scaling was deleted --
+/// regalloc2 then failed with EntryLivein on SQLite's
+/// `balance_nonroot`. Only one candidate may claim an add location.
+#[test]
+fn add_of_two_scaled_operands_keeps_one_scaling() {
+    let asm = listing(
+        r#"
+.func @load_two_scaled sig=(i64, i64) -> i32
+.params %0:i64, %1:i64
+b0:
+  %2:i64 = shl %0, 3
+  %3:i64 = shl %1, 1
+  %4:i64 = add %2, %3
+  %5:ptr(i32) = inttoptr %4
+  %6:i32 = load %5
+  ret %6
+"#,
+    );
+    let load = asm.lines().find(|l| l.contains("load ")).expect("a load");
+    assert!(load.contains("*8"), "one scaling should fold into the load's scaled index:\n{asm}");
+    let scalings = asm.lines().filter(|l| l.contains("imul") || l.contains("shl")).count();
+    assert_eq!(scalings, 1, "exactly one scaling must remain (the other's result is the lea base):\n{asm}");
+}
+
 #[test]
 fn two_operand_address_folds_into_the_memory_operand() {
     let asm = listing(
