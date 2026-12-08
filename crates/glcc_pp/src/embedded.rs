@@ -48,9 +48,11 @@ pub(crate) fn lookup(name: &str) -> Option<&'static str> {
     })
 }
 
-/// The synthetic path an embedded header resolves to.
+/// The synthetic path an embedded header resolves to. Built with a
+/// literal `/` rather than `Path::join` so linemarkers read the same
+/// on Windows (where `join` would substitute `\`).
 pub(crate) fn path(name: &str) -> PathBuf {
-    Path::new(EMBEDDED_DIR).join(name)
+    PathBuf::from(format!("{EMBEDDED_DIR}/{name}"))
 }
 
 /// Whether `path` names an embedded header, and its lookup name.
