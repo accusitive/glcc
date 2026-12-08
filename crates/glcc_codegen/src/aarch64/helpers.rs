@@ -21,15 +21,6 @@ pub(super) fn float_width(mir: &Function, v: Value) -> Width {
     }
 }
 
-/// F128 arithmetic/conversion panics loudly until the quad libcall
-/// pass; loads, stores, calls, returns, and va_arg of F128 values
-/// ride the 128-bit register moves instead. F80 never appears here.
-pub(super) fn check_no_quad(ty: &Ty) {
-    if matches!(ty, Ty::Float(FloatKind::F128 | FloatKind::F80)) {
-        panic!("glcc native backend: {ty:?} arithmetic is not yet supported on aarch64");
-    }
-}
-
 /// Canonicalize a narrow (sub-32-bit) value into a clean W32 register:
 /// signed interpretation sign-extends, unsigned/equality zero-extends.
 /// 32-bit and wider values pass through untouched.

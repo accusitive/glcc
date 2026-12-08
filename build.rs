@@ -112,7 +112,7 @@ fn main() {
     // `$GLCC` selects the binary the runtimes are staged with; watching
     // it re-runs staging when that selection changes.
     println!("cargo:rerun-if-env-changed=GLCC");
-    if cfg!(target_arch = "x86_64") {
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         println!("cargo:rerun-if-changed=rt/softfloat");
     }
     stage_headers(&root);
@@ -154,7 +154,7 @@ fn stage_elf(root: &Path) {
         println!("cargo:warning=no C compiler (cc); skipping glccrt.o staging");
         return;
     };
-    let ld = if cfg!(target_arch = "x86_64") {
+    let ld = if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         match find_tool("", "ld") {
             Some(ld) => Some(ld),
             None => {
@@ -448,7 +448,7 @@ fn is_fresh(out: &Path, root: &Path) -> bool {
     if !runtime.is_ok_and(|t| t <= out_time) {
         return false;
     }
-    if !cfg!(target_arch = "x86_64") {
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
         return true;
     }
     let Ok(entries) = std::fs::read_dir(root.join("rt/softfloat")) else {
@@ -478,6 +478,29 @@ fn compile(cc: &OsString, src: &Path, out: &Path) {
 /// the asm runtime; entries are renamed `__glcc_*` so they never
 /// collide with (or depend on) toolchain runtimes.
 fn combine_softfloat(cc: &OsString, ld: &OsString, root: &Path, out: &Path) {
+    // AArch64 hosts stage only the quad subset (no x87 TUs); the
+    // native backend's F128 lowering calls these `__glcc_*tf*` entries.
+    const AARCH64_TUS: [&str; 19] = [
+        "addtf3",
+        "subtf3",
+        "multf3",
+        "divtf3",
+        "extenddftf2",
+        "extendsftf2",
+        "trunctfdf2",
+        "trunctfsf2",
+        "floatsitf",
+        "floatunsitf",
+        "floatditf",
+        "floatunditf",
+        "fixtfsi",
+        "fixunstfsi",
+        "fixtfdi",
+        "fixunstfdi",
+        "clzti2",
+        "glcc-quad-cmp",
+        "glcc-fe",
+    ];
     const TUS: [&str; 25] = [
         "addtf3",
         "subtf3",
@@ -508,7 +531,8 @@ fn combine_softfloat(cc: &OsString, ld: &OsString, root: &Path, out: &Path) {
     let dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR")).join("softfloat");
     std::fs::create_dir_all(&dir).expect("cannot create softfloat objdir");
     let mut objects = Vec::new();
-    for tu in TUS {
+    let tus: &[&str] = if cfg!(target_arch = "aarch64") { &AARCH64_TUS } else { &TUS };
+    for tu in tus {
         let obj = dir.join(format!("{tu}.o"));
         let status = Command::new(cc)
             .args(CC_FLAGS)

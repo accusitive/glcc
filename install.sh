@@ -40,20 +40,31 @@ esac
   -fno-asynchronous-unwind-tables -fno-stack-protector $AS_FLAGS \
   "$ROOT/rt/glccrt.c" -o "$LIB/glccrt.o"
 
-if [ "$(uname -m)" = "x86_64" ]; then
+case "$(uname -m)" in
+x86_64 | aarch64)
   # Vendored soft-float for quad/int128 low-level ops (entries renamed
   # `__glcc_*`, see rt/softfloat/glcc-fe.c): one object per TU, combined
   # into glccrt.o behind the asm runtime. Flags are inline (not in a
-  # variable) so any Bourne shell splits them correctly.
+  # variable) so any Bourne shell splits them correctly. AArch64 hosts
+  # stage only the quad subset (no x87 TUs).
   SF_D="$LIB/softfloat-tmp"
   mkdir -p "$SF_D"
-  for src in addtf3 subtf3 multf3 divtf3 \
+  if [ "$(uname -m)" = "aarch64" ]; then
+    SF_SRC="addtf3 subtf3 multf3 divtf3 \
+             extenddftf2 extendsftf2 trunctfdf2 trunctfsf2 \
+             floatsitf floatunsitf floatditf floatunditf \
+             fixtfsi fixunstfsi fixtfdi fixunstfdi clzti2 \
+             glcc-quad-cmp glcc-fe"
+  else
+    SF_SRC="addtf3 subtf3 multf3 divtf3 \
              extenddftf2 extendsftf2 trunctfdf2 trunctfsf2 \
              extendxftf2 trunctfxf2 \
              floatsitf floatunsitf floatditf floatunditf \
              fixtfsi fixunstfsi fixtfdi fixunstfdi \
              floattixf floatuntixf fixxfti fixunsxfti clzti2 \
-             glcc-quad-cmp glcc-fe; do
+             glcc-quad-cmp glcc-fe"
+  fi
+  for src in $SF_SRC; do
     cc -c -Os -fPIC -ftls-model=initial-exec \
       -fno-asynchronous-unwind-tables -fno-stack-protector \
       -I"$ROOT/rt/softfloat" \
@@ -74,7 +85,8 @@ if [ "$(uname -m)" = "x86_64" ]; then
   ld -r "$LIB/glccrt.o" "$SF_D"/*.o -o "$LIB/glccrt-combined.o"
   mv "$LIB/glccrt-combined.o" "$LIB/glccrt.o"
   rm -rf "$SF_D"
-fi
+  ;;
+esac
 
 # EDG's C++ runtime, built into the checkout's target dir by edg-sys.
 # (Cargo build dirs are `build/edg-sys-<hash>/out/` or `build/edg-sys/<hash>/out/`

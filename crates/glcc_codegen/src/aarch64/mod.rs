@@ -13,8 +13,8 @@
 //!   keeping every branch field a patchable imm26.
 //! * Composites over 16 bytes cross calls by reference: the call hook
 //!   copies the bytes into a stack temporary and passes its address.
-//! * `long double` is F128 here; its arithmetic panics until the quad
-//!   libcall pass (census-tallied, like F80 on x86-64).
+//! * `long double` is F128 here; its arithmetic and conversions ride
+//!   the vendored `__glcc_*tf*` soft-float helpers in q registers.
 
 pub mod abi;
 pub mod enc;

@@ -21,8 +21,7 @@ impl AbiImpl for Aapcs64 {
             Ty::Void => RetLoc::Void,
             Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => RetLoc::Reg(PReg::gpr(0)),
             Ty::Bool => RetLoc::Reg(PReg::gpr(0)),
-            // F128 returns in v0 per AAPCS64; its arithmetic panics
-            // elsewhere until the quad libcall pass.
+            // F128 returns in v0 per AAPCS64.
             Ty::Float(_) => RetLoc::Reg(PReg::vec(0)),
             Ty::Struct { .. } if hfa_pieces(ty).is_some() => {
                 let pieces = hfa_pieces(ty).expect("checked above");

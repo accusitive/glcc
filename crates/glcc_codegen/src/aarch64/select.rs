@@ -10,8 +10,8 @@ use super::arith::{alu, count_zeros, divide, mulh, shift};
 use super::call::call;
 use super::cond::{cond_cc, emit_icmp};
 use super::enc;
-use super::float::{fcmp, fusable_fcmp, single_cond_fcmp};
-use super::helpers::{check_no_quad, float_width};
+use super::float::{check_no_f80, fcmp, fusable_fcmp, is_quad_ty, quad_binop, quad_conv, quad_fneg, quad_select, quad_unop, single_cond_fcmp};
+use super::helpers::float_width;
 use super::mem::{addr, copy_bytes, gep, mem_intrinsic};
 use super::tables::{Op, op_id};
 use super::vaarg::{va_arg, va_start};
@@ -204,6 +204,12 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             // Baseline ARMv8-A has no rounding instruction, so these go
             // through libm.
             let src = single_value(mir, inst);
+            check_no_f80(&mir.values[src].ty);
+            if is_quad_ty(&mir.values[src].ty) {
+                let name = if matches!(kind, InstKind::Ceil(_)) { "ceill" } else { "floorl" };
+                quad_unop(sel, mir, inst, name);
+                return true;
+            }
             let dst = result_vreg(sel, mir, inst);
             let arg = sel.value_vreg(mir, src);
             let name = match (kind, is_f64(mir, src)) {
@@ -223,7 +229,15 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::FAdd(..) | InstKind::FSub(..) | InstKind::FMul(..) | InstKind::FDiv(..) | InstKind::FNeg(_) => {
-            check_no_quad(&mir.values[single_value(mir, inst)].ty);
+            check_no_f80(&mir.values[single_value(mir, inst)].ty);
+            if is_quad_ty(&mir.values[single_value(mir, inst)].ty) {
+                if matches!(kind, InstKind::FNeg(_)) {
+                    quad_fneg(sel, mir, inst);
+                } else {
+                    quad_binop(sel, mir, inst);
+                }
+                return true;
+            }
             let (op, a, b) = match kind {
                 InstKind::FAdd(a, b) => (Op::FAddRR, *a, *b),
                 InstKind::FSub(a, b) => (Op::FSubRR, *a, *b),
@@ -246,7 +260,11 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::Sqrt(_) => {
-            check_no_quad(&mir.values[single_value(mir, inst)].ty);
+            check_no_f80(&mir.values[single_value(mir, inst)].ty);
+            if is_quad_ty(&mir.values[single_value(mir, inst)].ty) {
+                quad_unop(sel, mir, inst, "sqrtl");
+                return true;
+            }
             let src_v = single_value(mir, inst);
             let src = single_operand(sel, mir, inst);
             let dst = result_vreg(sel, mir, inst);
@@ -259,7 +277,11 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::SItoF(_) | InstKind::UItoF(_) => {
-            check_no_quad(&mir.values[mir.insts[inst].result.expect("cast has a result")].ty);
+            check_no_f80(&mir.values[mir.insts[inst].result.expect("cast has a result")].ty);
+            if is_quad_ty(&mir.values[mir.insts[inst].result.expect("cast has a result")].ty) {
+                quad_conv(sel, mir, inst);
+                return true;
+            }
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
             let to_f64 = matches!(mir.values[mir.insts[inst].result.expect("cast has a result")].ty, Ty::Float(FloatKind::F64));
             let bits = scalar_bits_of(mir, single_value(mir, inst));
@@ -275,7 +297,11 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::SFtoI(_) | InstKind::UFtoI(_) => {
-            check_no_quad(&mir.values[single_value(mir, inst)].ty);
+            check_no_f80(&mir.values[single_value(mir, inst)].ty);
+            if is_quad_ty(&mir.values[single_value(mir, inst)].ty) {
+                quad_conv(sel, mir, inst);
+                return true;
+            }
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
             let op = if matches!(kind, InstKind::SFtoI(_)) { Op::Fcvtzs } else { Op::Fcvtzu };
             let dst_bits = scalar_bits_of(mir, mir.insts[inst].result.expect("cast has a result"));
@@ -291,8 +317,12 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::Fptrunc(_) | InstKind::Fpext(_) => {
-            check_no_quad(&mir.values[mir.insts[inst].result.expect("cast has a result")].ty);
-            check_no_quad(&mir.values[single_value(mir, inst)].ty);
+            check_no_f80(&mir.values[mir.insts[inst].result.expect("cast has a result")].ty);
+            check_no_f80(&mir.values[single_value(mir, inst)].ty);
+            if is_quad_ty(&mir.values[mir.insts[inst].result.expect("cast has a result")].ty) || is_quad_ty(&mir.values[single_value(mir, inst)].ty) {
+                quad_conv(sel, mir, inst);
+                return true;
+            }
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
             let op = match kind {
                 InstKind::Fptrunc(_) => Op::FCvtDS, // f64 -> f32
@@ -460,7 +490,11 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let then_vr = sel.value_vreg(mir, then_val);
     let else_vr = sel.value_vreg(mir, else_val);
     if matches!(mir.values[mir.insts[inst].result.expect("select has a result")].ty, Ty::Float(_)) {
-        check_no_quad(&mir.values[then_val].ty);
+        check_no_f80(&mir.values[then_val].ty);
+        if is_quad_ty(&mir.values[then_val].ty) {
+            quad_select(sel, mir, inst, then_vr, else_vr);
+            return;
+        }
         let width = float_width(mir, then_val);
         let mut cc: Option<u8> = None;
         if let Some((pred, a, b)) = fusable_fcmp(sel, mir, cond) {

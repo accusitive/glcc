@@ -1,10 +1,11 @@
 // glcc soft-float glue: rounding-mode query and inexact raising for
 // the vendored quad-add path. Implemented against the x87 control
-// and status words directly (no libc link dependency, so the runtime
-// links clean): `fesetround` programs the x87 RC bits, which is what
-// is read back, and the inexact divide sets SW.PE exactly like the
-// `F80` helpers raise it through hardware. (The pure-integer quad
-// paths elsewhere likewise leave MXCSR alone.)
+// and status words directly on x86-64, and the FPCR/FPSR on aarch64
+// (no libc link dependency, so the runtime links clean):
+// `fesetround` programs those fields, which is what is read back,
+// and the inexact divide sets the sticky inexact bit exactly like
+// the `F80` helpers raise it through hardware. (The pure-integer
+// quad paths elsewhere likewise leave MXCSR alone.)
 //
 // The `softfloat/` directory vendors llvm-project compiler-rt
 // (release 19.1, Apache-2.0 WITH LLVM-exception; per-file license
@@ -43,6 +44,34 @@
 // same subset with glcc itself (`QUAD_TUS` in `build.rs`).
 #include "fp_mode.h"
 
+#if defined(__aarch64__)
+__attribute__((visibility("hidden"))) CRT_FE_ROUND_MODE __fe_getround(void) {
+  // FPCR RMode field (bits 23:22): 00 nearest, 01 up, 10 down, 11
+  // toward zero. This is what `fesetround` programs, so soft-float
+  // follows the live mode like the hardware paths do.
+  unsigned long long fpcr;
+  __asm__("mrs %0, fpcr" : "=r"(fpcr));
+  switch ((fpcr >> 22) & 3) {
+  case 1:
+    return CRT_FE_UPWARD;
+  case 2:
+    return CRT_FE_DOWNWARD;
+  case 3:
+    return CRT_FE_TOWARDZERO;
+  default:
+    return CRT_FE_TONEAREST;
+  }
+}
+
+__attribute__((visibility("hidden"))) int __fe_raise_inexact(void) {
+  // One genuinely-inexact divide sets the FPSR inexact bit.
+  volatile double one = 1.0;
+  volatile double three = 3.0;
+  volatile double inexact = one / three;
+  (void)inexact;
+  return 0;
+}
+#else
 __attribute__((visibility("hidden"))) CRT_FE_ROUND_MODE __fe_getround(void) {
   // x87 control word RC field: 00 nearest, 01 down, 10 up, 11 toward
   // zero. This is what `fesetround` programs, so soft-float follows
@@ -72,3 +101,4 @@ __attribute__((visibility("hidden"))) int __fe_raise_inexact(void) {
                    : "st");
   return 0;
 }
+#endif
