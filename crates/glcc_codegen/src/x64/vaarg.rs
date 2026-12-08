@@ -8,86 +8,165 @@ use super::mem::copy_bytes;
 use super::regs;
 use super::tables::{Op, op_id};
 
-/// va_arg of a small aggregate: INTEGER-class pieces are fetched
-/// whole from the register save area when the cursor plus the argument
-/// size still fits (48-byte GP area), else from the overflow area;
-/// memory-class aggregates always come from the overflow area. The
-/// result value is the fresh home slot's address.
+/// va_arg of an aggregate (SysV register save area).
+///
+/// Pieces up to 16 bytes classify per eightbyte like a named argument:
+/// INTEGER pieces occupy successive 8-byte GP save slots, SSE pieces
+/// successive 16-byte XMM save slots (only the piece's own bytes at
+/// the slot's base are the argument's). The register path is taken
+/// only when both cursors still have room for every piece; otherwise
+/// the whole argument comes from the overflow area, whose cursor is
+/// aligned to the argument's stack alignment and advances by the
+/// argument size rounded up to eightbytes. Aggregates over 16 bytes
+/// (and non-struct aggregates, which have no pieces) always take the
+/// overflow path. Register cursors advance only on the register path.
+/// The result value is the fresh home slot's address.
 fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     let InstKind::VaArg { ap: ap_val } = mir.insts[inst].kind else { unreachable!() };
     let res = mir.insts[inst].result.expect("va_arg has a result");
     let ty = mir.values[res].ty.clone();
     let size = ty.size_bytes();
-    if size > 16 {
-        panic!("glcc native backend: va_arg of {ty:?} is not yet supported");
-    }
-    let Some(pieces) = abi::struct_pieces(&ty) else {
-        panic!("glcc native backend: va_arg of {ty:?} is not yet supported");
-    };
-    if pieces.iter().any(|(c, _)| *c != crate::machine::RegClass::Gpr) {
-        panic!("glcc native backend: va_arg of {ty:?} with float pieces is not yet supported");
-    }
+    let pieces = if size <= 16 { abi::struct_pieces(&ty) } else { None };
     let ap_addr = sel.value_vreg(mir, ap_val);
-    let mem = |sel: &mut FuncSel, base: crate::machine::Reg, disp: i64, dst: crate::machine::VReg| {
+    let load = |sel: &mut FuncSel, disp: i64, width: Width, dst: crate::machine::VReg| {
         sel.emit(MInst::new(
             op_id(Op::Load),
-            Width::W64,
-            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(crate::machine::MemOperand { base: Some(base), index: None, scale: 0, disp, sym: None })],
+            width,
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(ap_addr)), index: None, scale: 0, disp, sym: None })],
         ));
     };
-    let off = sel.alloc_vreg();
-    mem(sel, Reg::V(ap_addr), 0, off);
-    let save = sel.alloc_vreg();
-    mem(sel, Reg::V(ap_addr), 16, save);
-    let off64 = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::MovRR), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(off64)), Operand::Reg(Reg::V(off))]));
-    let reg_addr = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::AddRR), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(reg_addr)), Operand::Reg(Reg::V(save)), Operand::Reg(Reg::V(off64))]));
+    // Defined once by the Cmov, whose dst is reuse-tied to its false
+    // operand; the caller emits the compare immediately before it.
+    let cmov_sel = |sel: &mut FuncSel, false_v: crate::machine::VReg, true_v: crate::machine::VReg, cc: i64| {
+        let dst = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::Cmov), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(false_v)), Operand::Reg(Reg::V(true_v)), Operand::Imm(cc)]));
+        dst
+    };
+    let ovf_step = size.next_multiple_of(8) as i64;
+    // The overflow cursor, aligned the way the caller aligned the
+    // stack slot (see `stack_arg_align` in the call path).
     let ovf = sel.alloc_vreg();
-    mem(sel, Reg::V(ap_addr), 8, ovf);
-    // Fits when gp_offset + size <= 48. The cursor is slot-aligned, so
-    // the equality case matters: cc 0x6 (BE), where the scalar path's
-    // B (0x2) suffices only because its step is the full slot.
-    sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(off)), Operand::Imm(48 - size as i64)]));
-    // addr = fits ? reg_addr : ovf: defined once by the Cmov, whose
-    // dst is reuse-tied to the overflow (false) path. A preceding MOVE
-    // into the same vreg would be a second def and break SSA.
-    let addr = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Cmov), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Reg(Reg::V(ovf)), Operand::Reg(Reg::V(reg_addr)), Operand::Imm(0x6)]));
-    // Home the bytes.
+    load(sel, 8, Width::W64, ovf);
+    let align = abi::stack_arg_align(&ty);
+    let align = if align > 0 && align & (align - 1) == 0 { align } else { 8 };
+    let aligned_ovf = if align > 1 {
+        let plus = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::AddI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(plus)), Operand::Reg(Reg::V(ovf)), Operand::Imm(align - 1)]));
+        let aligned = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::AndI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(aligned)), Operand::Reg(Reg::V(plus)), Operand::Imm(-align)]));
+        aligned
+    } else {
+        ovf
+    };
     let slot = sel.ensure_slot(res, size.max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
-    let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
-    let src = crate::machine::MemOperand { base: Some(Reg::V(addr)), index: None, scale: 0, disp: 0, sym: None };
-    copy_bytes(sel, &dst, &src, size, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
-    // Advance: the GP cursor moves a full slot (8) when the register
-    // path was taken; the overflow area always absorbs the whole
-    // aligned argument otherwise.
-    let step = size.next_multiple_of(8) as i64;
-    let new_off = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::AddI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(new_off)), Operand::Reg(Reg::V(off)), Operand::Imm(step)]));
-    let off_m = sel.mem_of(mir, ap_val);
-    sel.emit(MInst::new(
-        op_id(Op::Store),
-        Width::W32,
-        smallvec::smallvec![Operand::Reg(Reg::V(new_off)), Operand::Mem(off_m)],
-    ));
-    // Overflow cursor only moves when the register path was not taken:
-    // bumped = fits ? ovf : ovf + step. The compare is re-emitted —
-    // copy_bytes and the cursor store clobbered the flags — and the
-    // Cmov's dst is reuse-tied to ovf, so cc 0x7 (strictly above,
-    // equality stays on the register path) brings in ovf + step.
-    let plus = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::AddI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(plus)), Operand::Reg(Reg::V(ovf)), Operand::Imm(step)]));
-    sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(off)), Operand::Imm(48 - size as i64)]));
-    let bumped = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Cmov), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(bumped)), Operand::Reg(Reg::V(ovf)), Operand::Reg(Reg::V(plus)), Operand::Imm(0x7)]));
+    let home = |disp: i64| crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp, sym: None };
+    let copy_align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64;
+
+    let Some(pieces) = pieces else {
+        // Overflow only: copy the whole argument and advance.
+        let src = crate::machine::MemOperand { base: Some(Reg::V(aligned_ovf)), index: None, scale: 0, disp: 0, sym: None };
+        copy_bytes(sel, &home(0), &src, size, copy_align);
+        let next = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::AddI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(next)), Operand::Reg(Reg::V(aligned_ovf)), Operand::Imm(ovf_step)]));
+        let mut ovf_m = sel.mem_of(mir, ap_val);
+        ovf_m.disp += 8;
+        sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(next)), Operand::Mem(ovf_m)]));
+        return true;
+    };
+
+    // Both cursors, as clean 64-bit values, and whether the register
+    // save area still has room for every piece. Fits is materialized
+    // as 0/1 so each per-piece select can re-derive flags from it.
+    let gp_need = pieces.iter().filter(|(c, _)| *c == crate::machine::RegClass::Gpr).count() as i64;
+    let fp_need = pieces.len() as i64 - gp_need;
+    let gp_off = sel.alloc_vreg();
+    load(sel, 0, Width::W32, gp_off);
+    let fp_off = sel.alloc_vreg();
+    load(sel, 4, Width::W32, fp_off);
+    let save = sel.alloc_vreg();
+    load(sel, 16, Width::W64, save);
+    let extend = |sel: &mut FuncSel, v: crate::machine::VReg| {
+        let wide = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::MovRR), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(wide)), Operand::Reg(Reg::V(v))]));
+        wide
+    };
+    let gp64 = extend(sel, gp_off);
+    let fp64 = extend(sel, fp_off);
+    let zero = sel.alloc_vreg();
+    sel.emit(MInst::new(sel.isa.const_move_op(0), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(zero)), Operand::Imm(0)]));
+    let one = sel.alloc_vreg();
+    sel.emit(MInst::new(sel.isa.const_move_op(1), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(one)), Operand::Imm(1)]));
+    // cc 0x6 (BE): cursor <= limit, unsigned — the equality case is
+    // the last slot that still fits.
+    sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(gp_off)), Operand::Imm(48 - 8 * gp_need)]));
+    let fits_gp = cmov_sel(sel, zero, one, 0x6);
+    sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(fp_off)), Operand::Imm(176 - 16 * fp_need)]));
+    let fits = cmov_sel(sel, zero, fits_gp, 0x6);
+
+    // Home each piece from its save slot or from the overflow area.
+    let (mut gp_idx, mut fp_idx) = (0i64, 0i64);
+    let mut piece_off = 0i64;
+    for (class, piece_len) in &pieces {
+        let (cursor, stride, idx) = match class {
+            crate::machine::RegClass::Vec => {
+                let i = fp_idx;
+                fp_idx += 1;
+                (fp64, 16, i)
+            }
+            _ => {
+                let i = gp_idx;
+                gp_idx += 1;
+                (gp64, 8, i)
+            }
+        };
+        let at_cursor = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::AddRR), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(at_cursor)), Operand::Reg(Reg::V(save)), Operand::Reg(Reg::V(cursor))]));
+        let reg_src = if stride * idx > 0 {
+            let a = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::AddI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(at_cursor)), Operand::Imm(stride * idx)]));
+            a
+        } else {
+            at_cursor
+        };
+        let ovf_src = if piece_off > 0 {
+            let a = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::AddI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(aligned_ovf)), Operand::Imm(piece_off)]));
+            a
+        } else {
+            aligned_ovf
+        };
+        sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(fits)), Operand::Imm(0)]));
+        let src_v = cmov_sel(sel, ovf_src, reg_src, 0x5);
+        let src = crate::machine::MemOperand { base: Some(Reg::V(src_v)), index: None, scale: 0, disp: 0, sym: None };
+        copy_bytes(sel, &home(piece_off), &src, *piece_len, copy_align);
+        piece_off += *piece_len as i64;
+    }
+
+    // Advance each cursor only on the path that consumed it. The
+    // compares are re-emitted per select: the intervening adds and
+    // stores clobbered the flags.
+    let advance = |sel: &mut FuncSel, cursor: crate::machine::VReg, step: i64, disp: i64, width: Width| {
+        if step == 0 {
+            return;
+        }
+        let bumped = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::AddI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(bumped)), Operand::Reg(Reg::V(cursor)), Operand::Imm(step)]));
+        sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(fits)), Operand::Imm(0)]));
+        let next = cmov_sel(sel, cursor, bumped, 0x5);
+        let mut m = sel.mem_of(mir, ap_val);
+        m.disp += disp;
+        sel.emit(MInst::new(op_id(Op::Store), width, smallvec::smallvec![Operand::Reg(Reg::V(next)), Operand::Mem(m)]));
+    };
+    advance(sel, gp64, 8 * gp_need, 0, Width::W32);
+    advance(sel, fp64, 16 * fp_need, 4, Width::W32);
+    // Overflow cursor: aligned_ovf + step when taken from overflow.
+    let ovf_next = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::AddI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(ovf_next)), Operand::Reg(Reg::V(aligned_ovf)), Operand::Imm(ovf_step)]));
+    sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(fits)), Operand::Imm(0)]));
+    let ovf_stored = cmov_sel(sel, ovf_next, ovf, 0x5);
     let mut ovf_m = sel.mem_of(mir, ap_val);
     ovf_m.disp += 8;
-    sel.emit(MInst::new(
-        op_id(Op::Store),
-        Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(bumped)), Operand::Mem(ovf_m)],
-    ));
+    sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(ovf_stored)), Operand::Mem(ovf_m)]));
     true
 }
 

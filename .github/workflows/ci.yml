@@ -115,7 +115,7 @@ jobs:
         run: ./tools/ctestsuite.bash --targets=x86_64 --no-build
       - name: C test suite (native, x86-64)
         if: matrix.name == 'linux-x86_64'
-        run: ./tools/ctestsuite.bash --targets=x86_64 --no-build --allow=00204
+        run: ./tools/ctestsuite.bash --targets=x86_64 --no-build
         env:
           CFLAGS_EXTRA: -fbackend=native
       - name: C test suite (cranelift, aarch64)

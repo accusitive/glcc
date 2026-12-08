@@ -48,8 +48,8 @@ driver and make-runner tests find them next to their test executables.
 - **c-testsuite, both backends** — each runner tests its own architecture
   natively: `--targets=x86_64` on x86-64 and `--targets=aarch64` on aarch64
   (the script runs aarch64 on an aarch64 host without zig/qemu). Test
-  `00204` is a known `va_arg` gap in the native backend and is explicitly
-  allowed on both.
+  `00204` is explicitly allowed only on aarch64 (native `va_arg` gap
+  there); x86-64 passes it on both backends.
 - **Browser module (wasm32, x86-64)** — `tools/build-wasm.sh` builds
   `glcc_explorer` for `wasm32-unknown-unknown` and `wasm-smoke.mjs` compiles
   a program for every target. This is the same build Pages publishes, so
@@ -118,7 +118,7 @@ cargo test --workspace --locked --features glcc/cranelift
 # c-testsuite for the host architecture (x86_64 or aarch64), both backends.
 ./tools/ctestsuite.bash --targets=x86_64 --no-build
 CFLAGS_EXTRA=-fbackend=native \
-    ./tools/ctestsuite.bash --targets=x86_64 --no-build --allow=00204
+    ./tools/ctestsuite.bash --targets=x86_64 --no-build
 
 # Make runner and its GNU make compatibility suite.
 cargo test -p glcc_make
