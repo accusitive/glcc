@@ -115,6 +115,19 @@ b0:
   %3:v4xf32 = fadd %2, %0
   %4:v4xf32 = fadd %3, %1
   ret %4
+
+.func @vwrap sig=(struct<16>{0:v4xf32}) -> struct<16>{0:v4xf32}
+.params %0:struct<16>{0:v4xf32}
+b0:
+  %2:ptr(struct<16>{0:v4xf32}) = alloca struct<16>{0:v4xf32}
+  %3:ptr(v4xf32) = gep %2, field 0
+  store %2, %0
+  %4:v4xf32 = load %3
+  %5:v4xf32 = splat f32:0x40400000
+  %6:v4xf32 = fmul %4, %5
+  store %3, %6
+  %7:struct<16>{0:v4xf32} = load %2
+  ret %7
 "#;
 
 const MAIN_C: &str = r#"
@@ -135,6 +148,9 @@ void vfcmp(float *a, float *b, int *o);
 
 typedef float v4sf __attribute__((vector_size(16)));
 v4sf vargret(v4sf, v4sf);
+
+struct S { v4sf v; };
+struct S vwrap(struct S);
 
 int main(void) {
     int a[4] = {1, 2, 3, 4};
@@ -189,6 +205,11 @@ int main(void) {
     v4sf vb = {10.0f, 20.0f, 30.0f, 40.0f};
     v4sf vr = vargret(va, vb);
     printf("argret %.1f %.1f %.1f %.1f\n", vr[0], vr[1], vr[2], vr[3]);
+
+    struct S s;
+    s.v = (v4sf){1.0f, 2.0f, 3.0f, 4.0f};
+    s = vwrap(s);
+    printf("wrap %.1f %.1f %.1f %.1f\n", s.v[0], s.v[1], s.v[2], s.v[3]);
     return 0;
 }
 "#;
@@ -226,6 +247,7 @@ cmp -1 -1 -1 0
 fneg -1.5 2.5 -0.0 0.0
 fcmp -1 -1 -1 -1
 argret 21.0 62.0 123.0 204.0
+wrap 3.0 6.0 9.0 12.0
 ";
     assert_eq!(text, expected);
 }

@@ -548,7 +548,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 // Scalar field: load from agg_addr + offset.
                 let dst = result_vreg(sel, mir, inst);
                 let base = sel.mem_of(mir, *agg);
-                let (op, width) = if crate::sel::is_wide_float(&field_ty) {
+                let (op, width) = if crate::sel::is_wide_float(&field_ty)
+                    || matches!(field_ty, glcc_mir::Ty::Vector { .. })
+                {
                     (Op::MovupsL, Width::W64)
                 } else if matches!(field_ty, glcc_mir::Ty::Float(_)) {
                     (if matches!(field_ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F64)) { Op::MovsdL } else { Op::MovssL }, Width::W64)
@@ -573,13 +575,15 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             if !matches!(mir.values[*agg].def, Def::Const(Const::Undef) | Def::Const(Const::Zero)) {
                 copy_bytes(sel, &dstm, &src, agg_ty.size_bytes(), glcc_mir::ty::ty_align(&agg_ty).max(1) as u64);
             }
-            let field_src = sel.mem_of(mir, *elem);
             let field_dst = crate::machine::MemOperand { disp: off as i64, ..dstm };
             if field_ty.is_aggregate() {
+                let field_src = sel.mem_of(mir, *elem);
                 copy_bytes(sel, &field_dst, &field_src, field_ty.size_bytes(), glcc_mir::ty::ty_align(&field_ty).max(1) as u64);
             } else {
                 let v = sel.value_vreg(mir, *elem);
-                let (op, width) = if crate::sel::is_wide_float(&field_ty) {
+                let (op, width) = if crate::sel::is_wide_float(&field_ty)
+                    || matches!(field_ty, glcc_mir::Ty::Vector { .. })
+                {
                     (Op::MovupsS, Width::W64)
                 } else if matches!(field_ty, glcc_mir::Ty::Float(_)) {
                     (if matches!(field_ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F64)) { Op::MovsdS } else { Op::MovssS }, Width::W64)

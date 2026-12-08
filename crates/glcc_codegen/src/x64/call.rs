@@ -22,6 +22,46 @@ enum CallTarget {
 /// result value's own one, and returns that vreg. An invoke needs this:
 /// its result value is the normal block's parameter, so the parameter's
 /// vreg must be defined by the branch's argument move, not here.
+///
+/// Copy a by-reference argument into a fresh frame temporary and return
+/// the vreg holding that copy's address. The callee may write through
+/// the pointer, so the caller's own object must not be exposed.
+fn by_ref_temp(sel: &mut FuncSel, mir: &Function, arg: Value, ty: &glcc_mir::Ty) -> crate::machine::VReg {
+    let align = glcc_mir::ty::ty_align(ty).max(1).max(8);
+    let slot = sel.slot(ty.size_bytes().max(1) as u32, align as u32);
+    let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+    if matches!(ty, glcc_mir::Ty::Vector { .. }) {
+        // A vector lives whole in an xmm value register, so the
+        // temporary is written from that register rather than
+        // byte-copied from a home slot.
+        let v = sel.value_vreg(mir, arg);
+        sel.emit(MInst::new(
+            op_id(Op::MovupsS),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(dst.clone())],
+        ));
+    } else {
+        let src = sel.mem_of(mir, arg);
+        copy_bytes(sel, &dst, &src, ty.size_bytes(), align);
+    }
+    let addr = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::Lea),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Mem(dst)],
+    ));
+    addr
+}
+
+/// Emit the call instruction with arguments/results as fixed-register
+/// operands: the allocator inserts the argument moves itself and
+/// resolves overlaps between the fixed targets (sequential moves into
+/// argument registers can clobber an argument not yet moved).
+///
+/// `fresh` makes a register result land in a new vreg instead of the
+/// result value's own one, and returns that vreg. An invoke needs this:
+/// its result value is the normal block's parameter, so the parameter's
+/// vreg must be defined by the branch's argument move, not here.
 fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, target: CallTarget, args: &[Value], sig: &glcc_mir::Signature, fresh: bool) -> (usize, Option<crate::machine::VReg>) {
     let mut ops: smallvec::SmallVec<[Operand; 4]> = smallvec::SmallVec::new();
     // Fresh register result vreg, when the caller asked for one.
@@ -143,21 +183,9 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
         match sel.isa.abi().param_loc(gp, fp, &ty) {
             ParamLoc::Reg(preg) if sel.isa.abi().aggregate_by_ref(&ty) => {
                 // The convention passes this aggregate by reference: the
-                // caller's object is copied into a frame temporary and
-                // the argument register carries that copy's address
-                // (the callee may write through it, so it must not be
-                // the caller's own object).
-                let align = glcc_mir::ty::ty_align(&ty).max(1).max(8);
-                let src = sel.mem_of(mir, *arg);
-                let slot = sel.slot(ty.size_bytes().max(1) as u32, align as u32);
-                let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
-                copy_bytes(sel, &dst, &src, ty.size_bytes(), align);
-                let addr = sel.alloc_vreg();
-                sel.emit(MInst::new(
-                    op_id(Op::Lea),
-                    Width::W64,
-                    smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Mem(dst)],
-                ));
+                // argument register carries the address of a caller-made
+                // copy.
+                let addr = by_ref_temp(sel, mir, *arg, &ty);
                 match preg.class {
                     crate::machine::RegClass::Gpr => gp += 1,
                     crate::machine::RegClass::Vec => fp += 1,
@@ -274,17 +302,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             if sel.isa.abi().aggregate_by_ref(ty) {
                 // By-reference aggregate: the outgoing slot holds the
                 // address of a caller-made copy.
-                let align = glcc_mir::ty::ty_align(ty).max(1).max(8);
-                let src = sel.mem_of(mir, *arg);
-                let slot = sel.slot(ty.size_bytes().max(1) as u32, align as u32);
-                let tmp = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
-                copy_bytes(sel, &tmp, &src, ty.size_bytes(), align);
-                let addr = sel.alloc_vreg();
-                sel.emit(MInst::new(
-                    op_id(Op::Lea),
-                    Width::W64,
-                    smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Mem(tmp)],
-                ));
+                let addr = by_ref_temp(sel, mir, *arg, ty);
                 sel.emit(MInst::new(
                     op_id(Op::Store),
                     Width::W64,

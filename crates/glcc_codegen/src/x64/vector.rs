@@ -9,7 +9,7 @@
 use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, Ty, Value};
 
 use crate::machine::{MemOperand, MInst, Operand, Reg, RegClass, VReg, Width};
-use crate::sel::{FuncSel, result_vreg, single_value};
+use crate::sel::{FuncSel, ValLoc, result_vreg, single_value};
 
 use super::tables::{Op, op_id};
 
@@ -60,6 +60,18 @@ fn alloc_vec(sel: &mut FuncSel) -> VReg {
 
 fn move_vec(sel: &mut FuncSel, dst: VReg, src: VReg) {
     sel.emit(MInst::new(op_id(Op::MovupsL), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+}
+
+/// Register holding a vector value. A vector parameter the convention
+/// passes by reference lives in a home slot, not a register, so load it
+/// whole into a fresh xmm register.
+fn vec_reg(sel: &mut FuncSel, mir: &Function, v: Value) -> VReg {
+    if let ValLoc::Slot(slot) = sel.value_loc(mir, v) {
+        let vr = alloc_vec(sel);
+        load_vec(sel, vr, slot, 0);
+        return vr;
+    }
+    sel.value_vreg(mir, v)
 }
 
 fn emit2(sel: &mut FuncSel, op: Op, dst: VReg, a: VReg, b: VReg) {
@@ -130,7 +142,14 @@ pub(super) fn handles(mir: &Function, inst: Inst) -> bool {
     // vector parameters and returns, so their moves are not per-op.
     if matches!(
         mir.insts[inst].kind,
-        InstKind::Call { .. } | InstKind::CallExtern { .. } | InstKind::CallIndirect { .. }
+        InstKind::Call { .. }
+            | InstKind::CallExtern { .. }
+            | InstKind::CallIndirect { .. }
+            // Aggregate moves stay on the generic path, which knows the
+            // field offsets and the aggregate's home slot; a vector field
+            // is just another field there.
+            | InstKind::InsertValue { .. }
+            | InstKind::ExtractValue { .. }
     ) {
         return false;
     }
@@ -155,7 +174,7 @@ pub(super) fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
         }
         InstKind::Store { addr, val, .. } => {
-            let src = sel.value_vreg(mir, *val);
+            let src = vec_reg(sel, mir, *val);
             let mem = sel.mem_of(mir, *addr);
             let op = if vector_ty(&mir.values[*val].ty).is_some() { Op::MovupsS } else { Op::Store };
             let width = if op == Op::MovupsS { VW } else { crate::sel::value_width(&mir.values[*val].ty) };
@@ -203,7 +222,7 @@ pub(super) fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                     src_ty, dst_ty, mir.name
                 );
             }
-            let src_v = sel.value_vreg(mir, src);
+            let src_v = vec_reg(sel, mir, src);
             move_vec(sel, dst, src_v);
         }
         other => panic!(
@@ -245,16 +264,16 @@ fn float_op(op: Elem, elem: &Ty) -> Op {
 fn float_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Value, b: Value) {
     let (elem, _) = vector_ty(&mir.values[a].ty).expect("float vector operand");
     let dst = result_vreg(sel, mir, inst);
-    let av = sel.value_vreg(mir, a);
-    let bv = sel.value_vreg(mir, b);
+    let av = vec_reg(sel, mir, a);
+    let bv = vec_reg(sel, mir, b);
     emit2(sel, float_op(op, elem), dst, av, bv);
 }
 
 fn integer_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Value, b: Value) {
     let (elem, _) = vector_ty(&mir.values[a].ty).expect("integer vector operand");
     let dst = result_vreg(sel, mir, inst);
-    let av = sel.value_vreg(mir, a);
-    let bv = sel.value_vreg(mir, b);
+    let av = vec_reg(sel, mir, a);
+    let bv = vec_reg(sel, mir, b);
     let op = match op {
         Elem::Add if is_float(elem) => return float_binop(sel, mir, inst, Elem::FAdd, a, b),
         Elem::Sub if is_float(elem) => return float_binop(sel, mir, inst, Elem::FSub, a, b),
@@ -327,7 +346,7 @@ fn splat(sel: &mut FuncSel, mir: &Function, inst: Inst, src: Value) {
 
 fn extract_lane(sel: &mut FuncSel, mir: &Function, inst: Inst, vec: Value, lane: u8) {
     let (elem, _) = vector_ty(&mir.values[vec].ty).expect("extractlane vector operand");
-    let src = sel.value_vreg(mir, vec);
+    let src = vec_reg(sel, mir, vec);
     let dst = result_vreg(sel, mir, inst);
     let slot = spill_vec(sel, src);
     let tmp = load_lane(sel, elem, slot, lane as i64 * lane_bytes(elem));
@@ -357,7 +376,7 @@ fn shift(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Value) {
     let (elem, _) = vector_ty(&mir.values[a].ty).expect("shift vector operand");
     let bits = int_bits(elem).expect("integer vector shift");
     let dst = result_vreg(sel, mir, inst);
-    let av = sel.value_vreg(mir, a);
+    let av = vec_reg(sel, mir, a);
     // A register shift count must be uniform across lanes for the packed
     // form; a non-splat count (and byte lanes, which have no SSE2 shift)
     // go lane by lane.
@@ -373,7 +392,7 @@ fn shift(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Value) {
     if let Some(count) = splat_const(mir, b) {
         emit_imm_op(sel, imm_op, dst, av, count);
     } else {
-        let bv = sel.value_vreg(mir, b);
+        let bv = vec_reg(sel, mir, b);
         emit2(sel, var_op, dst, av, bv);
     }
 }
@@ -383,7 +402,7 @@ fn scalar_shift(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Valu
     let (elem, lanes) = vector_ty(&mir.values[a].ty).expect("shift vector operand");
     let bits = int_bits(elem).expect("integer vector shift");
     let dst = result_vreg(sel, mir, inst);
-    let av = sel.value_vreg(mir, a);
+    let av = vec_reg(sel, mir, a);
     let a_slot = spill_vec(sel, av);
     let b_scalar = match mir.values[b].def {
         Def::Inst(si) => match mir.insts[si].kind {
@@ -393,7 +412,7 @@ fn scalar_shift(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Valu
         _ => None,
     };
     let b_slot = if b_scalar.is_none() {
-        let bv = sel.value_vreg(mir, b);
+        let bv = vec_reg(sel, mir, b);
         Some(spill_vec(sel, bv))
     } else {
         None
@@ -433,8 +452,8 @@ fn multiply(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Value) {
     }
     let bits = int_bits(elem).expect("integer vector multiply");
     let dst = result_vreg(sel, mir, inst);
-    let av = sel.value_vreg(mir, a);
-    let bv = sel.value_vreg(mir, b);
+    let av = vec_reg(sel, mir, a);
+    let bv = vec_reg(sel, mir, b);
     match bits {
         16 => emit2(sel, Op::PMulLW, dst, av, bv),
         // pmuludq multiplies the low 32 bits of each 64-bit lane, so
@@ -463,8 +482,8 @@ fn lanes_of(mir: &Function, v: Value) -> u32 {
 }
 
 fn scalar_multiply(sel: &mut FuncSel, mir: &Function, inst: Inst, elem: &Ty, lanes: u32, a: Value, b: Value) {
-    let av = sel.value_vreg(mir, a);
-    let bv = sel.value_vreg(mir, b);
+    let av = vec_reg(sel, mir, a);
+    let bv = vec_reg(sel, mir, b);
     let a_slot = spill_vec(sel, av);
     let b_slot = spill_vec(sel, bv);
     let out = sel.slot(16, 16);
@@ -525,8 +544,8 @@ fn int_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::IcmpP
     let bits = int_bits(elem).expect("integer vector compare");
     let signed = matches!(pred, IcmpPred::Slt | IcmpPred::Sle | IcmpPred::Sgt | IcmpPred::Sge);
     let cc = super::cond::icc(pred) as i64;
-    let av = sel.value_vreg(mir, lhs);
-    let bv = sel.value_vreg(mir, rhs);
+    let av = vec_reg(sel, mir, lhs);
+    let bv = vec_reg(sel, mir, rhs);
     let a_slot = spill_vec(sel, av);
     let b_slot = spill_vec(sel, bv);
     let out = sel.slot(16, 16);
@@ -584,8 +603,8 @@ fn float_cmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::Fcmp
     };
     let (a, b) = if swapped { (rhs, lhs) } else { (lhs, rhs) };
     let op = if double { Op::CmpPD } else { Op::CmpPS };
-    let av = sel.value_vreg(mir, a);
-    let bv = sel.value_vreg(mir, b);
+    let av = vec_reg(sel, mir, a);
+    let bv = vec_reg(sel, mir, b);
     let dst = result_vreg(sel, mir, inst);
     emit_cmp_packed(sel, op, dst, av, bv, imm);
 }
@@ -593,7 +612,7 @@ fn float_cmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::Fcmp
 /// Float vector negation flips the sign bit of every lane.
 fn float_neg(sel: &mut FuncSel, mir: &Function, inst: Inst, v: Value) {
     let (elem, _) = vector_ty(&mir.values[v].ty).expect("fneg vector operand");
-    let src = sel.value_vreg(mir, v);
+    let src = vec_reg(sel, mir, v);
     let ones = all_ones(sel, src);
     let sign = alloc_vec(sel);
     let (op, shift) = if is_f64(elem) { (Op::PSllQImm, 63) } else { (Op::PSllDImm, 31) };
@@ -606,8 +625,8 @@ fn shuffle(sel: &mut FuncSel, mir: &Function, inst: Inst, lhs: Value, rhs: Value
     let (elem, lhs_lanes) = vector_ty(&mir.values[lhs].ty).expect("shufflevector lhs");
     let rhs_lanes = vector_ty(&mir.values[rhs].ty).expect("shufflevector rhs").1;
     let dst = result_vreg(sel, mir, inst);
-    let lhs_v = sel.value_vreg(mir, lhs);
-    let rhs_v = sel.value_vreg(mir, rhs);
+    let lhs_v = vec_reg(sel, mir, lhs);
+    let rhs_v = vec_reg(sel, mir, rhs);
     let lhs_slot = spill_vec(sel, lhs_v);
     let rhs_slot = spill_vec(sel, rhs_v);
     let out = sel.slot(16, 16);

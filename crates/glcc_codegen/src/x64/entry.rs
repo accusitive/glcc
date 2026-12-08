@@ -122,6 +122,10 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // holds the address of the caller's copy, which is copied into the
     // parameter's home once every pin is in place.
     let mut by_ref_stores: Vec<(crate::machine::VReg, u32, glcc_mir::Ty)> = Vec::new();
+    // By-reference vector parameters keep their value in an xmm
+    // register, like every other vector, so the load through the
+    // caller's pointer fills that register instead of a home slot.
+    let mut by_ref_vecs: Vec<(crate::machine::VReg, Value)> = Vec::new();
     for &p in entry_params.iter() {
         let ty = mir.values[p].ty.clone();
         match sel.isa.abi().param_loc(gp, fp, &ty) {
@@ -132,9 +136,13 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                     Width::W64,
                     smallvec::smallvec![Operand::Reg(Reg::V(ptr)), Operand::Reg(Reg::P(preg))],
                 ));
-                let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
-                sel.set_slot(p, slot);
-                by_ref_stores.push((ptr, slot, ty));
+                if matches!(ty, glcc_mir::Ty::Vector { .. }) {
+                    by_ref_vecs.push((ptr, p));
+                } else {
+                    let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
+                    sel.set_slot(p, slot);
+                    by_ref_stores.push((ptr, slot, ty));
+                }
                 match preg.class {
                     crate::machine::RegClass::Gpr => gp += 1,
                     crate::machine::RegClass::Vec => fp += 1,
@@ -243,6 +251,15 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // block-argument copies at the entry block's branch are later and
     // must not be merged into it by the post-RA resolver.
     sel.emit(MInst::new(OpId::NOP, Width::W64, smallvec::smallvec![]));
+    for (ptr, p) in by_ref_vecs {
+        let vr = sel.value_vreg(mir, p);
+        let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
+        sel.emit(MInst::new(
+            op_id(Op::MovupsL),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(src)],
+        ));
+    }
     for (ptr, slot, ty) in by_ref_stores {
         let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
         let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
@@ -272,8 +289,6 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         // return address and saved frame pointer). Copy it into the
         // parameter's home here.
         if sel.isa.abi().aggregate_by_ref(&ty) {
-            let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
-            sel.set_slot(p, slot);
             let ptr = sel.alloc_vreg();
             sel.emit(MInst::new(
                 op_id(Op::Load),
@@ -289,9 +304,21 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                     }),
                 ],
             ));
-            let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
-            let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
-            copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
+            if matches!(ty, glcc_mir::Ty::Vector { .. }) {
+                let vr = sel.value_vreg(mir, p);
+                let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
+                sel.emit(MInst::new(
+                    op_id(Op::MovupsL),
+                    Width::W64,
+                    smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(src)],
+                ));
+            } else {
+                let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
+                sel.set_slot(p, slot);
+                let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
+                let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
+            }
         } else if matches!(ty, glcc_mir::Ty::Vector { .. }) {
             // A stack-passed vector still lives in a register value:
             // move all 16 bytes into its home vreg.

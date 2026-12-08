@@ -191,7 +191,12 @@ impl AbiImpl for Win64 {
             Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => RetLoc::Reg(PReg::gpr(regs::RAX)),
             Ty::Bool => RetLoc::Reg(PReg::gpr(regs::RAX)),
             Ty::Float(_) => RetLoc::Reg(PReg::vec(0)),
+            // A vector comes back in xmm0.
             Ty::Vector { .. } if ty.size_bytes() <= 16 => RetLoc::Reg(PReg::vec(0)),
+            // A struct that is one vector is not returned in registers:
+            // the MS ABI hands vector-carrying aggregates back through
+            // the caller's hidden pointer.
+            Ty::Struct { .. } if struct_is_vector(ty) => RetLoc::Memory,
             // Up to 8 bytes come back in rax; 16 bytes in rax:rdx. Bigger
             // aggregates go through the caller's hidden pointer. Win64
             // has no SSE return class, so a float-only aggregate still
@@ -225,9 +230,14 @@ impl AbiImpl for Win64 {
             Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             Ty::Bool => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             Ty::Float(_) => ParamLoc::Reg(regs::WIN64_VEC_ARG_REGS[position]),
-            // Win64 gives a vector its positional XMM slot, even though
-            // the positional index is shared with the integer registers.
-            Ty::Vector { .. } if ty.size_bytes() <= 16 => ParamLoc::Reg(regs::WIN64_VEC_ARG_REGS[position]),
+            // The MS ABI passes vectors (and aggregates that are one
+            // vector) by reference: the argument's slot carries the
+            // address of a caller-made copy (see `aggregate_by_ref`).
+            // Only __vectorcall puts them in XMM registers.
+            Ty::Vector { .. } if ty.size_bytes() <= 16 => {
+                ParamLoc::Reg(regs::WIN64_ARG_REGS[position])
+            }
+            Ty::Struct { .. } if struct_is_vector(ty) => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             Ty::BuiltinVaList { .. } | Ty::Array { .. } => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             Ty::Struct { .. } if ty.size_bytes() <= 8 => {
                 ParamLoc::Regs([regs::WIN64_ARG_REGS[position]; 4], 1)
@@ -286,7 +296,12 @@ impl AbiImpl for Win64 {
     }
 
     fn aggregate_by_ref(&self, ty: &Ty) -> bool {
-        matches!(ty, Ty::Struct { .. } | Ty::WideInt { .. }) && ty.size_bytes() > 8
+        match ty {
+            Ty::Vector { .. } => true,
+            Ty::Struct { .. } if struct_is_vector(ty) => true,
+            Ty::Struct { .. } | Ty::WideInt { .. } => ty.size_bytes() > 8,
+            _ => false,
+        }
     }
 
     fn va_register_save_area(&self) -> bool {
@@ -565,20 +580,37 @@ mod tests {
         assert_eq!(sysv.param_loc(0, regs::VEC_ARG_REGS.len(), &v), ParamLoc::Stack);
 
         // A struct that is exactly one vector shares the single
-        // register: the vector's second eightbyte is SSEUP.
+        // register: the vector's second eightbyte is SSEUP. Wrapping it
+        // in another struct changes nothing.
         let s = aggregate(16, vec![v], vec![0]);
         assert_eq!(sysv.ret_loc(&s), RetLoc::Reg(PReg::vec(0)));
         assert_eq!(sysv.param_loc(0, 0, &s), ParamLoc::Reg(regs::VEC_ARG_REGS[0]));
+        let wrapped = aggregate(16, vec![s], vec![0]);
+        assert_eq!(sysv.ret_loc(&wrapped), RetLoc::Reg(PReg::vec(0)));
+        assert_eq!(sysv.param_loc(0, 0, &wrapped), ParamLoc::Reg(regs::VEC_ARG_REGS[0]));
     }
 
     #[test]
-    fn win64_passes_vectors_in_their_positional_xmm() {
+    fn win64_passes_vectors_by_reference() {
         let win = Win64;
         let v = Ty::Vector { elem: Box::new(int(32)), lanes: 4 };
+        // The MS ABI hands vectors back in xmm0 but passes them by
+        // reference in the argument's integer slot.
         assert_eq!(win.ret_loc(&v), RetLoc::Reg(PReg::vec(0)));
-        assert_eq!(win.param_loc(0, 0, &v), ParamLoc::Reg(regs::VEC_ARG_REGS[0]));
-        assert_eq!(win.param_loc(1, 0, &v), ParamLoc::Reg(regs::VEC_ARG_REGS[1]));
+        assert!(win.aggregate_by_ref(&v));
+        assert_eq!(win.param_loc(0, 0, &v), ParamLoc::Reg(regs::WIN64_ARG_REGS[0]));
+        assert_eq!(win.param_loc(1, 0, &v), ParamLoc::Reg(regs::WIN64_ARG_REGS[1]));
         assert_eq!(win.param_loc(4, 0, &v), ParamLoc::Stack);
+
+        // A struct that is exactly one vector follows the same rule, and
+        // returns through the caller's hidden pointer.
+        let s = aggregate(16, vec![v], vec![0]);
+        assert_eq!(win.ret_loc(&s), RetLoc::Memory);
+        assert!(win.aggregate_by_ref(&s));
+        assert_eq!(win.param_loc(0, 0, &s), ParamLoc::Reg(regs::WIN64_ARG_REGS[0]));
+        let wrapped = aggregate(16, vec![s], vec![0]);
+        assert_eq!(win.ret_loc(&wrapped), RetLoc::Memory);
+        assert_eq!(win.param_loc(0, 0, &wrapped), ParamLoc::Reg(regs::WIN64_ARG_REGS[0]));
     }
 
     #[test]
@@ -591,12 +623,21 @@ mod tests {
     }
 }
 
-/// A 16-byte struct whose bytes are one vector. The psABI classifies
-/// the vector's second eightbyte SSEUP, so the whole aggregate travels
-/// in one XMM register, unlike a two-float struct (two XMM registers).
+/// A 16-byte aggregate whose only contents are one vector (possibly
+/// wrapped in single-field structs). The psABI classifies the vector's
+/// second eightbyte SSEUP, so the whole aggregate travels in one XMM
+/// register, unlike a two-float struct (two XMM registers).
 fn struct_is_vector(ty: &Ty) -> bool {
-    let Ty::Struct { fields, size, .. } = ty else { return false };
-    *size == 16 && fields.iter().any(|f| matches!(f, Ty::Vector { .. }))
+    match ty {
+        Ty::Vector { .. } => true,
+        Ty::Struct { fields, size, .. } => {
+            *size == 16
+                && fields.len() == 1
+                && matches!(fields[0], Ty::Vector { .. } | Ty::Struct { .. })
+                && struct_is_vector(&fields[0])
+        }
+        _ => false,
+    }
 }
 
 /// SysV eightbyte classification of a small by-value struct: for each
