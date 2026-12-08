@@ -515,6 +515,9 @@ pub struct FrameInfo {
     /// inside the body, so call sites cannot adjust it: the unwind
     /// metadata only describes the prologue.
     pub outgoing_args: u32,
+    /// The function needs no prologue or epilogue at all: no slots, no
+    /// callee-saved registers, no calls, and no frame-pointer reference.
+    pub frameless: bool,
 }
 
 /// A machine function: blocks of instructions with virtual registers.

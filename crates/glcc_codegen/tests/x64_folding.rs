@@ -196,3 +196,55 @@ fn rematerializes_symbol_addresses_and_constants_only() {
     let dependent = MInst::new(op_id(Op::Lea), Width::W64, vec![dst, based]);
     assert!(X64_ISA.rematerialize(&dependent).is_none(), "a register base is not free to recompute");
 }
+
+#[test]
+fn frameless_leaf_has_no_prologue_and_forwarded_argument_copy() {
+    let asm = listing(
+        r#"
+.func @deref sig=(ptr(i32)) -> i32
+.params %0:ptr(i32)
+b0:
+  %1:i32 = load %0
+  ret %1
+"#,
+    );
+    assert!(!asm.contains("push"), "leaf function needs no saved registers:\n{asm}");
+    assert!(!asm.contains("pop"), "leaf function needs no epilogue:\n{asm}");
+    assert!(!asm.contains("rbp"), "leaf function needs no frame pointer:\n{asm}");
+    assert!(!asm.contains("rsp"), "leaf function needs no stack adjustment:\n{asm}");
+    let load = asm.lines().find(|l| l.contains("load ")).expect("a load");
+    // rdi (%7) is the incoming argument register: the entry copy into a
+    // fresh vreg must have been forwarded away.
+    assert!(load.contains("(%7)"), "argument register should be read directly:\n{asm}");
+}
+
+#[test]
+fn function_with_a_call_keeps_its_frame() {
+    let asm = listing(
+        r#"
+.extern @callee sig=() -> i32
+.func @caller sig=() -> i32
+b0:
+  %0:i32 = call.ext @callee
+  ret %0
+"#,
+    );
+    assert!(asm.contains("push"), "a calling function still needs its frame:\n{asm}");
+}
+
+#[test]
+fn call_argument_reads_the_incoming_register_directly() {
+    let asm = listing(
+        r#"
+.extern @callee sig=(i32) -> i32
+.func @wrapper sig=(i32) -> i32
+.params %0:i32
+b0:
+  %1:i32 = call.ext @callee i32 %0
+  ret %1
+"#,
+    );
+    let call = asm.lines().find(|l| l.contains("call ")).expect("a call");
+    assert!(call.contains("rdi"), "argument should stay in its ABI register:\n{asm}");
+    assert!(!asm.contains("mov rcx"), "entry copy should be forwarded into the call:\n{asm}");
+}

@@ -314,6 +314,7 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
     // registers directly) and no control flow to colour.
     if isa.needs_ra() && !f.naked {
         ra::allocate(&mut mf, isa);
+        crate::peephole::forward_copies(&mut mf, isa);
         crate::peephole::drop_self_moves(&mut mf, isa);
         crate::peephole::drop_self_tests(&mut mf, isa);
         crate::peephole::bypass_forwarding_blocks(&mut mf);

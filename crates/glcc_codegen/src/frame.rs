@@ -46,13 +46,63 @@ fn resolve_frame_refs(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     }
 }
 
-/// Insert the target's prologue and epilogues.
+/// Insert the target's prologue and epilogues, or leave a leaf function
+/// with nothing to save and nowhere to spill untouched.
 pub fn expand(f: &mut MFunction, isa: &'static dyn TargetIsa) {
-    f.frame.saved_callee = used_callee_saved(f, isa);
+    let saved_callee = used_callee_saved(f, isa);
+    if saved_callee == 0 && frameless(f, isa) {
+        f.frame.frameless = true;
+        f.frame.frame_size = 0;
+        f.frame.prologue_len = 0;
+        f.frame.stack_adjust = 0;
+        return;
+    }
+    f.frame.saved_callee = saved_callee;
     layout(f, isa);
     resolve_frame_refs(f, isa);
     isa.abi().emit_prologue(f);
     isa.abi().insert_epilogues(f);
+}
+
+/// Whether a function needs no frame at all: no slots, no outgoing area,
+/// no callee-saved registers (checked by the caller), no calls whose
+/// stack must be aligned or shadowed, and no reference to the frame
+/// pointer (stack-passed parameters, a variadic definition's register
+/// save). Inline asm and unwinding are excluded because both describe
+/// the frame in terms the backend cannot rewrite.
+fn frameless(f: &MFunction, isa: &'static dyn TargetIsa) -> bool {
+    if !f.frame.slots.is_empty()
+        || f.frame.outgoing_args != 0
+        || f.personality.is_some()
+        || !isa.abi().frameless_leaf()
+    {
+        return false;
+    }
+    let frame_ptr = isa.reginfo().frame_ptr;
+    let touches = |r: &Reg| *r == Reg::P(frame_ptr);
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if inst.asm.is_some() || isa.opcodes().spec(inst.op).flags.call || inst.eh_unwind.is_some() {
+                return false;
+            }
+            for op in &inst.ops {
+                match op {
+                    crate::machine::Operand::Reg(r) | crate::machine::Operand::FixedReg(r, _) => {
+                        if touches(r) {
+                            return false;
+                        }
+                    }
+                    crate::machine::Operand::Mem(m) => {
+                        if m.base.as_ref().is_some_and(touches) || m.index.as_ref().is_some_and(touches) {
+                            return false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
 }
 
 fn align_up(v: u32, align: u32) -> u32 {

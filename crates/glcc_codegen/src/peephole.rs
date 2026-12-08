@@ -123,6 +123,122 @@ pub fn drop_self_moves(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     }
 }
 
+/// Fold a register copy into its uses when nothing else needs the
+/// destination.
+///
+/// The allocator answers every fixed-register boundary (an entry
+/// parameter leaving its ABI register, a call result entering rax, an
+/// edge move) with a separate `mov dst, src`. When the copied value only
+/// feeds ordinary operand slots in the same block, every use can read
+/// the source directly and the move disappears. The destination must
+/// occur nowhere else: a use in another block, a definition, a fixed
+/// operand, or an intervening call (which clobbers the source) all keep
+/// the copy.
+pub fn forward_copies(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    if f.blocks.iter().any(|b| b.insts.iter().any(|i| i.asm.is_some())) {
+        return;
+    }
+    for bi in 0..f.blocks.len() {
+        let mut i = 0;
+        while i < f.blocks[bi].insts.len() {
+            let Some((dst, src)) = copy_of(&f.blocks[bi].insts[i]) else {
+                i += 1;
+                continue;
+            };
+            if foldable_copy(f, isa, bi, i, dst, src) {
+                for inst in f.blocks[bi].insts.iter_mut().skip(i + 1) {
+                    for op in inst.ops.iter_mut() {
+                        rename_use(op, dst, src);
+                    }
+                }
+                f.blocks[bi].insts.remove(i);
+                continue;
+            }
+            i += 1;
+        }
+    }
+}
+
+/// `(dst, src)` when `inst` is a whole-register copy between two
+/// physical registers of the same class.
+fn copy_of(inst: &MInst) -> Option<(crate::machine::PReg, crate::machine::PReg)> {
+    if inst.op != crate::machine::OpId::MOVE || inst.width != Width::W64 {
+        return None;
+    }
+    match &inst.ops[..] {
+        [Operand::Reg(Reg::P(dst)), Operand::Reg(Reg::P(src))] if dst != src => Some((*dst, *src)),
+        _ => None,
+    }
+}
+
+fn rename_use(op: &mut Operand, dst: crate::machine::PReg, src: crate::machine::PReg) {
+    match op {
+        Operand::Reg(Reg::P(p)) if *p == dst => *op = Operand::Reg(Reg::P(src)),
+        Operand::Mem(m) => {
+            if m.base == Some(Reg::P(dst)) {
+                m.base = Some(Reg::P(src));
+            }
+            if m.index == Some(Reg::P(dst)) {
+                m.index = Some(Reg::P(src));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether the copy at `(bi, i)` can be folded away. The destination
+/// may only appear as an ordinary use later in the same block, and the
+/// source must not be written (or destroyed by a call) before the last
+/// such use.
+fn foldable_copy(f: &MFunction, isa: &'static dyn TargetIsa, bi: usize, i: usize, dst: crate::machine::PReg, src: crate::machine::PReg) -> bool {
+    let mut last_use = i;
+    for (b, block) in f.blocks.iter().enumerate() {
+        for (j, inst) in block.insts.iter().enumerate() {
+            for (k, op) in inst.ops.iter().enumerate() {
+                match op {
+                    Operand::Reg(Reg::P(p)) if *p == dst => {
+                        if b == bi && j == i && k == 0 {
+                            continue;
+                        }
+                        if b != bi || j <= i || operand_is_def(isa, inst, k) {
+                            return false;
+                        }
+                        last_use = last_use.max(j);
+                    }
+                    Operand::FixedReg(Reg::P(p), _) if *p == dst => return false,
+                    Operand::Mem(m) => {
+                        for r in [m.base, m.index] {
+                            if r == Some(Reg::P(dst)) {
+                                if b != bi || j <= i {
+                                    return false;
+                                }
+                                last_use = last_use.max(j);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for (j, inst) in f.blocks[bi].insts.iter().enumerate().take(last_use + 1).skip(i + 1) {
+        if isa.opcodes().spec(inst.op).flags.call {
+            return false;
+        }
+        let defines_src = inst.ops.iter().enumerate().any(|(k, op)| {
+            let is_src = matches!(op, Operand::Reg(Reg::P(p)) | Operand::FixedReg(Reg::P(p), _) if *p == src);
+            is_src && operand_is_def(isa, inst, k)
+        });
+        // The final use reads before the same instruction writes (uses
+        // precede defs), so a definition of the source there is safe;
+        // an earlier one would change the value later uses would see.
+        if defines_src && j < last_use {
+            return false;
+        }
+    }
+    true
+}
+
 /// Remove a `test r, r` whose flags the preceding instruction already
 /// computed identically (a bitwise AND/OR/XOR writing `r`). Those
 /// instructions set ZF/SF from the result and clear CF/OF, exactly like

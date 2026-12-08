@@ -389,6 +389,12 @@ pub trait AbiImpl: Sync {
     /// Insert an epilogue before every return instruction.
     fn insert_epilogues(&self, f: &mut crate::machine::MFunction);
 
+    /// Whether this convention lets a function with no frame contents
+    /// skip the prologue and epilogue entirely (see `frame::expand`).
+    fn frameless_leaf(&self) -> bool {
+        false
+    }
+
     /// Bytes of outgoing argument space the caller reserves below `rsp`
     /// before a call, ahead of any stack-passed arguments. Win64's
     /// 32-byte shadow store; zero on SysV.

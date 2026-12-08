@@ -156,6 +156,10 @@ impl AbiImpl for SysV {
     fn insert_epilogues(&self, f: &mut MFunction) {
         epilogues(f, &tables::REGINFO);
     }
+
+    fn frameless_leaf(&self) -> bool {
+        true
+    }
 }
 
 impl AbiImpl for Win64 {
@@ -241,6 +245,10 @@ impl AbiImpl for Win64 {
 
     fn insert_epilogues(&self, f: &mut MFunction) {
         epilogues(f, &tables::REGINFO_WIN64);
+    }
+
+    fn frameless_leaf(&self) -> bool {
+        true
     }
 
     fn shadow_space(&self) -> i64 {
