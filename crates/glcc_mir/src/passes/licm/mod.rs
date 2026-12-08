@@ -218,8 +218,12 @@ fn should_hoist(
     // A global's address is free to rematerialize (`lea sym(%rip)`), and
     // keeping it in a value prevents the backend from folding it into the
     // memory operand that uses it. Hoisting it only makes it live across
-    // the loop, so a loop with many global accesses spills them all.
-    if matches!(kind, InstKind::GlobalAddr { .. }) {
+    // the loop, so a loop with many global accesses spills them all --
+    // but only when the loop calls out, where that pressure is paid
+    // around every call. In a call-free loop the hoisted address (and
+    // the invariant address chains built on it) also enables the
+    // vectorizer's affine analysis, which needs invariant roots.
+    if matches!(kind, InstKind::GlobalAddr { .. } | InstKind::FuncAddr { .. }) && has_call {
         return false;
     }
     // Address arithmetic inside the loop can fold into the load or store

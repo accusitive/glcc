@@ -669,6 +669,47 @@ impl<'a> FuncSel<'a> {
         self.cur = saved;
     }
 
+    /// Constants rematerialize at every block that needs them in a
+    /// register — inside a hot loop that is instructions per
+    /// iteration (select arms, store values). Floats have no
+    /// immediate form anywhere, so every used F32/F64 constant is
+    /// materialized once in the entry block. Integers (whose other
+    /// uses fold into immediates and never call this) hoist only the
+    /// most-used few. Both capped so a constant-dense function does
+    /// not drown the allocator.
+    pub fn prepare_float_constants(&mut self, mir: &Function) {
+        const MAX_FLOATS: usize = 32;
+        const MAX_INTS: usize = 16;
+        let saved = self.cur;
+        self.cur = mir.entry.index() as BlockId;
+        let mut floats = 0usize;
+        let mut ints: Vec<Value> = Vec::new();
+        for (v, data) in mir.values.iter_enumerated() {
+            if !matches!(data.def, Def::Const(_)) || self.use_count(v) == 0 || self.locs.contains_key(&v) {
+                continue;
+            }
+            match &data.ty {
+                glcc_mir::Ty::Float(_) if !is_wide_float(&data.ty) => {
+                    if floats < MAX_FLOATS {
+                        let vr = self.alloc_vreg_class(crate::machine::RegClass::Vec);
+                        self.locs.insert(v, ValLoc::Reg(vr));
+                        self.materialize_const(mir, v, vr);
+                        floats += 1;
+                    }
+                }
+                glcc_mir::Ty::Int { .. } | glcc_mir::Ty::Bool => ints.push(v),
+                _ => {}
+            }
+        }
+        ints.sort_by_key(|&v| std::cmp::Reverse(self.use_count(v)));
+        for v in ints.into_iter().take(MAX_INTS) {
+            let vr = self.alloc_vreg();
+            self.locs.insert(v, ValLoc::Reg(vr));
+            self.materialize_const(mir, v, vr);
+        }
+        self.cur = saved;
+    }
+
     /// MIR instructions already lowered by fusion (their result is
     /// consumed by the fusing instruction, so the pattern table must
     /// skip them).
@@ -779,6 +820,7 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
     // their incoming registers: the slot initialization below is
     // ordinary code and may be allocated to any of them.
     sel.prepare_aggregate_constants(mir);
+    sel.prepare_float_constants(mir);
     premark_fused_compares(&mut sel, mir);
 
     for (b, data) in mir.blocks.iter_enumerated() {

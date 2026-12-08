@@ -17,7 +17,13 @@ use crate::ty::{GepIndex, Ty};
 pub(crate) struct Affine {
     /// Loop-invariant base pointer, or `None` for a pure constant.
     pub(crate) root: Option<Value>,
-    /// Constant byte offset from `root`.
+    /// Loop-invariant i64 address base that already includes a
+    /// symbolic object offset (a row base like `g + i * row_bytes`,
+    /// where `i` is invariant but not constant). Mutually exclusive
+    /// with `root`: emission uses the value directly instead of
+    /// `ptrtoint(root)`, and `resolve` still names its object.
+    pub(crate) root_int: Option<Value>,
+    /// Constant byte offset from `root` (or `root_int`).
     pub(crate) base_off: i64,
     /// Byte stride per induction-variable step.
     pub(crate) iv_coeff: i64,
@@ -25,14 +31,24 @@ pub(crate) struct Affine {
 
 impl Affine {
     fn add(self, other: Affine) -> Option<Affine> {
-        let root = match (self.root, other.root) {
-            (None, b) => b,
-            (a, None) => a,
-            (Some(a), Some(b)) if a == b => Some(a),
-            _ => return None,
+        let (root, root_int) = match (self.root_int, other.root_int) {
+            (Some(a), Some(b)) if a == b => (None, Some(a)),
+            (Some(a), None) if other.root.is_none() => (None, Some(a)),
+            (None, Some(b)) if self.root.is_none() => (None, Some(b)),
+            (Some(_), _) | (_, Some(_)) => return None,
+            (None, None) => {
+                let root = match (self.root, other.root) {
+                    (None, b) => b,
+                    (a, None) => a,
+                    (Some(a), Some(b)) if a == b => Some(a),
+                    _ => return None,
+                };
+                (root, None)
+            }
         };
         Some(Affine {
             root,
+            root_int,
             base_off: self.base_off.checked_add(other.base_off)?,
             iv_coeff: self.iv_coeff.checked_add(other.iv_coeff)?,
         })
@@ -51,11 +67,20 @@ fn scalar_affine(func: &Function, value: Value, iv: Value, in_loop: &impl Fn(Val
     }
     // The induction variable: one unit per iteration.
     if value == iv {
-        return Some(Affine { root: None, base_off: 0, iv_coeff: 1 });
+        return Some(Affine { root: None, root_int: None, base_off: 0, iv_coeff: 1 });
     }
     // Loop-invariant values contribute constants or pointer roots.
     if !in_loop(value) {
-        return invariant_affine(func, value);
+        if let Some(aff) = invariant_affine(func, value) {
+            return Some(aff);
+        }
+        // A symbolic invariant address base (row arithmetic on an
+        // invariant index): the value itself is the base when it is a
+        // 64-bit address whose object `resolve` can name.
+        if matches!(func.values[value].ty, Ty::Int { bits: 64 }) && crate::passes::alias::resolve(func, value).is_some() {
+            return Some(Affine { root: None, root_int: Some(value), base_off: 0, iv_coeff: 0 });
+        }
+        return None;
     }
     let Def::Inst(inst) = func.values[value].def else {
         return None;
@@ -102,11 +127,12 @@ fn scalar_affine(func: &Function, value: Value, iv: Value, in_loop: &impl Fn(Val
             let b = recurse(*b)?;
             // Subtracting a different invariant pointer is a pointer
             // difference, not an address.
-            if b.iv_coeff != 0 || (b.root.is_some() && b.root != a.root) {
+            if b.iv_coeff != 0 || (b.root.is_some() && b.root != a.root) || (b.root_int.is_some() && b.root_int != a.root_int) {
                 return None;
             }
             Some(Affine {
                 root: a.root,
+                root_int: a.root_int,
                 base_off: a.base_off.checked_sub(b.base_off)?,
                 iv_coeff: a.iv_coeff,
             })
@@ -120,19 +146,22 @@ fn scalar_affine(func: &Function, value: Value, iv: Value, in_loop: &impl Fn(Val
             if b.iv_coeff != 0 || b.root.is_some() || !(0..64).contains(&b.base_off) {
                 return None;
             }
-            scale(a, Affine { root: None, base_off: 1i64 << b.base_off, iv_coeff: 0 })
+            scale(a, Affine { root: None, root_int: None, base_off: 1i64 << b.base_off, iv_coeff: 0 })
         }
         _ => None,
     }
 }
 
-/// `mul * by` when `by` is a pure non-negative constant.
+/// `mul * by` when `by` is a pure non-negative constant. Scaling a
+/// symbolic base would scale the base itself, which address math
+/// never means, so `root_int` forms do not scale.
 fn scale(mul: Affine, by: Affine) -> Option<Affine> {
-    if by.iv_coeff != 0 || by.root.is_some() || by.base_off < 0 {
+    if by.iv_coeff != 0 || by.root.is_some() || by.root_int.is_some() || mul.root_int.is_some() || by.base_off < 0 {
         return None;
     }
     Some(Affine {
         root: mul.root,
+        root_int: None,
         base_off: mul.base_off.checked_mul(by.base_off)?,
         iv_coeff: mul.iv_coeff.checked_mul(by.base_off)?,
     })
@@ -152,7 +181,7 @@ fn step_of(ty: &Ty) -> Option<(u64, Ty)> {
 /// everything else fails.
 fn invariant_affine(func: &Function, value: Value) -> Option<Affine> {
     if matches!(func.values[value].ty, Ty::Ptr { .. }) {
-        return Some(Affine { root: Some(value), base_off: 0, iv_coeff: 0 });
+        return Some(Affine { root: Some(value), root_int: None, base_off: 0, iv_coeff: 0 });
     }
     match &func.values[value].def {
         Def::Inst(inst) => match &func.insts[*inst].kind {
@@ -161,6 +190,7 @@ fn invariant_affine(func: &Function, value: Value) -> Option<Affine> {
         },
         Def::Const(crate::ir::Const::Int { value: int, .. }) => Some(Affine {
             root: None,
+            root_int: None,
             base_off: i64::try_from(*int).ok()?,
             iv_coeff: 0,
         }),

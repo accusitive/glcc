@@ -190,7 +190,16 @@ pub fn drop_redundant_vec_copies(f: &mut MFunction, isa: &'static dyn TargetIsa)
                     if dst.class == crate::machine::RegClass::Vec && src.class == crate::machine::RegClass::Vec {
                         let (d, s) = (dst.hw, src.hw);
                         let equal = matches!((vals.get(&d), vals.get(&s)), (Some(a), Some(b)) if a == b);
-                        let from = vals[&s];
+                        // Registers past the seeded range (aarch64
+                        // v16..v31) start unknown, like at block entry.
+                        let from = match vals.get(&s) {
+                            Some(&from) => from,
+                            None => {
+                                let f = fresh();
+                                vals.insert(s, f);
+                                f
+                            }
+                        };
                         vals.insert(d, from);
                         return !equal;
                     }
@@ -533,30 +542,32 @@ pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
 /// multiply for the element size, so the add and the scaling are two
 /// instructions before the address even reaches its load. A scaled
 /// index is one `lea`, which the address fold then absorbs into the
-/// consumer's memory operand. The scaling instruction is removed only
-/// when this add is its sole use.
+/// consumer's memory operand. Every use of the scaled value must be
+/// such an add (the common two-array loop scales once for two bases);
+/// then each add becomes a scaled `lea` and the scaling dies.
 fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
-    let mut uses: HashMap<VReg, u32> = HashMap::new();
-    let mut defs: HashMap<VReg, (usize, usize)> = HashMap::new();
-
-    let note = |uses: &mut HashMap<VReg, u32>, v: VReg| *uses.entry(v).or_insert(0) += 1;
+    // Every non-definition use site of each vreg, plus the set of
+    // vregs used somewhere a scaled lea cannot rewrite (memory
+    // operands, branch arguments, fixed-register pins).
+    let mut use_sites: HashMap<VReg, Vec<(usize, usize)>> = HashMap::new();
+    let mut poisoned: HashSet<VReg> = HashSet::new();
     for (bi, block) in f.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
             for (oi, op) in inst.ops.iter().enumerate() {
                 match op {
                     Operand::Reg(Reg::V(v)) => {
-                        note(&mut uses, *v);
-                        if operand_is_def(isa, inst, oi) {
-                            defs.insert(*v, (bi, ii));
+                        if !operand_is_def(isa, inst, oi) {
+                            use_sites.entry(*v).or_default().push((bi, ii));
                         }
                     }
-                    Operand::FixedReg(Reg::V(v), _) => note(&mut uses, *v),
+                    Operand::FixedReg(Reg::V(v), _) => {
+                        poisoned.insert(*v);
+                    }
                     Operand::Mem(m) => {
-                        if let Some(Reg::V(v)) = m.base {
-                            note(&mut uses, v);
-                        }
-                        if let Some(Reg::V(v)) = m.index {
-                            note(&mut uses, v);
+                        for r in [m.base, m.index] {
+                            if let Some(Reg::V(v)) = r {
+                                poisoned.insert(v);
+                            }
                         }
                     }
                     _ => {}
@@ -565,7 +576,7 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
             if let Some(branch) = &inst.branch {
                 for args in &branch.args {
                     for &v in args {
-                        note(&mut uses, v);
+                        poisoned.insert(v);
                     }
                 }
             }
@@ -581,25 +592,38 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
         scale_at: (usize, usize),
     }
     let mut rewrites: Vec<Rewrite> = Vec::new();
-    let mut claimed: HashSet<(usize, usize)> = HashSet::new();
     for (bi, block) in f.blocks.iter().enumerate() {
         for (ii, inst) in block.insts.iter().enumerate() {
-            let Some((dst, a, b)) = isa.address_add(inst) else { continue };
-            for (base, index) in [(a, b), (b, a)] {
-                let Some(&scale_at) = defs.get(&index) else { continue };
-                // One def plus this use: the scaling exists only here.
-                if uses.get(&index).copied() != Some(2) || claimed.contains(&scale_at) {
-                    continue;
-                }
-                let Some((scaled, source, scale)) = isa.scaled_index(&f.blocks[scale_at.0].insts[scale_at.1]) else {
-                    continue;
+            let Some((scaled, source, scale)) = isa.scaled_index(inst) else { continue };
+            if scale == 0 || poisoned.contains(&scaled) {
+                continue;
+            }
+            let Some(sites) = use_sites.get(&scaled) else { continue };
+            if sites.is_empty() {
+                continue;
+            }
+            let mut pending: Vec<Rewrite> = Vec::new();
+            let mut ok = true;
+            for &(ubi, uii) in sites {
+                let Some((dst, a, b)) = isa.address_add(&f.blocks[ubi].insts[uii]) else {
+                    ok = false;
+                    break;
                 };
-                if scaled != index || scale == 0 {
+                let base = if a == scaled && b != scaled {
+                    b
+                } else if b == scaled && a != scaled {
+                    a
+                } else {
+                    ok = false;
+                    break;
+                };
+                if pending.iter().any(|r: &Rewrite| r.at == (ubi, uii)) {
                     continue;
                 }
-                claimed.insert(scale_at);
-                rewrites.push(Rewrite { at: (bi, ii), dst, base, index: source, scale, scale_at });
-                break;
+                pending.push(Rewrite { at: (ubi, uii), dst, base, index: source, scale, scale_at: (bi, ii) });
+            }
+            if ok {
+                rewrites.extend(pending);
             }
         }
     }

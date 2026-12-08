@@ -112,6 +112,14 @@ enum Plan {
         then_bits: u128,
         else_bits: u128,
     },
+    /// `sext`/`zext` of a select, rebuilt as a select of the extended
+    /// arms at the wider width (constant arms fold during the rebuild).
+    ExtendSelect {
+        cond: Value,
+        then_val: Value,
+        else_val: Value,
+        signed: bool,
+    },
     /// Compare `v` against zero (`Eq` when `equal`, otherwise `Ne`).
     CompareZero { value: Value, equal: bool },
     /// Signed division (or remainder when `remainder`) by a positive
@@ -320,14 +328,14 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
             let inner = def_inst(func, *a)?;
             match &func.insts[inner].kind {
                 InstKind::Zext(x) => Some(Plan::Inst(InstKind::Zext(*x))),
-                _ => None,
+                _ => extend_select_plan(func, *a, result_ty, false),
             }
         }
         InstKind::Sext(a) => {
             let inner = def_inst(func, *a)?;
             match &func.insts[inner].kind {
                 InstKind::Sext(x) => Some(Plan::Inst(InstKind::Sext(*x))),
-                _ => None,
+                _ => extend_select_plan(func, *a, result_ty, true),
             }
         }
         InstKind::Bitcast(a) => {
@@ -525,6 +533,13 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
                 ty,
                 def: Def::Const(Const::Float { kind: FloatKind::F32, bits: else_bits }),
             });
+            Plan::Inst(InstKind::Select { cond, then_val, else_val })
+        }
+        Plan::ExtendSelect { cond, then_val, else_val, signed } => {
+            let ty = func.values[result].ty.clone();
+            let loc = func.insts[inst].loc;
+            let then_val = extend_arm(func, block, then_val, &ty, signed, loc, out);
+            let else_val = extend_arm(func, block, else_val, &ty, signed, loc, out);
             Plan::Inst(InstKind::Select { cond, then_val, else_val })
         }
         Plan::ShlBy(v, amount) => {
@@ -770,6 +785,7 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
             }
         }
         Plan::BoolNot(_)
+        | Plan::ExtendSelect { .. }
         | Plan::TruncSelect { .. }
         | Plan::ShlBy(..)
         | Plan::LshrBy(..)
@@ -827,6 +843,36 @@ fn plan_fptrunc_select(func: &Function, result_ty: &Ty, sel: Value) -> Option<Pl
         then_bits: narrow_f64_const(func, then_val)?,
         else_bits: narrow_f64_const(func, else_val)?,
     })
+}
+
+/// `sext`/`zext` of an integer select into a wider integer type:
+/// push the extension onto the arms so the select itself runs at the
+/// destination width (constant arms fold to wider constants).
+fn extend_select_plan(func: &Function, v: Value, result_ty: &Ty, signed: bool) -> Option<Plan> {
+    let inner = def_inst(func, v)?;
+    let InstKind::Select { cond, then_val, else_val } = func.insts[inner].kind else {
+        return None;
+    };
+    let src_bits = int_ty_bits(&func.values[v].ty)?;
+    let dst_bits = int_ty_bits(result_ty)?;
+    if dst_bits <= src_bits {
+        return None;
+    }
+    Some(Plan::ExtendSelect { cond, then_val, else_val, signed })
+}
+
+/// One arm of an [`Plan::ExtendSelect`] rebuild at the destination
+/// type: unchanged at width, folded when constant, extended otherwise.
+fn extend_arm(func: &mut Function, block: Block, v: Value, ty: &Ty, signed: bool, loc: Option<crate::debug::Location>, out: &mut Vec<Inst>) -> Value {
+    if func.values[v].ty == *ty {
+        return v;
+    }
+    if let Def::Const(Const::Int { bits, value }) = func.values[v].def {
+        let widened: i128 = if signed { wrap(bits, value) } else { ((value as u128) & mask(bits)) as i128 };
+        return push_int_const(func, ty, widened);
+    }
+    let kind = if signed { InstKind::Sext(v) } else { InstKind::Zext(v) };
+    push_temp(func, block, kind, ty.clone(), loc, out)
 }
 
 /// The `f32` bits an `f64` constant rounds to.

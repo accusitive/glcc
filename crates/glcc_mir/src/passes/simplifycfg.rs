@@ -44,6 +44,7 @@ impl FunctionPass for SimplifyCfg {
         // arm; fold the fork into selects in the same run.
         changed |= fold_redundant_successors(func);
         changed |= sink_pure_instructions(func);
+        changed |= rotate_loops(func);
         changed
     }
 }
@@ -696,3 +697,292 @@ fn sink_pure_instructions(func: &mut Function) -> bool {
         changed = true;
     }
 }
+
+// ---------------------------------------------------------------------------
+// Loop rotation
+// ---------------------------------------------------------------------------
+
+/// Rotate top-tested two-block loops into bottom-tested ones.
+///
+/// The frontend's loop shape is `header: icmp; brif body, exit` with
+/// the body branching back, so every iteration pays a jump back to
+/// the header, the test, and the phi moves on the latch edge. When
+/// the header computes nothing but the test, rotate: a fresh
+/// preheader clones the test on the initial values and chooses
+/// body/exit, the latch clones it on the back-edge values, and the
+/// header block retires. Runs after LoopVec/LICM in the pipeline,
+/// whose shapes it would disturb; it is idempotent because the
+/// rotated loop's header is the old body, whose first instruction is
+/// body computation, not a lone test.
+fn rotate_loops(func: &mut Function) -> bool {
+    let mut changed = false;
+    // One rotation per dominator recomputation: rotating rewires
+    // edges, which invalidates the predecessor lists other loops'
+    // entry-edge redirects rely on.
+    for _ in 0..128 {
+        if !rotate_one(func) {
+            return changed;
+        }
+        changed = true;
+    }
+    changed
+}
+
+fn rotate_one(func: &mut Function) -> bool {
+    if func.blocks.is_empty() {
+        return false;
+    }
+    let reachable = func.reachable_blocks();
+    let dom = DomInfo::compute(func, &reachable);
+    let loops = super::licm::natural_loops(func, &dom);
+    for (header, set) in &loops {
+        if reachable[header.index()] && try_rotate(func, &dom, *header, set) {
+            return true;
+        }
+    }
+    false
+}
+
+fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::collections::HashSet<Block>) -> bool {
+    if header == func.entry || func.blocks[header].lpad.is_some() || set.len() != 2 {
+        return false;
+    }
+    let latch = *set.iter().find(|b| **b != header).unwrap();
+    if func.blocks[latch].lpad.is_some() {
+        return false;
+    }
+    let Terminator::CondBr { cond, then_block, else_block, then_args, else_args } = func.blocks[header].term.clone().unwrap_or(Terminator::Unreachable) else {
+        return false;
+    };
+    // The header's instructions are pure computations cloned into
+    // both test sites: the loop test itself plus any exit-argument
+    // arithmetic the header performs (accumulator adds, say).
+    let header_insts: Vec<Inst> = func.blocks[header].insts.clone();
+    if header_insts.is_empty() || header_insts.iter().any(|&i| !func.insts[i].kind.is_pure()) {
+        return false;
+    }
+    let test_result = cond;
+    let Some(test_pos) = header_insts.iter().position(|&i| func.insts[i].result == Some(test_result)) else {
+        return false;
+    };
+    if !matches!(func.insts[header_insts[test_pos]].kind, InstKind::Icmp { .. }) {
+        return false;
+    }
+    let header_defined: std::collections::HashSet<Value> = header_insts.iter().filter_map(|&i| func.insts[i].result).collect();
+    let snapshot: Vec<(InstKind, Value, Ty)> = header_insts
+        .iter()
+        .map(|&i| {
+            let r = func.insts[i].result.expect("pure header inst has a result");
+            (func.insts[i].kind.clone(), r, func.values[r].ty.clone())
+        })
+        .collect();
+    let (body_args, exit, exit_args) = if then_block == latch && else_block != latch && else_block != header {
+        (then_args.clone(), else_block, else_args.clone())
+    } else if else_block == latch && then_block != latch && then_block != header {
+        (else_args.clone(), then_block, then_args.clone())
+    } else {
+        return false;
+    };
+    if func.blocks[exit].lpad.is_some() || exit == latch {
+        return false;
+    }
+    let Terminator::Br { dest, args: back_args } = func.blocks[latch].term.clone().unwrap_or(Terminator::Unreachable) else {
+        return false;
+    };
+    if dest != header {
+        return false;
+    }
+    let params: Vec<Value> = func.blocks[header].params.clone();
+    if back_args.len() != params.len()
+        || body_args.len() != func.blocks[latch].params.len()
+        || exit_args.len() != func.blocks[exit].params.len()
+    {
+        return false;
+    }
+    let param_index: std::collections::HashMap<Value, usize> = params.iter().enumerate().map(|(i, p)| (*p, i)).collect();
+    // Values the cloned header instructions and arms may name: a
+    // header parameter or header-defined value (remapped per clone
+    // site), a constant, or anything defined outside the loop.
+    let outside_ok = |v: Value| -> bool {
+        if param_index.contains_key(&v) || header_defined.contains(&v) {
+            return true;
+        }
+        match value_block(func, v) {
+            None => true,
+            Some(b) => !set.contains(&b),
+        }
+    };
+    for (kind, _, _) in &snapshot {
+        let mut bad = false;
+        kind.for_each_operand(&mut |v| {
+            if !outside_ok(v) {
+                bad = true;
+            }
+        });
+        if bad {
+            return false;
+        }
+    }
+    if body_args.iter().chain(&exit_args).any(|&v| !outside_ok(v)) {
+        return false;
+    }
+    // Header-parameter uses in the body are remapped to body
+    // parameters: ones the header edge already passes through use
+    // those, and the rest get fresh body parameters (the body has no
+    // other predecessors in a two-block loop, and both rotated edges
+    // — preheader and latch — will supply them). Any other
+    // out-of-header use — the exit block, other blocks, or the test
+    // result used anywhere but the header branch — bails.
+    let mut body_remap: std::collections::HashMap<Value, Value> = std::collections::HashMap::new();
+    for (j, &arg) in body_args.iter().enumerate() {
+        if param_index.contains_key(&arg) {
+            body_remap.entry(arg).or_insert(func.blocks[latch].params[j]);
+        }
+    }
+    let needs_param: Vec<Value> = params.iter().copied().filter(|p| !body_remap.contains_key(p)).collect();
+    for (idx, block) in func.blocks.iter().enumerate() {
+        let b = Block::from_usize(idx);
+        if b == header {
+            continue;
+        }
+        let mut bad = false;
+        let check = |v: Value, bad: &mut bool| {
+            if header_defined.contains(&v) {
+                *bad = true;
+            }
+            if param_index.contains_key(&v) && b != latch {
+                *bad = true;
+            }
+        };
+        for &inst in &block.insts {
+            func.insts[inst].kind.for_each_operand(&mut |v| check(v, &mut bad));
+        }
+        if let Some(term) = &block.term {
+            term.for_each_operand(&mut |v| check(v, &mut bad));
+        }
+        if bad {
+            return false;
+        }
+    }
+
+    // Synthesize body parameters for header values the edge does not
+    // pass through, extending the edge arguments with the header
+    // parameters themselves (the preheader clone maps them onward).
+    let mut body_args = body_args;
+    for &p in &needs_param {
+        let idx = func.blocks[latch].params.len() as u32;
+        let ty = func.values[p].ty.clone();
+        let np = func.values.push(ValueData { ty, def: Def::Param(latch, idx) });
+        func.blocks[latch].params.push(np);
+        body_remap.insert(p, np);
+        body_args.push(p);
+    }
+
+    // Rewrite the body's direct header-parameter uses to the body
+    // parameters that carry them.
+    if !body_remap.is_empty() {
+        for &inst in &func.blocks[latch].insts.clone() {
+            let kind = remap_inst(&func.insts[inst].kind, |v| body_remap.get(&v).copied().unwrap_or(v));
+            func.insts[inst].kind = kind;
+        }
+    }
+    let back_args: Vec<Value> = back_args.iter().map(|v| body_remap.get(v).copied().unwrap_or(*v)).collect();
+    finish_rotate(func, dom, header, latch, exit, &params, &param_index, &snapshot, test_result, &body_args, &exit_args, &back_args, then_block == latch)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_rotate(
+    func: &mut Function,
+    dom: &DomInfo,
+    header: Block,
+    latch: Block,
+    exit: Block,
+    params: &[Value],
+    param_index: &std::collections::HashMap<Value, usize>,
+    snapshot: &[(InstKind, Value, Ty)],
+    test_result: Value,
+    body_args: &[Value],
+    exit_args: &[Value],
+    back_args: &[Value],
+    continues_then: bool,
+) -> bool {
+    let set: std::collections::HashSet<Block> = [header, latch].into_iter().collect();
+    let param_tys: Vec<Ty> = params.iter().map(|p| func.values[*p].ty.clone()).collect();
+    let preheader = func.push_block(param_tys);
+    let pre_params: Vec<Value> = func.blocks[preheader].params.clone();
+
+    let clone_into = |func: &mut Function, block: Block, seed: &std::collections::HashMap<Value, Value>| {
+        let mut map = seed.clone();
+        for (kind, result, ty) in snapshot {
+            let new_kind = remap_inst(kind, |v| map.get(&v).copied().unwrap_or(v));
+            let new = push_mir_inst(func, block, new_kind, ty.clone());
+            map.insert(*result, new);
+        }
+        map
+    };
+    let seed_pre: std::collections::HashMap<Value, Value> = params.iter().enumerate().map(|(i, p)| (*p, pre_params[i])).collect();
+    let seed_back: std::collections::HashMap<Value, Value> = params.iter().enumerate().map(|(i, p)| (*p, back_args[i])).collect();
+    let map_pre_map = clone_into(func, preheader, &seed_pre);
+    let map_back_map = clone_into(func, latch, &seed_back);
+    let map_pre = |v: Value| map_pre_map.get(&v).copied().unwrap_or(v);
+    let map_back = |v: Value| map_back_map.get(&v).copied().unwrap_or(v);
+    let to_small = |args: &[Value], f: &dyn Fn(Value) -> Value| args.iter().map(|&v| f(v)).collect::<smallvec::SmallVec<[Value; 4]>>();
+
+    // Preheader: cloned header instructions, then the original arms.
+    let (pre_then, pre_then_args, pre_else, pre_else_args) = if continues_then {
+        (latch, to_small(body_args, &map_pre), exit, to_small(exit_args, &map_pre))
+    } else {
+        (exit, to_small(exit_args, &map_pre), latch, to_small(body_args, &map_pre))
+    };
+    func.blocks[preheader].term = Some(Terminator::CondBr {
+        cond: map_pre_map[&test_result],
+        then_block: pre_then,
+        else_block: pre_else,
+        then_args: pre_then_args,
+        else_args: pre_else_args,
+    });
+
+    // Latch: cloned header instructions on the back-edge values, same arms.
+    let (then_block, then_args, else_block, else_args) = if continues_then {
+        (latch, to_small(back_args, &|v| v), exit, to_small(exit_args, &map_back))
+    } else {
+        (exit, to_small(exit_args, &map_back), latch, to_small(back_args, &|v| v))
+    };
+    func.blocks[latch].term = Some(Terminator::CondBr {
+        cond: map_back_map[&test_result],
+        then_block,
+        else_block,
+        then_args,
+        else_args,
+    });
+
+    // Entry edges now land on the preheader.
+    for &pred in &dom.preds[header.index()] {
+        if !set.contains(&pred) {
+            super::preheader::redirect_entry(func, pred, header, preheader);
+        }
+    }
+    // The header block retires.
+    func.blocks[header].insts.clear();
+    func.blocks[header].term = Some(Terminator::Unreachable);
+    true
+}
+
+fn push_mir_inst(func: &mut Function, block: Block, kind: InstKind, ty: Ty) -> Value {
+    let result = func.values.push(ValueData {
+        ty,
+        def: Def::Inst(Inst::from_usize(func.insts.len())),
+    });
+    let inst = func.insts.push(InstData {
+        block,
+        kind,
+        result: Some(result),
+        loc: None,
+    });
+    func.values[result].def = Def::Inst(inst);
+    func.blocks[block].insts.push(inst);
+    result
+}
+
+#[cfg(test)]
+mod tests;

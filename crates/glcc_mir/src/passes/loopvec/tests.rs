@@ -31,6 +31,10 @@ fn iconst(func: &mut Function, bits: u32, value: i128) -> Value {
 /// frontend emits: ptrtoint bases, sext/shl index math, inttoptr
 /// addresses, two-block loop, `i <s n`.
 fn runtime_add_loop() -> (Function, Block, Value, Value, Value) {
+    runtime_add_loop_from(0)
+}
+
+fn runtime_add_loop_from(start: i128) -> (Function, Block, Value, Value, Value) {
     let sig = Signature::new(vec![Ty::ptr(Ty::int(32)), Ty::ptr(Ty::int(32)), Ty::int(32)], Ty::Void);
     let (mut func, entry) = Function::new("f", sig);
     let dst = param(&mut func, entry, Ty::ptr(Ty::int(32)), 0);
@@ -40,7 +44,7 @@ fn runtime_add_loop() -> (Function, Block, Value, Value, Value) {
     let srci = emit(&mut func, entry, InstKind::PtrToInt(src), Ty::int(64));
     let header = func.push_block(vec![Ty::int(32)]);
     let iv = func.blocks[header].params[0];
-    func.blocks[entry].term = Some(Terminator::Br { dest: header, args: smallvec::smallvec![iconst(&mut func, 32, 0)] });
+    func.blocks[entry].term = Some(Terminator::Br { dest: header, args: smallvec::smallvec![iconst(&mut func, 32, start)] });
     let body = func.push_block(vec![]);
     let exit = func.push_block(vec![]);
     let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: n }, Ty::Bool);
@@ -113,6 +117,18 @@ fn runtime_bound_loop_vectorizes() {
     }
     assert!(saw_vector_icmp, "no unsigned vector-loop test");
     assert!(saw_scalar_icmp, "scalar clone lost its test");
+}
+
+/// A counted loop whose induction variable starts at 1 (the stencil
+/// inner loop shape): the vector loop counts iterations from zero and
+/// offsets sweeps by the start, the scalar clone resumes at
+/// start + vec_trip * lanes.
+#[test]
+fn nonzero_start_loop_vectorizes() {
+    let (mut func, ..) = runtime_add_loop_from(1);
+    assert!(run(&mut func));
+    assert!(vector_values(&func) > 0, "no vector values emitted");
+    assert!(!run(&mut func), "second run is a no-op");
 }
 
 #[test]

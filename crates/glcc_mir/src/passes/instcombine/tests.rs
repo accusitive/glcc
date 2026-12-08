@@ -53,6 +53,37 @@ fn int_func() -> (Function, Block, Value) {
     (func, entry, x)
 }
 
+/// `sext(select c, x, -1)` becomes `select c, sext(x), -1(i64)`:
+/// the extension distributes onto the arms, folding constant arms.
+#[test]
+fn sext_of_select_distributes_over_arms() {
+    let sig = Signature::new(vec![Ty::int(32), Ty::Bool], Ty::int(64));
+    let (mut func, entry) = Function::new("f", sig);
+    let x = param(&mut func, entry, Ty::int(32), 0);
+    let c = param(&mut func, entry, Ty::Bool, 1);
+    let neg1 = iconst(&mut func, 32, -1);
+    let sel = emit(&mut func, entry, InstKind::Select { cond: c, then_val: x, else_val: neg1 }, Ty::int(32));
+    let wide = emit(&mut func, entry, InstKind::Sext(sel), Ty::int(64));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(wide) });
+    assert!(run(&mut func));
+    let ret = returned(&func);
+    let Def::Inst(inst) = func.values[ret].def else { panic!("return is not a rebuilt inst") };
+    let InstKind::Select { then_val, else_val, .. } = func.insts[inst].kind else {
+        panic!("expected select, got {:?}", func.insts[inst].kind);
+    };
+    assert_eq!(func.values[then_val].ty, Ty::int(64));
+    match &func.values[then_val].def {
+        Def::Inst(i) => assert!(matches!(func.insts[*i].kind, InstKind::Sext(_)), "then arm should be sext"),
+        other => panic!("then arm def: {other:?}"),
+    }
+    assert_eq!(
+        func.values[else_val].def,
+        Def::Const(Const::Int { bits: 64, value: -1 }),
+        "else arm const folds to the widened width"
+    );
+    assert!(!run(&mut func), "second run is a no-op");
+}
+
 #[test]
 fn add_of_zero_uses_the_other_operand() {
     let (mut func, entry, x) = int_func();

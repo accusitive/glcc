@@ -14,7 +14,9 @@ mod inline;
 mod mem2reg;
 mod memforward;
 mod memory;
+mod preheader;
 mod simplifycfg;
+mod strength;
 
 pub mod alias;
 pub mod constmerge;
@@ -49,10 +51,12 @@ pub use mem::LowerLibcMemory;
 pub use mem2reg::Mem2Reg;
 pub use memforward::ForwardAggregateCopy;
 pub use memory::escaping_addresses;
+pub use preheader::InsertPreheaders;
 pub use sccp::Sccp;
 pub use simplifycfg::SimplifyCfg;
 pub use slp::Slp;
 pub use sroa::Sroa;
+pub use strength::StrengthReduce;
 pub use unroll::LoopUnroll;
 pub use wide_int::LegalizeWideInts;
 

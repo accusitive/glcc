@@ -109,10 +109,65 @@ fn hoists_invariants_to_the_preheader() {
 }
 
 /// A global's address is free to rematerialize, and materializing it at
-/// the use lets the backend fold it into the memory operand. Hoisting it
-/// would only make it live across the loop body.
+/// the use lets the backend fold it into the memory operand. In a loop
+/// that calls out, hoisting it would only make it live across every
+/// call, so it stays.
 #[test]
-fn keeps_global_addresses_in_the_loop() {
+fn keeps_global_addresses_in_calling_loop() {
+    let sig = Signature::new(vec![Ty::Bool], Ty::Void);
+    let (mut func, entry) = Function::new("f", sig);
+    let cond = param(&mut func, entry, Ty::Bool, 0);
+    let header = func.push_block(vec![]);
+    let latch = func.push_block(vec![]);
+    let exit = func.push_block(vec![]);
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: Default::default(),
+    });
+    func.blocks[header].term = Some(Terminator::CondBr {
+        cond,
+        then_block: latch,
+        else_block: exit,
+        then_args: Default::default(),
+        else_args: Default::default(),
+    });
+    let addr = emit(
+        &mut func,
+        latch,
+        InstKind::GlobalAddr { global: Global::from_usize(0) },
+        Ty::ptr(Ty::int(32)),
+    );
+    let read = emit(
+        &mut func,
+        latch,
+        InstKind::Load { addr, flags: crate::ir::MemFlags::plain() },
+        Ty::int(32),
+    );
+    let one = func.push_const(Const::Int { bits: 32, value: 1 });
+    emit(&mut func, latch, InstKind::Add(read, one), Ty::int(32));
+    emit(
+        &mut func,
+        latch,
+        InstKind::CallExtern { target: Extern::from_usize(0), args: Default::default() },
+        Ty::Void,
+    );
+    func.blocks[latch].term = Some(Terminator::Br {
+        dest: header,
+        args: Default::default(),
+    });
+    func.blocks[exit].term = Some(Terminator::Return { val: None });
+
+    Licm.run(&mut func);
+    let latch_kinds = kinds_in(&func, latch);
+    assert!(matches!(latch_kinds[0], InstKind::GlobalAddr { .. }), "{latch_kinds:?}");
+    assert!(matches!(latch_kinds[1], InstKind::Load { .. }), "{latch_kinds:?}");
+}
+
+/// In a call-free loop there is no call to spill across, so the global
+/// address hoists (the vectorizer's affine analysis needs invariant
+/// roots defined outside the loop).
+#[test]
+fn hoists_global_addresses_in_call_free_loop() {
     let sig = Signature::new(vec![Ty::Bool], Ty::Void);
     let (mut func, entry) = Function::new("f", sig);
     let cond = param(&mut func, entry, Ty::Bool, 0);
@@ -151,9 +206,11 @@ fn keeps_global_addresses_in_the_loop() {
     func.blocks[exit].term = Some(Terminator::Return { val: None });
 
     Licm.run(&mut func);
+    let entry_kinds = kinds_in(&func, entry);
+    assert!(matches!(entry_kinds[0], InstKind::GlobalAddr { .. }), "{entry_kinds:?}");
     let latch_kinds = kinds_in(&func, latch);
-    assert!(matches!(latch_kinds[0], InstKind::GlobalAddr { .. }), "{latch_kinds:?}");
-    assert!(matches!(latch_kinds[1], InstKind::Load { .. }), "{latch_kinds:?}");
+    assert!(matches!(latch_kinds[0], InstKind::Load { .. }), "{latch_kinds:?}");
+    assert!(verify_func(&func).is_empty());
 }
 
 /// Division may trap: it is not pure, so it and everything reading

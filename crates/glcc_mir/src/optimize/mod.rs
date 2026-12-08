@@ -140,7 +140,12 @@ fn function_pipeline(cfg: OptConfig) -> PassManager {
     // Conditional members break the builder chain, so the two shapes
     // are spelled out: vectorize adds LoopVec and Slp.
     if cfg.vectorize {
-        pm.add_func_pass(passes::LoopVec)
+        // LICM first: hoisting invariant address roots (global
+        // addresses defined in the body) into the preheader is what
+        // lets LoopVec's affine analysis recognize the accesses.
+        pm.add_func_pass(passes::InsertPreheaders)
+            .add_func_pass(passes::Licm)
+            .add_func_pass(passes::LoopVec)
             .add_func_pass(passes::Sroa)
             .add_func_pass(passes::Mem2Reg)
             .add_func_pass(passes::ConstFold)
@@ -155,9 +160,11 @@ fn function_pipeline(cfg: OptConfig) -> PassManager {
             .add_func_pass(passes::Cse)
             .add_func_pass(passes::Licm)
             .add_func_pass(passes::SimplifyCfg)
+            .add_func_pass(passes::StrengthReduce)
             .add_func_pass(passes::DeadCodeElim)
     } else {
-        pm.add_func_pass(passes::Sroa)
+        pm.add_func_pass(passes::InsertPreheaders)
+            .add_func_pass(passes::Sroa)
             .add_func_pass(passes::Mem2Reg)
             .add_func_pass(passes::ConstFold)
             .add_func_pass(passes::Sccp)
@@ -170,6 +177,7 @@ fn function_pipeline(cfg: OptConfig) -> PassManager {
             .add_func_pass(passes::Cse)
             .add_func_pass(passes::Licm)
             .add_func_pass(passes::SimplifyCfg)
+            .add_func_pass(passes::StrengthReduce)
             .add_func_pass(passes::DeadCodeElim)
     }
 }

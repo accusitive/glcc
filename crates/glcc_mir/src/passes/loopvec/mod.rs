@@ -17,7 +17,7 @@
 //! the scalar loop instead. Constant-trip loops are left to
 //! [`LoopUnroll`](super::LoopUnroll) + SLP, which run after this pass.
 
-mod affine;
+pub(crate) mod affine;
 
 use std::collections::{HashMap, HashSet};
 
@@ -96,6 +96,10 @@ struct Shape {
     /// Header param holding the induction variable, and its width.
     iv: Value,
     iv_bits: u32,
+    /// The induction variable's initial value on the entry edge (the
+    /// header's first parameter; the vector loop counts iterations
+    /// from zero and offsets addresses by this).
+    start: Value,
     /// Continue predicate, normalized so the loop runs while it holds:
     /// `Ult` (`i <u n`) or `Slt` (`i <s n`), induction variable first.
     pred: IcmpPred,
@@ -170,7 +174,9 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     let mut iv = None;
     let mut reductions = Vec::new();
     for (index, param) in params.iter().enumerate() {
-        let is_iv = int_const(func, init_args[index]).is_some_and(|(_, v)| v == 0)
+        // The induction variable must be the first parameter: `apply`
+        // builds the scalar clone's exit arguments in that order.
+        let is_iv = index == 0
             && steps_by_one(func, *param, back_args[index])
             && lhs == *param
             && rhs != *param
@@ -187,9 +193,10 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
             // fold them to straight-line code; a vector loop would
             // defeat constant folding.
             if let Some((_, v)) = int_const(func, rhs) {
+                let start = int_const(func, init_args[index]).map_or(0, |(_, s)| s);
                 let trip = match continue_pred {
-                    IcmpPred::Ult => v as u128,
-                    _ => v.max(0) as u128,
+                    IcmpPred::Ult => (v as u128).saturating_sub(start as u128),
+                    _ => (v - start).max(0) as u128,
                 };
                 if trip <= MAX_TRIP_COUNT as u128 {
                     return None;
@@ -204,6 +211,7 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
         }
     }
     let (iv, iv_bits) = iv?;
+    let start = init_args[0];
     Some(Shape {
         header,
         latch,
@@ -213,6 +221,7 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
         init_args,
         iv,
         iv_bits,
+        start,
         pred: continue_pred,
         bound: rhs,
         cond_continues,
@@ -295,10 +304,18 @@ fn preheader_of(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Blo
 
 /// One memory access the plan vectorizes or reasons about.
 struct Access {
-    /// The object base the access addresses within.
+    /// The object base pointer the access addresses within.
     root: Value,
-    /// Byte offset from `root` to the access's lowest address.
+    /// Invariant i64 base already carrying a symbolic object offset
+    /// (row arithmetic); emission uses it directly. `None` means the
+    /// base is `ptrtoint(root)`, materialized in the preheader.
+    root_int: Option<Value>,
+    /// Byte offset from the emission base (`root_int`, or the object
+    /// base) to the access's lowest address.
     abs_off: i64,
+    /// Byte offset from the object base to that address when it is a
+    /// known constant; `None` when the base is symbolic.
+    obj_off: Option<i64>,
     /// Bytes per element.
     elem_size: u64,
     /// True for a stride-0 load, whose range is one element instead of
@@ -353,7 +370,9 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
         let elem_ty = func.values[*val].ty.clone();
         let es = elem_ty.size_bytes();
         let aff = affine_of(func, *addr, shape.iv, &in_loop)?;
-        let root = aff.root?;
+        if aff.root.is_none() && aff.root_int.is_none() {
+            return None;
+        }
         if aff.iv_coeff != es as i64 || aff.base_off % es as i64 != 0 || es == 0 {
             return None;
         }
@@ -366,8 +385,8 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
                 elem = Some(elem_ty.clone());
             }
         }
-        let (root, abs) = object_offset(func, root, aff.base_off)?;
-        let access = Access { root, abs_off: abs, elem_size: es, invariant: false };
+        let (root, root_int, abs, obj_off) = access_parts(func, &aff)?;
+        let access = Access { root, root_int, abs_off: abs, obj_off, elem_size: es, invariant: false };
         value_tree(func, shape, *val, &elem_ty, &in_loop, &mut loads, &mut trees)?;
         stores.push((access, *val));
     }
@@ -419,12 +438,18 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
             }
         }
     }
+    // Only classic roots need a preheader `ptrtoint`; symbolic bases
+    // are already i64 values the preheader can name directly.
     let mut roots: Vec<Value> = Vec::new();
     for (access, _) in &stores {
-        push_root(&mut roots, access.root);
+        if access.root_int.is_none() {
+            push_root(&mut roots, access.root);
+        }
     }
     for access in &loads {
-        push_root(&mut roots, access.root);
+        if access.root_int.is_none() {
+            push_root(&mut roots, access.root);
+        }
     }
     Some(Plan {
         shape: Shape {
@@ -436,6 +461,7 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
             init_args: shape.init_args.clone(),
             iv: shape.iv,
             iv_bits: shape.iv_bits,
+            start: shape.start,
             pred: shape.pred,
             bound: shape.bound,
             cond_continues: shape.cond_continues,
@@ -468,6 +494,22 @@ fn object_offset(func: &Function, root: Value, base_off: i64) -> Option<(Value, 
     Some((object.base_value(), off.checked_add(base_off)?))
 }
 
+/// Decompose an affine form into an [`Access`] base: the object base
+/// pointer value, an optional symbolic invariant i64 base, the offset
+/// from the emission base, and the constant offset from the object
+/// base when known. Classic roots decompose fully to constants;
+/// symbolic bases keep their value and lose the constant offset.
+fn access_parts(func: &Function, aff: &affine::Affine) -> Option<(Value, Option<Value>, i64, Option<i64>)> {
+    if let Some(v) = aff.root_int {
+        let (object, off) = resolve(func, v)?;
+        let obj_off = off.and_then(|o| i64::try_from(o).ok()).and_then(|o| o.checked_add(aff.base_off));
+        return Some((object.base_value(), Some(v), aff.base_off, obj_off));
+    }
+    let root = aff.root?;
+    let (root, abs) = object_offset(func, root, aff.base_off)?;
+    Some((root, None, abs, Some(abs)))
+}
+
 /// The vector form of one in-loop scalar value, memoized so shared
 /// subexpressions build once. Constants and invariants need no entry.
 fn value_tree(func: &Function, shape: &Shape, value: Value, elem: &Ty, in_loop: &impl Fn(Value) -> bool, loads: &mut Vec<Access>, trees: &mut HashMap<Value, VNode>) -> Option<()> {
@@ -496,16 +538,18 @@ fn build_tree(func: &Function, shape: &Shape, value: Value, elem: &Ty, in_loop: 
                 return None;
             }
             let aff = affine_of(func, *addr, shape.iv, in_loop)?;
-            let root = aff.root?;
+            if aff.root.is_none() && aff.root_int.is_none() {
+                return None;
+            }
             let es = elem.size_bytes();
             if aff.iv_coeff == es as i64 && aff.base_off % es as i64 == 0 {
-                let (root, abs) = object_offset(func, root, aff.base_off)?;
-                loads.push(Access { root, abs_off: abs, elem_size: es, invariant: false });
+                let (root, root_int, abs, obj_off) = access_parts(func, &aff)?;
+                loads.push(Access { root, root_int, abs_off: abs, obj_off, elem_size: es, invariant: false });
                 Some(VNode::VLoad(loads.len() - 1))
             } else if aff.iv_coeff == 0 {
                 // Invariant address: read once per vector iteration.
-                let (root, abs) = object_offset(func, root, aff.base_off)?;
-                loads.push(Access { root, abs_off: abs, elem_size: es, invariant: true });
+                let (root, root_int, abs, obj_off) = access_parts(func, &aff)?;
+                loads.push(Access { root, root_int, abs_off: abs, obj_off, elem_size: es, invariant: true });
                 Some(VNode::ILoad(loads.len() - 1))
             } else {
                 None
@@ -579,12 +623,19 @@ fn relation(func: &Function, s: &Access, l: &Access) -> Relation {
     }
     // Same memory, both sweeping: a forward or zero distance keeps each
     // load ahead of the store that would clobber it; a backward one is
-    // a carried dependence.
-    let d = l.abs_off - s.abs_off;
-    if d >= 0 && d % s.elem_size as i64 == 0 {
-        Relation::Safe
-    } else {
-        Relation::Bail
+    // a carried dependence. The distance is constant when both offsets
+    // from the object base are known, or when both accesses share one
+    // symbolic base; otherwise only a runtime disjointness check (the
+    // ranges are exact addresses) can decide.
+    let d = match (s.obj_off, l.obj_off) {
+        (Some(so), Some(lo)) => Some(lo - so),
+        _ if s.root_int.is_some() && s.root_int == l.root_int => Some(l.abs_off - s.abs_off),
+        _ => None,
+    };
+    match d {
+        Some(d) if d >= 0 && d % s.elem_size as i64 == 0 => Relation::Safe,
+        Some(_) => Relation::Bail,
+        None => Relation::Check,
     }
 }
 
@@ -595,7 +646,13 @@ fn stores_compatible(func: &Function, a: &Access, b: &Access) -> bool {
     let (Some(ao), Some(bo)) = (object_of(func, a), object_of(func, b)) else {
         return false;
     };
-    ao != bo || a.abs_off == b.abs_off
+    if ao != bo {
+        return true;
+    }
+    match (a.obj_off, b.obj_off) {
+        (Some(x), Some(y)) => x == y,
+        _ => a.root_int.is_some() && a.root_int == b.root_int && a.abs_off == b.abs_off,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -652,6 +709,7 @@ fn apply(func: &mut Function, plan: Plan) {
                 init_args,
                 iv,
                 iv_bits,
+                start,
                 pred,
                 bound,
                 cond_continues,
@@ -678,15 +736,28 @@ fn apply(func: &mut Function, plan: Plan) {
     // structural.
     let mut alias_ok: Option<Value> = None;
     let mut root_ints: HashMap<Value, Value> = HashMap::new();
-    let (vec_trip, shift) = {
+    // The vector loop counts iterations from zero; a nonzero start
+    // shifts every swept address by `start * es64` bytes and the
+    // scalar clone resumes at `start + vec_trip * lanes`.
+    let start_is_zero = int_const(func, start).is_some_and(|(_, v)| v == 0);
+    let (vec_trip, shift, start_bytes) = {
         let mut pre = Emit { func, block: preheader };
         let zero = pre.iconst(iv_bits, 0);
-        let nn = match pred {
-            IcmpPred::Slt => {
-                let pos = pre.push(InstKind::Icmp { pred: IcmpPred::Sgt, lhs: bound, rhs: zero }, Ty::Bool);
-                pre.push(InstKind::Select { cond: pos, then_val: bound, else_val: zero }, iv_ty.clone())
+        let nn = if start_is_zero {
+            match pred {
+                IcmpPred::Slt => {
+                    let pos = pre.push(InstKind::Icmp { pred: IcmpPred::Sgt, lhs: bound, rhs: zero }, Ty::Bool);
+                    pre.push(InstKind::Select { cond: pos, then_val: bound, else_val: zero }, iv_ty.clone())
+                }
+                _ => bound,
             }
-            _ => bound,
+        } else {
+            // Trip count, clamped so a loop that never runs (bound at
+            // or behind the start) vectorizes to zero iterations.
+            let guard_pred = if pred == IcmpPred::Slt { IcmpPred::Sgt } else { IcmpPred::Ugt };
+            let pos = pre.push(InstKind::Icmp { pred: guard_pred, lhs: bound, rhs: start }, Ty::Bool);
+            let diff = pre.push(InstKind::Sub(bound, start), iv_ty.clone());
+            pre.push(InstKind::Select { cond: pos, then_val: diff, else_val: zero }, iv_ty.clone())
         };
         let shift = pre.iconst(iv_bits, log2 as i128);
         let vec_trip = pre.push(InstKind::LShr(nn, shift), iv_ty.clone());
@@ -695,6 +766,20 @@ fn apply(func: &mut Function, plan: Plan) {
         } else {
             nn
         };
+        let start_bytes = if start_is_zero {
+            None
+        } else {
+            let s64 = if iv_bits < 64 {
+                let widen = if pred == IcmpPred::Slt { InstKind::Sext(start) } else { InstKind::Zext(start) };
+                pre.push(widen, Ty::int(64))
+            } else {
+                start
+            };
+            // The sweep itself multiplies the vector counter by
+            // `es64`; the start is in elements.
+            let es = pre.iconst(64, elem.size_bytes() as i128);
+            Some(pre.push(InstKind::Mul(s64, es), Ty::int(64)))
+        };
         for root in &roots {
             let int = pre.push(InstKind::PtrToInt(*root), Ty::int(64));
             root_ints.insert(*root, int);
@@ -702,10 +787,24 @@ fn apply(func: &mut Function, plan: Plan) {
         for (si, li) in &alias_pairs {
             let s = pair_access(&stores, &loads, *si);
             let l = pair_access(&stores, &loads, *li);
-            let s_start = base_addr(&mut pre, &root_ints, s.root, s.abs_off);
+            let s_start = base_addr(&mut pre, &root_ints, s);
+            let s_start = if s.invariant {
+                s_start
+            } else if let Some(off) = start_bytes {
+                plus(&mut pre, s_start, off)
+            } else {
+                s_start
+            };
             let s_range = range(&mut pre, nn64, s);
             let s_end = plus(&mut pre, s_start, s_range);
-            let l_start = base_addr(&mut pre, &root_ints, l.root, l.abs_off);
+            let l_start = base_addr(&mut pre, &root_ints, l);
+            let l_start = if l.invariant {
+                l_start
+            } else if let Some(off) = start_bytes {
+                plus(&mut pre, l_start, off)
+            } else {
+                l_start
+            };
             let l_range = range(&mut pre, nn64, l);
             let l_end = plus(&mut pre, l_start, l_range);
             let ahead = pre.push(InstKind::Icmp { pred: IcmpPred::Ule, lhs: s_end, rhs: l_start }, Ty::Bool);
@@ -716,7 +815,7 @@ fn apply(func: &mut Function, plan: Plan) {
                 None => cond,
             });
         }
-        (vec_trip, shift)
+        (vec_trip, shift, start_bytes)
     };
 
     // New control flow: a guarded vector loop feeding the scalar clone.
@@ -755,6 +854,10 @@ fn apply(func: &mut Function, plan: Plan) {
         };
         let stride = vb.iconst(64, es64 as i128);
         let swept = vb.push(InstKind::Mul(vec_i64, stride), Ty::int(64));
+        let swept = match start_bytes {
+            Some(off) => vb.push(InstKind::Add(swept, off), Ty::int(64)),
+            None => swept,
+        };
         for (access, val) in &stores {
             let vector = emit_tree(&mut vb, *val, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept, &mut vectors);
             let addr = sweep_addr(&mut vb, &root_ints, access, swept, elem.clone());
@@ -777,7 +880,12 @@ fn apply(func: &mut Function, plan: Plan) {
 
     {
         let mut ve = Emit { func, block: vec_exit };
-        let start = ve.push(InstKind::Shl(vec_trip, shift), iv_ty.clone());
+        let shifted = ve.push(InstKind::Shl(vec_trip, shift), iv_ty.clone());
+        let start = if start_is_zero {
+            shifted
+        } else {
+            ve.push(InstKind::Add(start, shifted), iv_ty.clone())
+        };
         // init + sum of lanes: exact for integer add and subtract in
         // modular arithmetic, since each lane accumulates
         // `0 (op) arg[i] arg[i+lanes] ...`.
@@ -920,11 +1028,17 @@ fn range(pre: &mut Emit, nn64: Value, access: &Access) -> Value {
     }
 }
 
-/// `root_int + off` in 64-bit address arithmetic.
-fn base_addr(pre: &mut Emit, root_ints: &HashMap<Value, Value>, root: Value, off: i64) -> Value {
-    let off_v = pre.iconst(64, off as i128);
-    match root_ints.get(&root) {
-        Some(int) => pre.push(InstKind::Add(*int, off_v), Ty::int(64)),
+/// Emission-base address plus the access's constant offset, in
+/// 64-bit address arithmetic. Symbolic bases are used as-is; classic
+/// roots go through the preheader `ptrtoint` table.
+fn base_addr(pre: &mut Emit, root_ints: &HashMap<Value, Value>, access: &Access) -> Value {
+    let base = match access.root_int {
+        Some(v) => Some(v),
+        None => root_ints.get(&access.root).copied(),
+    };
+    let off_v = pre.iconst(64, access.abs_off as i128);
+    match base {
+        Some(int) => pre.push(InstKind::Add(int, off_v), Ty::int(64)),
         None => off_v,
     }
 }
@@ -955,7 +1069,7 @@ fn emit_tree(
         }
         Some(VNode::ILoad(index)) => {
             let access = &loads[*index];
-            let base = base_addr(vb, root_ints, access.root, access.abs_off);
+            let base = base_addr(vb, root_ints, access);
             let addr = vb.push(InstKind::IntToPtr(base), Ty::ptr(elem.clone()));
             let scalar = vb.push(InstKind::Load { addr, flags: MemFlags::plain() }, elem.clone());
             vb.push(InstKind::Splat(scalar), vty.clone())
@@ -975,7 +1089,7 @@ fn emit_tree(
 /// The per-vector-iteration address of a unit-stride access:
 /// `inttoptr(root + base_off + vec_i * lanes * elem_size)`.
 fn sweep_addr(vb: &mut Emit, root_ints: &HashMap<Value, Value>, access: &Access, swept: Value, elem: Ty) -> Value {
-    let base = base_addr(vb, root_ints, access.root, access.abs_off);
+    let base = base_addr(vb, root_ints, access);
     let total = plus(vb, base, swept);
     vb.push(InstKind::IntToPtr(total), Ty::ptr(elem))
 }
