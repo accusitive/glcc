@@ -31,8 +31,22 @@ selector protocol: blob-local stubs write the selector register and the
 MIR `Switch` dispatches. A selection-time probe renders the template
 with stand-in registers and hands it to glasm, so unsupported shapes
 (x87, `"Q"`, vectors, symbol references in templates, aggregates)
-fail loudly before any emission. x86-64 only; the planner is
-table-shaped so aarch64/riscv64 grow `plan_*`/`blob_*` functions.
+fail loudly before any emission. x86-64 and PowerPC64 (big-endian
+Linux, plus the PS3 flavor) are implemented — PPC64 via the parallel
+`plan_ppc64`/`blob_ppc64` (`ppc64::asm::select_asm`, `ppc64/enc.rs`):
+constraints `r`/`f`/`v`/`m`/`i`/`n`/`s`, digit and `[name]` ties,
+register-variable pins (`asm("r5")`), `asm goto`, and symbolic
+immediates (glasm fragment relocs map by ELF `r_type`:
+REL24/REL32/ADDR16_HA/ADDR16_LO/ADDR32/ADDR64). Registers render
+bare (`r3`/`f1`/`v2`), immediates bare, memory operands `0(rN)`;
+spilled FPR/VMX operands round-trip through a same-class scratch.
+Two PPC64 contracts to know: a template containing a call must
+declare the caller-saved clobbers it destroys (mention scanning
+only sees `rN`/`fN`/`vN` spellings, not bare numbers), and VMX
+*templates* await VMX mnemonics in glasm's PPC64 backend (the
+planner accepts `v` operands; the probe rejects the instructions
+until then). The planner is table-shaped so aarch64/riscv64 grow
+`plan_*`/`blob_*` functions the same way.
 Tests: `tests/native_asm/run.sh` (diffed against gcc), plus unit tests
 in `glcc_codegen/src/asm/mod.rs`.
 

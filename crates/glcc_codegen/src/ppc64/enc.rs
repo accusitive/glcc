@@ -16,6 +16,102 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
             crate::machine::OpId::NOP => {}
             crate::machine::OpId::RET => word(out, 0x4E80_0020),         // blr
             crate::machine::OpId::UNREACHABLE => word(out, 0x7FE0_0008), // trap
+            crate::machine::OpId::ASM => {
+                // Render the template with the registers the
+                // allocator chose and splice the glasm-assembled
+                // bytes in. The selection-time probe validated this
+                // shape, so an error here is a render bug, not a
+                // user error.
+                let blob = inst.asm.as_ref().expect("ASM inst without a blob");
+                fn preg_of(blob: &crate::machine::AsmBlob, inst: &MInst, i: usize) -> PReg {
+                    if let Some(target) = blob.slots[i].rides {
+                        return preg_of(blob, inst, target);
+                    }
+                    let mut cursor = 0usize;
+                    for (j, slot) in blob.slots.iter().enumerate() {
+                        if j == i {
+                            break;
+                        }
+                        cursor += blob.ops_of(slot);
+                    }
+                    // A read-modify-write pair renders the output side.
+                    let last = cursor + blob.ops_of(&blob.slots[i]) - 1;
+                    match &inst.ops[last] {
+                        Operand::Reg(Reg::P(p)) | Operand::FixedReg(Reg::P(p), _) => *p,
+                        other => panic!("glcc native backend: asm operand {other:?} was not allocated"),
+                    }
+                }
+                let (bytes, relocs, sides, text_symbols) = crate::asm::blob_ppc64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i), ps3)
+                    .unwrap_or_else(|reason| panic!("glcc native backend: inline asm encoding failed: {reason}"));
+                out.bytes.extend_from_slice(&bytes);
+                // The probe at selection time used stand-in registers,
+                // whose identities do not change PPC64 encodings, but
+                // re-pair offsets with symbols resolved at selection
+                // time all the same (the fresh offsets are authoritative).
+                assert_eq!(relocs.len(), blob.sym_relocs.len());
+                for (rel, (resolved, symop)) in relocs.iter().zip(&blob.sym_relocs) {
+                    out.relocs.push(RelocReq {
+                        at: rel.offset,
+                        size: rel.size,
+                        pcrel: rel.pcrel,
+                        addend: rel.addend,
+                        local: resolved.local.clone(),
+                        sym: symop.clone(),
+                    });
+                }
+                assert_eq!(sides.len(), blob.side_sections.len());
+                out.sides = sides
+                    .into_iter()
+                    .zip(blob.side_sections.iter())
+                    .map(|(side, resolved)| {
+                        assert_eq!(side.relocs.len(), resolved.relocs.len());
+                        crate::machine::AsmSideSection {
+                            name: side.name,
+                            write: side.write,
+                            exec: side.exec,
+                            nobits: side.nobits,
+                            data: side.data,
+                            relocs: side
+                                .relocs
+                                .into_iter()
+                                .zip(resolved.relocs.iter())
+                                .map(|(rel, (resolved, symop))| {
+                                    (
+                                        crate::machine::AsmSymReloc {
+                                            offset: rel.offset,
+                                            size: rel.size,
+                                            pcrel: rel.pcrel,
+                                            addend: rel.addend,
+                                            local: resolved.local.clone(),
+                                            sym: resolved.sym.clone(),
+                                        },
+                                        symop.clone(),
+                                    )
+                                })
+                                .collect(),
+                            symbols: side
+                                .symbols
+                                .into_iter()
+                                .map(|sym| crate::machine::AsmSideSymbol {
+                                    name: sym.name,
+                                    value: sym.value,
+                                    global: sym.global,
+                                    weak: sym.weak,
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect();
+                out.text_symbols = text_symbols
+                    .into_iter()
+                    .map(|sym| crate::machine::AsmSideSymbol {
+                        name: sym.name,
+                        value: sym.value,
+                        global: sym.global,
+                        weak: sym.weak,
+                    })
+                    .collect();
+            }
             crate::machine::OpId::JMP => {
                 word(out, 0x4800_0000); // b
                 out.block_refs.push((0, inst.branch.as_ref().expect("JMP branch").targets[0]));

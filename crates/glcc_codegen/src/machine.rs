@@ -313,6 +313,9 @@ pub struct MInst {
 pub struct AsmSlot {
     pub kind: AsmSlotKind,
     pub width: Width,
+    /// Register class of this slot's RA operands (the class a spilled
+    /// operand must round-trip through a scratch register of).
+    pub class: RegClass,
     /// Reads the operand register before the template (inputs, ties,
     /// `+` outputs).
     pub is_use: bool,

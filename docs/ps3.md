@@ -137,10 +137,15 @@ Two ABI facts this surfaced:
   multiply, compares, `vsel`/`vperm` encodings, slot scalarization
   for the rest), but `madd` is unfused, `<altivec.h>`'s exotic
   builtins (pack/unpack, `vec_msum`, DST stream hints, ...) are not
-  catalogued, and the SDK's inline command headers still cannot be
-  included (their `cntlzw` inline asm). See the triangle note below.
-- **No inline asm** on PPC64 (selection panics loudly), no
-  exception handling, no `long double` beyond `double`.
+  catalogued. The SDK headers' `cntlzw` inline asm now compiles
+  (native-backend inline asm, below); full `<cell/gcm.h>` inclusion
+  is untested. See the triangle note below.
+- **Inline asm (native backend)**: `r`/`f`/`v`/`m`/`i` constraints,
+  ties, pins, `asm goto`, symbolic immediates and clobbers work in
+  place via glasm (see `docs/inline-asm.md`). VMX *templates* await
+  VMX mnemonics in glasm's PPC64 backend; templates containing
+  calls must declare caller-saved clobbers. No exception handling,
+  no `long double` beyond `double`.
 - **No TLS**: `_Thread_local` gets absolute addressing, which is
   wrong on PS3 (TLS is `r13`-relative there).
 - **Static executables only**: no PRX/shared-module linking.

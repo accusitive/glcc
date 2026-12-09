@@ -21,6 +21,7 @@ pub mod regs;
 pub mod tables;
 
 mod arith;
+mod asm;
 mod call;
 mod cond;
 mod entry;

@@ -219,22 +219,34 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         }
     }
 
-    /// The x86 register constraint letter for a local register
-    /// variable used by an inline-asm operand.
-    fn asm_register_pin(&self, expr: &fe::check::CheckedExpr) -> Option<&'static str> {
+    /// The pinned-register constraint spelling for a local register
+    /// variable used by an inline-asm operand (an x86 letter, or a
+    /// PowerPC64 register name the PPC64 planner parses as a pin).
+    fn asm_register_pin(&self, expr: &fe::check::CheckedExpr) -> Option<String> {
         let fe::check::CheckedExprKind::Ident(id) = expr.kind else {
             return None;
         };
         let binding = &self.sema.decls[id.0 as usize];
         let name = self.interner.resolve(binding.asm_label?)?.trim_start_matches('%');
         Some(match name {
-            "rax" | "eax" | "ax" | "al" => "a",
-            "rbx" | "ebx" | "bx" | "bl" => "b",
-            "rcx" | "ecx" | "cx" | "cl" => "c",
-            "rdx" | "edx" | "dx" | "dl" => "d",
-            "rsi" | "esi" | "si" | "sil" => "S",
-            "rdi" | "edi" | "di" | "dil" => "D",
-            _ => return None,
+            "rax" | "eax" | "ax" | "al" => "a".to_string(),
+            "rbx" | "ebx" | "bx" | "bl" => "b".to_string(),
+            "rcx" | "ecx" | "cx" | "cl" => "c".to_string(),
+            "rdx" | "edx" | "dx" | "dl" => "d".to_string(),
+            "rsi" | "esi" | "si" | "sil" => "S".to_string(),
+            "rdi" | "edi" | "di" | "dil" => "D".to_string(),
+            _ => {
+                if self.sema.target.arch == fe::target::Arch::Ppc64 {
+                    let valid = matches!(name.as_bytes().first(), Some(b'r' | b'f' | b'v'))
+                        && name.len() > 1
+                        && name[1..].chars().all(|c| c.is_ascii_digit())
+                        && name[1..].parse::<u32>().is_ok_and(|n| n <= 31);
+                    if valid {
+                        return Some(name.to_string());
+                    }
+                }
+                return None;
+            }
         })
     }
 

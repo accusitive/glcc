@@ -693,6 +693,11 @@ pub fn constraint_letter(arch: Arch, letter: &str) -> Option<LetterClass> {
         (Aarch64 | Riscv64, "S") => LetterClass::Unsupported("a symbolic address"),
         (Aarch64, "k") => LetterClass::Unsupported("the stack pointer"),
         (Aarch64, "w" | "x" | "y") => LetterClass::Unsupported("a floating-point or SIMD register"),
+        // PowerPC64: `f` is an FPR, `v` a VMX register; `w` (VSX) and
+        // `b` (a condition-register bit) have no native-backend class.
+        (Ppc64, "f" | "v") => LetterClass::Register(None),
+        (Ppc64, "w") => LetterClass::Unsupported("a VSX register"),
+        (Ppc64, "b") => LetterClass::Unsupported("a condition-register bit"),
         (Aarch64, "Upl" | "Upa") => LetterClass::Unsupported("an SVE predicate register"),
         (_, "f") => LetterClass::Unsupported("a floating-point register"),
         _ => return None,
