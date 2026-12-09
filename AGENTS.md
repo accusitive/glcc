@@ -205,8 +205,8 @@ glcc_toolchain ─► glcc_pp ─► glcc_frontend ─► glcc_lower_mir ─► 
   render them. `Sema::orig_lines` maps linemarker lines for DWARF.
 - **Error flow**: `Result<T, CompileError>` → codespan emit → panic with
   stable message prefix (`#[should_panic]` tests depend on the substrings).
-- **Targets**: six frontend constants (`Target::X86_64`, `AARCH64`, `PS3`,
-  `RISCV64`, `WINDOWS_X86_64`, `WINDOWS_X86_64_GNU`); the Cranelift backend
+- **Targets**: seven frontend constants (`Target::X86_64`, `AARCH64`, `PS3`,
+  `XENON`, `RISCV64`, `WINDOWS_X86_64`, `WINDOWS_X86_64_GNU`); the Cranelift backend
   has its own `Target {Arch, Os, Env}` in `glcc_lower_cl/src/abi/mod.rs`
   and the native backend has `glcc_codegen`'s `Arch` — keep these in sync
   when adding a target.

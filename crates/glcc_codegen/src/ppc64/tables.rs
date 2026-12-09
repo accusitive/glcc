@@ -145,9 +145,28 @@ pub enum Op {
     VLvsl,
     /// `lvsr vd, 0, addr`.
     VLvsr,
+    // -- integer divide (Xenon hardware forms) ------------------------------
+    /// `divw` (32-bit signed divide; Xenon only).
+    DivW,
+    /// `divwu`.
+    DivWu,
+    /// `divd`.
+    DivD,
+    /// `divdu`.
+    DivDu,
+    /// `andc`.
+    AndcRR,
+    /// `rotlwi dst, src, imm` (32-bit rotate-left, rlwinm).
+    RotlI32,
+    /// `rldicl dst, src, imm, 0` (64-bit rotate-left).
+    RotlI64,
+    /// Trap-if-equal-zero check after a divide (`tdllei`/`twllei`).
+    TrapLeZ,
+    /// Trap-if-equal-minus-one overflow check (`tdlgei`/`twlgei`).
+    TrapGeM1,
 }
 
-pub const OP_COUNT: u32 = Op::VLvsr as u32 + 1;
+pub const OP_COUNT: u32 = Op::TrapGeM1 as u32 + 1;
 
 pub fn op_of(id: OpId) -> Op {
     debug_assert!((16..16 + OP_COUNT).contains(&id.0), "not a ppc64 opcode: {:?}", id);
@@ -371,6 +390,15 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("vsra", vec![xd(), xs(), xs()]),                                                               // VSra
         plain("lvsl", vec![xd(), rg(Constraint::Reg)]),                                                      // VLvsl
         plain("lvsr", vec![xd(), rg(Constraint::Reg)]),                                                      // VLvsr
+        plain("divw", alu3_g()), // DivW
+        plain("divwu", alu3_g()), // DivWu
+        plain("divd", alu3_g()), // DivD
+        plain("divdu", alu3_g()), // DivDu
+        plain("andc", alu3_g()), // AndcRR
+        plain("rotlwi", vec![rd(), rg(Constraint::Reg), imm(Constraint::ImmRange(0, 31))]), // RotlI32
+        plain("rldicl", vec![rd(), rg(Constraint::Reg), imm(Constraint::ImmRange(0, 63))]), // RotlI64
+        plain("tdllei", vec![rg(Constraint::Reg)]), // TrapLeZ
+        plain("tdlgei", vec![rg(Constraint::Reg)]), // TrapGeM1
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }

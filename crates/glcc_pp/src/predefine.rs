@@ -88,13 +88,14 @@ fn integer_model(d: &mut Vec<(String, String)>, t: &Target) {
     let ulong_t = if lp64 { "long unsigned int" } else { "long long unsigned int" };
     let long_max = if lp64 { "9223372036854775807L" } else { "2147483647L" };
     let ulong_max = if lp64 { "18446744073709551615UL" } else { "18446744073709551615ULL" };
-    // PS3 is ILP32 with `long`-sized `size_t`/`intptr_t` (unlike LLP64
-    // Windows, where they are `long long`).
+    // PS3 and Xenon are ILP32 with `long`-sized `size_t`/`intptr_t`
+    // (unlike LLP64 Windows, where they are `long long`).
     let ps3 = t.os == Os::Ps3;
-    let size_bytes = if ps3 { t.long_size } else { 8 };
-    let size_max = if ps3 { "4294967295U" } else { ulong_max };
-    let intptr_t = if ps3 { "long int" } else { long_t };
-    let uintptr_t = if ps3 { "long unsigned int" } else { ulong_t };
+    let ilp32 = matches!(t.os, Os::Ps3 | Os::Xenon);
+    let size_bytes = if ilp32 { t.long_size } else { 8 };
+    let size_max = if ilp32 { "4294967295U" } else { ulong_max };
+    let intptr_t = if ilp32 { "long int" } else { long_t };
+    let uintptr_t = if ilp32 { "long unsigned int" } else { ulong_t };
 
     def(d, "__CHAR_BIT__", "8");
     def(d, "__SCHAR_MAX__", "127");
@@ -104,8 +105,8 @@ fn integer_model(d: &mut Vec<(String, String)>, t: &Target) {
     def(d, "__LONG_LONG_MAX__", "9223372036854775807LL");
     def(d, "__SIZE_MAX__", size_max);
     def(d, "__PTRDIFF_MAX__", long_max);
-    def(d, "__INTMAX_MAX__", if ps3 { "9223372036854775807LL" } else { long_max });
-    def(d, "__UINTMAX_MAX__", if ps3 { "18446744073709551615ULL" } else { ulong_max });
+    def(d, "__INTMAX_MAX__", if ilp32 { "9223372036854775807LL" } else { long_max });
+    def(d, "__UINTMAX_MAX__", if ilp32 { "18446744073709551615ULL" } else { ulong_max });
     def(d, "__INTPTR_MAX__", long_max);
     def(d, "__UINTPTR_MAX__", size_max);
 
@@ -149,8 +150,8 @@ fn integer_model(d: &mut Vec<(String, String)>, t: &Target) {
         def(d, "__BIG_ENDIAN__", "4321");
     }
 
-    def(d, "__SIZE_TYPE__", if ps3 { "long unsigned int" } else { ulong_t });
-    def(d, "__PTRDIFF_TYPE__", if ps3 { "long int" } else { long_t });
+    def(d, "__SIZE_TYPE__", if ilp32 { "long unsigned int" } else { ulong_t });
+    def(d, "__PTRDIFF_TYPE__", if ilp32 { "long int" } else { long_t });
     def(d, "__INTMAX_TYPE__", long_t);
     def(d, "__UINTMAX_TYPE__", ulong_t);
     def(d, "__INTPTR_TYPE__", intptr_t);
@@ -454,7 +455,9 @@ fn arch(d: &mut Vec<(String, String)>, t: &Target) {
             def(d, "__ALTIVEC__", "1");
             def(d, "__VEC__", "10206");
             def(d, "__VEC_ELEMENT_REG_ORDER__", "order_big_endian");
-            def(d, "_CALL_ELF", "1");
+            if t.os != Os::Xenon {
+                def(d, "_CALL_ELF", "1");
+            }
         }
     }
 }
@@ -504,6 +507,24 @@ fn os(d: &mut Vec<(String, String)>, t: &Target) {
             def(d, "__CHAR_SIGNED__", "1");
             def(d, "__WCHAR_TYPE__", "short unsigned int");
             def(d, "__WINT_TYPE__", "int");
+        }
+        Os::Xenon => {
+            // Microsoft's PowerPCBE compiler identities (XDK `cl.exe`
+            // 16.00): `_M_PPCBE` is defined with no replacement text.
+            def(d, "_WIN32", "1");
+            def(d, "_XBOX", "1");
+            def(d, "_M_PPCBE", "");
+            def(d, "_M_PPC", "5401");
+            def(d, "_MSC_VER", "1600");
+            def(d, "_MSC_FULL_VER", "160011886");
+            def(d, "_MSC_BUILD", "1");
+            def(d, "_MSC_EXTENSIONS", "1");
+            def(d, "_INTEGRAL_MAX_BITS", "64");
+            def(d, "__LP32__", "1");
+            def(d, "_LP32", "1");
+            def(d, "__CHAR_SIGNED__", "1");
+            def(d, "__WCHAR_TYPE__", "unsigned short");
+            def(d, "__WINT_TYPE__", "unsigned int");
         }
         Os::Windows => {
             def(d, "_WIN32", "1");

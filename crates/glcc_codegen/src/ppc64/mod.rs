@@ -41,12 +41,24 @@ use crate::sel::FuncSel;
 
 use tables::{Op, op_id};
 
-pub struct Ppc64 {
-    pub(crate) ps3: bool,
+/// Which PowerPC64 ABI flavor this ISA instance implements. Linux
+/// is ELFv1 LP64; PS3 is ELFv1-style ILP32 with 8-byte descriptors;
+/// Xenon is the MSVC PowerPC ABI (COFF PPCBE, ILP32, unified slots
+/// 16 bytes above the caller's SP, plain code-address pointers).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Flavor {
+    Linux,
+    Ps3,
+    Xenon,
 }
 
-pub static PPC64_ISA: Ppc64 = Ppc64 { ps3: false };
-pub static PPC64_PS3_ISA: Ppc64 = Ppc64 { ps3: true };
+pub struct Ppc64 {
+    pub(crate) flavor: Flavor,
+}
+
+pub static PPC64_ISA: Ppc64 = Ppc64 { flavor: Flavor::Linux };
+pub static PPC64_PS3_ISA: Ppc64 = Ppc64 { flavor: Flavor::Ps3 };
+pub static PPC64_XENON_ISA: Ppc64 = Ppc64 { flavor: Flavor::Xenon };
 
 impl TargetIsa for Ppc64 {
     fn name(&self) -> &'static str {
@@ -66,7 +78,11 @@ impl TargetIsa for Ppc64 {
     }
 
     fn abi(&self) -> &'static dyn crate::isa::AbiImpl {
-        &abi::Ppc64Abi
+        match self.flavor {
+            Flavor::Linux => &abi::PPC64_ABI,
+            Flavor::Ps3 => &abi::PPC64_PS3_ABI,
+            Flavor::Xenon => &abi::PPC64_XENON_ABI,
+        }
     }
 
     fn const_move_op(&self, _value: i64) -> OpId {
@@ -94,7 +110,7 @@ impl TargetIsa for Ppc64 {
     }
 
     fn encode_inst(&self, f: &MFunction, inst: &crate::machine::MInst, out: &mut EncOut) {
-        enc::encode(f, inst, out, self.ps3);
+        enc::encode(f, inst, out, self.flavor);
     }
 
     /// Branch fields are byte displacements in bits 2..25 of the
@@ -110,6 +126,17 @@ impl TargetIsa for Ppc64 {
 
     fn reloc(&self, kind: crate::machine::RelocKind) -> (u32, bool, u8) {
         use crate::machine::RelocKind as K;
+        if self.flavor == Flavor::Xenon {
+            // COFF PPCBE relocation types (`IMAGE_REL_PPC_*`).
+            return match kind {
+                K::Plt32 | K::Call26 => (0x0006, true, 4),
+                K::Abs64 => (0x0001, false, 8),
+                K::Abs32 => (0x0002, false, 4),
+                K::PpcAddrHi => (0x0010, false, 2),
+                K::PpcAddrLo => (0x0011, false, 2),
+                other => panic!("glcc native backend: ppc64 xenon cannot emit {other:?} relocation fields"),
+            };
+        }
         match kind {
             K::PcRel32 => (object::elf::R_PPC64_REL32.0, true, 4),
             K::Plt32 | K::Call26 => (object::elf::R_PPC64_REL24.0, true, 4),
@@ -131,27 +158,54 @@ impl TargetIsa for Ppc64 {
     }
 
     fn data_relocs(&self) -> (u32, u32) {
-        (object::elf::R_PPC64_ADDR64.0, object::elf::R_PPC64_ADDR32.0)
+        if self.flavor == Flavor::Xenon {
+            // COFF PPCBE: ADDR64 (16-bit fields are REFHI/REFLO pairs).
+            (0x0001, 0x0002)
+        } else {
+            (object::elf::R_PPC64_ADDR64.0, object::elf::R_PPC64_ADDR32.0)
+        }
     }
 
     fn asm_arch(&self) -> glasm::Arch {
-        if self.ps3 {
-            glasm::Arch::Ppc64Ps3
-        } else {
-            glasm::Arch::Ppc64
+        match self.flavor {
+            Flavor::Linux => glasm::Arch::Ppc64,
+            Flavor::Ps3 => glasm::Arch::Ppc64Ps3,
+            Flavor::Xenon => glasm::Arch::Ppc64Xenon,
         }
     }
 
     fn descriptor_bytes(&self) -> u32 {
-        if self.ps3 {
-            8
-        } else {
-            24
+        match self.flavor {
+            Flavor::Ps3 => 8,
+            _ => 24,
         }
     }
 
     fn ps3(&self) -> bool {
-        self.ps3
+        self.flavor == Flavor::Ps3
+    }
+
+    fn xenon(&self) -> bool {
+        self.flavor == Flavor::Xenon
+    }
+
+    fn coff(&self) -> bool {
+        self.flavor == Flavor::Xenon
+    }
+
+    fn pair_reloc(&self, kind: crate::machine::RelocKind) -> Option<u32> {
+        use crate::machine::RelocKind as K;
+        match (self.flavor, kind) {
+            (Flavor::Xenon, K::PpcAddrHi | K::PpcAddrLo) => Some(0x0012),
+            _ => None,
+        }
+    }
+
+    fn pointer_bytes(&self) -> u8 {
+        match self.flavor {
+            Flavor::Linux => 8,
+            Flavor::Ps3 | Flavor::Xenon => 4,
+        }
     }
 
     fn vector_class(&self) -> crate::machine::RegClass {
@@ -159,7 +213,7 @@ impl TargetIsa for Ppc64 {
     }
 
     fn save_area_bytes(&self, f: &MFunction, _saved_callee: u32) -> u32 {
-        abi::save_layout(&abi::used_callee_saved(f)).0
+        abi::save_layout(&abi::used_callee_saved(f), self.flavor == Flavor::Xenon).0
     }
 
     fn big_endian(&self) -> bool {
@@ -167,11 +221,18 @@ impl TargetIsa for Ppc64 {
     }
 
     fn function_descriptors(&self) -> bool {
-        true
+        self.flavor != Flavor::Xenon
     }
 
     fn extra_frame_bytes(&self) -> u32 {
-        // One 8-byte slot for the encoder's GPR<->FPR scratch.
-        8
+        // One 8-byte slot for the encoder's GPR<->FPR scratch. Xenon
+        // reserves a second 8 bytes so the saved-LR slot below the
+        // frame pointer fits the shared layout arithmetic (see
+        // `abi::save_layout`).
+        if self.flavor == Flavor::Xenon {
+            16
+        } else {
+            8
+        }
     }
 }

@@ -40,6 +40,10 @@ pub enum Arch {
     /// same ELFv1-style calling convention, but ILP32 slot placement,
     /// 8-byte function descriptors and CellOS Lv-2 ELF identity.
     Ppc64Ps3,
+    /// Xbox 360 Xenon: the MSVC PowerPC ABI flavor — COFF PPCBE
+    /// objects, unified slots 16 bytes above the caller's SP, plain
+    /// code-address function pointers, hardware division.
+    Ppc64Xenon,
 }
 
 impl Arch {
@@ -50,6 +54,7 @@ impl Arch {
             Arch::Aarch64 => &aarch64::A64_ISA,
             Arch::Ppc64 => &ppc64::PPC64_ISA,
             Arch::Ppc64Ps3 => &ppc64::PPC64_PS3_ISA,
+            Arch::Ppc64Xenon => &ppc64::PPC64_XENON_ISA,
         }
     }
 }

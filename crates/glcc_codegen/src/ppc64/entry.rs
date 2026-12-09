@@ -55,7 +55,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         if fetches_vector {
             final_slot = final_slot.div_ceil(2) * 2;
         }
-        sel.va_overflow_disp = abi::param_slot_disp(final_slot);
+        sel.va_overflow_disp = abi::param_slot_disp(final_slot, sel.isa.xenon());
     } else {
         ordinary_params(sel, mir, &params, sret, &mut deferred);
     }
@@ -67,7 +67,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         sel.emit(MInst::new(
             op_id(Op::Store),
             Width::W64,
-            smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(mem(regs::R31, (48 + 8 * k) as i64)),],
+            smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(mem(regs::R31, abi::param_slot_disp(k, sel.isa.xenon()))),],
         ));
     }
     for item in deferred {
@@ -183,9 +183,9 @@ fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
         match sel.isa.abi().param_loc(slot, budget, &ty) {
             ParamLoc::Stack => {
                 let disp = if ty.is_aggregate() {
-                    abi::param_slot_disp(slot)
+                    abi::param_slot_disp(slot, sel.isa.xenon())
                 } else {
-                    abi::scalar_slot_disp(slot, ty.size_bytes())
+                    abi::scalar_slot_disp(slot, ty.size_bytes(), sel.isa.xenon())
                 };
                 stack.push((p, ty.clone(), disp));
                 slot += if super::vmx::is_vector(&ty) {
@@ -265,7 +265,7 @@ fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
                 if (n as usize) < chunks {
                     deferred.push(Deferred::CopyStack {
                         slot: home,
-                        disp: abi::param_slot_disp(slot + n as usize),
+                        disp: abi::param_slot_disp(slot + n as usize, sel.isa.xenon()),
                         off: 8 * n as i64,
                         len: ty.size_bytes() - 8 * n as u64,
                         align: glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64,
@@ -318,7 +318,7 @@ fn variadic_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
                 deferred.push(Deferred::LoadScalar {
                     dst: vr,
                     ty: ty.clone(),
-                    disp: abi::param_slot_disp(slot),
+                    disp: abi::param_slot_disp(slot, sel.isa.xenon()),
                 });
             }
             slot += 2;
@@ -326,7 +326,7 @@ fn variadic_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
         }
         let chunks = abi::aggregate_slots(&ty).max(1);
         if ty.is_aggregate() {
-            let start = abi::param_slot_disp(slot);
+            let start = abi::param_slot_disp(slot, sel.isa.xenon());
             let slot_idx = sel.slot(ty.size_bytes().next_multiple_of(8).max(8) as u32, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
             sel.set_slot(p, slot_idx);
             let in_regs = if slot < 8 { (8 - slot).min(chunks) } else { 0 };
@@ -352,7 +352,7 @@ fn variadic_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
             } else if in_regs < chunks {
                 deferred.push(Deferred::CopyStack {
                     slot: slot_idx,
-                    disp: abi::param_slot_disp(slot + in_regs),
+                    disp: abi::param_slot_disp(slot + in_regs, sel.isa.xenon()),
                     off: 8 * in_regs as i64,
                     len: ty.size_bytes() - 8 * in_regs as u64,
                     align: glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64,
@@ -381,7 +381,7 @@ fn variadic_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
             deferred.push(Deferred::LoadScalar {
                 dst: vr,
                 ty: ty.clone(),
-                disp: abi::scalar_slot_disp(slot, ty.size_bytes()),
+                disp: abi::scalar_slot_disp(slot, ty.size_bytes(), sel.isa.xenon()),
             });
         }
         slot += 1;

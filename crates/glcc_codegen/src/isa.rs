@@ -379,6 +379,26 @@ pub trait TargetIsa: Sync {
         false
     }
 
+    /// Xbox 360 (Xenon) flavor of this ISA: the PowerPC64 backend's
+    /// MSVC-ABI flavor (COFF objects, 16-byte linkage area, plain
+    /// code-address function pointers, hardware division).
+    fn xenon(&self) -> bool {
+        false
+    }
+
+    /// Companion relocation type a `kind` field needs in COFF PPCBE
+    /// (the REFHI/REFLO `PAIR` markers), or `None` when the object
+    /// format needs no companion.
+    fn pair_reloc(&self, _kind: crate::machine::RelocKind) -> Option<u32> {
+        None
+    }
+
+    /// Pointer width in bytes for data images (4 on the ILP32
+    /// console flavors, 8 elsewhere).
+    fn pointer_bytes(&self) -> u8 {
+        8
+    }
+
     /// Extra bytes the frame layout must reserve above the ordinary
     /// slots, for target-private scratch storage (not callee saves).
     fn extra_frame_bytes(&self) -> u32 {

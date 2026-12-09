@@ -6,10 +6,13 @@
 use crate::isa::{EncOut, RelocReq};
 use crate::machine::{MFunction, MInst, Operand, PReg, Reg, RelocKind, Width};
 
+use super::Flavor;
 use super::regs;
 use super::tables::{Op, op_of};
 
-pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
+pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, flavor: Flavor) {
+    let ps3 = flavor == Flavor::Ps3;
+    let xenon = flavor == Flavor::Xenon;
     if inst.op.is_pseudo() {
         return match inst.op {
             crate::machine::OpId::MOVE => move_encoded(f, inst, out),
@@ -41,7 +44,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
                         other => panic!("glcc native backend: asm operand {other:?} was not allocated"),
                     }
                 }
-                let (bytes, relocs, sides, text_symbols) = crate::asm::blob_ppc64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i), ps3)
+                let (bytes, relocs, sides, text_symbols) = crate::asm::blob_ppc64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i), match flavor { Flavor::Linux => glasm::Arch::Ppc64, Flavor::Ps3 => glasm::Arch::Ppc64Ps3, Flavor::Xenon => glasm::Arch::Ppc64Xenon })
                     .unwrap_or_else(|reason| panic!("glcc native backend: inline asm encoding failed: {reason}"));
                 out.bytes.extend_from_slice(&bytes);
                 // The probe at selection time used stand-in registers,
@@ -238,6 +241,40 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
             let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
             word(out, 0x7C00_0092 | (d as u32) << 21 | (a as u32) << 16 | (b as u32) << 11);
         }
+        // Xenon hardware division (encodings verified against XDK
+        // `cl.exe` output, including its trap sequences).
+        Op::DivW | Op::DivWu | Op::DivD | Op::DivDu => {
+            let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
+            let low: u32 = match op_of(inst.op) {
+                Op::DivW => 982,
+                Op::DivWu => 918,
+                Op::DivD => 978,
+                _ => 914,
+            };
+            word(out, 0x7C00_0000 | (d as u32) << 21 | (a as u32) << 16 | (b as u32) << 11 | low);
+        }
+        Op::AndcRR => {
+            let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
+            word(out, 0x7C00_0078 | (d as u32) << 21 | (a as u32) << 16 | (b as u32) << 11);
+        }
+        Op::RotlI32 => {
+            let (d, a, n) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_imm(inst, 2) as u32);
+            word(out, 0x5400_0000 | (a as u32) << 21 | (d as u32) << 16 | n << 11 | 0x3E);
+        }
+        Op::RotlI64 => {
+            let (d, a, n) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_imm(inst, 2) as u32);
+            word(out, 0x7800_0000 | (a as u32) << 21 | (d as u32) << 16 | n << 11);
+        }
+        Op::TrapLeZ => {
+            let a = ops_reg(inst, 0);
+            let base = if inst.width == Width::W32 { 0x0CC0_0000 } else { 0x08C0_0000 };
+            word(out, base | (a as u32) << 16);
+        }
+        Op::TrapGeM1 => {
+            let a = ops_reg(inst, 0);
+            let base = if inst.width == Width::W32 { 0x0CA0_0000 } else { 0x08A0_0000 };
+            word(out, base | (a as u32) << 16 | 0xFFFF);
+        }
         Op::AddI => {
             let (d, a, imm) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_imm(inst, 2));
             add_imm(out, d, a, imm);
@@ -361,6 +398,22 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
                 Some(s) => s,
                 None => panic!("glcc native backend: bl without a symbol"),
             };
+            if xenon {
+                // MSVC Xenon: a plain `bl` to the code address; there
+                // is no TOC to save (r2 is not a TOC pointer there).
+                word(out, 0x4800_0001);
+                let mut s = sym;
+                s.reloc = RelocKind::Plt32;
+                out.relocs.push(RelocReq {
+                    at: 0,
+                    size: 4,
+                    pcrel: true,
+                    addend: 0,
+                    local: None,
+                    sym: s,
+                });
+                return;
+            }
             // ELFv1 TOC discipline: save our TOC in the outgoing
             // header's TOC slot (callerSP+40) and restore it after
             // the call. A PRX stub tail-jumps to the module function
@@ -396,6 +449,13 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
                     _ => None,
                 })
                 .expect("blr without a register callee");
+            if xenon {
+                // MSVC Xenon function pointers are plain code
+                // addresses: mtctr the pinned register and bctrl.
+                word(out, 0x7C09_03A6 | ((callee as u32) << 21)); // mtctr callee
+                word(out, 0x4E80_0421); // bctrl
+                return;
+            }
             word(out, 0xF841_0028); // std r2, 40(r1) (TOC save, see Bl)
             mr(out, regs::SCRATCH, callee);
             if ps3 {
@@ -462,7 +522,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
                 word(out, 0x7C00_0436 | (s as u32) << 21 | (regs::R0 as u32) << 16 | 1 << 11); // srdi r0,s,1
                 word(out, 0x7800_0000 | (s as u32) << 21 | (regs::SCRATCH as u32) << 16 | mb_field(63)); // clrldi r11,s,63
                 or_rr(out, regs::R0, regs::R0, regs::SCRATCH);
-                let addr = scratch_addr(f, out);
+                let addr = scratch_addr(f, out, flavor);
                 store_disp(out, 0xF800_0000, regs::R0, addr, 0);
                 load_disp(out, 0xC800_0000, 0, addr, 0); // lfd f0
                 word(out, 0xFC00_069C | (d as u32) << 21); // fcfid d,f0
@@ -470,7 +530,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
                 let b_at = out.bytes.len();
                 word(out, 0x4800_0000); // b done
                 let direct = out.bytes.len();
-                let addr = scratch_addr(f, out);
+                let addr = scratch_addr(f, out, flavor);
                 store_disp(out, 0xF800_0000, s, addr, 0);
                 load_disp(out, 0xC800_0000, 0, addr, 0);
                 word(out, 0xFC00_069C | (d as u32) << 21);
@@ -488,7 +548,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
                 } else {
                     mr(out, regs::R0, s);
                 }
-                let addr = scratch_addr(f, out);
+                let addr = scratch_addr(f, out, flavor);
                 store_disp(out, 0xF800_0000, regs::R0, addr, 0); // std r0
                 load_disp(out, 0xC800_0000, 0, addr, 0); // lfd f0
                 word(out, 0xFC00_069C | (d as u32) << 21); // fcfid d, f0
@@ -500,7 +560,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
         Op::Fcvtzs | Op::Fcvtzus => {
             let (d, s, _bits) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_imm(inst, 2));
             let unsigned = op_of(inst.op) == Op::Fcvtzus;
-            let addr = scratch_addr(f, out);
+            let addr = scratch_addr(f, out, flavor);
             if inst.width == Width::W32 {
                 let base = if unsigned { 0xFC00_011E } else { 0xFC00_001E }; // fctiwuz/fctiwz
                 word(out, base | (0u32) << 21 | (s as u32) << 11); // f0 = int
@@ -515,7 +575,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
         }
         Op::GprToVec => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
-            let addr = scratch_addr(f, out);
+            let addr = scratch_addr(f, out, flavor);
             if inst.width == Width::W32 {
                 store_disp(out, 0x9000_0000, s, addr, 0); // stw
                 load_disp(out, 0xC000_0000, d, addr, 0); // lfs
@@ -526,7 +586,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
         }
         Op::VecToGpr => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
-            let addr = scratch_addr(f, out);
+            let addr = scratch_addr(f, out, flavor);
             if inst.width == Width::W32 {
                 store_disp(out, 0xD000_0000, s, addr, 0); // stfs
                 load_disp(out, 0x8000_0000, d, addr, 0); // lwz
@@ -652,7 +712,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
         }
         Op::Bswap => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
-            let addr = scratch_addr(f, out);
+            let addr = scratch_addr(f, out, flavor);
             match inst.width {
                 Width::W64 => {
                     store_disp(out, 0xF800_0000, s, addr, 0); // std s,0(r11)
@@ -923,8 +983,11 @@ fn store_disp(out: &mut EncOut, base_word: u32, rt: u8, base: u8, disp: i64) {
 /// The slot sits just below the saved callee registers: layout reserves
 /// the saved-callee area plus the extra 8 bytes dedicated to this
 /// scratch under the frame pointer.
-fn scratch_addr(f: &MFunction, out: &mut EncOut) -> u8 {
-    let disp = -(16 + f.frame.saved_callee_bytes as i64);
+fn scratch_addr(f: &MFunction, out: &mut EncOut, flavor: Flavor) -> u8 {
+    // Callee saves start at fp-16 on ELFv1 and fp-24 on Xenon
+    // (below its saved-LR and old-fp slots).
+    let base = if flavor == Flavor::Xenon { 24 } else { 16 };
+    let disp = -(base + f.frame.saved_callee_bytes as i64);
     add_imm(out, regs::SCRATCH, regs::R31, disp);
     regs::SCRATCH
 }
@@ -1028,7 +1091,7 @@ mod tests {
     fn enc1(inst: MInst) -> Vec<u32> {
         let f = f();
         let mut out = EncOut::new();
-        encode(&f, &inst, &mut out, false);
+        encode(&f, &inst, &mut out, Flavor::Linux);
         out.bytes.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect()
     }
     fn expect(words: &[u32], expected: &[u32]) {
@@ -1134,7 +1197,7 @@ mod tests {
     fn enc1_ps3(inst: MInst) -> Vec<u32> {
         let f = f();
         let mut out = EncOut::new();
-        encode(&f, &inst, &mut out, true);
+        encode(&f, &inst, &mut out, Flavor::Ps3);
         out.bytes.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect()
     }
 
@@ -1149,6 +1212,21 @@ mod tests {
             &enc1(m(Op::Blr, Width::W64, vec![g(9)])),
             &[0xF841_0028, 0x7D2B_4B78, 0xE92B_0000, 0xE84B_0008, 0xE96B_0010, 0x7D29_03A6, 0x4E80_0421, 0xE841_0028],
         );
+    }
+
+    fn enc1_xenon(inst: MInst) -> Vec<u32> {
+        let f = f();
+        let mut out = EncOut::new();
+        encode(&f, &inst, &mut out, Flavor::Xenon);
+        out.bytes.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn xenon_indirect_call_words() {
+        // MSVC Xenon: function pointers are plain code addresses, so
+        // an indirect call is just mtctr + bctrl (no descriptor
+        // loads, no TOC save/restore weld).
+        expect(&enc1_xenon(m(Op::Blr, Width::W64, vec![g(9)])), &[0x7D29_03A6, 0x4E80_0421]);
     }
 
     #[test]

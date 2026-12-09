@@ -20,6 +20,9 @@ pub enum Arch {
     /// PlayStation 3 PPE objects: PowerPC64 with the CellOS Lv-2 ELF
     /// identity (OSABI 0x66, `elf64-powerpc-celloslv2`).
     Ppc64Ps3,
+    /// Xbox 360 Xenon: the same PowerPC64 encoder, but objects are
+    /// COFF PPCBE (written by the COFF writer, never ELF).
+    Ppc64Xenon,
 }
 
 impl Arch {
@@ -31,6 +34,7 @@ impl Arch {
             "aarch64" | "arm64" => Some(Arch::Aarch64),
             "ppc64" | "powerpc64" => Some(Arch::Ppc64),
             "ppc64ps3" | "powerpc64-ps3" => Some(Arch::Ppc64Ps3),
+            "ppc64xenon" | "powerpc64-xenon" => Some(Arch::Ppc64Xenon),
             _ => None,
         }
     }
@@ -43,6 +47,7 @@ impl Arch {
             Arch::Aarch64 => "aarch64",
             Arch::Ppc64 => "ppc64",
             Arch::Ppc64Ps3 => "ppc64ps3",
+            Arch::Ppc64Xenon => "ppc64xenon",
         }
     }
 
@@ -52,7 +57,7 @@ impl Arch {
             Arch::Riscv32 | Arch::Riscv64 => Box::new(crate::riscv::RiscvBackend { arch: *self }),
             Arch::Aarch64 => Box::new(crate::aarch64::A64Backend),
             Arch::Ppc64 => Box::new(crate::ppc64::Ppc64Backend),
-            Arch::Ppc64Ps3 => Box::new(crate::ppc64::Ppc64Ps3Backend),
+            Arch::Ppc64Ps3 | Arch::Ppc64Xenon => Box::new(crate::ppc64::Ppc64Ps3Backend),
         }
     }
 }
@@ -150,6 +155,6 @@ pub fn parse_gas_insn(
         Arch::X86_64 => crate::gas::parse_x86_insn(g, line_no, lineno, numlabels, aliases, noprefix, arch_name, bits, equ_defs),
         Arch::Riscv32 | Arch::Riscv64 => crate::riscv::parse_insn(g, line_no, lineno, numlabels),
         Arch::Aarch64 => crate::aarch64::parse_insn(g, line_no, lineno, numlabels),
-        Arch::Ppc64 | Arch::Ppc64Ps3 => crate::ppc64::parse_insn(g, line_no, lineno, numlabels),
+        Arch::Ppc64 | Arch::Ppc64Ps3 | Arch::Ppc64Xenon => crate::ppc64::parse_insn(g, line_no, lineno, numlabels),
     }
 }

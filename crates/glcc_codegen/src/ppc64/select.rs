@@ -12,6 +12,18 @@ use super::mem::{addr, copy_bytes, gep, mem_intrinsic};
 use super::tables::{Op, op_id};
 use super::vaarg::{ap_width, va_arg, va_start};
 
+/// Width of a scalar store: the destination object's width, not
+/// the value's. GEP results are typed as 64-bit pointers even on
+/// the ILP32 flavors (PS3/Xenon), and storing one at full register
+/// width into a 4-byte pointer local would overwrite the
+/// neighbouring frame slot.
+fn store_width(mir: &Function, addr: glcc_mir::Value, val_ty: &Ty) -> Width {
+    match &mir.values[addr].ty {
+        Ty::Ptr { pointee, .. } if !pointee.is_aggregate() && !matches!(pointee.as_ref(), Ty::Float(_) | Ty::Vector { .. }) => value_width(pointee),
+        _ => value_width(val_ty),
+    }
+}
+
 pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     let kind = &mir.insts[inst].kind;
     match kind {
@@ -204,7 +216,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let mem = sel.mem_of(mir, *addr);
             sel.emit(MInst::new(
                 op_id(Op::Store),
-                value_width(&ty),
+                store_width(mir, *addr, &ty),
                 smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(mem)],
             ));
             true
@@ -454,7 +466,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let mem = sel.mem_of(mir, *addr);
             sel.emit(MInst::new(
                 op_id(Op::Store),
-                value_width(&ty),
+                store_width(mir, *addr, &ty),
                 smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(mem)],
             ));
             true

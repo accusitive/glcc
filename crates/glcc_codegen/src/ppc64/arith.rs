@@ -127,6 +127,41 @@ pub(super) fn divide(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let dst = result_vreg(sel, mir, inst);
     let a_vr = canonicalize(sel, mir, a, signed);
     let b_vr = canonicalize(sel, mir, b, signed);
+    if sel.isa.xenon() {
+        // Xenon has hardware divide; MSVC emits the divide plus a
+        // trap on a zero divisor, and for signed division a second
+        // trap on the INT_MIN / -1 overflow (its rotl-andc sequence).
+        let bits = crate::sel::scalar_bits_of(mir, a);
+        let wide = bits > 32;
+        let width = if wide { Width::W64 } else { Width::W32 };
+        let div_op = match (wide, signed) {
+            (false, true) => Op::DivW,
+            (false, false) => Op::DivWu,
+            (true, true) => Op::DivD,
+            (true, false) => Op::DivDu,
+        };
+        let q = if want_rem { sel.alloc_vreg() } else { dst };
+        sel.emit(MInst::new(op_id(div_op), width, vec![Operand::Reg(Reg::V(q)), Operand::Reg(Reg::V(a_vr)), Operand::Reg(Reg::V(b_vr))]));
+        sel.emit(MInst::new(op_id(Op::TrapLeZ), width, vec![Operand::Reg(Reg::V(b_vr))]));
+        if signed {
+            let t1 = sel.alloc_vreg();
+            let rot = if wide { Op::RotlI64 } else { Op::RotlI32 };
+            sel.emit(MInst::new(op_id(rot), Width::W64, vec![Operand::Reg(Reg::V(t1)), Operand::Reg(Reg::V(a_vr)), Operand::Imm(1)]));
+            let t2 = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::AddI), Width::W64, vec![Operand::Reg(Reg::V(t2)), Operand::Reg(Reg::V(t1)), Operand::Imm(-1)]));
+            let t3 = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::AndcRR), Width::W64, vec![Operand::Reg(Reg::V(t3)), Operand::Reg(Reg::V(b_vr)), Operand::Reg(Reg::V(t2))]));
+            sel.emit(MInst::new(op_id(Op::TrapGeM1), width, vec![Operand::Reg(Reg::V(t3))]));
+        }
+        if want_rem {
+            let t = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::MulRR), width, vec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(q)), Operand::Reg(Reg::V(b_vr))]));
+            let rem = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::SubRR), width, vec![Operand::Reg(Reg::V(rem)), Operand::Reg(Reg::V(a_vr)), Operand::Reg(Reg::V(t))]));
+            sel.emit(MInst::new(crate::machine::OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(rem))]));
+        }
+        return;
+    }
     let name = match (signed, want_rem) {
         (false, false) => "__udivdi3",
         (true, false) => "__divdi3",

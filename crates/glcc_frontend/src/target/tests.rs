@@ -98,6 +98,29 @@ fn ps3_is_ilp32_on_64bit_registers() {
 }
 
 #[test]
+fn xenon_is_ilp32_on_64bit_registers() {
+    // Verified against XDK `cl.exe` (16.00, `/MACHINE:PPCBE`) probes:
+    // 4-byte `long`/pointers/`size_t`, signed plain `char`, 2-byte
+    // unsigned `wchar_t`, `long double` == double, `char *` va_list.
+    let t = Target::XENON;
+    assert_eq!(t.os, Os::Xenon);
+    assert_eq!((t.int_size, t.int_align), (4, 4));
+    assert_eq!((t.long_size, t.long_align), (4, 4));
+    assert_eq!((t.pointer_size, t.pointer_align), (4, 4));
+    assert_eq!((t.long_long_size, t.long_long_align), (8, 8));
+    assert_eq!((t.long_double_size, t.long_double_align), (8, 8));
+    assert_eq!(t.long_double, LongDoubleKind::F64);
+    assert!(!t.little_endian);
+    assert!((t.char_signed, t.wchar_size, t.wchar_signed) == (true, 2, false));
+    assert_eq!((t.va_list_size, t.va_list_align), (4, 4));
+    assert_eq!(t.rust_triple(), "powerpc64-unknown-xenon");
+    assert_eq!(Target::from_rust_triple("powerpc64-unknown-xenon"), Some(t));
+    assert_eq!(t.size_type(), crate::parse::Ty::UnsignedLong);
+    assert_eq!(t.ptrdiff_type(), crate::parse::Ty::Long);
+    assert!(Target::SUPPORTED.contains(&t));
+}
+
+#[test]
 fn char_signedness_matches_clang() {
     // `(char)-1 < 0` holds only on x86-64; the other targets
     // define `__CHAR_UNSIGNED__`.

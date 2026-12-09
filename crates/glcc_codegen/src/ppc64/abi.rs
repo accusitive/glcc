@@ -13,9 +13,15 @@ use crate::isa::{AbiImpl, ParamLoc, RetLoc};
 use crate::machine::{MFunction, MInst, Operand, PReg, Reg, Width};
 
 use super::regs;
-use super::tables::{Op, op_id};
+use super::{Flavor, tables::{Op, op_id}};
 
-pub struct Ppc64Abi;
+pub struct Ppc64Abi {
+    pub(crate) flavor: Flavor,
+}
+
+pub static PPC64_ABI: Ppc64Abi = Ppc64Abi { flavor: Flavor::Linux };
+pub static PPC64_PS3_ABI: Ppc64Abi = Ppc64Abi { flavor: Flavor::Ps3 };
+pub static PPC64_XENON_ABI: Ppc64Abi = Ppc64Abi { flavor: Flavor::Xenon };
 
 impl AbiImpl for Ppc64Abi {
     fn ret_loc(&self, ty: &Ty) -> RetLoc {
@@ -30,6 +36,15 @@ impl AbiImpl for Ppc64Abi {
                 RetLoc::Reg(PReg::vec(1))
             }
             Ty::Vector { .. } => RetLoc::Reg(regs::VMX_RET),
+            // MSVC's Xenon ABI returns power-of-two-sized aggregates
+            // of up to 8 bytes in r3 (verified against `cl.exe`
+            // probes: sizes 1/2/4/8 in-register, 3/5/6/9+ through a
+            // hidden pointer).
+            Ty::Struct { .. } | Ty::Array { .. } | Ty::WideInt { .. }
+                if self.flavor == Flavor::Xenon && matches!(ty.size_bytes(), 1 | 2 | 4 | 8) =>
+            {
+                RetLoc::Reg(PReg::gpr(3))
+            }
             // ELFv1 returns every aggregate (including homogeneous
             // float aggregates) through a caller-provided buffer.
             Ty::Struct { .. } | Ty::Array { .. } | Ty::WideInt { .. } => RetLoc::Memory,
@@ -90,6 +105,15 @@ impl AbiImpl for Ppc64Abi {
                     return ParamLoc::Regs([regs::ARG_REGS[0]; 8], 0);
                 }
                 let avail = regs::ARG_REGS.len().saturating_sub(gp_used);
+                // Xenon's small power-of-two aggregates ride in one
+                // GP register (right-justified), like scalars.
+                if self.flavor == Flavor::Xenon && matches!(ty.size_bytes(), 1 | 2 | 4 | 8) {
+                    return if avail == 0 {
+                        ParamLoc::Stack
+                    } else {
+                        ParamLoc::Regs([regs::ARG_REGS[gp_used]; 8], 1)
+                    };
+                }
                 if avail == 0 {
                     ParamLoc::Stack
                 } else {
@@ -146,16 +170,20 @@ impl AbiImpl for Ppc64Abi {
         ));
         pre.push(MInst::new(crate::machine::OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::P(fp)), Operand::Reg(Reg::P(sp))]));
         pre.push(add_i(sp, sp, -total));
-        // The caller's linkage area is at fp+0..fp+31: save LR there.
-        pre.push(store_preg(regs::R0, fp, 16));
+        // ELFv1: the caller's linkage area is at fp+0..fp+47, so LR
+        // is saved at fp+16. Xenon (MSVC): LR is saved at fp-8,
+        // before the frame allocation, and the old frame pointer
+        // sits below it at fp-16.
+        let xenon = self.flavor == Flavor::Xenon;
+        pre.push(store_preg(regs::R0, fp, if xenon { -8 } else { 16 }));
         pre.push(store_preg(regs::R31, sp, 0));
         // r2 is the ELFv1 TOC pointer and nonvolatile; calls through
         // the PLT (or an ELFv1 descriptor) replace it. We do not use a
         // TOC, but our caller might, so park it in the bottom pad.
         pre.push(store_preg(regs::TOC, sp, 8));
-        // Old r31 lives in the gap just below fp.
-        pre.push(store_preg(regs::CALL_SCRATCH, fp, -8));
-        for (preg, disp) in save_layout(&saved).1 {
+        // Old r31 lives in the gap just below fp (below LR on Xenon).
+        pre.push(store_preg(regs::CALL_SCRATCH, fp, if xenon { -16 } else { -8 }));
+        for (preg, disp) in save_layout(&saved, xenon).1 {
             let (op, width) = match preg.class {
                 crate::machine::RegClass::Vmx => (Op::VStore, Width::W128),
                 crate::machine::RegClass::Vec => (Op::FStore, Width::W64),
@@ -168,6 +196,7 @@ impl AbiImpl for Ppc64Abi {
 
     fn insert_epilogues(&self, f: &mut MFunction) {
         let saved = used_callee_saved(f);
+        let xenon = self.flavor == Flavor::Xenon;
         let sp = PReg::gpr(regs::SP);
         let fp = PReg::gpr(regs::R31);
         for block in &mut f.blocks {
@@ -176,7 +205,7 @@ impl AbiImpl for Ppc64Abi {
                     continue;
                 }
                 let mut restore: Vec<MInst> = Vec::new();
-                for (preg, disp) in save_layout(&saved).1.iter().rev() {
+                for (preg, disp) in save_layout(&saved, xenon).1.iter().rev() {
                     let (op, width) = match preg.class {
                         crate::machine::RegClass::Vmx => (Op::VLoad, Width::W128),
                         crate::machine::RegClass::Vec => (Op::FLoad, Width::W64),
@@ -184,16 +213,17 @@ impl AbiImpl for Ppc64Abi {
                     };
                     restore.push(MInst::new(op_id(op), width, vec![Operand::Reg(Reg::P(*preg)), Operand::Mem(fp_mem(fp, *disp))]));
                 }
-                // LR and the old fp live in the linkage/gap area.
+                // LR and the old fp live in the linkage/gap area
+                // (below fp on Xenon, see the prologue).
                 restore.push(MInst::new(
                     op_id(Op::Load),
                     Width::W64,
-                    vec![Operand::Reg(Reg::P(PReg::gpr(regs::R0))), Operand::Mem(fp_mem(fp, 16))],
+                    vec![Operand::Reg(Reg::P(PReg::gpr(regs::R0))), Operand::Mem(fp_mem(fp, if xenon { -8 } else { 16 }))],
                 ));
                 restore.push(MInst::new(
                     op_id(Op::Load),
                     Width::W64,
-                    vec![Operand::Reg(Reg::P(PReg::gpr(regs::CALL_SCRATCH))), Operand::Mem(fp_mem(fp, -8))],
+                    vec![Operand::Reg(Reg::P(PReg::gpr(regs::CALL_SCRATCH))), Operand::Mem(fp_mem(fp, if xenon { -16 } else { -8 }))],
                 ));
                 restore.push(MInst::new(
                     op_id(Op::Load),
@@ -235,9 +265,13 @@ fn add_i(d: PReg, a: PReg, imm: i64) -> MInst {
 /// Layout of the callee-saved store area below the frame pointer:
 /// `(save_area_bytes, [(preg, disp)])` with displacements from `fp`
 /// (old r31 lives at fp-8). VMX registers get 16-byte slots; the
-/// rest 8-byte slots, each aligned to its size.
-pub(crate) fn save_layout(saved: &[PReg]) -> (u32, Vec<(PReg, i64)>) {
-    let mut off: i64 = 16;
+/// rest 8-byte slots, each aligned to its size. Xenon starts the
+/// saves at fp-24, below its saved-LR (fp-8) and old-fp (fp-16)
+/// slots; the returned byte count excludes those two slots (the
+/// frame layout reserves them via `extra_frame_bytes`).
+pub(crate) fn save_layout(saved: &[PReg], xenon: bool) -> (u32, Vec<(PReg, i64)>) {
+    let start: i64 = if xenon { 24 } else { 16 };
+    let mut off: i64 = start;
     let mut slots = Vec::with_capacity(saved.len());
     for preg in saved {
         let size: i64 = if preg.class == crate::machine::RegClass::Vmx { 16 } else { 8 };
@@ -245,7 +279,7 @@ pub(crate) fn save_layout(saved: &[PReg]) -> (u32, Vec<(PReg, i64)>) {
         slots.push((*preg, -off));
         off += size;
     }
-    ((off - 16) as u32, slots)
+    ((off - start) as u32, slots)
 }
 
 pub(crate) fn used_callee_saved(f: &MFunction) -> Vec<PReg> {
@@ -284,21 +318,23 @@ pub(crate) fn aggregate_slots(ty: &Ty) -> usize {
 
 /// Base displacement (from the caller's SP) of parameter slot
 /// `slot` in the unified parameter area: slots start right after
-/// the 48-byte linkage area and count every argument in declaration
-/// order, integer and float alike, so a stack-passed argument's
-/// slot depends on its position, not on how many registers of its
-/// class were available (verified against ppu-lv2-gcc and clang's
-/// ELFv1 output for a 14th `double`, which lands at SP+152).
-pub(crate) fn param_slot_disp(slot: usize) -> i64 {
-    48 + 8 * slot as i64
+/// the linkage area (48 bytes on ELFv1, 16 on Xenon) and count
+/// every argument in declaration order, integer and float alike,
+/// so a stack-passed argument's slot depends on its position, not
+/// on how many registers of its class were available (verified
+/// against ppu-lv2-gcc, clang's ELFv1 output for a 14th `double`
+/// at SP+152, and XDK `cl.exe` output where the 10th integer
+/// argument lands at SP+92).
+pub(crate) fn param_slot_disp(slot: usize, xenon: bool) -> i64 {
+    (if xenon { 16 } else { 48 }) + 8 * slot as i64
 }
 
 /// Displacement of a scalar argument in its slot: values narrower
 /// than a doubleword sit in the slot's low bytes (big-endian), so
 /// a 4-byte `long` on PS3 lives at slot+4 while a Linux 8-byte
 /// `long` fills the slot.
-pub(crate) fn scalar_slot_disp(slot: usize, size_bytes: u64) -> i64 {
-    param_slot_disp(slot) + (8 - size_bytes.min(8)) as i64
+pub(crate) fn scalar_slot_disp(slot: usize, size_bytes: u64, xenon: bool) -> i64 {
+    param_slot_disp(slot, xenon) + (8 - size_bytes.min(8)) as i64
 }
 
 /// Round `slot` up to the parameter's alignment in slot units

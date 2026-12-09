@@ -10,7 +10,7 @@ use glcc_frontend::target::{Env, Os};
 use super::compile::do_compile;
 use super::env::{
     find_glcc_runtime, link_driver, link_driver_implies_target, mold_available, msvc_librarian, msvc_link, msvc_linker, quad_runtime_needs_libm,
-    wants_glcc_runtime,
+    wants_glcc_runtime, xenon_libpaths, xenon_link,
 };
 use super::job::{Job, Lang, OrderItem};
 use super::preprocess::run_depgen;
@@ -40,6 +40,50 @@ fn msvc_link_command(job: &Job, objects: &dyn Fn(usize) -> OsString, out: &OsStr
         }
     }
     (linker, args)
+}
+
+/// `link.exe` command line for a Xenon final link. The objects'
+/// `.drectve` sections already name the XDK default libraries;
+/// the explicit libraries below cover objects built without one,
+/// in the same order blue's construct rules use. `imagexex.exe`
+/// turns the resulting `.exe` into the runnable `.xex`.
+fn xenon_link_command(job: &Job, objects: &dyn Fn(usize) -> OsString, out: &OsStr, asm_objects: &[PathBuf]) -> (OsString, Vec<OsString>) {
+    let mut args: Vec<OsString> = vec![
+        OsString::from("/nologo"),
+        OsString::from("/DEBUG:NONE"),
+        OsString::from("/NODEFAULTLIB:OLDNAMES.lib"),
+        OsString::from(format!("/OUT:{}", Path::new(out).display())),
+        OsString::from("/MACHINE:PPCBE"),
+        OsString::from("/SUBSYSTEM:XBOX"),
+    ];
+    for dir in xenon_libpaths() {
+        args.push(OsString::from(format!("/LIBPATH:{}", dir.display())));
+    }
+    let mut items = job.order.iter();
+    while let Some(item) = items.next() {
+        match item {
+            OrderItem::Input(i) => args.push(objects(*i)),
+            OrderItem::LinkArg(a) if a == "-e" || a == "-u" => {
+                let prefix = if a == "-e" { "/entry:" } else { "/include:" };
+                if let Some(OrderItem::LinkArg(val)) = items.next() {
+                    args.push(OsString::from(format!("{prefix}{}", val.to_string_lossy())));
+                }
+            }
+            OrderItem::LinkArg(a) => push_msvc_link_arg(&mut args, a),
+        }
+    }
+    for obj in asm_objects {
+        args.push(obj.as_os_str().to_os_string());
+    }
+    for l in &job.link_libs {
+        push_msvc_link_arg(&mut args, l);
+    }
+    if wants_glcc_runtime(job) {
+        for lib in ["libcMT.lib", "xapilib.lib", "xboxkrnl.lib"] {
+            args.push(OsString::from(lib));
+        }
+    }
+    (msvc_linker(), args)
 }
 
 pub(crate) fn msvc_link_command_with(
@@ -241,6 +285,7 @@ pub(crate) fn do_link(ctx: &Ctx, job: &Job) -> Outcome<()> {
     let artifact = decide_artifact(job).map_err(Fail::Msg)?;
     let out: OsString = job.output.clone().unwrap_or_else(|| match (artifact, job.target.os) {
         (Artifact::Executable, glcc_frontend::target::Os::Windows) => OsString::from("a.exe"),
+        (Artifact::Executable, glcc_frontend::target::Os::Xenon) => OsString::from("a.exe"),
         _ => OsString::from("a.out"),
     });
     match artifact {
@@ -266,7 +311,7 @@ fn do_archive(ctx: &Ctx, job: &Job, produced: &[(OsString, PathBuf)], asm_object
     if objs.is_empty() {
         return Err(fail("no object files for archive"));
     }
-    if msvc_link(job) {
+    if msvc_link(job) || xenon_link(job) {
         let mut args = vec![OsString::from("/nologo"), OsString::from(format!("/out:{}", Path::new(out).display()))];
         args.extend(objs);
         if ctx.verbose {
@@ -307,7 +352,12 @@ fn do_cc_link(ctx: &Ctx, job: &Job, produced: &[(OsString, PathBuf)], asm_object
         .iter()
         .filter_map(|(p, o)| job.inputs.iter().position(|input| &input.path == p).map(|i| (i, o.as_os_str().to_os_string())))
         .collect();
-    let (prog, args) = if msvc_link(job) {
+    let (prog, args) = if xenon_link(job) {
+        if job.relocatable {
+            return Err(fail("-r partial links are not supported for the Xenon target yet"));
+        }
+        xenon_link_command(job, &|i| by_index[&i].clone(), out, asm_objects)
+    } else if msvc_link(job) {
         if job.relocatable {
             return Err(fail("-r partial links are not supported for the Windows target yet"));
         }
@@ -324,7 +374,7 @@ fn do_cc_link(ctx: &Ctx, job: &Job, produced: &[(OsString, PathBuf)], asm_object
         link_command(job, &|i| by_index[&i].clone(), out, false, runtime_arg.as_deref(), asm_objects)
     } else {
         let mut use_mold = false;
-        if job.use_ld.is_none() && job.target.os != glcc_frontend::target::Os::Ps3 {
+        if job.use_ld.is_none() && job.target.os != glcc_frontend::target::Os::Ps3 && job.target.os != glcc_frontend::target::Os::Xenon {
             if mold_available() {
                 use_mold = true;
             } else {
@@ -334,7 +384,7 @@ fn do_cc_link(ctx: &Ctx, job: &Job, produced: &[(OsString, PathBuf)], asm_object
         // PS3 links go through the Sony/PSL1GHT gcc driver, which
         // supplies its own runtime; the staged glccrt.o is a host-arch
         // object and must not reach it.
-        let runtime = if job.target.os == glcc_frontend::target::Os::Ps3 {
+        let runtime = if job.target.os == glcc_frontend::target::Os::Ps3 || job.target.os == glcc_frontend::target::Os::Xenon {
             None
         } else if wants_glcc_runtime(job) {
             find_glcc_runtime("glccrt.o")
