@@ -694,7 +694,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
         });
     }
 
-    if bt == -1 && s == 1 && it != -1 && input.eaflags & eaf::SIB == 0 {
+    if bt == -1 && s == 1 && it != -1 && input.eaflags & (eaf::SIB | eaf::MIB) == 0 {
         // Make single reg base.
         bt = it;
         bx = ix;
@@ -1433,11 +1433,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 ins.need_pfx[PPS_ASIZE] = 0x67;
             }
             // \370/\371: jcc8 / jmp8 markers.
-            0xf8 | 0xf9 => {
-                if c == 0xf9 && ins.prefixes[PPS_REP] == P_BND {
-                    ins.prefixes[PPS_REP] = P_NONE;
-                }
-            }
+            0xf8 | 0xf9 => {}
             // \373: jlen.
             0xfb => {
                 length += 1;
@@ -1460,8 +1456,31 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 } else {
                     ((c & 7) as i32, 0)
                 };
+                // MIB (MPX/AMX) memory operands keep their SIB byte
+                // whenever an index register is present; the AMX
+                // tile forms carry a SIB byte unconditionally (the
+                // index field holds the stride register or none).
                 if itemp_has(temp, if_::MIB) {
-                    return Err("MIB encodings are not supported".into());
+                    o.eaflags |= eaf::MIB;
+                    if insns_gen::MNEMONICS[temp.opcode as usize].starts_with("tile") {
+                        o.eaflags |= eaf::SIB;
+                    }
+                    // MIB operands need 32-bit addressing even in
+                    // 16-bit code (16-bit address forms are invalid).
+                    if ins.bits == 16 && ins.prefixes[PPS_ASIZE] == P_NONE && o.ty & (op::MEMORY & !op::REGMEM) != 0 {
+                        ins.addr_size = 32;
+                        ins.prefixes[PPS_ASIZE] = P_A32;
+                    }
+                } else if ins.bits == 16
+                    && ins.prefixes[PPS_ASIZE] == P_NONE
+                    && o.ty & (op::MEMORY & !op::REGMEM) != 0
+                    && insns_gen::MNEMONICS[temp.opcode as usize].starts_with("bnd")
+                {
+                    // The remaining MPX forms (bndmov/bndcl/...) are
+                    // not MIB templates but likewise reject 16-bit
+                    // addressing in GAS.
+                    ins.addr_size = 32;
+                    ins.prefixes[PPS_ASIZE] = P_A32;
                 }
                 if itemp_has(temp, if_::SIB) {
                     o.eaflags |= eaf::SIB;
