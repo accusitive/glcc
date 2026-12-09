@@ -254,6 +254,7 @@ struct NOperand {
     mask: i32,
     zero: bool,
     bcast: bool,
+    bcast_n: u32,
     round: i8,
     sae: bool,
 }
@@ -360,6 +361,8 @@ struct InsState {
     apx_nf: bool,
     /// APX ZU (`imulzu`): set the ND/ZU bit in a promoted EVEX prefix.
     apx_zu: bool,
+    /// `.arch` names an AVX10 generation: prefer EVEX encodings.
+    prefer_evex: bool,
     /// `{noimm8s}`: demote imm8-sign-extended templates.
     noimm8s: bool,
     /// `.code16gcc` mode (32-bit operand/address defaults).
@@ -487,6 +490,7 @@ fn eval_operand(o: &Operand, ctx: &EvalCtx) -> Result<NOperand, String> {
             mask: o.mask,
             zero: o.zero,
             bcast: o.bcast,
+            bcast_n: o.bcast_n,
             round: o.round,
             sae: o.sae,
         });
@@ -510,6 +514,7 @@ fn eval_operand(o: &Operand, ctx: &EvalCtx) -> Result<NOperand, String> {
             mask: o.mask,
             zero: o.zero,
             bcast: o.bcast,
+            bcast_n: o.bcast_n,
             round: o.round,
             sae: o.sae,
         })
@@ -544,6 +549,7 @@ fn eval_operand(o: &Operand, ctx: &EvalCtx) -> Result<NOperand, String> {
             mask: o.mask,
             zero: o.zero,
             bcast: o.bcast,
+            bcast_n: o.bcast_n,
             round: o.round,
             sae: o.sae,
         })
@@ -625,6 +631,9 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
         Some(v) => v.disp8_shift(input.bcast || dest_rounds, ins.rex),
         None => 0,
     };
+    if std::env::var_os("GLASM_DEBUG_SHIFT").is_some() {
+        eprintln!("SHIFT {shift} vex={:?}", ins.vex.as_ref().map(|v| (v.evex, v.tuple, v.p)));
+    }
 
     let (mut it, mut ix) = if is_register(i) {
         (insns_gen::REGS[i as usize].val, insns_gen::REGS[i as usize].flags)
@@ -1671,6 +1680,7 @@ impl InsState {
             user_osize: self.user_osize,
             apx_nf: self.apx_nf,
             apx_zu: self.apx_zu,
+            prefer_evex: self.prefer_evex,
             noimm8s: self.noimm8s,
             gcc16: self.gcc16,
         }
@@ -1911,7 +1921,11 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     for i in 0..oprs {
         let o = &ins.ops[i];
         let ttype = temp.opd[i];
-        isize_[i] = o.ty & msize_mask;
+        // Register flag words carry a multi-bit size mask (the
+        // sizes the register is usable at); only a single-bit
+        // size counts as sized here.
+        let raw_size = o.ty & msize_mask;
+        isize_[i] = if raw_size.is_power_of_two() { raw_size } else { 0 };
         unsized_mem[i] = o.ty & op::MEMORY != 0 && o.ty & op::REGISTER == 0 && isize_[i] == 0;
         any_sized |= isize_[i] != 0;
         itype[i] = o.ty - isize_[i];
@@ -2137,6 +2151,31 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         let has_ar = (armask >> i) & 1 != 0;
         let has_sm = (smmask >> i) & 1 != 0;
         let is_reg = type_ & op::REGISTER != 0;
+        // A broadcast memory operand's element size times the
+        // broadcast factor is the tuple the template must match.
+        let raw_isize = ins.ops[i].ty & msize_mask;
+        let elem_bytes: u64 = match raw_isize {
+            x if x == op::BITS8 => 1,
+            x if x == op::BITS16 => 2,
+            x if x == op::BITS32 => 4,
+            x if x == op::BITS64 => 8,
+            x if x == op::BITS80 => 10,
+            x if x == op::BITS128 => 16,
+            x if x == op::BITS256 => 32,
+            x if x == op::BITS512 => 64,
+            _ => 0,
+        };
+        let tuple_bit = match elem_bytes * ins.ops[i].bcast_n as u64 {
+            1 => op::BITS8,
+            2 => op::BITS16,
+            4 => op::BITS32,
+            8 => op::BITS64,
+            16 => op::BITS128,
+            32 => op::BITS256,
+            64 => op::BITS512,
+            _ => 0,
+        };
+        let bcast_tuple_ok = ins.ops[i].bcast_n > 0 && tuple_bit != 0 && tsize == tuple_bit;
 
         if tsize != 0 {
             if isize_[i] != tsize {
@@ -2144,7 +2183,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
                     if if_anysize || (ins.gcc16 && temp.opd[i] & (op::NEAR | op::SHORT) != 0) {
                         // accepted regardless (gcc16 branch operands
                         // keep their template displacement size)
-                    } else if if_sx && !is_reg {
+                    } else if if_sx && !is_reg && !bcast_tuple_ok {
                         return MERR_OPSIZEINVAL;
                     }
                 }
@@ -2168,7 +2207,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
                     // An unsized memory operand whose template size
                     // matches the expected size is accepted here
                     // despite an arsize-mask mismatch (RAO-INT).
-                    if !gpr_vec_ok && !(unsized_mem[i] && tsize == expected_size) {
+                    if !gpr_vec_ok && !bcast_tuple_ok && !(unsized_mem[i] && tsize == expected_size) {
                         return if is_reg { MERR_INVALOP } else { MERR_OPSIZEINVAL };
                     }
                 }
@@ -2315,6 +2354,30 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     } else {
         result
     };
+    // Broadcast pd2dq conversions: the EVEX LL field follows the
+    // broadcast tuple (dest LL + log2(N) - 1 for the 2:1 element
+    // ratio), so demote templates with a different preset LL.
+    let result = if ins.gnu_pref
+        && result >= MOK_FIRST
+        && matches!(mnemonic, "vcvttpd2dqs" | "vcvtpd2dqs" | "vcvttpd2udqs" | "vcvtpd2udqs")
+        && let Some(bop) = ins.ops.iter().find(|o| o.bcast_n > 0)
+        && is_register(ins.ops[0].basereg)
+    {
+        let dest_ll: i32 = if insns_gen::REGS[ins.ops[0].basereg as usize].flags & op::REG_CLASS_RM_ZMM != 0 {
+            2
+        } else if insns_gen::REGS[ins.ops[0].basereg as usize].flags & op::REG_CLASS_RM_YMM != 0 {
+            1
+        } else {
+            0
+        };
+        let want_ll = (dest_ll + bop.bcast_n.trailing_zeros() as i32 - 1).clamp(0, 2) as u8;
+        match template_evex_preset_p2(temp) {
+            Some(p2) if (p2 >> 5) & 3 != want_ll => result - 1,
+            _ => result,
+        }
+    } else {
+        result
+    };
     // GAS plain EVEX ALU forms take the store-direction template
     // (Ev,Gv) over the load direction the table lists first.
     let result = if ins.gnu_pref
@@ -2407,7 +2470,7 @@ fn promoted_map(temp: &Template) -> u8 {
 /// Load (1) vs store (-1) direction of a template from its first
 /// ModRM bytecode (`op1` = reg-field operand, `op2` = r/m operand):
 /// Whether the template's preset EVEX P2 byte carries bit `mask`.
-fn template_evex_p2_bit(temp: &Template, mask: u8) -> bool {
+fn template_evex_preset_p2(temp: &Template) -> Option<u8> {
     let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
     let mut pos = 0usize;
     while pos < codes.len() {
@@ -2417,14 +2480,18 @@ fn template_evex_p2_bit(temp: &Template, mask: u8) -> bool {
             0 => break,
             1..=4 => pos += c as usize,
             8..=11 => pos += 1,
-            0xa0..=0xa3 | 0xa8 => return codes[pos + 2] & mask != 0,
+            0xa0..=0xa3 | 0xa8 => return Some(codes[pos + 2]),
             0xb0..=0xb3 | 0xb8 => pos += 2,
             0xc4..=0xc7 => pos += 2,
             0o171..=0o173 => pos += 1,
             _ => {}
         }
     }
-    false
+    None
+}
+
+fn template_evex_p2_bit(temp: &Template, mask: u8) -> bool {
+    template_evex_preset_p2(temp).is_some_and(|p| p & mask != 0)
 }
 
 /// The operand index supplying the ModRM reg field, if the
@@ -2575,7 +2642,7 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
     for (i, temp) in list.iter().enumerate() {
         let m = matches(temp, ins, insns_gen::MNEMONICS[opcode]);
         if std::env::var_os("GLASM_DEBUG_MATCH").is_some() {
-            eprintln!("tpl{i} m={m} opd={:?} codes={:?}", &temp.opd[..4], &insns_gen::BYTECODES[temp.code_off as usize..(temp.code_off as usize)+12]);
+            eprintln!("tpl{i} m={m} opd={:?} f01={:?}", &temp.opd[..2], &temp.f[..2]);
         }
         if m == MRELAXED && relaxed_best.is_none() {
             relaxed_best = Some(i);
@@ -2606,6 +2673,13 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
             let level = feature_level(temp);
             let better = match vec_best {
                 None => true,
+                // Under an AVX10 `.arch`, GAS prefers the newest
+                // (EVEX) encoding; otherwise the oldest.
+                Some((ci, br, bl)) if ins.prefer_evex => {
+                    template_enc(temp) > template_enc(&list[ci])
+                        || (template_enc(temp) == template_enc(&list[ci])
+                            && (level > bl || (level == bl && m > br)))
+                }
                 Some((_, br, bl)) => level < bl || (level == bl && m > br),
             };
             if better {
@@ -2689,6 +2763,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
     let mut force_dir: i8 = 0;
     let mut apx_nf = false;
     let mut apx_zu = false;
+    let mut prefer_evex = false;
     let mut noimm8s = false;
     let mut suppress_osize = false;
     for p in &insn.prefixes {
@@ -2699,6 +2774,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
             "force_swap" => force_dir = 2,
             "force_nf" => apx_nf = true,
             "force_zu" => apx_zu = true,
+            "prefer_evex" => prefer_evex = true,
             "force_noimm8s" => noimm8s = true,
             "force_nooptimize" => {}
             // Suppress the operand-size prefix byte (GAS drops it
@@ -2788,6 +2864,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
         user_osize: prefixes[PPS_OSIZE],
         apx_nf,
         apx_zu,
+        prefer_evex,
         noimm8s,
         gcc16: insn.gcc16,
     };

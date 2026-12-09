@@ -64,7 +64,7 @@ pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &Nu
         }
         _ => {
             if intel && arch == Arch::X86_64 {
-                out.push(super::parse_intel_insn(&g[i..], line_no, lineno, numlabels, aliases, equ_defs, bits, gcc16)?);
+                out.push(super::parse_intel_insn(&g[i..], line_no, lineno, numlabels, aliases, equ_defs, bits, gcc16, arch_name)?);
             } else {
                 out.push(crate::arch::parse_gas_insn(arch, &g[i..], line_no, lineno, numlabels, aliases, noprefix, arch_name, bits, equ_defs)?);
             }

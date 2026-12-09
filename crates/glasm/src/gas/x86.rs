@@ -1140,6 +1140,187 @@ fn vpermil2_stmt(mn: &str, operands: &[Operand], line_no: u32) -> Result<Stmt, S
     })
 }
 
+/// Manual EVEX encodings for AVX10.2 VMOVRS<sz> loads and the
+/// saturating VCVT<src>2I<bs> family (P0 low bits = promoted
+/// map 5, opcode 6F/68-6B); operands are [dest, src] in
+/// template order (AT&T already reversed by the caller).
+fn manual_evex_params(mn: &str) -> Option<(u8, Option<bool>, u8, Option<u32>)> {
+    if let Some(sz) = mn.strip_prefix("vmovrs") {
+        return Some(match sz {
+            "b" => (3, Some(false), 0x6f, None),
+            "w" => (3, Some(true), 0x6f, None),
+            "d" => (2, Some(false), 0x6f, None),
+            "q" => (2, Some(true), 0x6f, None),
+            _ => return None,
+        });
+    }
+    if !mn.starts_with("vcvt") {
+        return None;
+    }
+    let rest = &mn["vcvt".len()..];
+    let (rest, tt) = match rest.strip_prefix('t') {
+        Some(r) => (r, true),
+        None => (rest, false),
+    };
+    // Scalar saturating forms (`vcvttsd2sis`): W follows the GPR
+    // destination, disp8 scaling is the element size.
+    if let Some((r, pp, shift)) = rest
+        .strip_prefix("sd2")
+        .map(|r| (r, 3u8, 3u32))
+        .or_else(|| rest.strip_prefix("ss2").map(|r| (r, 2u8, 2u32)))
+    {
+        let unsigned = r.starts_with('u');
+        let tail = if unsigned { &r[1..] } else { r };
+        if tail != "sis" || !tt {
+            return None;
+        }
+        let opcode = if unsigned { 0x6c } else { 0x6d };
+        return Some((pp, None, opcode, Some(shift)));
+    }
+    let (after, pp) = if let Some(r) = rest.strip_prefix("bf162i") {
+        (r, 3u8)
+    } else if let Some(r) = rest.strip_prefix("ph2i") {
+        (r, 0u8)
+    } else if let Some(r) = rest.strip_prefix("ps2i") {
+        (r, 1u8)
+    } else {
+        return None;
+    };
+    // The unsigned marker sits before the size suffix
+    // (`...2iubs`): the remainder is `[u]bs`.
+    let body = after.strip_suffix("bs")?;
+    let unsigned = body == "u";
+    if !unsigned && !body.is_empty() {
+        return None;
+    }
+    let opcode = match (tt, unsigned) {
+        (false, false) => 0x69,
+        (false, true) => 0x6b,
+        (true, false) => 0x68,
+        (true, true) => 0x6a,
+    };
+    Some((pp, Some(false), opcode, None))
+}
+
+fn manual_evex_stmt(mn: &str, operands: &[Operand], line_no: u32) -> Option<Result<Stmt, String>> {
+    let (pp, w_opt, opcode, disp_override) = manual_evex_params(mn)?;
+    let bad = || format!("operand type mismatch for `{mn}'");
+    if operands.len() != 2 {
+        return Some(Err(bad()));
+    }
+    let dest_op = &operands[0];
+    let rmop = &operands[1];
+    if dest_op.basereg < 0 || dest_op.disp.is_some() || dest_op.imm.is_some() {
+        return Some(Err(bad()));
+    }
+    let dest = regs::val(dest_op.basereg as usize);
+    let ll: u8 = if regs::flags(dest_op.basereg as usize) & op::REG_CLASS_RM_ZMM != 0 {
+        2
+    } else if regs::flags(dest_op.basereg as usize) & op::REG_CLASS_RM_YMM != 0 {
+        1
+    } else {
+        0
+    };
+    let rm = if rmop.basereg >= 0 && rmop.disp.is_none() && rmop.imm.is_none() {
+        RawRm::Reg(rmop.basereg)
+    } else if rmop.disp.is_some() {
+        RawRm::Mem {
+            base: (rmop.basereg >= 0).then_some(rmop.basereg),
+            index: (rmop.indexreg >= 0).then_some(rmop.indexreg),
+            scale: if rmop.scale == 0 { 1 } else { rmop.scale },
+            disp: rmop.disp.clone().unwrap_or(Expr::Int(0)),
+            rel: rmop.eaflags & eaf::REL != 0,
+            force_sib: rmop.eaflags & eaf::SIB != 0,
+        }
+    } else {
+        return Some(Err(bad()));
+    };
+    let (base_val, index_val, rm_reg_val, mod3) = match &rm {
+        RawRm::Mem { base, index, .. } => (
+            base.map_or(0, |id| regs::val(id as usize)),
+            index.map_or(0, |id| regs::val(id as usize)),
+            0,
+            false,
+        ),
+        RawRm::Reg(id) => (0, 0, regs::val(*id as usize), true),
+    };
+    let mut p0 = 0x05u8;
+    if dest & 8 == 0 {
+        p0 |= 0x80;
+    }
+    let x_bit = if mod3 { rm_reg_val & 16 != 0 } else { index_val & 8 != 0 };
+    if !x_bit {
+        p0 |= 0x40;
+    }
+    let b_bit = if mod3 { rm_reg_val & 8 != 0 } else { base_val & 8 != 0 };
+    if !b_bit {
+        p0 |= 0x20;
+    }
+    if dest & 16 == 0 {
+        p0 |= 0x10;
+    }
+    let w = w_opt.unwrap_or_else(|| regs::flags(dest_op.basereg as usize) & op::BITS64 != 0);
+    let p1 = (if w { 0x80 } else { 0 }) | 0x7c | pp;
+    let bcast = rmop.bcast;
+    // Rounding/SAE decorators repurpose the LL field.
+    let ll_field = if dest_op.round >= 0 {
+        dest_op.round as u8
+    } else if dest_op.sae {
+        0
+    } else {
+        ll
+    };
+    let mut p2 = (ll_field << 5) | 0x08;
+    if bcast || dest_op.round >= 0 || dest_op.sae {
+        p2 |= 0x10;
+    }
+    if dest_op.mask >= 0 {
+        p2 |= (regs::val(dest_op.mask as usize) & 7) as u8;
+    }
+    if dest_op.zero {
+        p2 |= 0x80;
+    }
+    let disp_shift = match disp_override {
+        Some(s) => s,
+        None => match rmop.bcast_n {
+            0 => 4 + ll as u32,
+            n => (4 + ll as u32).saturating_sub(n.trailing_zeros()),
+        },
+    };
+    let mut prefix = Vec::new();
+    if rmop.seg >= 0 {
+        prefix.push(match regs::val(rmop.seg as usize) {
+            0 => 0x26,
+            1 => 0x2e,
+            2 => 0x36,
+            3 => 0x3e,
+            4 => 0x64,
+            _ => 0x65,
+        });
+    }
+    let addr32 = [rmop.basereg, rmop.indexreg].iter().any(|&r| {
+        r >= 0
+            && regs::flags(r as usize) & op::REG_CLASS_GPR != 0
+            && regs::flags(r as usize) & op::BITS32 != 0
+            && regs::flags(r as usize) & op::BITS64 == 0
+    });
+    if addr32 {
+        prefix.push(0x67);
+    }
+    prefix.extend_from_slice(&[0x62, p0, p1, p2]);
+    Some(Ok(Stmt::InsnRaw {
+        prefix,
+        opcode: vec![opcode],
+        reg_field: (dest & 7) as u8,
+        rm: Some(rm),
+        imm: vec![],
+        disp_shift,
+        force_disp8: false,
+        force_disp32: false,
+        line: line_no,
+    }))
+}
+
 /// `jmpabs $imm64`: the APX absolute jump (REX2 00 A1 imm64).
 fn parse_jmpabs(g: &[GTok], idx: usize, line_no: u32, lineno: usize, numlabels: &NumLabels) -> Result<Stmt, String> {
     let mut t = GToks { g: &g[idx + 1..], pos: 0 };
@@ -1327,6 +1508,16 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         prefixes.push("force_evex".to_string());
         prefixes.push("force_zu".to_string());
         translate_mnemonic("imul")
+    } else if manual_evex_params(&mn).is_some() {
+        Some(GasInsn {
+            intel: leak(&mn),
+            cmp_imm: None,
+            mem_size: None,
+            src_size: None,
+            keep_order: false,
+            dir: 0,
+            disp_force: 0,
+        })
     } else {
         translate_mnemonic(&mn)
     };
@@ -1351,7 +1542,7 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         _ => {}
     }
 
-    let mut opcode = if mn == "pmulhrw" || mn == "rmpquery" || mn == "vpermil2ps" || mn == "vpermil2pd" {
+    let mut opcode = if mn == "pmulhrw" || mn == "rmpquery" || mn == "vpermil2ps" || mn == "vpermil2pd" || manual_evex_params(&mn).is_some() {
         0
     } else {
         crate::parse::opcode_index(intel).ok_or_else(|| format!("unknown instruction `{intel}'"))?
@@ -1804,6 +1995,9 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         prefixes.push("force_rex".to_string());
     }
     prefixes.push("gnu_pref".to_string());
+    if arch.contains("avx10") {
+        prefixes.push("prefer_evex".to_string());
+    }
 
     // vcmp pseudo-ops carry their predicate as the first operand.
     if let Some(pred) = cmp_imm
@@ -1988,6 +2182,10 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
             items: vec![DataItem::Str(bytes)],
             line: line_no,
         });
+    }
+
+    if let Some(r) = manual_evex_stmt(&mn, &operands, line_no) {
+        return r;
     }
 
     // VPERMIL2PS/PD (XOP): VEX.66.0F3A 48/49 with imm8 selector;
@@ -2222,7 +2420,7 @@ fn is_address_expr(e: &Expr) -> bool {
 
 /// Intel-syntax (`.intel_syntax`) instruction parsing over GAS tokens:
 /// dest-first operands, `[]` memory, bare registers/immediates.
-pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLabels, aliases: &RegAliases, equ_defs: &EquDefs, bits: u8, gcc16: bool) -> Result<Stmt, String> {
+pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLabels, aliases: &RegAliases, equ_defs: &EquDefs, bits: u8, gcc16: bool, arch_name: &str) -> Result<Stmt, String> {
     let mut idx = 0;
     let mut prefixes = Vec::new();
     let mut seg_prefix: i32 = -1;
@@ -2423,7 +2621,7 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
             }
         }
     }
-    let (mut opcode, suffix_size) = if mn_name == "rmpquery" || mn_name == "vpermil2ps" || mn_name == "vpermil2pd" {
+    let (mut opcode, suffix_size) = if mn_name == "rmpquery" || mn_name == "vpermil2ps" || mn_name == "vpermil2pd" || manual_evex_params(&mn_name).is_some() {
         (0, None)
     } else if mn_name == "imulzu" {
         prefixes.push("force_evex".to_string());
@@ -2512,10 +2710,16 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
     if mn_name == "vpermil2ps" || mn_name == "vpermil2pd" {
         return vpermil2_stmt(&mn_name, &operands, line_no);
     }
+    if let Some(r) = manual_evex_stmt(&mn_name, &operands, line_no) {
+        return r;
+    }
     if implied_addr32 && !prefixes.iter().any(|p| p == "addr32") {
         prefixes.push("addr32".to_string());
     }
     prefixes.push("gnu_pref".to_string());
+    if arch_name.contains("avx10") {
+        prefixes.push("prefer_evex".to_string());
+    }
     // REX.W-ignored GPR operands and the movd/movq alias (a qword
     // memory operand or a 64-bit GPR makes `movd` the SSE `movq`).
     let intel_name = crate::insns_gen::MNEMONICS[opcode];
