@@ -123,6 +123,8 @@ int sw(int x) {
  * memory operands, symbolic immediates, calls, and asm goto. */
 int asm_extval = 77;
 int asm_extfn(int x) { return x + 100; }
+typedef float asmVF4 __attribute__((vector_size(16)));
+static asmVF4 asm_vadd(asmVF4 a, asmVF4 b) { asmVF4 c; __asm__ ("vaddfp %0, %1, %2" : "=v"(c) : "v"(a), "v"(b)); return c; }
 static int asm_clz(int x) { int n; __asm__ ("cntlzw %0, %1" : "=r"(n) : "r"(x)); return n; }
 static double asm_fabs(double x) { double y; __asm__ ("fabs %0, %1" : "=f"(y) : "f"(x)); return y; }
 static int asm_tie(int x) { __asm__ ("addi %0, %0, 3" : "+r"(x)); return x; }
@@ -149,6 +151,7 @@ int main(void) {
         if (asm_branch(1) != 101) return 96;
         if (asm_goto(0) != 2) return 97;
         if (asm_goto(9) != 1) return 98;
+        { asmVF4 va = {1, 2, 3, 4}, vb = {10, 20, 30, 40}; asmVF4 vc = asm_vadd(va, vb); if (vc[0] != 11 || vc[3] != 44) return 84; }
     }
     if (sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) != 55) return 2;
     if (fact(6) != 720) return 3;

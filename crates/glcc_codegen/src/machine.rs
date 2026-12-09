@@ -193,6 +193,26 @@ pub enum RelocKind {
     /// PowerPC64 `addi sym@l`: the low half of a 32-bit absolute
     /// address, in the instruction's low halfword.
     PpcAddrLo,
+    /// PowerPC64 `sym@toc@ha`: high-adjusted half of `S+A-TOC`, in
+    /// the instruction's low halfword (inline-asm fragments).
+    PpcTocHa,
+    /// PowerPC64 `sym@toc@l`: low half of `S+A-TOC`.
+    PpcTocLo,
+    /// PowerPC64 `sym@toc@l` in a DS-form instruction (`R_PPC64_TOC16_LO_DS`).
+    PpcTocLoDs,
+    /// PowerPC64 `sym@toc`: unaudjusted low half of `S+A-TOC`.
+    PpcToc,
+    /// PowerPC64 `sym@got@ha`: high-adjusted half of the GOT entry
+    /// offset from TOC (the linker synthesizes the entry).
+    PpcGotHa,
+    /// PowerPC64 `sym@got@l`: low half of the GOT entry offset.
+    PpcGotLo,
+    /// PowerPC64 `sym@got@l` in a DS-form instruction.
+    PpcGotLoDs,
+    /// PowerPC64 `sym@got`: unaudjusted low half of the GOT entry offset.
+    PpcGot,
+    /// PowerPC64 `sym@got` in a DS-form instruction.
+    PpcGotDs,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

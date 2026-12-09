@@ -141,11 +141,12 @@ Two ABI facts this surfaced:
   (native-backend inline asm, below); full `<cell/gcm.h>` inclusion
   is untested. See the triangle note below.
 - **Inline asm (native backend)**: `r`/`f`/`v`/`m`/`i` constraints,
-  ties, pins, `asm goto`, symbolic immediates and clobbers work in
-  place via glasm (see `docs/inline-asm.md`). VMX *templates* await
-  VMX mnemonics in glasm's PPC64 backend; templates containing
-  calls must declare caller-saved clobbers. No exception handling,
-  no `long double` beyond `double`.
+  ties, pins, `asm goto`, symbolic immediates (incl. `@toc@ha/@l`)
+  and clobbers work in place via glasm (see `docs/inline-asm.md`);
+  GOT16 fragment relocations are emitted but Sony's linker rejects
+  them (PS3 uses TOC16). Templates containing calls must declare
+  caller-saved clobbers. No exception handling, no `long double`
+  beyond `double`.
 - **No TLS**: `_Thread_local` gets absolute addressing, which is
   wrong on PS3 (TLS is `r13`-relative there).
 - **Static executables only**: no PRX/shared-module linking.

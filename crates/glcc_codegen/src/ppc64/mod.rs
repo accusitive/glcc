@@ -117,6 +117,15 @@ impl TargetIsa for Ppc64 {
             K::Abs32 => (object::elf::R_PPC64_ADDR32.0, false, 4),
             K::PpcAddrHi => (object::elf::R_PPC64_ADDR16_HA.0, false, 2),
             K::PpcAddrLo => (object::elf::R_PPC64_ADDR16_LO.0, false, 2),
+            K::PpcTocHa => (object::elf::R_PPC64_TOC16_HA.0, false, 2),
+            K::PpcTocLo => (object::elf::R_PPC64_TOC16_LO.0, false, 2),
+            K::PpcTocLoDs => (object::elf::R_PPC64_TOC16_LO_DS.0, false, 2),
+            K::PpcToc => (object::elf::R_PPC64_TOC16.0, false, 2),
+            K::PpcGotHa => (object::elf::R_PPC64_GOT16_HA.0, false, 2),
+            K::PpcGotLo => (object::elf::R_PPC64_GOT16_LO.0, false, 2),
+            K::PpcGotLoDs => (object::elf::R_PPC64_GOT16_LO_DS.0, false, 2),
+            K::PpcGot => (object::elf::R_PPC64_GOT16.0, false, 2),
+            K::PpcGotDs => (object::elf::R_PPC64_GOT16_DS.0, false, 2),
             other => panic!("glcc native backend: ppc64 cannot emit {other:?} relocation fields"),
         }
     }

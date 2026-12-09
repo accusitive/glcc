@@ -143,7 +143,9 @@ impl TargetIsa for A64 {
             K::Plt32 => (object::elf::R_AARCH64_JUMP26.0, true, 4),
             K::Abs64 => (object::elf::R_AARCH64_ABS64.0, false, 8),
             K::Abs32 => (object::elf::R_AARCH64_ABS32.0, false, 4),
-            K::PpcAddrHi | K::PpcAddrLo => unreachable!("PowerPC relocation on aarch64"),
+            K::PpcAddrHi | K::PpcAddrLo | K::PpcTocHa | K::PpcTocLo | K::PpcTocLoDs | K::PpcToc | K::PpcGotHa | K::PpcGotLo | K::PpcGotLoDs | K::PpcGot | K::PpcGotDs => {
+                unreachable!("PowerPC relocation on aarch64")
+            }
             K::Abs32S | K::Abs32NB => panic!("glcc native backend: aarch64 has no sign-extended or image-relative 32-bit absolute relocation"),
         }
     }

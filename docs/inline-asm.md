@@ -42,10 +42,12 @@ bare (`r3`/`f1`/`v2`), immediates bare, memory operands `0(rN)`;
 spilled FPR/VMX operands round-trip through a same-class scratch.
 Two PPC64 contracts to know: a template containing a call must
 declare the caller-saved clobbers it destroys (mention scanning
-only sees `rN`/`fN`/`vN` spellings, not bare numbers), and VMX
-*templates* await VMX mnemonics in glasm's PPC64 backend (the
-planner accepts `v` operands; the probe rejects the instructions
-until then). The planner is table-shaped so aarch64/riscv64 grow
+only sees `rN`/`fN`/`vN` spellings, not bare numbers). VMX/VSX
+templates assemble through glasm's PPC64 VMX/VSX support; TOC16
+fragment relocations (`@toc@ha/@l`) link and run (verified on PS3
+via Sony's linker in RPCS3), while GOT16 relocations are emitted
+but rejected by Sony's linker (PS3 uses TOC16) and untested with
+GNU ld. The planner is table-shaped so aarch64/riscv64 grow
 `plan_*`/`blob_*` functions the same way.
 Tests: `tests/native_asm/run.sh` (diffed against gcc), plus unit tests
 in `glcc_codegen/src/asm/mod.rs`.
