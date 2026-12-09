@@ -42,6 +42,9 @@ pub enum Expr {
     Int(i64),
     /// Symbol reference; `$` and `$$` are `Here`/`SectStart`.
     Sym(String),
+    /// Quoted GAS symbol reference (`"%eax"`): the literal name,
+    /// never a register-number alias.
+    QuotedSym(String),
     Here,
     SectStart,
     /// `%hi(sym)`-style relocation modifier.
@@ -135,6 +138,11 @@ pub trait SymLookup {
     /// None: symbol is not known at all. `Symbol::defined == false` covers
     /// forward references during early passes.
     fn lookup(&self, name: &str) -> Option<SymbolVal>;
+    /// Lookup for quoted symbol names: the literal name only, with
+    /// no register-number fallback for `%reg` spellings.
+    fn lookup_bare(&self, name: &str) -> Option<SymbolVal> {
+        self.lookup(name)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -173,6 +181,42 @@ impl Expr {
         }
     }
 
+    fn eval_sym(name: &str, ctx: &EvalCtx, bare: bool) -> Result<RValue, String> {
+        let found = if bare { ctx.syms.lookup_bare(name) } else { ctx.syms.lookup(name) };
+        let sym = found.ok_or_else(|| format!("undefined symbol `{name}'"))?;
+        if sym.extern_ {
+            Ok(RValue::ExternRef { sym: sym.index, off: sym.value })
+        } else if sym.defined {
+            match sym.sect {
+                Some(sect) => Ok(RValue::SectVal {
+                    sect,
+                    off: sym.value,
+                    sym: Some(sym.index),
+                }),
+                None => Ok(RValue::Const(sym.value)),
+            }
+        } else if ctx.optimistic {
+            // Forward reference: fall back to the previous pass's
+            // value as an estimate; the pass loop re-encodes until
+            // estimates and real values agree.
+            if !sym.seen
+                && let Some(flag) = ctx.unknown_hit
+            {
+                flag.set(true);
+            }
+            match sym.sect {
+                Some(sect) => Ok(RValue::SectVal {
+                    sect,
+                    off: sym.value,
+                    sym: Some(sym.index),
+                }),
+                None => Ok(RValue::Const(sym.value)),
+            }
+        } else {
+            Err(format!("undefined symbol `{name}'"))
+        }
+    }
+
     pub fn eval(&self, ctx: &EvalCtx) -> Result<RValue, String> {
         match self {
             Expr::Int(i) => Ok(RValue::Const(*i)),
@@ -187,40 +231,8 @@ impl Expr {
                 off: 0,
                 sym: None,
             }),
-            Expr::Sym(name) => {
-                let sym = ctx.syms.lookup(name).ok_or_else(|| format!("undefined symbol `{name}'"))?;
-                if sym.extern_ {
-                    Ok(RValue::ExternRef { sym: sym.index, off: sym.value })
-                } else if sym.defined {
-                    match sym.sect {
-                        Some(sect) => Ok(RValue::SectVal {
-                            sect,
-                            off: sym.value,
-                            sym: Some(sym.index),
-                        }),
-                        None => Ok(RValue::Const(sym.value)),
-                    }
-                } else if ctx.optimistic {
-                    // Forward reference: fall back to the previous pass's
-                    // value as an estimate; the pass loop re-encodes until
-                    // estimates and real values agree.
-                    if !sym.seen
-                        && let Some(flag) = ctx.unknown_hit
-                    {
-                        flag.set(true);
-                    }
-                    match sym.sect {
-                        Some(sect) => Ok(RValue::SectVal {
-                            sect,
-                            off: sym.value,
-                            sym: Some(sym.index),
-                        }),
-                        None => Ok(RValue::Const(sym.value)),
-                    }
-                } else {
-                    Err(format!("undefined symbol `{name}'"))
-                }
-            }
+            Expr::Sym(name) => Self::eval_sym(name, ctx, false),
+            Expr::QuotedSym(name) => Self::eval_sym(name, ctx, true),
             Expr::Add(a, b) => {
                 let (a, b) = (a.eval(ctx)?, b.eval(ctx)?);
                 match (a, b) {

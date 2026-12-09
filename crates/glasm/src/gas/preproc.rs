@@ -274,7 +274,19 @@ impl Preproc {
                     // GAS splits statements on top-level `;` before
                     // anything else: a macro call followed by more
                     // statements must not swallow them as arguments.
-                    let stmts = split_statements(&code, self.mode);
+                    let mut stmts = split_statements(&code, self.mode);
+                    // A statement starting with `/` comments out the
+                    // rest of the line (`/aad;aam`): drop it and the
+                    // statements after it before splitting.
+                    if self.mode == LexMode::X86
+                        && let Some(end) = stmts.iter().position(|s| s.trim_start().starts_with('/'))
+                    {
+                        stmts.truncate(end);
+                        if stmts.is_empty() {
+                            i += 1;
+                            continue;
+                        }
+                    }
                     if stmts.len() > 1 {
                         let rest: Vec<PPLine> = stmts[1..].iter().map(|s| (s.to_string(), line)).collect();
                         let mut first_stmts: Vec<PPLine> = vec![(stmts[0].to_string(), line)];

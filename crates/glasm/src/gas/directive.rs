@@ -130,14 +130,28 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
         "pushsection" => Ok(Stmt::PushSection(parse_section(&mut t)?)),
         "previous" => Ok(Stmt::Previous(line_no)),
         "popsection" => Ok(Stmt::PopSection(line_no)),
-        "set" | "equ" | "equiv" => {
-            let Some(GTok::Ident(name)) = t.bump().cloned() else {
-                return Err("expected symbol name after .set".into());
+        "set" | "equ" | "equiv" | "eqv" => {
+            // The name may be quoted (` .equ "scale(1)", 1`).
+            let name = match t.bump().cloned() {
+                Some(GTok::Ident(n)) => n,
+                Some(GTok::Str(b)) => String::from_utf8_lossy(&b).into_owned(),
+                _ => return Err("expected symbol name after .set".into()),
             };
             if !t.eat_punct(",") {
                 return Err("expected `,' after .set symbol".into());
             }
-            let value = t.expr(lineno, numlabels)?;
+            // Bare `st(N)` is the x87 register (`.equ a, st(7)`).
+            let value = if matches!(t.g.get(t.pos), Some(GTok::Ident(s)) if s == "st")
+                && matches!(t.g.get(t.pos + 1), Some(GTok::Punct("(")))
+                && matches!(t.g.get(t.pos + 2), Some(GTok::Int(_)))
+                && matches!(t.g.get(t.pos + 3), Some(GTok::Punct(")")))
+            {
+                let GTok::Int(n) = t.g[t.pos + 2] else { unreachable!() };
+                t.pos += 4;
+                Expr::Sym(format!("st{n}"))
+            } else {
+                t.expr(lineno, numlabels)?
+            };
             Ok(Stmt::Set { name, value, line: line_no })
         }
         "hidden" | "internal" | "protected" => {
@@ -566,7 +580,9 @@ fn insn_decorators(t: &mut GToks, deco: &mut RawDeco) -> Result<(), String> {
             break;
         }
         let mut tmp = Operand::imm(Expr::Int(0));
-        super::x86::parse_evex_decorators(t, &mut tmp)?;
+        if let Some(shift) = super::x86::parse_evex_decorators(t, &mut tmp)? {
+            deco.disp_shift = Some(shift);
+        }
         if tmp.mask >= 0 {
             deco.mask = tmp.mask;
         }
@@ -844,7 +860,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
     while t.pos < t.g.len() {
         if matches!(t.peek(), Some(GTok::Punct("{"))) {
             let mut tmp = Operand::imm(Expr::Int(0));
-            super::x86::parse_evex_decorators(t, &mut tmp)?;
+            let _ = super::x86::parse_evex_decorators(t, &mut tmp)?;
             if tmp.round >= 0 || tmp.sae {
                 pending_round = tmp.round;
                 pending_sae = tmp.sae;
@@ -853,7 +869,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
             continue;
         }
         let (op, deco) = if intel {
-            let o = super::x86::parse_intel_operand(t, lineno, numlabels, &super::RegAliases::new(), false, None, &mut false)?;
+            let o = super::x86::parse_intel_operand(t, lineno, numlabels, &super::RegAliases::new(), &super::EquDefs::new(), false, None, &mut false)?;
             let mut deco = RawDeco { mask: -1, round: -1, ..Default::default() };
             insn_decorators(t, &mut deco)?;
             let (raw, _) = op_to_raw(&o);

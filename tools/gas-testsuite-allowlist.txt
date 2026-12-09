@@ -2,9 +2,6 @@
 # (target x86_64, subdirs: i386). One label per line;
 # regenerate with: tools/gas-testsuite.bash --gen-allowlist
 # Labels only — the suite itself is never committed (GPLv3+).
-i386/287.s
-i386/amd.s
-i386/arch-14.s
 i386/avx10_2-256-sm4.s
 i386/avx10_2-512-sm4.s
 i386/avx2-wig.s
@@ -23,7 +20,6 @@ i386/bundle.s
 i386/cdr.s
 i386/cet.s
 i386/code16-2.s
-i386/compat.s
 i386/debug1.s
 i386/disp32.s
 i386/dw2-compress-2.s
@@ -37,17 +33,14 @@ i386/dwarf5-line-2.s
 i386/dwarf5-line-3.s
 i386/dwarf5-line-4.s
 i386/ehinterp.s
-i386/equ.s
 i386/evex-lig-2.s
 i386/evex-lig.s
 i386/evex-no-scale.s
 i386/evex-wig.s
 i386/f16c.s
-i386/float.s
 i386/fma4.s
 i386/fma-scalar.s
 i386/fp.s
-i386/gmi.s
 i386/hle.s
 i386/ifunc-3.s
 i386/ifunc.s
@@ -65,7 +58,6 @@ i386/intel-got64.s
 i386/intelpcrel.s
 i386/intel-suffix.s
 i386/jump16.s
-i386/line-comment.s
 i386/mixed-mode-reloc.s
 i386/modrm.s
 i386/movdir-16bit.s
@@ -89,25 +81,16 @@ i386/optimize-1.s
 i386/optimize-2.s
 i386/optimize-4.s
 i386/optimize-5.s
-i386/padlockphe2.s
-i386/padlockrng2.s
-i386/padlock.s
-i386/padlockxmodx.s
 i386/pcrel.s
 i386/pr12589-1.s
 i386/pr19498.s
 i386/prefetch.s
 i386/property-vfmaddps.s
-i386/quoted2.s
-i386/quoted.s
 i386/raoint.s
 i386/rela.s
 i386/relax-3.s
 i386/reloc64.s
-i386/rex.s
 i386/rmpquery.s
-i386/separator.s
-i386/sib.s
 i386/size-1.s
 i386/size-2.s
 i386/size-3.s
@@ -116,11 +99,9 @@ i386/sizing.s
 i386/sse2avx-apx.s
 i386/sse2avx-evex.s
 i386/sse2avx.s
-i386/sse-noavx.s
 i386/string-ok.s
 i386/sub.s
 i386/tdx.s
-i386/tlbsync.s
 i386/unaligned-vector-move.s
 i386/unary.s
 i386/unique.s
@@ -148,10 +129,6 @@ i386/x86-64-apx-nf.s
 i386/x86-64-apx-pushp-popp.s
 i386/x86-64-apx-rex2.s
 i386/x86-64-apx-zu.s
-i386/x86-64-arch-2-1.s
-i386/x86-64-arch-2-2.s
-i386/x86-64-arch-2-3.s
-i386/x86-64-arch-2.s
 i386/x86-64-arch-3.s
 i386/x86-64-arch-4-1.s
 i386/x86-64-arch-4.s
@@ -197,7 +174,6 @@ i386/x86-64-disp32.s
 i386/x86-64-disp.s
 i386/x86-64-dw2-compress-2.s
 i386/x86-64-enqcmd.s
-i386/x86-64-equ.s
 i386/x86-64-evex-lig-2.s
 i386/x86-64-evex-wig.s
 i386/x86-64-f16c.s
@@ -249,8 +225,6 @@ i386/x86-64-segovr.s
 i386/x86-64-size-5.s
 i386/x86-64-sse2avx.s
 i386/x86-64-sse3.s
-i386/x86-64-sse-noavx.s
-i386/x86-64-sysenter-amd.s
 i386/x86-64-tbm.s
 i386/x86-64-tdx.s
 i386/x86-64-tlsdesc.s

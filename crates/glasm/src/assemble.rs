@@ -47,6 +47,9 @@ pub struct Symbol {
     pub tls: bool,
     pub sect: Option<usize>,
     pub value: i64,
+    /// `.set`/`.equ` alias to another symbol (`.equ r, xtrn`):
+    /// lookups resolve through to the target symbol.
+    pub alias_of: Option<usize>,
 }
 
 /// Where a finalized field points.
@@ -83,6 +86,28 @@ struct SymTab<'a> {
     undefined: &'a RefCell<Vec<String>>,
 }
 
+impl SymTab<'_> {
+    fn lookup_named(&self, name: &str) -> Option<SymbolVal> {
+        let mut index = self.syms.iter().position(|s| s.name == name)?;
+        // Follow `.set` symbol aliases to their target.
+        for _ in 0..16 {
+            match self.syms[index].alias_of {
+                Some(target) => index = target,
+                None => break,
+            }
+        }
+        let s = &self.syms[index];
+        Some(SymbolVal {
+            index,
+            defined: s.defined,
+            extern_: s.extern_,
+            sect: s.sect,
+            value: s.value,
+            seen: s.seen,
+        })
+    }
+}
+
 impl SymLookup for SymTab<'_> {
     fn lookup(&self, name: &str) -> Option<SymbolVal> {
         // A register name in an expression is its GAS register number
@@ -93,21 +118,25 @@ impl SymLookup for SymTab<'_> {
                 return Some(SymbolVal { index: 0, defined: true, extern_: false, sect: None, value: n, seen: true });
             }
         }
-        let found = self.syms.iter().position(|s| s.name == name).map(|index| {
-            let s = &self.syms[index];
-            SymbolVal {
-                index,
-                defined: s.defined,
-                extern_: s.extern_,
-                sect: s.sect,
-                value: s.value,
-                seen: s.seen,
+        match self.lookup_named(name) {
+            Some(v) => Some(v),
+            None => {
+                self.undefined.borrow_mut().push(name.to_string());
+                None
             }
-        });
-        if found.is_none() {
-            self.undefined.borrow_mut().push(name.to_string());
         }
-        found
+    }
+
+    fn lookup_bare(&self, name: &str) -> Option<SymbolVal> {
+        // Quoted names (`"%eax"`) are literal symbols: no register
+        // number resolution.
+        match self.lookup_named(name) {
+            Some(v) => Some(v),
+            None => {
+                self.undefined.borrow_mut().push(name.to_string());
+                None
+            }
+        }
     }
 }
 
@@ -315,6 +344,7 @@ fn intern(symbols: &mut Vec<Symbol>, name: &str) -> usize {
         tls: false,
         sect: None,
         value: 0,
+        alias_of: None,
     });
     symbols.len() - 1
 }
@@ -431,6 +461,7 @@ fn run_pass(
                         s.extern_ = false;
                         s.sect = None;
                         s.value = c;
+                        s.alias_of = None;
                     }
                     Ok(RValue::SectVal { sect, off, .. }) => {
                         let i = intern(symbols, name);
@@ -440,22 +471,20 @@ fn run_pass(
                         s.extern_ = false;
                         s.sect = Some(sect);
                         s.value = off;
+                        s.alias_of = None;
                     }
                     Ok(RValue::ExternRef { sym, .. }) | Ok(RValue::RelDiffExtern { sym, .. }) => {
-                        // `.set alias, external` is an alias for a symbol
-                        // defined in another object (the kernel's weak
-                        // `compat_sys_* = sys_ni_syscall`). Emit the
-                        // alias spelling as another undefined reference
-                        // to the target name; the linker unifies them.
-                        let target = symbols[sym].name.clone();
+                        // `.set alias, external`: lookups of the alias
+                        // resolve to the target symbol (the kernel's
+                        // weak `compat_sys_* = sys_ni_syscall` shape).
                         let i = intern(symbols, name);
                         let s = &mut symbols[i];
-                        s.name = target;
-                        s.defined = false;
+                        s.defined = true;
                         s.seen = true;
-                        s.extern_ = true;
+                        s.extern_ = false;
                         s.sect = None;
                         s.value = 0;
+                        s.alias_of = Some(sym);
                     }
                     // Cross-section differences (`.set size_sym, .-sym`
                     // written while a side section is active) have no

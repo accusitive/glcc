@@ -448,6 +448,7 @@ impl Backend for RiscvBackend {
             tls: false,
             sect: None,
             value: 0,
+            alias_of: None,
         });
 
         let mut errors = Vec::new();
@@ -1986,6 +1987,7 @@ fn intern_at(symbols: &mut Vec<Symbol>, sect: usize, off: i64) -> usize {
         tls: false,
         sect: Some(sect),
         value: off,
+        alias_of: None,
     });
     symbols.len() - 1
 }

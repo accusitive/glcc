@@ -18,6 +18,9 @@ pub(crate) enum Tok {
     Ident(String),
     Int(i64),
     Str(Vec<u8>),
+    /// A quoted GAS symbol name (`"%eax"`): evaluates as that literal
+    /// symbol, never as a register.
+    Quoted(String),
     Punct(&'static str),
 }
 
@@ -298,6 +301,7 @@ fn parse_unary(t: &mut Toks) -> Result<Expr, String> {
         Some(Tok::Punct("$")) => Ok(Expr::Here),
         Some(Tok::Punct("$$")) => Ok(Expr::SectStart),
         Some(Tok::Ident(name)) => Ok(Expr::Sym(name)),
+        Some(Tok::Quoted(name)) => Ok(Expr::QuotedSym(name)),
         _ => Err("expected expression".into()),
     }
 }

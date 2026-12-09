@@ -21,16 +21,18 @@ mod x86;
 
 pub use labels::NumLabels;
 pub use lexer::GTok;
-pub use stmt::RegAliases;
+pub use stmt::{EquDefs, RegAliases};
 pub use x86::{gas_reg_number, is_rex_prefix, parse_intel_insn, parse_x86_insn};
 
 use crate::arch::Arch;
 use crate::assemble::{self, AsmError};
+use crate::expr::Expr;
+use crate::regs;
 use crate::insn::Stmt;
 use crate::parse::ParseError;
 use lexer::split_statements;
 use preproc::Preproc;
-use stmt::{parse_line, scan_reg_aliases};
+use stmt::parse_line;
 
 /// Lexing quirks per architecture: comment/immediate/register markers.
 #[derive(Clone, Copy, PartialEq)]
@@ -84,6 +86,53 @@ fn assemble_module_with_defs(src: &str, arch: Arch, defs: &[(String, i64)]) -> R
     assemble::assemble(&stmts, arch)
 }
 
+/// One `.set`/`.equ` definition relevant to register aliases: a
+/// direct register, or a chain link to another name (chains may be
+/// defined in any order: `.equ z, y` before `.equ y, %st(1)`).
+enum AliasDef {
+    Reg(i32),
+    Link(String),
+}
+
+fn record_alias(defs: &mut std::collections::HashMap<String, AliasDef>, name: &str, value: &Expr) {
+    let sym = match value {
+        Expr::Sym(s) | Expr::QuotedSym(s) => s.as_str(),
+        _ => {
+            defs.remove(name);
+            return;
+        }
+    };
+    let bare = sym.strip_prefix('%').unwrap_or(sym);
+    if let Some(r) = regs::lookup(bare) {
+        defs.insert(name.to_string(), AliasDef::Reg(r as i32));
+    } else {
+        defs.insert(name.to_string(), AliasDef::Link(bare.to_string()));
+    }
+}
+
+fn resolve_aliases(defs: &std::collections::HashMap<String, AliasDef>) -> RegAliases {
+    let mut out = RegAliases::new();
+    for name in defs.keys() {
+        let mut cur: &str = name;
+        let mut seen: Vec<&str> = Vec::new();
+        let reg = loop {
+            if seen.contains(&cur) {
+                break None;
+            }
+            seen.push(cur);
+            match defs.get(cur) {
+                Some(AliasDef::Reg(r)) => break Some(*r),
+                Some(AliasDef::Link(t)) => cur = t.as_str(),
+                None => break None,
+            }
+        };
+        if let Some(r) = reg {
+            out.insert(name.clone(), r);
+        }
+    }
+    out
+}
+
 pub fn parse_module(src: &str, arch: Arch) -> Result<Vec<Stmt>, Vec<ParseError>> {
     parse_module_with_defs(src, arch, &[])
 }
@@ -110,7 +159,12 @@ pub fn parse_module_with_defs(src: &str, arch: Arch, defs: &[(String, i64)]) -> 
     };
     let texts: Vec<&str> = expanded.iter().map(|(text, _)| text.as_str()).collect();
     let numlabels = NumLabels::scan(&texts);
-    let aliases = scan_reg_aliases(&texts, mode);
+    // `.set`/`.equ` register aliases are position-sensitive: the map
+    // evolves as definitions are encountered (a later `.equ r, xtrn`
+    // must not rewrite an earlier `movl (r), %eax`).
+    let mut aliases: RegAliases = RegAliases::new();
+    let mut alias_defs: std::collections::HashMap<String, AliasDef> = std::collections::HashMap::new();
+    let mut equ_defs: EquDefs = EquDefs::new();
     let mut stmts = Vec::new();
     let mut errors = Vec::new();
     let mut intel = false;
@@ -121,14 +175,14 @@ pub fn parse_module_with_defs(src: &str, arch: Arch, defs: &[(String, i64)]) -> 
     for (lineno, (text, src_line)) in expanded.iter().enumerate() {
         // GAS `;` separates statements on a line.
         for part in split_statements(text, mode) {
-            // `--divide` comment lines (`/ ...`): a statement cannot
-            // start with `/`, so treat it as a comment like GNU as
-            // with --divide does.
+            // A statement cannot start with `/`: it begins a comment
+            // to end of line (`/aad;aam` assembles nothing), as with
+            // GNU as --divide.
             let trimmed = part.trim_start();
-            if trimmed.starts_with("/ ") || trimmed.starts_with("//") {
-                continue;
+            if trimmed.starts_with('/') {
+                break;
             }
-            match parse_line(part, *src_line, lineno, &numlabels, arch, &aliases, intel, noprefix, &arch_name, cur_bits, gcc16) {
+            match parse_line(part, *src_line, lineno, &numlabels, arch, &aliases, &equ_defs, intel, noprefix, &arch_name, cur_bits, gcc16) {
                 Ok(mut ss) => {
                     for s in &mut ss {
                         match s {
@@ -137,6 +191,11 @@ pub fn parse_module_with_defs(src: &str, arch: Arch, defs: &[(String, i64)]) -> 
                                 noprefix = *np;
                             }
                             Stmt::Arch(a, _) => arch_name = a.clone(),
+                            Stmt::Set { name, value, .. } => {
+                                record_alias(&mut alias_defs, name, value);
+                                aliases = resolve_aliases(&alias_defs);
+                                equ_defs.insert(name.clone(), value.clone());
+                            }
                             Stmt::Bits(b, _) => {
                                 cur_bits = *b;
                                 gcc16 = false;

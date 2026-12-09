@@ -2268,6 +2268,12 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
             "xrelease" => prefixes[PPS_REP] = P_XRELEASE,
             // GAS `notrack` is the DS segment-override prefix (0x3e).
             "notrack" => prefixes[PPS_SEG] = P_DS,
+            "es" => prefixes[PPS_SEG] = P_ES,
+            "cs" => prefixes[PPS_SEG] = P_CS,
+            "ss" => prefixes[PPS_SEG] = P_SS,
+            "ds" => prefixes[PPS_SEG] = P_DS,
+            "fs" => prefixes[PPS_SEG] = P_FS,
+            "gs" => prefixes[PPS_SEG] = P_GS,
             // Branch hints: ,pt is the DS prefix, ,pn the CS prefix.
             "hint_pt" => prefixes[PPS_SEG] = P_DS,
             "hint_pn" => prefixes[PPS_SEG] = P_CS,
