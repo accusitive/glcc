@@ -105,6 +105,13 @@ pub fn parse_module(src: &str, arch: Arch) -> Result<Vec<Stmt>, Vec<ParseError>>
     for (lineno, (text, src_line)) in expanded.iter().enumerate() {
         // GAS `;` separates statements on a line.
         for part in split_statements(text, mode) {
+            // `--divide` comment lines (`/ ...`): a statement cannot
+            // start with `/`, so treat it as a comment like GNU as
+            // with --divide does.
+            let trimmed = part.trim_start();
+            if trimmed.starts_with("/ ") || trimmed.starts_with("//") {
+                continue;
+            }
             match parse_line(part, *src_line, lineno, &numlabels, arch, &aliases, intel) {
                 Ok(mut ss) => {
                     for s in &mut ss {

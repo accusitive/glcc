@@ -19,7 +19,6 @@ i386/avx512_fp16_pseudo_ops.s
 i386/avx512_fp16.s
 i386/avx512_fp16_vl.s
 i386/avx512f_vl.s
-i386/avx-gather.s
 i386/avx-ifma.s
 i386/avx-scalar-2.s
 i386/avx-vnni.s
@@ -30,11 +29,9 @@ i386/cdr.s
 i386/cet.s
 i386/code16-2.s
 i386/compat.s
-i386/cond.s
 i386/debug1.s
 i386/disp32.s
 i386/disp-imm-16.s
-i386/divide.s
 i386/dw2-compress-2.s
 i386/dw2-compress-3.s
 i386/dwarf2-line-1.s
@@ -83,7 +80,6 @@ i386/mixed-mode-reloc.s
 i386/modrm.s
 i386/movdir-16bit.s
 i386/movrs-inval.s
-i386/movz.s
 i386/mpx-16bit.s
 i386/mpx-add-bnd-prefix.s
 i386/noextreg.s
@@ -94,18 +90,15 @@ i386/nops-1.s
 i386/nops-2.s
 i386/nops-3.s
 i386/nops-5.s
-i386/nops-8.s
 i386/noreg16.s
 i386/noreg64-evex.s
 i386/noreg64.s
 i386/noreg-intel64.s
 i386/omit-lock.s
-i386/optimize16.s
 i386/optimize-1.s
 i386/optimize-2.s
 i386/optimize-4.s
 i386/optimize-5.s
-i386/opts.s
 i386/padlockphe2.s
 i386/padlockrng2.s
 i386/padlock.s
@@ -138,8 +131,6 @@ i386/sse2avx.s
 i386/sse-noavx.s
 i386/string-ok.s
 i386/sub.s
-i386/tbm-16bit.s
-i386/tbm.s
 i386/tdx.s
 i386/tlbsync.s
 i386/unaligned-vector-move.s
@@ -200,7 +191,6 @@ i386/x86-64-avx512_fp16_pseudo_ops.s
 i386/x86-64-avx512_fp16.s
 i386/x86-64-avx512_fp16_vl.s
 i386/x86-64-avx512f_vl.s
-i386/x86-64-avx-gather.s
 i386/x86-64-avx-ifma.s
 i386/x86-64-avx.s
 i386/x86-64-avx-scalar-2.s
@@ -265,7 +255,6 @@ i386/x86-64-optimize-extractps.s
 i386/x86-64-optimize-insertps.s
 i386/x86-64-optimize-pextr.s
 i386/x86-64-optimize-vextractNN.s
-i386/x86-64-opts.s
 i386/x86-64-pcrel.s
 i386/x86-64-property-9.s
 i386/x86-64-pseudos-apx.s
@@ -274,7 +263,6 @@ i386/x86-64-reg.s
 i386/x86_64.s
 i386/x86-64-segment.s
 i386/x86-64-segovr.s
-i386/x86-64-sib.s
 i386/x86-64-size-5.s
 i386/x86-64-sse2avx.s
 i386/x86-64-sse3.s

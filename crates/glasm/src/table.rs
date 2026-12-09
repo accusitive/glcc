@@ -547,7 +547,10 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
         if input.eaflags & eaf::SIB != 0 || (ins.bits == 64 && ins.addr_size == 64 && input.ty & op::IP_REL == 0) {
             // SIB-form absolute address (modrm rm=4, sib base=101).
             ea.sib_present = true;
-            ea.sib = (0 << 6) | (4 << 3) | 5;
+            // Keep an explicit scale (`-30(,%riz,2)`): the SIB byte
+            // carries it even though the index register is absent.
+            let ss = if input.scale == 0 { 0 } else { input.scale.trailing_zeros() };
+            ea.sib = ((ss as u8) << 6) | (4 << 3) | 5;
             ea.bytes = 4;
             ea.modrm = (0 << 6) | ((rfield as u8 & 7) << 3) | 4;
             ea.rip = false;
@@ -606,7 +609,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
         });
     }
 
-    if bt == -1 && s == 1 && it != -1 {
+    if bt == -1 && s == 1 && it != -1 && input.eaflags & eaf::SIB == 0 {
         // Make single reg base.
         bt = it;
         bx = ix;
@@ -676,7 +679,12 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
 /// records the disp8 bookkeeping (nasm's `memory_mod`).
 fn memory_mod(eaflags: u32, o: i64, known: bool, zerook: bool, ea: &mut Ea, shift: u32) -> u8 {
     ea.disp8 = (o >> shift) as i8;
-    ea.disp8_ok = known && (((ea.disp8 as i64) << shift) == o);
+    // A displacement like 0xffffffff truncates to -1 for disp8
+    // purposes when the original value is the sign/zero extension
+    // of its low 32 bits (`-0xffffffff` does not qualify).
+    let v32 = o as i32 as i64;
+    ea.disp8_ok = known && (((ea.disp8 as i64) << shift) == o
+        || (shift == 0 && v32 == ea.disp8 as i64 && (o == v32 || o == v32 as u32 as i64)));
     if eaflags & eaf::WORDOFFS != 0 {
         return 2;
     }
@@ -1795,7 +1803,7 @@ fn matches(temp: &Template, ins: &InsState) -> i32 {
     };
     // `{load}`/`{store}` (and the `.s` suffix) prefer the ModRM
     // direction of bidirectional forms without forbidding the other.
-    let result = if ins.force_dir != 0 && result >= MOK_FIRST {
+    let result = if ins.force_dir.abs() == 1 && result >= MOK_FIRST {
         let dir = template_dir(temp);
         if dir != 0 && dir != ins.force_dir {
             result - 1
@@ -1979,10 +1987,37 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
     // AVX512VL, vpdpbusd=EVEX/AVX512VNNI over VEX/AVX-VNNI).
     let mut vec_best: Option<(usize, i32, u32)> = None;
     let mut relaxed_best: Option<usize> = None;
+    // `.s` swap: the first matching directional template defines the
+    // default direction; prefer the opposite direction when present.
+    let mut default_dir: i8 = 0;
+    let mut swap_vec_best: Option<(usize, i32, u32)> = None;
+    let mut swap_best: Option<(usize, i32)> = None;
     for (i, temp) in list.iter().enumerate() {
         let m = matches(temp, ins);
         if m == MRELAXED && relaxed_best.is_none() {
             relaxed_best = Some(i);
+        }
+        if ins.force_dir == 2 && m >= MOK_FIRST {
+            let tdir = template_dir(temp);
+            if tdir != 0 {
+                if default_dir == 0 {
+                    default_dir = tdir;
+                } else if tdir != default_dir {
+                    if template_enc(temp) >= 1 && !(template_enc(temp) == 2 && template_evex_map(temp) >= 4) {
+                        let level = feature_level(temp);
+                        let better = match swap_vec_best {
+                            None => true,
+                            Some((_, br, bl)) => level < bl || (level == bl && m > br),
+                        };
+                        if better {
+                            swap_vec_best = Some((i, m, level));
+                        }
+                    }
+                    if m > swap_best.map_or(-1, |(_, b)| b) {
+                        swap_best = Some((i, m));
+                    }
+                }
+            }
         }
         if ins.gnu_pref && m >= MOK_FIRST && template_enc(temp) >= 1 && !(template_enc(temp) == 2 && template_evex_map(temp) >= 4) {
             let level = feature_level(temp);
@@ -1999,6 +2034,18 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
             if m == MOK_GOOD && !ins.gnu_pref {
                 break;
             }
+        }
+    }
+    if ins.force_dir == 2 {
+        if ins.gnu_pref
+            && let Some((i, _, _)) = swap_vec_best
+        {
+            return Some(&list[i]);
+        }
+        if let Some((i, m)) = swap_best
+            && m >= MOK_FIRST
+        {
+            return Some(&list[i]);
         }
     }
     if ins.gnu_pref
@@ -2062,6 +2109,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
             "gnu_pref" => gnu_pref = true,
             "force_load" => force_dir = 1,
             "force_store" => force_dir = -1,
+            "force_swap" => force_dir = 2,
             "force_disp8" => prefixes[PPS_NF] = P_NF,
             "force_disp32" => prefixes[PPS_ZU] = P_ZU,
             "lock" => prefixes[PPS_LOCK] = P_LOCK,

@@ -270,6 +270,13 @@ pub(crate) fn parse_expr(t: &mut Toks, min_prec: u8) -> Result<Expr, String> {
 }
 
 fn parse_unary(t: &mut Toks) -> Result<Expr, String> {
+    if t.eat_punct("!") {
+        // Logical not (`!e` is 1 when e is 0, else 0; comparisons
+        // themselves yield -1/0 in GAS, hence the mask).
+        let e = parse_unary(t)?;
+        let ne = Expr::Cmp { op: crate::expr::CmpOp::Ne, l: Box::new(e), r: Box::new(Expr::Int(0)) };
+        return Ok(Expr::Sub(Box::new(Expr::Int(1)), Box::new(Expr::And(Box::new(ne), Box::new(Expr::Int(1))))));
+    }
     if t.eat_punct("-") {
         return Ok(Expr::Neg(Box::new(parse_unary(t)?)));
     }

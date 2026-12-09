@@ -79,6 +79,42 @@ sum:    .quad 100
 // Links and runs a Linux ELF program; other hosts cannot.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
+fn one_operand_shifts() {
+    // One-operand shifts (all widths, register and memory) shift by
+    // one. Exit code: (((0xd6 << 1) >> 1) + (0x157 >> 1 word)
+    // + (0x57 >> 1 byte)) & 0xff = (0xd6 + 0xab + 0x2b) & 0xff = 172.
+    let code = run_exit(
+        r"
+        .text
+        .globl _start
+_start:
+        movq $0x80000000000000d6, %rax
+        shlq %rax
+        shrq %rax
+        movq $0x157, mem(%rip)
+        shlq mem(%rip)
+        shrq mem(%rip)
+        movq mem(%rip), %rbx
+        shrw %bx
+        movb $0x57, %cl
+        shrb %cl
+        movzbl %cl, %ecx
+        addq %rcx, %rax
+        addq %rbx, %rax
+        movq %rax, %rdi
+        movq $60, %rax
+        syscall
+        .data
+mem:    .quad 0
+    ",
+        "glasm-gas-shifts",
+    );
+    assert_eq!(code, Some(172));
+}
+
+// Links and runs a Linux ELF program; other hosts cannot.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
 fn numeric_labels() {
     let code = run_exit(
         r"
