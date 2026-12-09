@@ -960,13 +960,17 @@ fn emit_rex(enc: &mut Encoder, ins: &InsState) {
         // APX REX2: D5 followed by the extension byte (R4/X4/B4 in
         // bits 6/5/4, W/R/X/B in bits 3..0).
         let r = ins.rex;
-        let b2 = ((r & REX_R1 != 0) as u8) << 6
+        let mut b2 = ((r & REX_R1 != 0) as u8) << 6
             | ((r & REX_X1 != 0) as u8) << 5
             | ((r & REX_B1 != 0) as u8) << 4
             | ((r & REX_W != 0) as u8) << 3
             | ((r & REX_R != 0) as u8) << 2
             | ((r & REX_X != 0) as u8) << 1
             | ((r & REX_B != 0) as u8);
+        // A map escape is consumed by the REX2 prefix (bit 7).
+        if ins.vex_cm != 0 {
+            b2 |= 0x80;
+        }
         enc.raw(0xd5);
         enc.raw(b2);
     } else if rex == (REX_L | REX_R) {
@@ -977,7 +981,9 @@ fn emit_rex(enc: &mut Encoder, ins: &InsState) {
     // A lone REX_L (the `\334` bytecode in the CR-move templates)
     // needs no REX byte, but the legacy map escape still follows.
     if ins.vex_cm != 0 {
-        enc.raw(0x0f);
+        if !ins.rex2 {
+            enc.raw(0x0f);
+        }
         if ins.vex_cm > 1 {
             // Map 2 = 0F 38, map 3 = 0F 3A.
             enc.raw(0x34 + (ins.vex_cm << 1));
@@ -1207,6 +1213,15 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                     && let Some(v) = &mut ins.vex
                 {
                     v.p[2] |= 0x04;
+                }
+                if itemp_has(temp, if_::DFV)
+                    && let Some(v) = &mut ins.vex
+                {
+                    // The leading FOURBITS immediate operand
+                    // carries the DFV mask in the vvvv field.
+                    let dfv = (ins.ops.get(op1).map(|o| o.off.value).unwrap_or(0) & 0xF) as u8;
+                    v.p[1] = (v.p[1] & !0x78) | (dfv << 3);
+                    v.vvvv_op = None;
                 }
             }
             // \254..\257: id,s; \264..\267: id,u.
@@ -1957,7 +1972,13 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     }
 
     let mut op_size = ins.op_size;
-    if ins.bits == 64 && itemp_has(temp, if_::NWSIZE) && op_size == 32 {
+    // Far-pointer sizes come from the template (o32/o64), not the
+    // natural word size.
+    if ins.bits == 64
+        && itemp_has(temp, if_::NWSIZE)
+        && op_size == 32
+        && temp.opd.iter().all(|t| t & op::FAR == 0)
+    {
         op_size = 64;
     }
     let opsize = mode_to_op(op_size);
@@ -2009,7 +2030,21 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         } else {
             itype[i]
         };
-        if ttype & !itype_eff & !(msize_mask | op::REGSET_MASK) != 0 {
+        // A register operand likewise fills a plain-MEMORY r/m
+        // slot on a directional template (some generated
+        // templates type the slot MEMORY without register classes).
+        let mem_bit_ok = if i > 0
+            && template_enc(temp) == 0
+            && itype[i] & op::REGISTER != 0
+            && template_uses_rm(temp, i)
+            && template_dir(temp) != 0
+            && ttype & 0x3FF00 == 0
+        {
+            8
+        } else {
+            0
+        };
+        if ttype & !itype_eff & !(msize_mask | op::REGSET_MASK | mem_bit_ok) != 0 {
             return MERR_INVALOP;
         }
         if !ttype & itype[i] & op::REGSET_MASK != 0 {
@@ -2187,7 +2222,13 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
             .then(|| o.ty & msize_mask)
         })
         .filter(|s| s.is_power_of_two())
-        .unwrap_or(opsize);
+        .unwrap_or(if matches!(mnemonic, "fiadd" | "fisub" | "fisubr" | "fimul" | "ficom" | "ficomp" | "fidiv" | "fidivr" | "fild" | "fist" | "fistp" | "fisttp") {
+            // GAS defaults unsuffixed x87 integer memory operands
+            // to word size.
+            op::BITS16
+        } else {
+            opsize
+        });
     let _ = any_sized;
     let result = if ins.gnu_pref
         && result >= MOK_FIRST
@@ -2205,6 +2246,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         && result >= MOK_FIRST
         && ins.bits != 16
         && oprs >= 1
+        && temp.opd[0] & (op::NEAR | op::SHORT | op::ABS) != 0
         && temp.opd[0] & msize_mask == op::BITS16
         && ins.ops[0].off.known
         && ins.ops[0].off.extern_sym.is_none()
@@ -2228,6 +2270,20 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
                     && ins.ops[0].off.segment.is_some()
                     && ins.ops[0].off.segment != Some(ins.loc_sect)));
         if demote { result - 1 } else { result }
+    } else {
+        result
+    };
+    // Templates with the NF bit preset in their EVEX P2 byte are
+    // the {nf} variants; demote them when NF was not written.
+    let result = if !ins.apx_nf && result >= MOK_FIRST && template_evex_p2_bit(temp, 0x04) {
+        result - 1
+    } else {
+        result
+    };
+    // GAS plain xchg takes the store-direction template even
+    // though the table lists the load direction first.
+    let result = if ins.gnu_pref && mnemonic == "xchg" && result >= MOK_FIRST && template_dir(temp) == 1 {
+        result - 1
     } else {
         result
     };
@@ -2310,7 +2366,27 @@ fn promoted_map(temp: &Template) -> u8 {
 
 /// Load (1) vs store (-1) direction of a template from its first
 /// ModRM bytecode (`op1` = reg-field operand, `op2` = r/m operand):
-/// dest-as-reg-field is the load direction, dest-as-r/m the store.
+/// Whether the template's preset EVEX P2 byte carries bit `mask`.
+fn template_evex_p2_bit(temp: &Template, mask: u8) -> bool {
+    let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
+    let mut pos = 0usize;
+    while pos < codes.len() {
+        let c = codes[pos];
+        pos += 1;
+        match c {
+            0 => break,
+            1..=4 => pos += c as usize,
+            8..=11 => pos += 1,
+            0xa0..=0xa3 | 0xa8 => return codes[pos + 2] & mask != 0,
+            0xb0..=0xb3 | 0xb8 => pos += 2,
+            0xc4..=0xc7 => pos += 2,
+            0o171..=0o173 => pos += 1,
+            _ => {}
+        }
+    }
+    false
+}
+
 fn template_dir(temp: &Template) -> i8 {
     let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
     let mut pos = 0usize;
@@ -2336,6 +2412,11 @@ fn template_dir(temp: &Template) -> i8 {
                 }
                 if op2 == 0 {
                     return -1;
+                }
+                // EVEX templates with a leading vvvv/dummy operand
+                // (DFV, NDD) take direction from the reg/rm order.
+                if itemp_has(temp, if_::DFV) || template_evex_p2_bit(temp, 0x10) {
+                    return if op1 < op2 { 1 } else { -1 };
                 }
                 return 0;
             }
@@ -2412,6 +2493,7 @@ fn feature_level(temp: &Template) -> u32 {
 fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'static Template> {
     let list: &'static [Template] = insns_gen::INSTRUCTIONS[opcode];
     let mut best: Option<(usize, i32)> = None;
+    let mut best_dir: i8 = 0;
     // GAS dialect: among VEX/EVEX candidates the encoding requiring
     // the oldest ISA extension wins (vpaddd=VEX/AVX2 over EVEX/
     // AVX512VL, vpdpbusd=EVEX/AVX512VNNI over VEX/AVX-VNNI).
@@ -2464,9 +2546,20 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
         }
         if m > best.map_or(-1, |(_, b)| b) {
             best = Some((i, m));
+            best_dir = template_dir(temp);
             if m == MOK_GOOD && !ins.gnu_pref {
                 break;
             }
+        } else if ins.gnu_pref
+            && m == best.map_or(-2, |(_, b)| b)
+            && best_dir == 1
+            && template_dir(temp) == -1
+            && template_evex_p2_bit(temp, 0x10)
+        {
+            // GAS plain NDD forms take the store direction on ties
+            // (the table lists the load direction first).
+            best = Some((i, m));
+            best_dir = -1;
         }
     }
     if ins.force_dir == 2 {
@@ -2686,12 +2779,19 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
     let mut sized = ins.clone_state();
     if promoted_evex {
         let dest_reg = ins.ops.first().is_some_and(|o| o.ty & op::REGISTER != 0 && is_register(o.basereg) && o.indexreg < 0 && o.ty & !op::REGMEM & op::MEMORY == 0);
+        // Promoted cmp/test encode DFV-style (empty DFV field,
+        // SCC preset in P2) instead of NDD.
+        let cmp_test = matches!(insns_gen::MNEMONICS[insn.opcode], "cmp" | "test");
         sized.vex = Some(VexState {
             evex: true,
-            vvvv_op: if dest_reg { Some(0) } else { None },
+            vvvv_op: if dest_reg && !cmp_test { Some(0) } else { None },
             cm: 0,
             wlp: 0,
-            p: [0xf0 | promoted_map(temp), if dest_reg { 0x7c } else { 0x04 }, if apx_nf { 0x0c } else { 0x08 }],
+            p: [
+                0xf0 | promoted_map(temp),
+                if dest_reg && !cmp_test { 0x7c } else { 0x04 },
+                if cmp_test { 0x0a } else if apx_nf { 0x0c } else { 0x08 },
+            ],
             tuple: 0,
             ww: true,
         });

@@ -135,6 +135,8 @@ pub struct Operand {
     pub bcast_n: u32,
     /// Explicit Intel size-word byte size (`dword` = 4, ...), 0 if none.
     pub mem_size: u8,
+    /// APX DFV flag mask from a `{dfv=...}` decorator (of=8, sf=4, zf=2, cf=1).
+    pub dfv: u8,
     /// EVEX embedded rounding `{rn-sae}` etc: 0=rn, 1=rd, 2=ru, 3=rz.
     pub round: i8,
     /// EVEX `{sae}` suppress-all-exceptions on this operand.
@@ -157,6 +159,7 @@ impl Operand {
             bcast: false,
             bcast_n: 0,
             mem_size: 0,
+            dfv: 0,
             round: -1,
             sae: false,
         }
@@ -177,6 +180,7 @@ impl Operand {
             bcast: false,
             bcast_n: 0,
             mem_size: 0,
+            dfv: 0,
             round: -1,
             sae: false,
         }

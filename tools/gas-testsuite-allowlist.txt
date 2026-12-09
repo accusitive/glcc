@@ -58,9 +58,6 @@ i386/nops-1.s
 i386/nops-2.s
 i386/nops-3.s
 i386/nops-5.s
-i386/noreg64-evex.s
-i386/noreg64.s
-i386/noreg-intel64.s
 i386/omit-lock.s
 i386/optimize-1.s
 i386/optimize-2.s
@@ -89,8 +86,6 @@ i386/x86-64-align-branch-2.s
 i386/x86-64-align-branch-7.s
 i386/x86-64-align-branch-8.s
 i386/x86-64-align-branch-9.s
-i386/x86-64-apx-ccmp-ctest.s
-i386/x86-64-apx-cfcmov.s
 i386/x86-64-apx-evex-egpr.s
 i386/x86-64-apx-evex-promoted-bad.s
 i386/x86-64-apx-evex-promoted.s
@@ -98,7 +93,6 @@ i386/x86-64-apx_f-evex.s
 i386/x86-64-apx-ndd-optimize.s
 i386/x86-64-apx-ndd.s
 i386/x86-64-apx-nf.s
-i386/x86-64-apx-rex2.s
 i386/x86-64-apx-zu.s
 i386/x86-64-arch-3.s
 i386/x86-64-arch-4.s

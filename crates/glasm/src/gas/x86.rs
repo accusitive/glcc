@@ -1089,6 +1089,7 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     // A leading `{rn-sae}`-style decorator applies to the destination.
     let mut pending_round: i8 = -1;
     let mut pending_sae = false;
+    let mut pending_dfv: u8 = 0;
     // A 32-bit base/index register (or `%eip`) implies `addr32`.
     let mut implied_addr32 = false;
     // An `%axl`-style operand forces a REX byte.
@@ -1101,6 +1102,9 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                 if tmp.round >= 0 || tmp.sae {
                     pending_round = tmp.round;
                     pending_sae = tmp.sae;
+                }
+                if tmp.dfv != 0 {
+                    pending_dfv = tmp.dfv;
                 }
                 t.eat_punct(",");
                 if t.pos >= t.g.len() {
@@ -1421,6 +1425,7 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                     bcast: false,
                     bcast_n: 0,
                     mem_size: 0,
+                    dfv: 0,
                     round: -1,
                     sae: false,
                 };
@@ -1558,6 +1563,23 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     let mut operands = gas_operands;
     if !keep_order {
         operands.reverse();
+    }
+    // APX CCMP/CTEST templates carry a leading FOURBITS immediate
+    // slot holding the DFV mask (`{dfv=...}` or empty).
+    if intel.starts_with("ccmp") || intel.starts_with("ctest") {
+        let mut dummy = Operand::imm(Expr::Int(pending_dfv as i64));
+        dummy.ty = op::FOURBITS;
+        operands.insert(0, dummy);
+        // CTEST has only the store-direction templates; a {load}
+        // form swaps the two real operands instead, as does a
+        // memory-first written form (register second).
+        if intel.starts_with("ctest") && operands.len() == 3 {
+            let load_swap = prefixes.iter().any(|p| p == "force_load");
+            let mem_second = operands[1].disp.is_none() && operands[2].disp.is_some();
+            if load_swap || mem_second {
+                operands.swap(1, 2);
+            }
+        }
     }
 
     // String instructions with explicitly spelled implicit operands
@@ -2081,6 +2103,7 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
     let mut implied_addr32 = false;
     let mut pending_round: i8 = -1;
     let mut pending_sae = false;
+    let mut pending_dfv: u8 = 0;
     if t.pos < t.g.len() {
         loop {
             if matches!(t.g.get(t.pos), Some(GTok::Punct("{"))) {
@@ -2089,6 +2112,9 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
                 if tmp.round >= 0 || tmp.sae {
                     pending_round = tmp.round;
                     pending_sae = tmp.sae;
+                }
+                if tmp.dfv != 0 {
+                    pending_dfv = tmp.dfv;
                 }
                 t.eat_punct(",");
                 if t.pos >= t.g.len() {
@@ -2128,6 +2154,16 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
         if let Some(dest) = operands.first_mut() {
             dest.round = pending_round;
             dest.sae = pending_sae;
+        }
+    }
+    // APX CCMP/CTEST templates carry a leading FOURBITS immediate
+    // slot holding the DFV mask (`{dfv=...}` or empty).
+    {
+        let base_mn = crate::insns_gen::MNEMONICS[opcode];
+        if base_mn.starts_with("ccmp") || base_mn.starts_with("ctest") {
+            let mut dummy = Operand::imm(Expr::Int(pending_dfv as i64));
+            dummy.ty = op::FOURBITS;
+            operands.insert(0, dummy);
         }
     }
     if implied_addr32 && !prefixes.iter().any(|p| p == "addr32") {
@@ -2293,6 +2329,7 @@ fn intel_mem_operand(seg: i32, base: Option<i32>, index: Option<(i32, u8)>, disp
         bcast: false,
         bcast_n: 0,
         mem_size: 0,
+        dfv: 0,
         round: -1,
         sae: false,
     };
@@ -2869,6 +2906,39 @@ pub(crate) fn parse_evex_decorators(t: &mut GToks, operand: &mut Operand) -> Res
                             }
                         }
                         other => return Err(format!("unexpected token in EVEX decorator: {other:?}")),
+                    }
+                }
+                Some(GTok::Punct(",")) => {}
+                Some(GTok::Ident(name)) if name.eq_ignore_ascii_case("dfv") => {
+                    if !t.eat_punct("=") {
+                        return Err("expected `=' after `dfv' in EVEX decorator".into());
+                    }
+                    loop {
+                        if matches!(t.g.get(t.pos), Some(GTok::Punct("}"))) {
+                            break;
+                        }
+                        match t.bump().cloned() {
+                            Some(GTok::Ident(flag)) => {
+                                operand.dfv |= match flag.to_ascii_lowercase().as_str() {
+                                    "of" => 8,
+                                    "sf" => 4,
+                                    "zf" => 2,
+                                    "cf" => 1,
+                                    _ => return Err(format!("unknown DFV flag `{flag}'")),
+                                };
+                            }
+                            other => return Err(format!("expected DFV flag in EVEX decorator, got {other:?}")),
+                        }
+                        if matches!(t.g.get(t.pos), Some(GTok::Punct(","))) {
+                            let next_is_assign = matches!(t.g.get(t.pos + 1), Some(GTok::Ident(_)))
+                                && matches!(t.g.get(t.pos + 2), Some(GTok::Punct("=")));
+                            if next_is_assign {
+                                break;
+                            }
+                            t.bump();
+                            continue;
+                        }
+                        break;
                     }
                 }
                 Some(GTok::Ident(name)) if name == "z" => operand.zero = true,
