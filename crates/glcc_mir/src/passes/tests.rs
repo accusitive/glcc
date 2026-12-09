@@ -3411,10 +3411,12 @@ fn mem2reg_feeds_unreachable_edges_placeholders() {
 }
 
 #[test]
-fn mem2reg_leaves_switch_target_phi_slots_in_memory() {
-    // The refused slot's phi would land on the switch's default
-    // target, which cannot carry arguments; the other slot still
-    // promotes in the same run.
+fn mem2reg_promotes_switch_target_phi_slots() {
+    // The slot's phi lands on the switch's default target, which a
+    // switch arm cannot feed directly: the arm is split through a
+    // trampoline whose branch carries the phi argument (undef here,
+    // as nothing stored before the switch), and the slot promotes
+    // like any other.
     let sig = Signature::new(vec![Ty::int(32)], Ty::int(32));
     let (mut func, entry) = Function::new("sw", sig);
     let scrut = param(&mut func, entry, Ty::int(32));
@@ -3442,13 +3444,84 @@ fn mem2reg_leaves_switch_target_phi_slots_in_memory() {
 
     let mut pass = Mem2Reg;
     assert!(pass.run(&mut func));
+    assert!(!has_memory_ops(&func));
     assert!(crate::verify::verify_func(&func).is_empty());
-    // What remains is exactly the refused slot's traffic.
-    let memory_ops = resident_kinds(&func)
-        .iter()
-        .filter(|kind| matches!(kind, InstKind::Alloca { .. } | InstKind::Load { .. } | InstKind::Store { .. }))
-        .count();
-    assert_eq!(memory_ops, 3);
+    // The default edge is the trampoline; it forwards undef, the
+    // fallthrough edge forwards the stored constant.
+    let Terminator::Switch { default: trampoline, .. } = func.blocks[entry].term.clone().unwrap() else {
+        unreachable!()
+    };
+    assert_ne!(trampoline, default);
+    let tramp_args = br_args(&func, trampoline);
+    assert_eq!(tramp_args.len(), 1);
+    assert_eq!(func.const_value(tramp_args[0]), Some(&Const::Undef));
+    assert_eq!(br_args(&func, case1), vec![one]);
+    // The simple slot needed no phi: its load folded to the entry store.
+    let func_params = func.blocks[default].params.len();
+    assert_eq!(func_params, 1);
+}
+
+#[test]
+fn mem2reg_promotes_duff_fallthrough_chain() {
+    // A Duff-style chain: every case is both a switch arm and the
+    // previous case's fallthrough successor, so each needs a phi the
+    // switch arm feeding it cannot carry. The arms split through
+    // trampolines (case 0's arm directly targets a block whose only
+    // predecessor is the switch, so it stays unsplit), the slot
+    // promotes, and each case's phi merges the arm value with the
+    // previous case's bumped value.
+    let sig = Signature::new(vec![Ty::int(32)], Ty::int(32));
+    let (mut func, entry) = Function::new("duff", sig);
+    let scrut = param(&mut func, entry, Ty::int(32));
+    let slot = emit_alloca(&mut func, entry, Ty::int(32));
+    let zero = func.push_const(Const::Int { bits: 32, value: 0 });
+    let one = func.push_const(Const::Int { bits: 32, value: 1 });
+    emit_store(&mut func, entry, slot, zero, false);
+    let case0 = func.push_block(vec![]);
+    let case1 = func.push_block(vec![]);
+    let case2 = func.push_block(vec![]);
+    func.blocks[entry].term = Some(Terminator::Switch {
+        scrutinee: scrut,
+        cases: vec![(0, case0), (1, case1), (2, case2)],
+        default: case2,
+    });
+    // Each case: slot += 1, then falls through. case2 returns.
+    let mut bumps = Vec::new();
+    for (case, next) in [(case0, Some(case1)), (case1, Some(case2)), (case2, None)] {
+        let loaded = emit_load(&mut func, case, slot, Ty::int(32), false);
+        let bumped = emit_bin(&mut func, case, InstKind::Add(loaded, one), Ty::int(32));
+        bumps.push(bumped);
+        emit_store(&mut func, case, slot, bumped, false);
+        func.blocks[case].term = Some(match next {
+            Some(dest) => Terminator::Br {
+                dest,
+                args: Default::default(),
+            },
+            None => Terminator::Return { val: Some(bumped) },
+        });
+    }
+
+    let mut pass = Mem2Reg;
+    assert!(pass.run(&mut func));
+    assert!(!has_memory_ops(&func));
+    assert!(crate::verify::verify_func(&func).is_empty());
+    // case1 merges its arm with case0's bump; case0's load folded to
+    // the entry store and its phi-free arm stayed direct.
+    assert_eq!(br_args(&func, case0), vec![bumps[0]]);
+    assert_eq!(func.blocks[case1].params.len(), 1);
+    assert_eq!(func.blocks[case2].params.len(), 1);
+    for case in [case1, case2] {
+        // Exactly one incoming edge is a trampoline forwarding the
+        // entry value, the other is the fallthrough bump.
+        let forwarded: Vec<_> = (0..func.blocks.len())
+            .map(crate::ir::Block::from_usize)
+            .filter(|&pred| matches!(&func.blocks[pred].term, Some(Terminator::Br { dest, .. }) if *dest == case))
+            .map(|pred| br_args(&func, pred))
+            .collect();
+        assert_eq!(forwarded.len(), 2);
+        assert!(forwarded.iter().any(|args| args == &[zero]), "arm forwards the entry value to {case:?}");
+        assert!(forwarded.iter().any(|args| args == &[bumps[case.index() - case1.index()]]), "fallthrough forwards the bump to {case:?}");
+    }
 }
 
 #[test]

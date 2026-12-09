@@ -25,10 +25,14 @@ use super::{collapse_chains, reverse_postorder, undef_value, DomInfo};
 /// A load reached before any store reads `undef` (C UB; the backend
 /// materializes it as zero), matching LLVM's mem2reg.
 ///
-/// The entry block and `Switch` targets stay phi-free: entry params
-/// map to the function signature, and `Switch` carries no branch
-/// arguments. A slot that would need a phi at one of those sites stays
-/// in memory (a later `SimplifyCfg` usually removes the reason).
+/// The entry block stays phi-free: entry params map to the function
+/// signature, so a slot that would need a phi there stays in memory.
+/// `Switch` arms carry no branch arguments, so a phi at a switch
+/// target (a Duff-style fallthrough case is both a switch arm and a
+/// fallthrough successor) is fed by splitting that arm through a
+/// trampoline block whose unconditional branch carries the arguments:
+/// the rename walk fills them from the switch block's end state,
+/// exactly as on any other edge.
 ///
 /// Slots are promoted in one batch: liveness, edge plumbing, and the
 /// renaming walk each sweep the CFG once for all slots instead of once
@@ -192,14 +196,24 @@ fn promote_slots(func: &mut Function) -> bool {
         for (index, slot) in promotable.iter().enumerate() {
             slot_of_addr[slot.addr.index()] = index as u32;
         }
-        let dom = DomInfo::compute(func, &reachable);
-        let switch_targets = switch_targets(func);
+        let mut reachable = reachable;
+        let mut dom = DomInfo::compute(func, &reachable);
+        let mut sw_targets = switch_targets(func);
+        if let Some(split) = switch_phi_targets(func, &dom, &sw_targets, &promotable, &slot_of_addr, &reachable)
+            && split_switch_edges(func, &split)
+        {
+            // The trampolines are new blocks: dominance, reachability,
+            // and the switch-target set all describe the old CFG.
+            reachable = func.reachable_blocks();
+            dom = DomInfo::compute(func, &reachable);
+            sw_targets = switch_targets(func);
+        }
         let mut undef_cache: Vec<(Ty, Value)> = Vec::new();
         changed |= promote_batch(
             func,
             &dom,
             &reachable,
-            &switch_targets,
+            &sw_targets,
             &promotable,
             &mut slot_of_addr,
             &mut replace,
@@ -326,17 +340,8 @@ fn promote_batch(
 }
 
 /// Cytron's iterated dominance frontier: a block that merges definitions
-/// of the slot gets a phi only when the slot is live-in there. Returns
-/// `None` when a phi would land somewhere unsupported (the entry block
-/// or a `Switch` target), leaving the caller to keep the slot in memory.
-fn place_phis(
-    func: &Function,
-    dom: &DomInfo,
-    store_blocks: &[Block],
-    switch_targets: &std::collections::HashSet<Block>,
-    live_in: &BitMatrix,
-    slot: usize,
-) -> Option<Vec<Block>> {
+/// of the slot gets a phi only when the slot is live-in there.
+fn phi_blocks(dom: &DomInfo, store_blocks: &[Block], live_in: &BitMatrix, slot: usize) -> Vec<Block> {
     let mut placed: std::collections::HashSet<Block> = std::collections::HashSet::new();
     let mut work: Vec<Block> = store_blocks.to_vec();
     let mut phis = Vec::new();
@@ -345,14 +350,131 @@ fn place_phis(
             if !placed.insert(frontier) || !live_in.get(frontier.index(), slot) {
                 continue;
             }
-            if frontier == func.entry || switch_targets.contains(&frontier) {
-                return None;
-            }
             phis.push(frontier);
             work.push(frontier);
         }
     }
+    phis
+}
+
+/// [`phi_blocks`], refusing sites a phi cannot be fed at: the entry
+/// block (its params are the function signature) and any remaining
+/// `Switch` target. The caller splits the splittable switch edges
+/// before this runs, so a surviving switch target here had params
+/// already or is the entry.
+fn place_phis(
+    func: &Function,
+    dom: &DomInfo,
+    store_blocks: &[Block],
+    switch_targets: &std::collections::HashSet<Block>,
+    live_in: &BitMatrix,
+    slot: usize,
+) -> Option<Vec<Block>> {
+    let phis = phi_blocks(dom, store_blocks, live_in, slot);
+    if phis.iter().any(|frontier| *frontier == func.entry || switch_targets.contains(frontier)) {
+        return None;
+    }
     Some(phis)
+}
+
+/// The switch targets that need a phi for some slot in `slots`:
+/// iterated-dominance-frontier blocks, live-in for the slot, that a
+/// `Switch` also targets. Only a multi-predecessor target can need a
+/// phi, and only a parameterless one can be reached through a
+/// trampoline (a target that already has params cannot be a switch
+/// arm's destination in well-formed IR). `None` when no edge needs
+/// splitting, so the common switch shape pays one predecessor sweep
+/// and no liveness pass.
+fn switch_phi_targets(
+    func: &Function,
+    dom: &DomInfo,
+    switch_targets: &std::collections::HashSet<Block>,
+    slots: &[SlotSites],
+    slot_of_addr: &[u32],
+    reachable: &[bool],
+) -> Option<std::collections::HashSet<Block>> {
+    if switch_targets.is_empty() || !slots.iter().any(|slot| !slot.stores.is_empty()) {
+        return None;
+    }
+    let preds = predecessor_blocks(func);
+    let candidates: std::collections::HashSet<Block> = switch_targets
+        .iter()
+        .copied()
+        .filter(|target| *target != func.entry && func.blocks[*target].params.is_empty() && func.blocks[*target].lpad.is_none() && preds[target.index()].len() > 1)
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    let live_in = slot_live_in_all(func, slot_of_addr, slots.len(), reachable, &preds);
+    let mut targets = std::collections::HashSet::new();
+    for (index, slot) in slots.iter().enumerate() {
+        if slot.stores.is_empty() {
+            continue;
+        }
+        let mut store_blocks: Vec<Block> = slot.stores.iter().map(|store| store.block).collect();
+        store_blocks.sort_by_key(|block| block.index());
+        store_blocks.dedup();
+        for phi in phi_blocks(dom, &store_blocks, &live_in, index) {
+            if candidates.contains(&phi) {
+                targets.insert(phi);
+            }
+        }
+    }
+    (!targets.is_empty()).then_some(targets)
+}
+
+/// Route every `Switch` arm into `targets` through a shared trampoline
+/// block per (switch block, target) pair: the arm lands on a
+/// parameterless block whose unconditional branch to the target
+/// carries the phi arguments [`promote_batch`] appends. One trampoline
+/// per pair serves duplicate case values aimed at the same target.
+fn split_switch_edges(func: &mut Function, targets: &std::collections::HashSet<Block>) -> bool {
+    fn trampoline(func: &mut Function, made: &mut std::collections::HashMap<(Block, Block), Block>, from: Block, target: Block) -> Block {
+        if let Some(&block) = made.get(&(from, target)) {
+            return block;
+        }
+        let block = func.push_block(vec![]);
+        func.blocks[block].term = Some(Terminator::Br {
+            dest: target,
+            args: Default::default(),
+        });
+        made.insert((from, target), block);
+        block
+    }
+
+    let mut made: std::collections::HashMap<(Block, Block), Block> = std::collections::HashMap::new();
+    let mut changed = false;
+    for index in 0..func.blocks.len() {
+        let block = Block::from_usize(index);
+        let Some(term) = func.blocks[block].term.clone() else {
+            continue;
+        };
+        let Terminator::Switch { scrutinee, cases, default } = term else {
+            continue;
+        };
+        let mut cases = cases;
+        let mut default = default;
+        let mut routed = false;
+        for (_, dest) in cases.iter_mut() {
+            if targets.contains(dest) {
+                *dest = trampoline(func, &mut made, block, *dest);
+                routed = true;
+            }
+        }
+        if targets.contains(&default) {
+            default = trampoline(func, &mut made, block, default);
+            routed = true;
+        }
+        if routed {
+            changed = true;
+            func.blocks[block].term = Some(Terminator::Switch {
+                scrutinee,
+                cases,
+                default,
+            });
+        }
+    }
+    changed
 }
 
 /// Liveness of every slot's value at block entries: true when a block can
