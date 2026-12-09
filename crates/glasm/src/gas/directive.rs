@@ -46,8 +46,6 @@ const IGNORED_DIRECTIVES: &[&str] = &[
     "operand_check",
     "noopt",
     "bundle_align_mode",
-    "bundle_lock",
-    "bundle_unlock",
     // PowerPC `.machine "power8"` CPU selection (no encoding effect).
     "machine",
 ];
@@ -281,6 +279,21 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
             // Optional `noprefix` argument: registers lose their `%`.
             let noprefix = matches!(t.bump(), Some(GTok::Ident(w)) if w == "noprefix");
             Ok(Stmt::IntelSyntax(name == "intel_syntax", noprefix, line_no))
+        }
+        "bundle_lock" => {
+            let on = match t.bump() {
+                Some(GTok::Ident(w)) if w == "off" => false,
+                _ => true,
+            };
+            Ok(Stmt::BundleLock(on, line_no))
+        }
+        "bundle_unlock" => Ok(Stmt::BundleLock(false, line_no)),
+        "bundle_align_mode" => {
+            let exp = match t.bump() {
+                Some(GTok::Int(v)) => *v,
+                _ => return Err("expected exponent for .bundle_align_mode".into()),
+            };
+            Ok(Stmt::BundleAlign(exp, line_no))
         }
         "arch" => {
             let arg = match t.bump() {

@@ -97,6 +97,12 @@ impl SymTab<'_> {
             }
         }
         let s = &self.syms[index];
+        if !s.defined && !s.extern_ {
+            // Forward/weak-undefined reference: record it so the
+            // stable pass can adopt it as an extern if it never
+            // gets defined (weak-undefined symbols included).
+            self.undefined.borrow_mut().push(name.to_string());
+        }
         Some(SymbolVal {
             index,
             defined: s.defined,
@@ -270,7 +276,7 @@ pub fn assemble_with(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: 
             let d = match f.val {
                 RValue::SectVal { sect, off, .. } if sect == f.section => Some(off - f.pcrel_base()),
                 RValue::SectVal { .. } | RValue::ExternRef { .. } | RValue::RelDiff { .. } | RValue::RelDiffExtern { .. } => Some(i64::MAX),
-                RValue::Const(_) => None,
+                RValue::Const(v) => Some(v - f.pcrel_base()),
             };
             if let Some(d) = d {
                 let insn = f.insn.unwrap_or(usize::MAX);
@@ -384,7 +390,9 @@ fn run_pass(
     // Whether the last item emitted into each section was an
     // instruction (x86 alignment padding depends on it).
     let mut prev_insn: HashMap<usize, bool> = HashMap::new();
-    for stmt in stmts {
+    // `.bundle_lock` alignment state (bundle size 2^exp, default 32).
+    let mut bundle_align: i64 = 32;
+    for (stmt_idx, stmt) in stmts.iter().enumerate() {
         match stmt {
             Stmt::Insn(_) => {
                 prev_insn.insert(cur_sect, true);
@@ -411,6 +419,61 @@ fn run_pass(
                 s.value = cur_off;
             }
             Stmt::Global(..) | Stmt::Weak(..) | Stmt::Extern(..) | Stmt::Visibility { .. } | Stmt::IntelSyntax(..) | Stmt::Arch(..) => {}
+            Stmt::BundleLock(on, _) => {
+                if *on {
+                    // The locked sequence must fit within one
+                    // bundle: pad before it when it would cross a
+                    // bundle boundary (lengths estimated by encoding
+                    // ahead with current symbol estimates).
+                    let mut seq_len: i64 = 0;
+                    let mut est_off = cur_off;
+                    for s in &stmts[stmt_idx + 1..] {
+                        match s {
+                            Stmt::BundleLock(false, _) => break,
+                            Stmt::BundleLock(true, _) => break,
+                            Stmt::Insn(ins) => {
+                                let tab = SymTab { syms: symbols, undefined };
+                                let ctx = EvalCtx {
+                                    cur_sect,
+                                    cur_off: est_off,
+                                    syms: &tab,
+                                    optimistic: true,
+                                    unknown_hit: None,
+                                };
+                                match backend.encode(ins, &ctx, 0) {
+                                    Ok(e) => {
+                                        seq_len += e.bytes.len() as i64;
+                                        est_off += e.bytes.len() as i64;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            Stmt::Data { size, items, .. } => {
+                                let n: i64 = items
+                                    .iter()
+                                    .map(|it| match it {
+                                        DataItem::Str(b) => b.len() as i64,
+                                        DataItem::Expr(_) => *size as i64,
+                                    })
+                                    .sum();
+                                seq_len += n;
+                                est_off += n;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let pos = cur_off.rem_euclid(bundle_align);
+                    if seq_len > 0 && pos + seq_len > bundle_align {
+                        let pad = bundle_align - pos;
+                        let bytes = backend.align_pad(pad, prev_insn.get(&cur_sect).copied().unwrap_or(false));
+                        sections[cur_sect].data.extend_from_slice(&bytes);
+                        cur_off += bytes.len() as i64;
+                    }
+                }
+            }
+            Stmt::BundleAlign(exp, _) => {
+                bundle_align = 1i64 << (*exp).clamp(0, 12);
+            }
             Stmt::Section(spec) => {
                 prev_sect = Some(cur_sect);
                 cur_sect = ensure_section(sections, &spec.name, spec.flags.clone());
@@ -560,6 +623,17 @@ fn run_pass(
                     Ok(RValue::SectVal { sect, off, .. }) if sect == cur_sect => {
                         let target = off;
                         let pad = target - cur_off;
+                        if pad < 0 {
+                            errors.push(AsmError {
+                                line: *line,
+                                msg: "org moves the location counter backwards".into(),
+                            });
+                        } else {
+                            emit_fill(sections, cur_sect, &mut cur_off, pad, &[0]);
+                        }
+                    }
+                    Ok(RValue::Const(c)) => {
+                        let pad = c - cur_off;
                         if pad < 0 {
                             errors.push(AsmError {
                                 line: *line,

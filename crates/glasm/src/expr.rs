@@ -246,7 +246,14 @@ impl Expr {
                     (RValue::Const(x), RValue::Const(y)) => Ok(RValue::Const(x - y)),
                     (a, RValue::Const(y)) => Ok(add_const(a, -y)),
                     (RValue::SectVal { sect: s1, off: o1, .. }, RValue::SectVal { sect: s2, off: o2, .. }) if s1 == s2 => Ok(RValue::Const(o1 - o2)),
-                    (RValue::SectVal { sect: s1, off: o1, sym }, RValue::SectVal { sect: s2, .. }) if s1 != s2 => Ok(RValue::RelDiff { sect: s1, off: o1, sym }),
+                    (RValue::SectVal { sect: s1, off: o1, sym }, RValue::SectVal { sect: s2, off: o2, .. }) if s1 != s2 => {
+                        // Mirroring RelDiffExtern: when the subtracted
+                        // side is in the current section, fold both
+                        // offsets and the place offset into the
+                        // addend so S + A - P lands right.
+                        let off = if s2 == ctx.cur_sect { o1 - o2 + ctx.cur_off } else { o1 };
+                        Ok(RValue::RelDiff { sect: s1, off, sym })
+                    }
                     (RValue::ExternRef { sym, off }, RValue::SectVal { sect, off: soff, .. }) => {
                         // `ext - label` in this section: the REL32
                         // addend is (ext addend) - (label offset) +

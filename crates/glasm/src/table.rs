@@ -174,6 +174,9 @@ pub struct Val {
     pub unknown: bool,
     /// Plain absolute constant.
     pub known: bool,
+    /// A cross-section difference (`ext - .`): to_rvalue restores
+    /// the RelDiff/RelDiffExtern form instead of a plain reference.
+    pub diff: bool,
 }
 
 impl Val {
@@ -194,22 +197,30 @@ impl Val {
                 extern_sym: Some(*sym),
                 ..Default::default()
             },
-            // Cross-section differences never reach symbol-table
-            // entries; if one does, keep the target side.
             RValue::RelDiff { sect, off, .. } => Val {
                 value: *off,
                 segment: Some(*sect),
+                diff: true,
                 ..Default::default()
             },
             RValue::RelDiffExtern { sym, off } => Val {
                 value: *off,
                 extern_sym: Some(*sym),
+                diff: true,
                 ..Default::default()
             },
         }
     }
 
     fn to_rvalue(&self) -> RValue {
+        if self.diff {
+            if let Some(sym) = self.extern_sym {
+                return RValue::RelDiffExtern { sym, off: self.value };
+            }
+            if let Some(sect) = self.segment {
+                return RValue::RelDiff { sect, off: self.value, sym: None };
+            }
+        }
         if let Some(sym) = self.extern_sym {
             RValue::ExternRef { sym, off: self.value }
         } else if let Some(sect) = self.segment {
@@ -1745,6 +1756,34 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     if itemp_has(temp, if_::JMP_RELAX) {
         return jmp_match(ins, temp, mnemonic);
     }
+    // Non-relaxable short branch templates: reject when a known
+    // displacement cannot fit the 8-bit field (the finalizer would
+    // otherwise error instead of widening).
+    {
+        if oprs >= 1
+            && temp.opd[0] & msize_mask == op::BITS8
+            && temp.opd[0] & (op::NEAR | op::SHORT | op::ABS) != 0
+        {
+            let op0 = &ins.ops[0];
+            if op0.off.known
+                && op0.off.extern_sym.is_none()
+                && (op0.off.segment.is_none() || op0.off.segment == Some(ins.loc_sect))
+            {
+                let mut delta = op0.off.value - ins.loc_off;
+                if !(-128 + 2..=127 + 15).contains(&delta) {
+                    return MERR_INVALOP;
+                } else if !(-128 + 15..=127 + 2).contains(&delta) {
+                    let Some(isize) = calcsize_speculative(ins, temp) else {
+                        return MERR_INVALOP;
+                    };
+                    delta -= isize;
+                    if delta != delta as i8 as i64 {
+                        return MERR_INVALOP;
+                    }
+                }
+            }
+        }
+    }
 
     let mut op_size = ins.op_size;
     if ins.bits == 64 && itemp_has(temp, if_::NWSIZE) && op_size == 32 {
@@ -1980,6 +2019,22 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
             let tsize = temp.opd[i] & msize_mask;
             unsized_mem[i] && tsize.is_power_of_two() && tsize != expected_size
         }) {
+        result - 1
+    } else {
+        result
+    };
+    // Outside 16-bit code, far same-section branches prefer the
+    // rel32 form over rel16 when the displacement needs it.
+    let result = if ins.gnu_pref
+        && result >= MOK_FIRST
+        && ins.bits != 16
+        && oprs >= 1
+        && temp.opd[0] & msize_mask == op::BITS16
+        && ins.ops[0].off.known
+        && ins.ops[0].off.extern_sym.is_none()
+        && (ins.ops[0].off.segment.is_none() || ins.ops[0].off.segment == Some(ins.loc_sect))
+        && !( -128 + 2..=127 + 15).contains(&(ins.ops[0].off.value - ins.loc_off))
+    {
         result - 1
     } else {
         result

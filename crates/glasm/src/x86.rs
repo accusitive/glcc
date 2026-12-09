@@ -236,8 +236,8 @@ impl X86Backend {
             RValue::RelDiff { sect, off, sym } => {
                 let named = sym.filter(|&i| symbols[i].global || symbols[i].extern_);
                 let (target, addend) = match named {
-                    Some(i) => (Target::Symbol(i), off - symbols[i].value),
-                    None => (Target::Section(*sect), *off),
+                    Some(i) => (Target::Symbol(i), off - symbols[i].value + f.at as i64),
+                    None => (Target::Section(*sect), *off + f.at as i64),
                 };
                 relocs.push(Reloc {
                     section: f.section,
@@ -247,7 +247,9 @@ impl X86Backend {
                     addend,
                     target,
                     r_type: 0,
-                        elf_type: self.reloc_type(f, named.is_some(), false, true),
+                    // Difference expressions take PC32, not PLT32
+                    // (PLT32 is only for plain symbol targets).
+                    elf_type: self.reloc_type(f, false, false, true),
                 });
                 Ok(())
             }
@@ -257,10 +259,12 @@ impl X86Backend {
                     offset: f.offset,
                     size: f.size,
                     pcrel: true,
-                    addend: *off,
+                    // The stored addend already folds in the place
+                    // offset (insn start); advance it to the field.
+                    addend: *off + f.at as i64,
                     target: Target::Symbol(*sym),
                     r_type: 0,
-                        elf_type: self.reloc_type(f, true, false, true),
+                    elf_type: self.reloc_type(f, false, false, true),
                 });
                 Ok(())
             }

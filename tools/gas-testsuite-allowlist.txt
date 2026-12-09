@@ -15,7 +15,6 @@ i386/avx-ifma.s
 i386/avx-scalar-2.s
 i386/avx-vnni.s
 i386/avx-wig.s
-i386/bundle-lock.s
 i386/bundle.s
 i386/cdr.s
 i386/cet.s
@@ -44,7 +43,6 @@ i386/ifunc-3.s
 i386/ifunc.s
 i386/ilp32/immed64.s
 i386/ilp32/x32-tls.s
-i386/ilp32/x86-64-pcrel.s
 i386/ilp32/x86-64.s
 i386/immed64.s
 i386/insn-32.s
@@ -52,7 +50,6 @@ i386/insn-64.s
 i386/insn-rex2.s
 i386/intel-expr.s
 i386/intel-got64.s
-i386/intelpcrel.s
 i386/intel-suffix.s
 i386/jump16.s
 i386/mixed-mode-reloc.s
@@ -93,7 +90,6 @@ i386/sizing.s
 i386/sse2avx-apx.s
 i386/sse2avx-evex.s
 i386/sse2avx.s
-i386/sub.s
 i386/unaligned-vector-move.s
 i386/unique.s
 i386/vp2intersect.s
@@ -203,7 +199,6 @@ i386/x86-64-optimize-extractps.s
 i386/x86-64-optimize-insertps.s
 i386/x86-64-optimize-pextr.s
 i386/x86-64-optimize-vextractNN.s
-i386/x86-64-pcrel.s
 i386/x86-64-property-9.s
 i386/x86-64-pseudos-apx.s
 i386/x86-64-pseudos.s
