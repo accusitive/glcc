@@ -91,9 +91,6 @@ i386/x86-64-apx_f-evex.s
 i386/x86-64-apx-ndd-optimize.s
 i386/x86-64-apx-ndd.s
 i386/x86-64-apx-nf.s
-i386/x86-64-apx-zu.s
-i386/x86-64-arch-3.s
-i386/x86-64-arch-4.s
 i386/x86-64-avx10_2-256-bf16.s
 i386/x86-64-avx10_2-256-cvt.s
 i386/x86-64-avx10_2-256-media.s
@@ -153,7 +150,6 @@ i386/x86-64-movsxd-intel64.s
 i386/x86-64-mpx-add-bnd-prefix.s
 i386/x86-64-mpx-branch-1.s
 i386/x86-64-mpx-branch-2.s
-i386/x86-64-mwaitx.s
 i386/x86-64-notrack.s
 i386/x86-64-opcode-inval.s
 i386/x86-64-opcode.s
@@ -173,8 +169,6 @@ i386/x86-64-segment.s
 i386/x86-64-segovr.s
 i386/x86-64-size-5.s
 i386/x86-64-sse2avx.s
-i386/x86-64-sse3.s
-i386/x86-64-waitpkg.s
 i386/x86-64-xop.s
 i386/xmmhi32.s
 i386/xop.s

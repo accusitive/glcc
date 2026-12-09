@@ -339,6 +339,11 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
             return insn("movsx", Some(dst), Some(src), false);
         }
     }
+    // WAITPKG spelled three-operand forms (`umwait %edi,%edx,%eax`)
+    // are written in template order already.
+    if matches!(mn, "umwait" | "tpause") {
+        return insn(leak(mn), None, None, true);
+    }
     const SPECIAL: &[(&str, &str)] = &[
         ("movslq", "movsxd"),
         ("cltq", "cdqe"),
@@ -890,6 +895,11 @@ fn manual_noop_bytes(mn: &str, prefixes: &[String], seg_prefix: i32) -> Option<V
         "pvalidate" => &[0xf2, 0x0f, 0x01, 0xff],
         "rdpkru" => &[0x0f, 0x01, 0xee],
         "wrpkru" => &[0x0f, 0x01, 0xef],
+        "mcommit" => &[0xf3, 0x0f, 0x01, 0xfa],
+        "psmash" => &[0xf3, 0x0f, 0x01, 0xff],
+        "rdpru" => &[0x0f, 0x01, 0xfd],
+        "rmpupdate" => &[0xf2, 0x0f, 0x01, 0xfe],
+        "rmpadjust" => &[0xf3, 0x0f, 0x01, 0xfe],
         _ => return None,
     };
     let mut out = Vec::new();
@@ -908,6 +918,88 @@ fn manual_noop_bytes(mn: &str, prefixes: &[String], seg_prefix: i32) -> Option<V
     }
     out.extend_from_slice(base);
     Some(out)
+}
+
+/// APX `setzu<cc> r8`: EVEX prefix with opcode 0x40+cc and the
+/// ZU bit set (verified against GNU as).
+fn manual_setzu_bytes(mn: &str, toks: &[GTok], prefixes: &[String]) -> Option<Vec<u8>> {
+    let cc: u8 = match mn.strip_prefix("setzu")? {
+        "o" => 0,
+        "no" => 1,
+        "b" => 2,
+        "ae" => 3,
+        "e" => 4,
+        "ne" => 5,
+        "be" => 6,
+        "a" => 7,
+        "s" => 8,
+        "ns" => 9,
+        "p" => 10,
+        "np" => 11,
+        "l" => 12,
+        "ge" => 13,
+        "le" => 14,
+        "g" => 15,
+        _ => return None,
+    };
+    let name = match toks {
+        [GTok::Reg(n)] => n.as_str(),
+        [GTok::Ident(n)] => n.as_str(),
+        _ => return None,
+    };
+    let v = regs::val(regs::lookup(name)?);
+    let w = prefixes.iter().any(|p| p == "rex.w" || p == "rex64");
+    Some(setzu_bytes(cc, v, w))
+}
+
+fn setzu_bytes(cc: u8, v: i32, w: bool) -> Vec<u8> {
+    let mut p0 = 0xf4u8;
+    if v & 8 != 0 {
+        p0 &= !0x20;
+    }
+    if v & 16 != 0 {
+        p0 |= 0x08;
+    }
+    vec![0x62, p0, 0x7f | if w { 0x80 } else { 0 }, 0x18, 0x40 + cc, 0xc0 | ((v as u8) & 7)]
+}
+
+/// Plain `setcc` with a 32/64-bit register operand promotes to
+/// the APX EVEX setzu form in GNU as (W from the operand size).
+fn manual_setcc_promoted(mn: &str, toks: &[GTok]) -> Option<Vec<u8>> {
+    let cc: u8 = match mn.strip_prefix("set")? {
+        "o" => 0,
+        "no" => 1,
+        "b" | "c" => 2,
+        "ae" | "nb" | "nc" => 3,
+        "e" | "z" => 4,
+        "ne" | "nz" => 5,
+        "be" | "na" => 6,
+        "a" | "nbe" => 7,
+        "s" => 8,
+        "ns" => 9,
+        "p" | "pe" => 10,
+        "np" | "po" => 11,
+        "l" | "nge" => 12,
+        "ge" | "nl" => 13,
+        "le" | "ng" => 14,
+        "g" | "nle" => 15,
+        _ => return None,
+    };
+    let name = match toks {
+        [GTok::Reg(n)] => n.as_str(),
+        [GTok::Ident(n)] => n.as_str(),
+        _ => return None,
+    };
+    let r = regs::lookup(name)?;
+    let f = regs::flags(r);
+    let w = if f & op::BITS64 != 0 {
+        true
+    } else if f & op::BITS32 != 0 {
+        false
+    } else {
+        return None;
+    };
+    Some(setzu_bytes(cc, regs::val(r), w))
 }
 
 /// `jmpabs $imm64`: the APX absolute jump (REX2 00 A1 imm64).
@@ -1018,6 +1110,50 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
             line: line_no,
         });
     }
+    if mn.starts_with("setzu") {
+        return match manual_setzu_bytes(&mn, &g[idx + 1..], &prefixes) {
+            Some(bytes) => Ok(Stmt::Data {
+                size: 1,
+                items: vec![DataItem::Str(bytes)],
+                line: line_no,
+            }),
+            None => Err(format!("`{mn}' takes one byte register operand")),
+        };
+    }
+    if let Some(bytes) = manual_setcc_promoted(&mn, &g[idx + 1..]) {
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(bytes)],
+            line: line_no,
+        });
+    }
+    if matches!(mn.as_str(), "monitor" | "mwait" | "monitorx" | "mwaitx") {
+        // Spelled implicit operands (`monitor %rax,%ecx,%edx`)
+        // drop away; monitor forms take the 67 prefix for a
+        // 32-bit first operand (or an explicit `addr32` word).
+        let base: &[u8] = match mn.as_str() {
+            "monitor" => &[0x0f, 0x01, 0xc8],
+            "mwait" => &[0x0f, 0x01, 0xc9],
+            "monitorx" => &[0x0f, 0x01, 0xfa],
+            _ => &[0x0f, 0x01, 0xfb],
+        };
+        let first32 = match g.get(idx + 1) {
+            Some(GTok::Reg(n)) | Some(GTok::Ident(n)) => regs::lookup(n).is_some_and(|r| {
+                regs::flags(r) & op::BITS32 != 0 && regs::flags(r) & op::BITS64 == 0
+            }),
+            _ => false,
+        };
+        let mut bytes = Vec::new();
+        if (mn.starts_with("monitor") && first32) || prefixes.iter().any(|p| p == "addr32") {
+            bytes.push(0x67);
+        }
+        bytes.extend_from_slice(base);
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(bytes)],
+            line: line_no,
+        });
+    }
     if mn == "jmpabs" {
         return parse_jmpabs(g, idx, line_no, lineno, numlabels);
     }
@@ -1044,6 +1180,10 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
             dir: 0,
             disp_force: 0,
         })
+    } else if mn == "imulzu" {
+        prefixes.push("force_evex".to_string());
+        prefixes.push("force_zu".to_string());
+        translate_mnemonic("imul")
     } else {
         translate_mnemonic(&mn)
     };
@@ -2007,6 +2147,50 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
             line: line_no,
         });
     }
+    if mn.starts_with("setzu") {
+        return match manual_setzu_bytes(&mn, &g[idx + 1..], &prefixes) {
+            Some(bytes) => Ok(Stmt::Data {
+                size: 1,
+                items: vec![DataItem::Str(bytes)],
+                line: line_no,
+            }),
+            None => Err(format!("`{mn}' takes one byte register operand")),
+        };
+    }
+    if let Some(bytes) = manual_setcc_promoted(&mn, &g[idx + 1..]) {
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(bytes)],
+            line: line_no,
+        });
+    }
+    if matches!(mn.as_str(), "monitor" | "mwait" | "monitorx" | "mwaitx") {
+        // Spelled implicit operands (`monitor %rax,%ecx,%edx`)
+        // drop away; monitor forms take the 67 prefix for a
+        // 32-bit first operand (or an explicit `addr32` word).
+        let base: &[u8] = match mn.as_str() {
+            "monitor" => &[0x0f, 0x01, 0xc8],
+            "mwait" => &[0x0f, 0x01, 0xc9],
+            "monitorx" => &[0x0f, 0x01, 0xfa],
+            _ => &[0x0f, 0x01, 0xfb],
+        };
+        let first32 = match g.get(idx + 1) {
+            Some(GTok::Reg(n)) | Some(GTok::Ident(n)) => regs::lookup(n).is_some_and(|r| {
+                regs::flags(r) & op::BITS32 != 0 && regs::flags(r) & op::BITS64 == 0
+            }),
+            _ => false,
+        };
+        let mut bytes = Vec::new();
+        if (mn.starts_with("monitor") && first32) || prefixes.iter().any(|p| p == "addr32") {
+            bytes.push(0x67);
+        }
+        bytes.extend_from_slice(base);
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(bytes)],
+            line: line_no,
+        });
+    }
     if mn == "jmpabs" {
         return parse_jmpabs(g, idx, line_no, lineno, numlabels);
     }
@@ -2086,6 +2270,10 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
     }
     let (mut opcode, suffix_size) = if mn_name == "rmpquery" {
         (0, None)
+    } else if mn_name == "imulzu" {
+        prefixes.push("force_evex".to_string());
+        prefixes.push("force_zu".to_string());
+        intel_opcode("imul").ok_or_else(|| format!("unknown or unsupported instruction `{mn}'"))?
     } else {
         intel_opcode(&mn_name).ok_or_else(|| format!("unknown or unsupported instruction `{mn}'"))?
     };

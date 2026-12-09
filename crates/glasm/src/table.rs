@@ -358,6 +358,8 @@ struct InsState {
     user_osize: i32,
     /// APX `{nf}`: set the NF bit in a promoted EVEX prefix.
     apx_nf: bool,
+    /// APX ZU (`imulzu`): set the ND/ZU bit in a promoted EVEX prefix.
+    apx_zu: bool,
     /// `{noimm8s}`: demote imm8-sign-extended templates.
     noimm8s: bool,
     /// `.code16gcc` mode (32-bit operand/address defaults).
@@ -1214,6 +1216,11 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 {
                     v.p[2] |= 0x04;
                 }
+                if ins.apx_zu
+                    && let Some(v) = &mut ins.vex
+                {
+                    v.p[2] |= 0x10;
+                }
                 if itemp_has(temp, if_::DFV)
                     && let Some(v) = &mut ins.vex
                 {
@@ -1663,6 +1670,7 @@ impl InsState {
             force_dir: self.force_dir,
             user_osize: self.user_osize,
             apx_nf: self.apx_nf,
+            apx_zu: self.apx_zu,
             noimm8s: self.noimm8s,
             gcc16: self.gcc16,
         }
@@ -2403,6 +2411,35 @@ fn template_evex_p2_bit(temp: &Template, mask: u8) -> bool {
     false
 }
 
+/// The operand index supplying the ModRM reg field, if the
+/// template's first ModRM bytecode takes it from an operand
+/// (digit forms return None).
+fn template_regfield_op(temp: &Template) -> Option<usize> {
+    let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
+    let mut pos = 0usize;
+    let mut opex = 0u8;
+    while pos < codes.len() {
+        let c = codes[pos];
+        pos += 1;
+        let op1 = ((c & 3) as usize) + (((opex & 1) as usize) << 2);
+        opex = 0;
+        match c {
+            0 => break,
+            1..=4 => pos += c as usize,
+            5..=7 => opex = c,
+            8..=11 => pos += 1,
+            0xa0..=0xa3 | 0xa8 => pos += 4,
+            0xb0..=0xb3 | 0xb8 => pos += 2,
+            0xc4..=0xc7 => pos += 2,
+            0o171..=0o173 => pos += 1,
+            0x40..=0x7f => return Some(op1),
+            0x80..=0x9f => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 fn template_dir(temp: &Template) -> i8 {
     let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
     let mut pos = 0usize;
@@ -2635,6 +2672,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
     let mut gnu_pref = false;
     let mut force_dir: i8 = 0;
     let mut apx_nf = false;
+    let mut apx_zu = false;
     let mut noimm8s = false;
     let mut suppress_osize = false;
     for p in &insn.prefixes {
@@ -2644,6 +2682,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
             "force_store" => force_dir = -1,
             "force_swap" => force_dir = 2,
             "force_nf" => apx_nf = true,
+            "force_zu" => apx_zu = true,
             "force_noimm8s" => noimm8s = true,
             "force_nooptimize" => {}
             // Suppress the operand-size prefix byte (GAS drops it
@@ -2732,6 +2771,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
         force_dir,
         user_osize: prefixes[PPS_OSIZE],
         apx_nf,
+        apx_zu,
         noimm8s,
         gcc16: insn.gcc16,
     };
@@ -2788,7 +2828,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
         let cmp_test = matches!(insns_gen::MNEMONICS[insn.opcode], "cmp" | "test");
         sized.vex = Some(VexState {
             evex: true,
-            vvvv_op: if dest_reg && !cmp_test { Some(0) } else { None },
+            vvvv_op: None,
             cm: 0,
             wlp: 0,
             p: [
@@ -2806,8 +2846,13 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
     {
         v.p[2] |= 0x04;
     }
+    if apx_zu
+        && let Some(v) = &mut sized.vex
+    {
+        v.p[2] |= 0x10;
+    }
     if promoted_evex {
-        let pp = if sized.need_pfx[PPS_OSIZE] == 0x66 {
+        let pp = if sized.need_pfx[PPS_OSIZE] == 0x66 || sized.prefixes[PPS_OSIZE] == P_O16 {
             1
         } else if sized.need_pfx[PPS_REP] == 0xf2 {
             3
