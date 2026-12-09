@@ -12,6 +12,21 @@ pub enum ModKind {
     /// PowerPC `%ha(sym)` / `sym@ha`: high half adjusted so the
     /// matching `%lo` half sign-extends correctly.
     Ha,
+    /// PowerPC64 `sym@toc` and friends (chained suffixes combine
+    /// into one kind: `@toc`, `@toc@l`, `@toc@ha`, `@got`,
+    /// `@got@tprel`, `@tprel`, `@dtprel`, ...).
+    Toc,
+    TocLo,
+    TocHa,
+    GotLo,
+    GotHa,
+    GotTprel,
+    Tprel,
+    TprelLo,
+    TprelHa,
+    Dtprel,
+    DtprelLo,
+    DtprelHa,
     PcrelHi,
     PcrelLo,
     /// `:lo12:sym` — low 12 bits of the absolute address.

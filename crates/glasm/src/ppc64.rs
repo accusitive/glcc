@@ -29,7 +29,7 @@ use crate::encoding::{Encoded, FieldLayout, FixupReq};
 use crate::expr::{EvalCtx, Expr, ModKind, RValue};
 use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
 use crate::gas::GTok;
-use object::elf::{R_PPC64_ADDR16, R_PPC64_ADDR16_DS, R_PPC64_ADDR16_HA, R_PPC64_ADDR16_HI, R_PPC64_ADDR16_LO, R_PPC64_ADDR32, R_PPC64_ADDR64, R_PPC64_REL14, R_PPC64_REL16, R_PPC64_REL24, R_PPC64_REL32, R_PPC64_REL64};
+use object::elf::{R_PPC64_ADDR16, R_PPC64_ADDR16_DS, R_PPC64_ADDR16_HA, R_PPC64_ADDR16_HI, R_PPC64_ADDR16_LO, R_PPC64_ADDR16_LO_DS, R_PPC64_ADDR32, R_PPC64_ADDR64, R_PPC64_DTPREL16, R_PPC64_DTPREL16_DS, R_PPC64_DTPREL16_HA, R_PPC64_DTPREL16_LO, R_PPC64_DTPREL16_LO_DS, R_PPC64_GOT16, R_PPC64_GOT16_DS, R_PPC64_GOT16_HA, R_PPC64_GOT16_LO, R_PPC64_GOT16_LO_DS, R_PPC64_GOT_TPREL16_DS, R_PPC64_REL14, R_PPC64_REL16, R_PPC64_REL24, R_PPC64_REL32, R_PPC64_REL64, R_PPC64_TOC16, R_PPC64_TOC16_DS, R_PPC64_TOC16_HA, R_PPC64_TOC16_LO, R_PPC64_TOC16_LO_DS, R_PPC64_TPREL16, R_PPC64_TPREL16_DS, R_PPC64_TPREL16_HA, R_PPC64_TPREL16_LO, R_PPC64_TPREL16_LO_DS};
 use object::{Architecture, Endianness};
 
 // ---------------------------------------------------------------------
@@ -109,9 +109,33 @@ fn modifier(kind_name: &str) -> Result<Option<ModKind>, String> {
         "ha" => ModKind::Ha,
         "l" | "lo" => ModKind::Lo,
         "hi" | "h" | "high" => ModKind::Hi,
-        "toc" => return Err("`toc' relocations are not supported yet".into()),
         other => return Err(format!("unknown relocation modifier `{other}'")),
     }))
+}
+
+/// Combines a chained `@a@b` suffix sequence into one modifier kind
+/// (`@toc@l`, `@got@tprel`, `@tprel@ha`, ...), as GNU as does.
+fn combine_mods(names: &[String]) -> Result<ModKind, String> {
+    let ns: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+    Ok(match ns.as_slice() {
+        ["ha"] => ModKind::Ha,
+        ["l"] | ["lo"] => ModKind::Lo,
+        ["h"] | ["hi"] => ModKind::Hi,
+        ["toc"] => ModKind::Toc,
+        ["toc", "l"] | ["toc", "lo"] => ModKind::TocLo,
+        ["toc", "ha"] => ModKind::TocHa,
+        ["got"] => ModKind::Got,
+        ["got", "l"] | ["got", "lo"] => ModKind::GotLo,
+        ["got", "ha"] => ModKind::GotHa,
+        ["got", "tprel"] => ModKind::GotTprel,
+        ["tprel"] => ModKind::Tprel,
+        ["tprel", "l"] | ["tprel", "lo"] => ModKind::TprelLo,
+        ["tprel", "ha"] => ModKind::TprelHa,
+        ["dtprel"] => ModKind::Dtprel,
+        ["dtprel", "l"] | ["dtprel", "lo"] => ModKind::DtprelLo,
+        ["dtprel", "ha"] => ModKind::DtprelHa,
+        other => return Err(format!("unknown relocation modifier sequence `@{}`", other.join("@"))),
+    })
 }
 
 fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Operand, String> {
@@ -174,7 +198,7 @@ fn parse_reg_token(t: &mut GToks) -> Result<u8, String> {
 /// `@mod` suffix wraps the expression in a relocation modifier.
 fn collect_expr(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels, _saw_paren: &mut bool) -> Result<Expr, String> {
     let mut toks = Vec::new();
-    let mut at_mod: Option<ModKind> = None;
+    let mut at_names: Vec<String> = Vec::new();
     let mut depth = 0i32;
     while let Some(tok) = t.peek() {
         match tok {
@@ -194,9 +218,11 @@ fn collect_expr(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels,
                 t.bump();
             }
             GTok::Ident(name) if name.starts_with('@') => {
-                at_mod = modifier(&name[1..])?;
+                // Chained relocation modifiers (`@toc@l`): record and
+                // keep collecting, so `sym@toc@l+16` folds the
+                // addend into the relocated expression.
+                at_names.push(name[1..].to_string());
                 t.bump();
-                break;
             }
             GTok::Reg(name) => {
                 // `%r3`-style register inside a displacement: treat a
@@ -239,6 +265,7 @@ fn collect_expr(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels,
             GTok::BigInt(_) | GTok::Str(_) => break,
         }
     }
+    let at_mod = if at_names.is_empty() { None } else { Some(combine_mods(&at_names)?) };
     let inner = if toks.is_empty() { Expr::Int(0) } else { eval_expr_toks(toks)? };
     Ok(match at_mod {
         Some(kind) => Expr::Mod { kind, inner: Box::new(inner) },
@@ -300,13 +327,17 @@ fn d_imm(enc: &mut Enc, expr: &Expr, ctx: &EvalCtx, mn: &str, ds: bool) -> Resul
     match val {
         RValue::Const(c) => {
             let field = match kind {
-                Some(ModKind::Lo) => c & 0xffff,
-                Some(ModKind::Ha) => (c.wrapping_add(0x8000) >> 16) & 0xffff,
+                Some(ModKind::Lo) | Some(ModKind::TocLo) | Some(ModKind::GotLo) | Some(ModKind::TprelLo) | Some(ModKind::DtprelLo) => c & 0xffff,
+                Some(ModKind::Ha) | Some(ModKind::TocHa) | Some(ModKind::GotHa) | Some(ModKind::TprelHa) | Some(ModKind::DtprelHa) => (c.wrapping_add(0x8000) >> 16) & 0xffff,
                 Some(ModKind::Hi) => (c >> 16) & 0xffff,
+                Some(ModKind::Toc) | Some(ModKind::Got) | Some(ModKind::GotTprel) | Some(ModKind::Tprel) | Some(ModKind::Dtprel) => c & 0xffff,
                 Some(other) => return Err(format!("`{mn}': relocation modifier {other:?} is not valid here")),
                 None => {
                     if !fits_s16(c) {
                         return Err(format!("`{mn}': immediate {c} out of range"));
+                    }
+                    if ds && c & 3 != 0 {
+                        return Err(format!("`{mn}': displacement {c} out of range for DS-form"));
                     }
                     c & 0xffff
                 }
@@ -314,6 +345,38 @@ fn d_imm(enc: &mut Enc, expr: &Expr, ctx: &EvalCtx, mn: &str, ds: bool) -> Resul
             Ok(if ds { (field & 0xfffc) as u32 } else { field as u32 })
         }
         v => {
+            // TOC/GOT/TLS kinds map to their own relocation types
+            // (through the generic PpcImm16 layout); Ha forms have
+            // no DS variant in GNU as.
+            let toc_layout = match (kind, ds) {
+                (Some(ModKind::Toc), true) => Some(FieldLayout::PpcImm16(R_PPC64_TOC16_DS.0)),
+                (Some(ModKind::Toc), false) => Some(FieldLayout::PpcImm16(R_PPC64_TOC16.0)),
+                (Some(ModKind::TocLo), true) => Some(FieldLayout::PpcImm16(R_PPC64_TOC16_LO_DS.0)),
+                (Some(ModKind::TocLo), false) => Some(FieldLayout::PpcImm16(R_PPC64_TOC16_LO.0)),
+                (Some(ModKind::TocHa), false) => Some(FieldLayout::PpcImm16(R_PPC64_TOC16_HA.0)),
+                (Some(ModKind::Got), true) => Some(FieldLayout::PpcImm16(R_PPC64_GOT16_DS.0)),
+                (Some(ModKind::Got), false) => Some(FieldLayout::PpcImm16(R_PPC64_GOT16.0)),
+                (Some(ModKind::GotLo), true) => Some(FieldLayout::PpcImm16(R_PPC64_GOT16_LO_DS.0)),
+                (Some(ModKind::GotLo), false) => Some(FieldLayout::PpcImm16(R_PPC64_GOT16_LO.0)),
+                (Some(ModKind::GotHa), false) => Some(FieldLayout::PpcImm16(R_PPC64_GOT16_HA.0)),
+                (Some(ModKind::GotTprel), _) => Some(FieldLayout::PpcImm16(R_PPC64_GOT_TPREL16_DS.0)),
+                (Some(ModKind::Tprel), true) => Some(FieldLayout::PpcImm16(R_PPC64_TPREL16_DS.0)),
+                (Some(ModKind::Tprel), false) => Some(FieldLayout::PpcImm16(R_PPC64_TPREL16.0)),
+                (Some(ModKind::TprelLo), true) => Some(FieldLayout::PpcImm16(R_PPC64_TPREL16_LO_DS.0)),
+                (Some(ModKind::TprelLo), false) => Some(FieldLayout::PpcImm16(R_PPC64_TPREL16_LO.0)),
+                (Some(ModKind::TprelHa), false) => Some(FieldLayout::PpcImm16(R_PPC64_TPREL16_HA.0)),
+                (Some(ModKind::Dtprel), true) => Some(FieldLayout::PpcImm16(R_PPC64_DTPREL16_DS.0)),
+                (Some(ModKind::Dtprel), false) => Some(FieldLayout::PpcImm16(R_PPC64_DTPREL16.0)),
+                (Some(ModKind::DtprelLo), true) => Some(FieldLayout::PpcImm16(R_PPC64_DTPREL16_LO_DS.0)),
+                (Some(ModKind::DtprelLo), false) => Some(FieldLayout::PpcImm16(R_PPC64_DTPREL16_LO.0)),
+                (Some(ModKind::DtprelHa), false) => Some(FieldLayout::PpcImm16(R_PPC64_DTPREL16_HA.0)),
+                (Some(ModKind::Lo), true) => Some(FieldLayout::PpcImm16(R_PPC64_ADDR16_LO_DS.0)),
+                _ => None,
+            };
+            if let Some(layout) = toc_layout {
+                enc.fixup(v, false, layout);
+                return Ok(0);
+            }
             let layout = match (kind, ds) {
                 (Some(ModKind::Lo), false) => FieldLayout::PpcAddr16Lo,
                 (Some(ModKind::Ha), false) => FieldLayout::PpcAddr16Ha,
@@ -888,25 +951,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
                 "stdu" => (62, 1),
                 _ => (58, 2),
             };
-            let (kind, val) = disp.eval_mod(ctx)?;
-            let f = match val {
-                RValue::Const(c) => {
-                    if kind.is_some() {
-                        return Err(format!("`{full}': relocation modifier is not valid here"));
-                    }
-                    if c & 3 != 0 || !fits_s16(c) {
-                        return Err(format!("`{full}': displacement {c} out of range for DS-form"));
-                    }
-                    ((c >> 2) as u32 & 0x3fff) << 2
-                }
-                v => {
-                    if kind.is_some() {
-                        return Err(format!("`{full}': relocation modifier is not valid here"));
-                    }
-                    enc.fixup(v, false, FieldLayout::PpcAddr16Ds);
-                    0
-                }
-            };
+            let f = d_imm(enc, disp, ctx, full, true)?;
             enc.push(d_form(op, rt, *base, (f | sub) & 0xffff));
         }
         // ---- Loads/stores, X-form (indexed) ----
@@ -1288,6 +1333,7 @@ fn finalize_fixup(data: &mut [u8], f: &Fixup, symbols: &[Symbol], relocs: &mut V
         FieldLayout::PpcAddr16Ha => addr16_finalize(data, f, symbols, relocs, R_PPC64_ADDR16_HA.0, sect_names),
         FieldLayout::PpcAddr16Hi => addr16_finalize(data, f, symbols, relocs, R_PPC64_ADDR16_HI.0, sect_names),
         FieldLayout::PpcAddr16Ds => addr16_finalize(data, f, symbols, relocs, R_PPC64_ADDR16_DS.0, sect_names),
+        FieldLayout::PpcImm16(r_type) => addr16_finalize(data, f, symbols, relocs, r_type, sect_names),
         _ => Err(vec!["internal error: unexpected fixup layout".into()]),
     }
 }

@@ -82,6 +82,11 @@ pub enum FieldLayout {
     /// DS-form displacement: imm16 at bits 15..0 holds disp[15:2]
     /// shifted left 2 (`ld sym(rA)`, R_PPC64_ADDR16_DS).
     PpcAddr16Ds,
+    /// D-form imm16 against a TOC/GOT/TLS symbol-relative value
+    /// (R_PPC64_TOC16_*, GOT16_*, TPREL16_*, DTPREL16_*, GOT_TPREL16_DS):
+    /// the layout carries the ELF relocation type; the field sits at
+    /// instruction offset + 2 like the other PPC16 layouts.
+    PpcImm16(u32),
 }
 
 pub struct FixupReq {

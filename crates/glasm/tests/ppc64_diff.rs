@@ -322,6 +322,36 @@ sym:    .quad 0
         .quad sym
         ",
             ),
+            (
+                "toc_got_tls",
+                r"
+        ld 3,sym@toc(2)
+        std 3,sym@toc(2)
+        lwa 3,sym@toc(2)
+        lwz 3,sym@toc(2)
+        addi 3,2,sym@toc
+        addis 3,2,sym@toc@ha
+        addi 3,3,sym@toc@l
+        ld 3,sym@toc@l(2)
+        ld 3,sym@got(2)
+        lwz 3,sym@got(2)
+        addi 3,2,sym@got@l
+        addis 3,2,sym@got@ha
+        ld 3,sym@got@l(2)
+        ld 3,sym@got@tprel(2)
+        addi 3,2,sym@tprel@l
+        ld 3,sym@tprel(2)
+        lwz 3,sym@tprel(2)
+        addis 3,2,sym@tprel@ha
+        ld 3,sym@dtprel(2)
+        lwz 3,sym@dtprel(2)
+        addi 3,2,sym@dtprel@l
+        addis 3,2,sym@dtprel@ha
+        addi 3,2,sym@toc@l+16
+        addi 3,2,sym@toc-16
+        ld 3,8+sym@toc(2)
+        ",
+            ),
         ],
     );
 }
