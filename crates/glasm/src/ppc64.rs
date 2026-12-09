@@ -299,7 +299,7 @@ impl Enc {
         self.bytes.extend_from_slice(&word.to_be_bytes());
     }
     fn fixup(&mut self, val: RValue, pcrel: bool, layout: FieldLayout) {
-        self.fixups.push(FixupReq { at: 0, size: 4, val, pcrel, rel_base: 0, layout });
+        self.fixups.push(FixupReq { at: 0, size: 4, val, pcrel, field_kind: 0, rel32s: false, rel_base: 0, layout });
     }
 }
 

@@ -384,7 +384,7 @@ impl Enc {
     }
 
     fn fixup(&mut self, at: usize, size: u8, val: RValue, pcrel: bool, layout: FieldLayout) {
-        self.fixups.push(FixupReq { at, size, val, pcrel, rel_base: 0, layout });
+        self.fixups.push(FixupReq { at, size, val, pcrel, field_kind: 0, rel32s: false, rel_base: 0, layout });
     }
 }
 
@@ -1431,6 +1431,8 @@ fn emit_branch(enc: &mut Enc, funct3: u32, rs1: u8, rs2: u8, target: Imm, ctx: &
                     size: 4,
                     val,
                     pcrel: true,
+                    field_kind: 0,
+                    rel32s: false,
                     rel_base: head as u32,
                     layout: FieldLayout::RvJal,
                 });

@@ -95,6 +95,12 @@ pub struct FixupReq {
     pub size: u8,
     pub val: RValue,
     pub pcrel: bool,
+    /// x86 4-byte field kind for R_X86_64_32S selection: 0 = other,
+    /// 1 = immediate, 2 = ModRM displacement.
+    pub field_kind: u8,
+    /// x86: this 4-byte field takes R_X86_64_32S (set by the x86
+    /// encoder once REX.W / addressing form are known).
+    pub rel32s: bool,
     /// PC-relative base, measured from the start of the instruction
     /// (x86: end of the instruction; RISC-V branches: its own start).
     pub rel_base: u32,
@@ -108,6 +114,8 @@ impl FixupReq {
             size,
             val,
             pcrel,
+            field_kind: 0,
+            rel32s: false,
             rel_base,
             layout: FieldLayout::Flat,
         }

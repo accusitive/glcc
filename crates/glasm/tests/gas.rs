@@ -112,6 +112,35 @@ mem:    .quad 0
     assert_eq!(code, Some(172));
 }
 
+#[test]
+fn rel32s_relocations() {
+    // Sign-extended 32-bit relocations (R_X86_64_32S = 11) for
+    // instruction fields that extend to 64 bits — against defined
+    // symbols too, not just externs (`mov $defsym,%rdx` must not
+    // truncate at a high link base). Plain 32-bit fields stay 32.
+    let src = r"
+        .data
+defsym: .quad 0
+        .text
+        mov $defsym,%rdx
+        mov $extsym,%rdx
+        mov $defsym,%edx
+        lea defsym,%eax
+        lea defsym,%rax
+        push $defsym
+        movq defsym(%rax),%rax
+    ";
+    let bytes = glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let rela = obj.section_by_name(".rela.text").expect(".rela.text");
+    let data = rela.data().expect("rela data");
+    let types: Vec<u32> = data
+        .chunks_exact(24)
+        .map(|e| u32::from_le_bytes(e[8..12].try_into().unwrap()))
+        .collect();
+    assert_eq!(types, [11, 11, 10, 10, 11, 11, 11]);
+}
+
 // Links and runs a Linux ELF program; other hosts cannot.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]

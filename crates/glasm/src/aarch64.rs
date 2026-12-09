@@ -498,7 +498,7 @@ impl Enc {
     }
 
     fn fixup(&mut self, at: usize, size: u8, val: RValue, pcrel: bool, layout: FieldLayout) {
-        self.fixups.push(FixupReq { at, size, val, pcrel, rel_base: 0, layout });
+        self.fixups.push(FixupReq { at, size, val, pcrel, field_kind: 0, rel32s: false, rel_base: 0, layout });
     }
 }
 

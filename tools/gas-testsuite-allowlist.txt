@@ -14,7 +14,6 @@ i386/avx2-wig.s
 i386/avx512_bf16_vl.s
 i386/avx512dq.s
 i386/avx512dq_vl.s
-i386/avx512f-16bit.s
 i386/avx512_fp16_pseudo_ops.s
 i386/avx512_fp16.s
 i386/avx512_fp16_vl.s
@@ -31,7 +30,6 @@ i386/code16-2.s
 i386/compat.s
 i386/debug1.s
 i386/disp32.s
-i386/disp-imm-16.s
 i386/dw2-compress-2.s
 i386/dw2-compress-3.s
 i386/dwarf2-line-1.s
@@ -74,7 +72,6 @@ i386/intelpcrel.s
 i386/intel-suffix.s
 i386/jump16.s
 i386/lea16.s
-i386/lea64.s
 i386/line-comment.s
 i386/mixed-mode-reloc.s
 i386/modrm.s
@@ -124,7 +121,6 @@ i386/size-2.s
 i386/size-3.s
 i386/size-4.s
 i386/sizing.s
-i386/sse2-16bit.s
 i386/sse2avx-apx.s
 i386/sse2avx-evex.s
 i386/sse2avx.s

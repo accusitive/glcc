@@ -151,6 +151,17 @@ impl X86Backend {
         match f.size {
             1 => R_X86_64_8.0,
             2 => R_X86_64_16.0,
+            // The x86 encoder marks sign-extended fields (imm32 with
+            // REX.W/push, disp32 in 64-bit addressing) for 32S;
+            // other instruction fields (`.insn` raws) keep the
+            // undefined-symbol rule.
+            4 if f.field_kind != 0 => {
+                if f.rel32s {
+                    R_X86_64_32S.0
+                } else {
+                    R_X86_64_32.0
+                }
+            }
             4 if f.insn.is_some() && undefined_target => R_X86_64_32S.0,
             4 => R_X86_64_32.0,
             _ => R_X86_64_64.0,

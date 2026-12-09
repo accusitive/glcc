@@ -127,6 +127,11 @@ pub(crate) struct Fixup {
     /// Which instruction (by occurrence index) produced this, for
     /// branch-length relaxation.
     pub insn: Option<usize>,
+    /// x86 4-byte field kind: 0 = other/data, 1 = immediate,
+    /// 2 = ModRM displacement (see FixupReq).
+    pub field_kind: u8,
+    /// x86: this field takes R_X86_64_32S.
+    pub rel32s: bool,
 }
 
 impl Fixup {
@@ -1059,6 +1064,8 @@ fn insn_raw_fixup(fixups: &mut Vec<Fixup>, sections: &mut [Section], cur_sect: u
         rel_base,
         layout: FieldLayout::Flat,
         insn: Some(usize::MAX),
+        field_kind: 0,
+        rel32s: false,
     });
     for _ in 0..size {
         sections[cur_sect].data.push(0);
@@ -1088,6 +1095,8 @@ fn emit_field(sections: &mut [Section], sect: usize, cur_off: &mut i64, fixups: 
                 rel_base: 0,
                 layout: FieldLayout::Flat,
                 insn: None,
+                field_kind: 0,
+                rel32s: false,
             });
             for _ in 0..size {
                 data.push(0);
@@ -1135,6 +1144,8 @@ fn emit_insn(
                     rel_base: f.rel_base,
                     layout: f.layout,
                     insn: insn_index,
+                    field_kind: f.field_kind,
+                    rel32s: f.rel32s,
                 });
             }
             for b in encoded.bytes {

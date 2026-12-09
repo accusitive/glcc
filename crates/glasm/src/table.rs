@@ -544,6 +544,14 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
     }
 
     if input.basereg == -1 && (input.indexreg == -1 || input.scale == 0) {
+        if ins.addr_size == 16 && input.eaflags & eaf::REL == 0 {
+            // 16-bit absolute: mod00 rm110 disp16.
+            ea.sib_present = false;
+            ea.bytes = 2;
+            ea.modrm = ((rfield as u8 & 7) << 3) | 6;
+            ea.rip = false;
+            return Ok(());
+        }
         // Pure offset: RIP-relative or absolute.
         if ins.bits == 64 && input.ty & op::IMMEDIATE != 0 && input.eaflags & eaf::ABS == 0 && input.eaflags & eaf::REL != 0 {
             input.ty |= op::IP_REL;
@@ -595,6 +603,39 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
     } else {
         (-1, 0u64)
     };
+
+    if ins.addr_size == 16 {
+        // 16-bit addressing: bx/bp with si/di, or a single
+        // bx/bp/si/di register; no scale, no SIB.
+        if ix & op::REG_CLASS_VECTOR != 0 || bx & op::REG_CLASS_VECTOR != 0 {
+            return Err("invalid effective address: 16-bit addressing only".into());
+        }
+        if it != -1 && s != 1 {
+            return Err("invalid effective address: 16-bit addressing has no scale".into());
+        }
+        let rm: u8 = match (bt, it) {
+            (3, 6) => 0,
+            (3, 7) => 1,
+            (5, 6) => 2,
+            (5, 7) => 3,
+            (6, -1) => 4,
+            (7, -1) => 5,
+            (5, -1) => 6,
+            (3, -1) => 7,
+            _ => return Err("invalid effective address: bad 16-bit register combination".into()),
+        };
+        let bp_alone = rm == 6;
+        let mod_ = memory_mod(input.eaflags, o, known, !bp_alone, ea, shift);
+        ea.sib_present = false;
+        ea.bytes = match mod_ {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        };
+        ea.modrm = (mod_ << 6) | ((rfield as u8 & 7) << 3) | rm;
+        ea.rip = false;
+        return Ok(());
+    }
 
     // Long mode: only 64-bit registers may take part (32-bit ones
     // under a 32-bit address-size prefix).
@@ -721,9 +762,9 @@ impl Encoder {
         self.bytes.push(b);
     }
     fn field(&mut self, val: &Val, size: u8, pcrel: bool) {
-        self.field_layout(val, size, pcrel, crate::encoding::FieldLayout::Flat);
+        self.field_layout(val, size, pcrel, crate::encoding::FieldLayout::Flat, 0);
     }
-    fn field_layout(&mut self, val: &Val, size: u8, pcrel: bool, layout: crate::encoding::FieldLayout) {
+    fn field_layout(&mut self, val: &Val, size: u8, pcrel: bool, layout: crate::encoding::FieldLayout, field_kind: u8) {
         // x86 PC-relative displacements are relative to max(field end,
         // estimated instruction end); `inslen` is only an estimate and
         // can come out shorter than the emitted bytes, hence the max
@@ -734,6 +775,8 @@ impl Encoder {
             size,
             val: val.to_rvalue(),
             pcrel,
+            field_kind,
+            rel32s: false,
             rel_base,
             layout,
         });
@@ -746,11 +789,11 @@ impl Encoder {
     }
 }
 
-fn out_imm(enc: &mut Encoder, o: &NOperand, size: u8) {
+fn out_imm(enc: &mut Encoder, o: &NOperand, size: u8, field_kind: u8) {
     if o.off.known && o.off.segment.is_none() && o.off.extern_sym.is_none() {
         enc.bytes_field(o.off.value, size);
     } else {
-        enc.field(&o.off, size, false);
+        enc.field_layout(&o.off, size, false, crate::encoding::FieldLayout::Flat, field_kind);
     }
 }
 
@@ -763,7 +806,7 @@ fn out_rel(enc: &mut Encoder, o: &NOperand, size: u8) {
 /// Branch displacement field (marked so the finalizer picks PLT32 for
 /// symbol targets, like GNU as).
 fn out_branch(enc: &mut Encoder, o: &NOperand, size: u8) {
-    enc.field_layout(&o.off, size, true, crate::encoding::FieldLayout::X86Branch);
+    enc.field_layout(&o.off, size, true, crate::encoding::FieldLayout::X86Branch, 0);
 }
 
 /// Emit the VEX/XOP or EVEX prefix bytes (nasm gencode).
@@ -938,7 +981,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 length += 1;
                 if let Some(e) = &mut enc {
                     let o = opof!(op1);
-                    out_imm(e, o, 1);
+                    out_imm(e, o, 1, 1);
                 }
             }
             // \30..\33: iw.
@@ -946,7 +989,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 length += 2;
                 if let Some(e) = &mut enc {
                     let o = opof!(op1);
-                    out_imm(e, o, 2);
+                    out_imm(e, o, 2, 1);
                 }
             }
             // \34..\37: iw/id by operand size.
@@ -961,7 +1004,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 };
                 length += size as i64;
                 if let Some(e) = &mut enc {
-                    out_imm(e, o, size);
+                    out_imm(e, o, size, 1);
                 }
             }
             // \40..\43: id.
@@ -969,7 +1012,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 length += 4;
                 if let Some(e) = &mut enc {
                     let o = opof!(op1);
-                    out_imm(e, o, 4);
+                    out_imm(e, o, 4, 1);
                 }
             }
             // \44..\47: address-size immediate.
@@ -978,7 +1021,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 length += size as i64;
                 if let Some(e) = &mut enc {
                     let o = opof!(op1);
-                    out_imm(e, o, size);
+                    out_imm(e, o, size, 1);
                 }
             }
             // \50..\53: rel8.
@@ -1000,7 +1043,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 length += 8;
                 if let Some(e) = &mut enc {
                     let o = opof!(op1);
-                    out_imm(e, o, 8);
+                    out_imm(e, o, 8, 1);
                 }
             }
             // \60..\63: rel16.
@@ -1091,7 +1134,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 length += 4;
                 if let Some(e) = &mut enc {
                     let o = opof!(op1);
-                    out_imm(e, o, 4);
+                    out_imm(e, o, 4, 1);
                 }
             }
             // \260..\263, \270: VEX/XOP (vvvv from operand op1, or 0 for \270).
@@ -1119,7 +1162,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                     if o.off.known {
                         e.bytes_field(o.off.value, 1);
                     } else {
-                        out_imm(e, o, 1);
+                        out_imm(e, o, 1, 1);
                     }
                 }
             }
@@ -1132,7 +1175,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                     if o.off.known {
                         e.bytes_field(o.off.value, 1);
                     } else {
-                        out_imm(e, o, 1);
+                        out_imm(e, o, 1, 1);
                     }
                 }
             }
@@ -1359,7 +1402,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                             if ins.ea.rip {
                                 out_rel(e, opy, n as u8);
                             } else {
-                                out_imm(e, opy, n as u8);
+                                out_imm(e, opy, n as u8, 2);
                             }
                         }
                     }
@@ -2314,6 +2357,24 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
     };
     emit_prefixes(&mut enc.bytes, &sized);
     walk(&mut sized, temp, Some(&mut enc))?;
+
+    // R_X86_64_32S selection (GNU as): in 64-bit addressing, ModRM
+    // disp32 fields take 32S unless the instruction is lea without
+    // REX.W; immediate32 fields take 32S only when sign-extended
+    // to 64 bits (REX.W, or push). Data fields stay plain 32.
+    if sized.bits == 64 && sized.addr_size == 64 && sized.vex.is_none() {
+        let rex_w = sized.rex & REX_W != 0;
+        let mn_name = insns_gen::MNEMONICS[insn.opcode];
+        for f in &mut enc.fixups {
+            if f.size == 4 && !f.pcrel {
+                f.rel32s = match f.field_kind {
+                    2 => mn_name != "lea" || rex_w,
+                    1 => rex_w || mn_name == "push",
+                    _ => false,
+                };
+            }
+        }
+    }
 
     Ok(Encoded {
         bytes: enc.bytes,
