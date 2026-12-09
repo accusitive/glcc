@@ -284,6 +284,34 @@ fn cmp_pseudo(mn: &str) -> Option<(String, i64)> {
     Some((format!("vcmp{suf}"), imm))
 }
 
+/// GAS XOP `vpcom<pred>[u]<size>` pseudo-ops (`vpcomltb` =
+/// `vpcomb $0, ...`): the predicate becomes an appended
+/// immediate operand.
+fn vpcom_pseudo(mn: &str) -> Option<(String, i64)> {
+    let rest = mn.strip_prefix("vpcom")?;
+    let size = rest.chars().last()?;
+    if !matches!(size, 'b' | 'w' | 'd' | 'q') {
+        return None;
+    }
+    let body = &rest[..rest.len() - 1];
+    let (predpart, u) = match body.strip_suffix('u') {
+        Some(p) => (p, true),
+        None => (body, false),
+    };
+    let imm: i64 = match predpart {
+        "lt" => 0,
+        "le" => 1,
+        "gt" => 2,
+        "ge" => 3,
+        "eq" => 4,
+        "neq" => 5,
+        "false" => 6,
+        "true" => 7,
+        _ => return None,
+    };
+    Some((format!("vpcom{}{}", if u { "u" } else { "" }, size as char), imm))
+}
+
 fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
     fn insn(intel: &'static str, mem_size: Option<u64>, src_size: Option<u64>, keep_order: bool) -> Option<GasInsn> {
         Some(GasInsn {
@@ -394,6 +422,17 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
     // GAS vcmp pseudo-ops (`vcmpeq_oqpd` = `vcmppd $0, ...`): the
     // predicate becomes an appended immediate operand.
     if let Some((base, pred)) = cmp_pseudo(mn) {
+        return Some(GasInsn {
+            intel: leak(&base),
+            cmp_imm: Some(pred),
+            mem_size: None,
+            src_size: None,
+            keep_order: false,
+            dir: 0,
+            disp_force: 0,
+        });
+    }
+    if let Some((base, pred)) = vpcom_pseudo(mn) {
         return Some(GasInsn {
             intel: leak(&base),
             cmp_imm: Some(pred),
@@ -1002,6 +1041,105 @@ fn manual_setcc_promoted(mn: &str, toks: &[GTok]) -> Option<Vec<u8>> {
     Some(setzu_bytes(cc, regs::val(r), w))
 }
 
+/// VPERMIL2PS/PD manual encoding (VEX.66.0F3A 48/49 /r ib);
+/// operands in template order [dest, src1, srcB, srcA, imm].
+fn vpermil2_stmt(mn: &str, operands: &[Operand], line_no: u32) -> Result<Stmt, String> {
+    let bad = || format!("operand type mismatch for `{mn}'");
+    if operands.len() != 5 {
+        return Err(bad());
+    }
+    let regv = |o: &Operand| -> Option<i32> {
+        if o.basereg >= 0 && o.disp.is_none() && o.imm.is_none() {
+            Some(regs::val(o.basereg as usize))
+        } else {
+            None
+        }
+    };
+    let dest = regv(&operands[0]).ok_or_else(bad)?;
+    let vvvv = regv(&operands[1]).ok_or_else(bad)?;
+    let immv = operands[4].imm.as_ref().and_then(const_eval).ok_or_else(bad)?;
+    // The r/m operand is the memory one when either middle
+    // operand is memory; the other packs into imm8[7:4]. The
+    // memory-first written form also sets VEX.W.
+    let mem_first = operands[3].disp.is_some() && regv(&operands[2]).is_some();
+    let (rmop, packop) = if mem_first {
+        (&operands[3], &operands[2])
+    } else {
+        (&operands[2], &operands[3])
+    };
+    let pack = regv(packop).ok_or_else(bad)?;
+    let rm = if regv(rmop).is_some() {
+        RawRm::Reg(rmop.basereg)
+    } else if rmop.disp.is_some() {
+        RawRm::Mem {
+            base: (rmop.basereg >= 0).then_some(rmop.basereg),
+            index: (rmop.indexreg >= 0).then_some(rmop.indexreg),
+            scale: if rmop.scale == 0 { 1 } else { rmop.scale },
+            disp: rmop.disp.clone().unwrap_or(Expr::Int(0)),
+            rel: rmop.eaflags & eaf::REL != 0,
+            force_sib: rmop.eaflags & eaf::SIB != 0,
+        }
+    } else {
+        return Err(bad());
+    };
+    let (base_val, index_val) = match &rm {
+        RawRm::Mem { base, index, .. } => (
+            base.map_or(0, |id| regs::val(id as usize)),
+            index.map_or(0, |id| regs::val(id as usize)),
+        ),
+        RawRm::Reg(id) => (regs::val(*id as usize), 0),
+    };
+    let mut b1 = 0x03u8; // m-mmmm = 0F3A
+    if dest & 8 == 0 {
+        b1 |= 0x80;
+    }
+    if index_val & 8 == 0 {
+        b1 |= 0x40;
+    }
+    if base_val & 8 == 0 {
+        b1 |= 0x20;
+    }
+    let lbit = if regs::flags(operands[0].basereg as usize) & op::REG_CLASS_RM_YMM != 0 {
+        0x04
+    } else {
+        0
+    };
+    let b2 = (((!vvvv) & 0xF) as u8) << 3 | lbit | 0x01 | if mem_first { 0x80 } else { 0 };
+    let mut prefix = Vec::new();
+    // 32-bit base/index registers take the 67 prefix in 64-bit code.
+    let addr32 = [rmop.basereg, rmop.indexreg].iter().any(|&r| {
+        r >= 0
+            && regs::flags(r as usize) & op::REG_CLASS_GPR != 0
+            && regs::flags(r as usize) & op::BITS32 != 0
+            && regs::flags(r as usize) & op::BITS64 == 0
+    });
+    if rmop.seg >= 0 {
+        prefix.push(match regs::val(rmop.seg as usize) {
+            0 => 0x26,
+            1 => 0x2e,
+            2 => 0x36,
+            3 => 0x3e,
+            4 => 0x64,
+            _ => 0x65,
+        });
+    }
+    if addr32 {
+        prefix.push(0x67);
+    }
+    prefix.extend_from_slice(&[0xc4, b1, b2]);
+    Ok(Stmt::InsnRaw {
+        prefix,
+        opcode: vec![if mn == "vpermil2ps" { 0x48 } else { 0x49 }],
+        reg_field: (dest & 7) as u8,
+        rm: Some(rm),
+        imm: vec![(Expr::Int((((pack & 0xF) as i64) << 4) | (immv & 0xF)), Some(1))],
+        disp_shift: 0,
+        force_disp8: false,
+        force_disp32: false,
+        line: line_no,
+    })
+}
+
 /// `jmpabs $imm64`: the APX absolute jump (REX2 00 A1 imm64).
 fn parse_jmpabs(g: &[GTok], idx: usize, line_no: u32, lineno: usize, numlabels: &NumLabels) -> Result<Stmt, String> {
     let mut t = GToks { g: &g[idx + 1..], pos: 0 };
@@ -1170,9 +1308,14 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     }
     // `pmulhrw` (3DNow) is absent from the NASM table; its operands
     // parse through the normal loop and encode manually below.
-    let gas_insn_opt = if mn == "pmulhrw" || mn == "rmpquery" {
+    let gas_insn_opt = if mn == "pmulhrw" || mn == "rmpquery" || mn == "vpermil2ps" || mn == "vpermil2pd" {
         Some(GasInsn {
-            intel: if mn == "pmulhrw" { "pmulhrw" } else { "rmpquery" },
+            intel: match mn.as_str() {
+                "pmulhrw" => "pmulhrw",
+                "vpermil2ps" => "vpermil2ps",
+                "vpermil2pd" => "vpermil2pd",
+                _ => "rmpquery",
+            },
             cmp_imm: None,
             mem_size: None,
             src_size: None,
@@ -1208,7 +1351,7 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         _ => {}
     }
 
-    let mut opcode = if mn == "pmulhrw" || mn == "rmpquery" {
+    let mut opcode = if mn == "pmulhrw" || mn == "rmpquery" || mn == "vpermil2ps" || mn == "vpermil2pd" {
         0
     } else {
         crate::parse::opcode_index(intel).ok_or_else(|| format!("unknown instruction `{intel}'"))?
@@ -1847,6 +1990,13 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         });
     }
 
+    // VPERMIL2PS/PD (XOP): VEX.66.0F3A 48/49 with imm8 selector;
+    // operands post-reversal are [dest, src1(vvvv), srcB(rm),
+    // srcA(packed into imm8[7:4]), imm].
+    if mn == "vpermil2ps" || mn == "vpermil2pd" {
+        return vpermil2_stmt(&mn, &operands, line_no);
+    }
+
     // 3DNow `pmulhrw`: 0F 0F /r imm8(B7), MMX register destination.
     if mn == "pmulhrw" {
         let bad = || "operand type mismatch for `pmulhrw'".to_string();
@@ -1981,6 +2131,11 @@ fn intel_opcode(mn: &str) -> Option<(usize, Option<u64>)> {
         return crate::parse::opcode_index("xor").map(|i| (i, size));
     }
     if let Some((base, _)) = cmp_pseudo(mn)
+        && let Some(i) = crate::parse::opcode_index(&base)
+    {
+        return Some((i, None));
+    }
+    if let Some((base, _)) = vpcom_pseudo(mn)
         && let Some(i) = crate::parse::opcode_index(&base)
     {
         return Some((i, None));
@@ -2268,7 +2423,7 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
             }
         }
     }
-    let (mut opcode, suffix_size) = if mn_name == "rmpquery" {
+    let (mut opcode, suffix_size) = if mn_name == "rmpquery" || mn_name == "vpermil2ps" || mn_name == "vpermil2pd" {
         (0, None)
     } else if mn_name == "imulzu" {
         prefixes.push("force_evex".to_string());
@@ -2354,6 +2509,9 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
             operands.insert(0, dummy);
         }
     }
+    if mn_name == "vpermil2ps" || mn_name == "vpermil2pd" {
+        return vpermil2_stmt(&mn_name, &operands, line_no);
+    }
     if implied_addr32 && !prefixes.iter().any(|p| p == "addr32") {
         prefixes.push("addr32".to_string());
     }
@@ -2437,7 +2595,7 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
     if SHIFT_MNEMONICS.contains(&intel_name) && operands.len() == 1 {
         operands.push(Operand::imm(Expr::Int(1)));
     }
-    if let Some((_, pred)) = cmp_pseudo(&mn_name)
+    if let Some((_, pred)) = cmp_pseudo(&mn_name).or_else(|| vpcom_pseudo(&mn_name))
         && operands.len() == 3
     {
         operands.push(Operand::imm(Expr::Int(pred)));

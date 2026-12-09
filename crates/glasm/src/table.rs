@@ -1854,6 +1854,8 @@ fn template_uses_rm(temp: &Template, idx: usize) -> bool {
             0xb0..=0xb3 | 0xb8 => pos += 2,
             0xc4..=0xc7 => pos += 2,
             0o171..=0o173 => pos += 1,
+            // \174..\177: /is4 imm8 pack byte, not a ModRM form.
+            0o174..=0o177 => {}
             0x40..=0x9f => {
                 if op2 == idx {
                     return true;
@@ -2292,6 +2294,20 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     } else {
         result
     };
+    // Four-operand forms (VPPERM, FMA4): when the fourth operand
+    // is a register, GAS uses the third operand as r/m, not the
+    // fourth (the fourth packs into imm8); demote templates that
+    // take r/m from operand 3 in that case.
+    let result = if ins.gnu_pref
+        && result >= MOK_FIRST
+        && oprs >= 4
+        && ins.ops[3].ty & op::REGISTER != 0
+        && template_uses_rm(temp, 3)
+    {
+        result - 1
+    } else {
+        result
+    };
     // GAS plain xchg takes the store-direction template even
     // though the table lists the load direction first.
     let result = if ins.gnu_pref && mnemonic == "xchg" && result >= MOK_FIRST && template_dir(temp) == 1 {
@@ -2559,7 +2575,7 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
     for (i, temp) in list.iter().enumerate() {
         let m = matches(temp, ins, insns_gen::MNEMONICS[opcode]);
         if std::env::var_os("GLASM_DEBUG_MATCH").is_some() {
-            eprintln!("tpl{i} m={m} opd={:?} f01={:?}", &temp.opd[..2], &temp.f[..2]);
+            eprintln!("tpl{i} m={m} opd={:?} codes={:?}", &temp.opd[..4], &insns_gen::BYTECODES[temp.code_off as usize..(temp.code_off as usize)+12]);
         }
         if m == MRELAXED && relaxed_best.is_none() {
             relaxed_best = Some(i);

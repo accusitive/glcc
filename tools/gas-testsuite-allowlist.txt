@@ -50,7 +50,6 @@ i386/modrm.s
 i386/movdir-16bit.s
 i386/movrs-inval.s
 i386/mpx-add-bnd-prefix.s
-i386/noextreg.s
 i386/nojumps.s
 i386/nop-2.s
 i386/nops16-1.s
@@ -169,6 +168,4 @@ i386/x86-64-segment.s
 i386/x86-64-segovr.s
 i386/x86-64-size-5.s
 i386/x86-64-sse2avx.s
-i386/x86-64-xop.s
 i386/xmmhi32.s
-i386/xop.s
