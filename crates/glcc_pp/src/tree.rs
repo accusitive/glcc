@@ -49,6 +49,14 @@ pub enum ControlLine {
     },
     Error(Vec<Tok>),
     Warning(Vec<Tok>),
+    /// An unrecognized directive name. Grouping is syntactic and runs
+    /// before conditional evaluation, so the unknown-directive error
+    /// is deferred to execution: skipped groups are never executed,
+    /// and an unknown directive inside one is not an error.
+    Unknown {
+        name: String,
+        line: u64,
+    },
     /// `#embed`: the raw header/parameter token sequence.
     Embed(Vec<Tok>),
     PragmaOnce,
@@ -162,6 +170,7 @@ impl IntoTokenTree {
             | ControlLine::DefineFunction { .. }
             | ControlLine::Error(..)
             | ControlLine::Warning(..)
+            | ControlLine::Unknown { .. }
             | ControlLine::Embed(..)
             | ControlLine::Undefine(..)
             | ControlLine::Include { .. }
@@ -411,7 +420,7 @@ pub fn parse_control_line(rest: &[Tok], file: &str, line: u64, interner: &Intern
             Ok(ControlLine::Undefine(n.to_string()))
         }
         "error" => Ok(ControlLine::Error(tail.to_vec())),
-        "warning" => Ok(ControlLine::Warning(tail.to_vec())),
+        "warning" | "warn" => Ok(ControlLine::Warning(tail.to_vec())),
         "embed" => Ok(ControlLine::Embed(tail.to_vec())),
         "pragma" => {
             if tail_args.len() == 1
@@ -427,7 +436,7 @@ pub fn parse_control_line(rest: &[Tok], file: &str, line: u64, interner: &Intern
         "line" => Ok(ControlLine::Line(tail.to_vec())),
         "include" | "include_next" => parse_include(tail, name == "include_next"),
         _ if assembler => Ok(ControlLine::AsmComment { toks: rest.to_vec() }),
-        _ => Err(err(format!("{loc}: unknown directive '#{name}'"))),
+        _ => Ok(ControlLine::Unknown { name: name.to_string(), line }),
     }
 }
 

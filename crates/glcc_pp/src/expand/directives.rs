@@ -54,6 +54,10 @@ impl<'a, 'b> Expander<'a, 'b> {
                     message: text.trim().to_string(),
                 });
             }
+            ControlLine::Unknown { name, line } => {
+                let line = self.eff_raw(line);
+                return Err(err(format!("{}: unknown directive '#{name}'", self.loc(line))));
+            }
             ControlLine::Embed(tail) => self.handle_embed(&tail)?,
             ControlLine::PragmaOnce => {
                 self.files.record_once(&self.file_path);

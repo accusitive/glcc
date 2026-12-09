@@ -22,6 +22,34 @@ fn warning_directive_is_reported_only_when_active() {
 }
 
 #[test]
+fn warn_directive_is_an_alias_for_warning() {
+    let (text, warnings) = preprocess_with_warnings("#if 0\n#warn no\n#endif\n#warn \"yes\"\n", "t.c", &opts()).unwrap();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].message, "\"yes\"");
+    assert!(!text.contains("warn"));
+}
+
+#[test]
+fn unknown_directive_in_skipped_group_is_not_an_error() {
+    // Directive grouping is syntactic; a skipped group only tracks
+    // nesting, so unrecognized directives inside it are ignored.
+    let text = pp("#ifdef NO_SUCH_MACRO\n#bogus whatever\n#else\nint ok;\n#endif\n").unwrap();
+    assert!(text.contains("int ok;"), "{text}");
+    let text = pp("#if 0\n#frobnicate\n#elif 1\nint also_ok;\n#endif\n").unwrap();
+    assert!(text.contains("int also_ok;"), "{text}");
+    let text = pp("#if 1\nint taken;\n#else\n#bogus whatever\n#endif\n").unwrap();
+    assert!(text.contains("int taken;"), "{text}");
+}
+
+#[test]
+fn unknown_directive_in_taken_group_still_errors() {
+    let e = pp("#ifdef NO_SUCH_MACRO\nint skipped;\n#else\n#bogus whatever\n#endif\n").unwrap_err();
+    assert!(e.0.contains("unknown directive '#bogus'"), "{e}");
+    let e = pp("#if 0\nint skipped;\n#elif 1\n#bogus whatever\n#endif\n").unwrap_err();
+    assert!(e.0.contains("unknown directive '#bogus'"), "{e}");
+}
+
+#[test]
 fn pp_lexer_counts_every_newline() {
     use glcc_frontend::lexer::{Lexer, PpToken, PpWs};
     let src = "/* a\nb\nc */\n#define X 1\n// trail\nint v = X;\n";
