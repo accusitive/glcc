@@ -356,6 +356,101 @@ sym:    .quad 0
     );
 }
 
+#[test]
+fn ppc64_vmx_vsx() {
+    run(
+        &[
+            (
+                "vmx_arith",
+                r"
+        vaddubm 30,22,24
+        vand 3,4,5
+        vor 3,4,5
+        vxor 3,4,5
+        vcmpequb 3,4,5
+        vcmpequb. 3,4,5
+        vmr 24,9
+        vperm 3,4,5,6
+        vspltb 13,10,5
+        vspltisb 13,5
+        vslb 3,4,5
+        vsrab 3,4,5
+        vpkudum 3,4,5
+        vaddfp 3,4,5
+        vmaddfp 3,4,5,6
+        vsubfp 3,4,5
+        lvx 22,1,2
+        lvx 18,0,17
+        stvx 22,1,2
+        lvebx 30,22,24
+        stvewx 17,4,18
+        lvsl 6,0,25
+        lvsr 22,16,12
+        dst 5,4,1
+        dstt 8,7,0
+        dss 3
+        dssall
+        ",
+            ),
+            (
+                "vsx_arith",
+                r"
+        xsadddp 40,50,60
+        xssubsp 40,50,60
+        xsmuldp 40,50,60
+        xsdivdp 40,50,60
+        xscmpudp 1,50,60
+        xscmpexpqp 5,21,6
+        xvcmpeqsp 40,50,60
+        xvcmpeqsp. 40,50,60
+        xvcmpgedp. 1,40,50
+        xxmrgld 40,50,60
+        xxpermdi 40,50,60,1
+        xxspltd 40,50,1
+        xxspltib 40,5
+        xxspltw 40,50,3
+        xxsel 40,50,60,62
+        xxlnor 40,50,50
+        xsabsdp 40,60
+        xssqrtqp 8,10
+        xsaddqp 8,10,18
+        xsaddqpo 5,1,29
+        xsrqpi 0,12,18,3
+        xsrqpxp 0,4,11,0
+        ",
+            ),
+            (
+                "vsx_moves_loads",
+                r"
+        lxsdx 40,10,20
+        lxvd2x 40,10,20
+        lxvdsx 40,10,20
+        stxvd2x 40,10,20
+        lxsiwzx 62,14,26
+        mfvsrd 12,30
+        mfvsrd 12,62
+        mfvrd 12,30
+        mfvsrwz 20,12
+        mtvsrd 12,30
+        mfvsrwz 21,44
+        mtvsrwz 21,12
+        mffprd 12,30
+        mtfprwz 20,12
+        lxsd 1,8(4)
+        lxssp 1,8(4)
+        stxsd 1,8(4)
+        lxv 40,16(4)
+        lxv 40,-16(4)
+        stxv 40,32(4)
+        lxvp 2,0(31)
+        lxvp 62,-16(0)
+        stxvp 8,0(29)
+        ",
+            ),
+        ],
+    );
+}
+
 /// The PS3 flavor shares the encoder; only the ELF identity differs
 /// (OSABI 0x66, e_flags 0x01000000).
 #[test]

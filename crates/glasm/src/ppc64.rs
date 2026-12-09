@@ -66,6 +66,14 @@ pub fn reg_number(name: &str) -> Option<u8> {
         "toc" => return Some(2),
         _ => {}
     }
+    if let Some(rest) = lower.strip_prefix("vs")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(n) = rest.parse::<u8>()
+        && n < 64
+    {
+        return Some(n);
+    }
     for prefix in ["r", "f", "v", "cr"] {
         if let Some(rest) = lower.strip_prefix(prefix)
             && !rest.is_empty()
@@ -90,6 +98,10 @@ pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::ga
         loop {
             operands.push(parse_operand(&mut t, lineno, numlabels)?);
             if !t.eat_punct(",") {
+                break;
+            }
+            // GAS tolerates a trailing comma (`vmr 24,9,`).
+            if t.pos >= t.g.len() {
                 break;
             }
         }
@@ -1055,6 +1067,87 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
             let f = d_imm(enc, disp, ctx, full, false)?;
             enc.push(d_form(if mn == "lmw" { 46 } else { 47 }, rt, *base, f));
         }
+        // ---- VMX stream ops / VSX D-form scalar loads (manual) ----
+        "dst" | "dstt" | "dstst" | "dststt" => {
+            expect_ops(ops, 3, full)?;
+            let ra = reg_of(&ops[0], full)?;
+            let rb = reg_of(&ops[1], full)?;
+            let strm = reg_of(&ops[2], full)?;
+            let (xo, a) = match mn {
+                "dst" => (342, 0),
+                "dstt" => (342, 1),
+                "dstst" => (374, 0),
+                _ => (374, 1),
+            };
+            enc.push(x_form(xo, strm, ra, rb, false) | (a << 25));
+        }
+        "dss" => {
+            expect_ops(ops, 1, full)?;
+            enc.push(x_form(822, reg_of(&ops[0], full)?, 0, 0, false));
+        }
+        "dssall" => {
+            expect_ops(ops, 0, full)?;
+            enc.push(x_form(822, 0, 0, 0, false) | (1 << 25));
+        }
+        "lxsd" | "lxssp" | "stxsd" | "stxssp" => {
+            expect_ops(ops, 2, full)?;
+            let rt = reg5(&ops[0], full)? as u8;
+            let Operand::Mem { base, disp } = &ops[1] else {
+                return Err(err_op(full));
+            };
+            let (op, sub) = match mn {
+                "lxsd" => (57, 2),
+                "lxssp" => (57, 3),
+                "stxsd" => (61, 2),
+                _ => (61, 3),
+            };
+            let f = d_imm(enc, disp, ctx, full, true)?;
+            enc.push(d_form(op, rt, *base, (f | sub) & 0xffff));
+        }
+        "lxv" | "stxv" => {
+            expect_ops(ops, 2, full)?;
+            let v = reg6(&ops[0], full)?;
+            let Operand::Mem { base, disp } = &ops[1] else {
+                return Err(err_op(full));
+            };
+            let c = imm_const(disp, ctx, full)?;
+            if c % 16 != 0 || !(-2048..=2032).contains(&c) {
+                return Err(format!("`{full}': displacement {c} out of range for DQ-form"));
+            }
+            let xop = if mn == "lxv" { 1 } else { 5 };
+            let word = (61 << 26) | ((v & 31) << 21) | ((v & 32) >> 2) | ((*base as u32) << 16) | ((((c >> 4) as u32) & 0xfff) << 4) | xop;
+            enc.push(word);
+        }
+        "lxvp" | "stxvp" => {
+            // DQXP-form paired load/store (Power10 VSX-32B): DQ
+            // displacement at [15:4], XOP at [2:0].
+            expect_ops(ops, 2, full)?;
+            let v = reg6(&ops[0], full)?;
+            let Operand::Mem { base, disp } = &ops[1] else {
+                return Err(err_op(full));
+            };
+            let c = imm_const(disp, ctx, full)?;
+            if c % 16 != 0 || !(-32768..=32752).contains(&c) {
+                return Err(format!("`{full}': displacement {c} out of range for DQ-form"));
+            }
+            let xop = if mn == "lxvp" { 0 } else { 1 };
+            let word = (6 << 26) | ((v & 30) << 21) | ((v & 32) << 16) | ((*base as u32) << 16) | ((((c >> 4) as u32) & 0xfff) << 4) | xop;
+            enc.push(word);
+        }
+        "xsrqpi" | "xsrqpix" | "xsrqpxp" => {
+            expect_ops(ops, 4, full)?;
+            let r = imm_const(expr_of(&ops[0], full)?, ctx, full)? as u32 & 1;
+            let vd = reg6(&ops[1], full)?;
+            let vb = reg6(&ops[2], full)?;
+            let rmc = imm_const(expr_of(&ops[3], full)?, ctx, full)? as u32 & 3;
+            let (xop, rcbit) = match mn {
+                "xsrqpi" => (5, 0),
+                "xsrqpix" => (5, 1),
+                _ => (37, 0),
+            };
+            let word = (63 << 26) | (xop << 1) | rcbit | (r << 16) | (vd << 21) | (vb << 11) | (rmc << 9);
+            enc.push(word);
+        }
         // ---- CR logical (XL-form) ----
         "crand" | "cror" | "crxor" | "crnand" | "crnor" | "creqv" | "crandc" | "crorc" => {
             expect_ops(ops, 3, full)?;
@@ -1159,7 +1252,10 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
             let xo = if mn == "fcmpo" { 32 } else { 0 };
             enc.push((63 << 26) | ((bf as u32) << 23) | ((fra as u32) << 16) | ((frb as u32) << 11) | (xo << 1));
         }
-        _ => return Err(format!("unknown or unsupported instruction `{full}'")),
+        _ => match encode_vec(enc, mn, rc, ops, ctx, full) {
+            Some(r) => r?,
+            None => return Err(format!("unknown or unsupported instruction `{full}'")),
+        },
     }
     Ok(())
 }
@@ -1178,6 +1274,7 @@ fn spr_alias(mn: &str) -> Option<u32> {
         "mflr" | "mtlr" => 8,
         "mfctr" | "mtctr" => 9,
         "mfxer" | "mtxer" => 1,
+        "mfvrsave" | "mtvrsave" => 256,
         _ => return None,
     })
 }
@@ -1277,6 +1374,758 @@ impl Backend for Ppc64Ps3Backend {
     fn text_fill(&self) -> &'static [u8] {
         &[0x60, 0x00, 0x00, 0x00]
     }
+}
+
+
+// ---------------------------------------------------------------------
+// VMX/VSX table (generated from binutils 2.47 opcodes/ppc-opc.c
+// VMX/VSX entries; verified differentially against GNU as).
+// Each entry: base word (opcode + XO bits, Rc cleared), Rc bit
+// position for `.`-suffixed forms, and the operand field list.
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum VField {
+    R21,
+    R16,
+    R11,
+    R6,
+    Xt6,
+    Xs6,
+    S16,
+    S11,
+    S6,
+    P21,
+    Vab,
+    Sab,
+    Bf,
+    Imm5,
+    Imm4,
+    Imm7,
+    Imm3,
+    Imm2,
+    Imm8,
+    Imm11,
+    Dm,
+    Dcmxs,
+    Dmex,
+    Ps,
+    Shb,
+    St19,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum RcBit {
+    None,
+    Bit0,
+    Bit10,
+}
+
+fn reg5(op: &Operand, mn: &str) -> Result<u32, String> {
+    match op {
+        Operand::Reg(n) if *n < 32 => Ok(*n as u32),
+        Operand::Imm(Expr::Int(n)) if (0..32).contains(n) => Ok(*n as u32),
+        _ => Err(err_op(mn)),
+    }
+}
+
+fn reg6(op: &Operand, mn: &str) -> Result<u32, String> {
+    match op {
+        Operand::Reg(n) => Ok(*n as u32),
+        Operand::Imm(Expr::Int(n)) if (0..64).contains(n) => Ok(*n as u32),
+        _ => Err(err_op(mn)),
+    }
+}
+
+fn vec_field(f: VField, op: &Operand, ctx: &EvalCtx, mn: &str) -> Result<u32, String> {
+    Ok(match f {
+        VField::R21 => reg5(op, mn)? << 21,
+        VField::R16 => reg5(op, mn)? << 16,
+        VField::R11 => reg5(op, mn)? << 11,
+        VField::R6 => reg5(op, mn)? << 6,
+        // XT6: bit 5 lands at word bit 0 (insert_xt6).
+        VField::Xt6 => {
+            let v = reg6(op, mn)?;
+            ((v & 31) << 21) | ((v & 32) >> 5)
+        }
+        // XS6 shares XT6's split (insert_xt6): bit 5 at word bit 0.
+        VField::Xs6 => {
+            let v = reg6(op, mn)?;
+            ((v & 31) << 21) | ((v & 32) >> 5)
+        }
+        VField::S16 => {
+            let v = reg6(op, mn)?;
+            ((v & 31) << 16) | ((v & 32) >> 3)
+        }
+        VField::S11 => {
+            let v = reg6(op, mn)?;
+            ((v & 31) << 11) | ((v & 32) >> 4)
+        }
+        VField::S6 => {
+            let v = reg6(op, mn)?;
+            ((v & 31) << 6) | ((v & 32) >> 2)
+        }
+        VField::P21 => {
+            let v = reg6(op, mn)?;
+            ((v & 30) << 21) | ((v & 32) << 16)
+        }
+        VField::Vab => {
+            let v = reg5(op, mn)?;
+            (v << 16) | (v << 11)
+        }
+        VField::Sab => {
+            let v = reg6(op, mn)?;
+            (((v & 31) << 16) | ((v & 32) >> 3)) | (((v & 31) << 11) | ((v & 32) >> 4))
+        }
+        VField::Bf => {
+            let v = match op {
+                Operand::Reg(n) if *n < 8 => *n as u32,
+                Operand::Imm(Expr::Int(n)) if (0..8).contains(n) => *n as u32,
+                _ => return Err(err_op(mn)),
+            };
+            v << 23
+        }
+        VField::Imm5 => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 31) << 16,
+        VField::Imm4 => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 15) << 16,
+        VField::Imm3 => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 7) << 16,
+        VField::Imm2 => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 3) << 16,
+        VField::Imm7 => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 127) << 16,
+        // DCMXS split: low 5 bits at [20:16], bit 5 at 2, bit 6 at 6.
+        VField::Dcmxs => {
+            let v = imm_const(expr_of(op, mn)?, ctx, mn)? as u32;
+            ((v & 31) << 16) | ((v & 32) >> 3) | (v & 64)
+        }
+        VField::Imm8 => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 255) << 11,
+        VField::Imm11 => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 31) << 11,
+        VField::Dm => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 3) << 8,
+        // DMEX (insert_dm): 0 -> DM 0, 1 -> DM 3.
+        VField::Dmex => {
+            let v = imm_const(expr_of(op, mn)?, ctx, mn)?;
+            if v != 0 && v != 1 {
+                return Err(format!("`{mn}': invalid constant {v}"));
+            }
+            ((v as u32) * 3) << 8
+        }
+        VField::Ps => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 1) << 9,
+        VField::Shb => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 15) << 6,
+        VField::St19 => ((imm_const(expr_of(op, mn)?, ctx, mn)? as u32) & 1) << 19,
+    })
+}
+
+fn encode_vec(enc: &mut Enc, mn: &str, rc: bool, ops: &[Operand], ctx: &EvalCtx, full: &str) -> Option<Result<(), String>> {
+    let (base, rcbit, fields): (u32, RcBit, &[VField]) = match mn {
+        "bcdadd" => (0x10000400, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11, VField::Ps]),
+        "bcdcfn" => (0x10070580, RcBit::Bit0, &[VField::R21, VField::R11, VField::Ps]),
+        "bcdcfsq" => (0x10020580, RcBit::Bit0, &[VField::R21, VField::R11, VField::Ps]),
+        "bcdcfz" => (0x10060580, RcBit::Bit0, &[VField::R21, VField::R11, VField::Ps]),
+        "bcdcpsgn" => (0x10000340, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "bcdctn" => (0x10050580, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "bcdctsq" => (0x10000580, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "bcdctz" => (0x10040580, RcBit::Bit0, &[VField::R21, VField::R11, VField::Ps]),
+        "bcds" => (0x100004c0, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11, VField::Ps]),
+        "bcdsetsgn" => (0x101f0580, RcBit::Bit0, &[VField::R21, VField::R11, VField::Ps]),
+        "bcdsr" => (0x100005c0, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11, VField::Ps]),
+        "bcdsub" => (0x10000440, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11, VField::Ps]),
+        "bcdtrunc" => (0x10000500, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11, VField::Ps]),
+        "bcdus" => (0x10000480, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "bcdutrunc" => (0x10000540, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "fmrgew" => (0xfc00078c, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "fmrgow" => (0xfc00068c, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "lvebx" => (0x7c00000e, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "lvehx" => (0x7c00004e, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "lvewx" => (0x7c00008e, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "lvsl" => (0x7c00000c, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "lvsr" => (0x7c00004c, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "lvx" => (0x7c0000ce, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "lvxl" => (0x7c0002ce, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "lxsdx" => (0x7c000498, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxsibzx" => (0x7c00061a, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxsihzx" => (0x7c00065a, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxsiwax" => (0x7c000098, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxsiwzx" => (0x7c000018, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxsspx" => (0x7c000418, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvb16x" => (0x7c0006d8, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvd2x" => (0x7c000698, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvdsx" => (0x7c000298, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvh8x" => (0x7c000658, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvl" => (0x7c00021a, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvll" => (0x7c00025a, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvprl" => (0x7c00049a, RcBit::None, &[VField::P21, VField::R16, VField::R11]),
+        "lxvprll" => (0x7c0004da, RcBit::None, &[VField::P21, VField::R16, VField::R11]),
+        "lxvrl" => (0x7c00041a, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvrll" => (0x7c00045a, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvw4x" => (0x7c000618, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvwsx" => (0x7c0002d8, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "lxvx" => (0x7c000218, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "mffprd" => (0x7c000066, RcBit::None, &[VField::R16, VField::R21]),
+        "mffprwz" => (0x7c0000e6, RcBit::None, &[VField::R16, VField::R21]),
+        "mfvrd" => (0x7c000067, RcBit::None, &[VField::R16, VField::R21]),
+        "mfvrwz" => (0x7c0000e7, RcBit::None, &[VField::R16, VField::R21]),
+        "mfvscr" => (0x10000604, RcBit::Bit0, &[VField::R21]),
+        "mfvsrd" => (0x7c000066, RcBit::None, &[VField::R16, VField::Xs6]),
+        "mfvsrld" => (0x7c000266, RcBit::None, &[VField::R16, VField::Xs6]),
+        "mfvsrwz" => (0x7c0000e6, RcBit::None, &[VField::R16, VField::Xs6]),
+        "mtfprd" => (0x7c000166, RcBit::None, &[VField::R21, VField::R16]),
+        "mtfprwa" => (0x7c0001a6, RcBit::None, &[VField::R21, VField::R16]),
+        "mtfprwz" => (0x7c0001e6, RcBit::None, &[VField::R21, VField::R16]),
+        "mtvrd" => (0x7c000167, RcBit::None, &[VField::R21, VField::R16]),
+        "mtvrwa" => (0x7c0001a7, RcBit::None, &[VField::R21, VField::R16]),
+        "mtvrwz" => (0x7c0001e7, RcBit::None, &[VField::R21, VField::R16]),
+        "mtvscr" => (0x10000644, RcBit::Bit0, &[VField::R11]),
+        "mtvsrd" => (0x7c000166, RcBit::None, &[VField::Xt6, VField::R16]),
+        "mtvsrdd" => (0x7c000366, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "mtvsrwa" => (0x7c0001a6, RcBit::None, &[VField::Xt6, VField::R16]),
+        "mtvsrws" => (0x7c000326, RcBit::None, &[VField::Xt6, VField::R16]),
+        "mtvsrwz" => (0x7c0001e6, RcBit::None, &[VField::Xt6, VField::R16]),
+        "stvebx" => (0x7c00010e, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "stvehx" => (0x7c00014e, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "stvewx" => (0x7c00018e, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "stvx" => (0x7c0001ce, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "stvxl" => (0x7c0003ce, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "stxsdx" => (0x7c000598, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxsibx" => (0x7c00071a, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxsihx" => (0x7c00075a, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxsiwx" => (0x7c000118, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxsspx" => (0x7c000518, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxvb16x" => (0x7c0007d8, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxvd2x" => (0x7c000798, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxvh8x" => (0x7c000758, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxvl" => (0x7c00031a, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxvll" => (0x7c00035a, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxvprl" => (0x7c00059a, RcBit::None, &[VField::P21, VField::R16, VField::R11]),
+        "stxvprll" => (0x7c0005da, RcBit::None, &[VField::P21, VField::R16, VField::R11]),
+        "stxvrl" => (0x7c00051a, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxvrll" => (0x7c00055a, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxvw4x" => (0x7c000718, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "stxvx" => (0x7c000318, RcBit::None, &[VField::Xs6, VField::R16, VField::R11]),
+        "vabsdub" => (0x10000403, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vabsduh" => (0x10000443, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vabsduw" => (0x10000483, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vaddcuq" => (0x10000140, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vaddcuw" => (0x10000180, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vaddecuq" => (0x1000003d, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vaddeuqm" => (0x1000003c, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vaddfp" => (0x1000000a, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vaddsbs" => (0x10000300, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vaddshs" => (0x10000340, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vaddsws" => (0x10000380, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vaddubm" => (0x10000000, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vaddubs" => (0x10000200, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vaddudm" => (0x100000c0, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vadduhm" => (0x10000040, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vadduhs" => (0x10000240, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vadduqm" => (0x10000100, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vadduwm" => (0x10000080, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vadduws" => (0x10000280, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vand" => (0x10000404, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vandc" => (0x10000444, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vavgsb" => (0x10000502, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vavgsh" => (0x10000542, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vavgsw" => (0x10000582, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vavgub" => (0x10000402, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vavguh" => (0x10000442, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vavguw" => (0x10000482, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vbpermd" => (0x100005cc, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vbpermq" => (0x1000054c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vcfpsxws" => (0x100003ca, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm5]),
+        "vcfpuxws" => (0x1000038a, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm5]),
+        "vcfsx" => (0x1000034a, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm5]),
+        "vcfux" => (0x1000030a, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm5]),
+        "vcipher" => (0x10000508, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vcipherlast" => (0x10000509, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vclzb" => (0x10000702, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vclzd" => (0x100007c2, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vclzh" => (0x10000742, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vclzlsbb" => (0x10000602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vclzw" => (0x10000782, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vcmpbfp" => (0x100003c6, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpeqfp" => (0x100000c6, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpequb" => (0x10000006, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpequd" => (0x100000c7, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpequh" => (0x10000046, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpequw" => (0x10000086, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpgefp" => (0x100001c6, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpgtfp" => (0x100002c6, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpgtsb" => (0x10000306, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpgtsd" => (0x100003c7, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpgtsh" => (0x10000346, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpgtsw" => (0x10000386, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpgtub" => (0x10000206, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpgtud" => (0x100002c7, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpgtuh" => (0x10000246, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpgtuw" => (0x10000286, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpneb" => (0x10000007, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpneh" => (0x10000047, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpnew" => (0x10000087, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpnezb" => (0x10000107, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpnezh" => (0x10000147, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcmpnezw" => (0x10000187, RcBit::Bit10, &[VField::R21, VField::R16, VField::R11]),
+        "vcsxwfp" => (0x1000034a, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm5]),
+        "vctsxs" => (0x100003ca, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm5]),
+        "vctuxs" => (0x1000038a, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm5]),
+        "vctzb" => (0x101c0602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vctzd" => (0x101f0602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vctzh" => (0x101d0602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vctzlsbb" => (0x10010602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vctzw" => (0x101e0602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vcuxwfp" => (0x1000030a, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm5]),
+        "veqv" => (0x10000684, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vexptefp" => (0x1000018a, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vextractd" => (0x100002cd, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm4]),
+        "vextractub" => (0x1000020d, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm4]),
+        "vextractuh" => (0x1000024d, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm4]),
+        "vextractuw" => (0x1000028d, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm4]),
+        "vextsb2d" => (0x10180602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vextsb2w" => (0x10100602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vextsh2d" => (0x10190602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vextsh2w" => (0x10110602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vextsw2d" => (0x101a0602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vextublx" => (0x1000060d, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vextubrx" => (0x1000070d, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vextuhlx" => (0x1000064d, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vextuhrx" => (0x1000074d, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vextuwlx" => (0x1000068d, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vextuwrx" => (0x1000078d, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vgbbd" => (0x1000050c, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vinsertb" => (0x1000030d, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm4]),
+        "vinsertd" => (0x100003cd, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm4]),
+        "vinserth" => (0x1000034d, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm4]),
+        "vinsertw" => (0x1000038d, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm4]),
+        "vlogefp" => (0x100001ca, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vmaddfp" => (0x1000002e, RcBit::None, &[VField::R21, VField::R16, VField::R6, VField::R11]),
+        "vmaxfp" => (0x1000040a, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmaxsb" => (0x10000102, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmaxsd" => (0x100001c2, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmaxsh" => (0x10000142, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmaxsw" => (0x10000182, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmaxub" => (0x10000002, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmaxud" => (0x100000c2, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmaxuh" => (0x10000042, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmaxuw" => (0x10000082, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmhaddshs" => (0x10000020, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vmhraddshs" => (0x10000021, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vminfp" => (0x1000044a, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vminsb" => (0x10000302, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vminsd" => (0x100003c2, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vminsh" => (0x10000342, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vminsw" => (0x10000382, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vminub" => (0x10000202, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vminud" => (0x100002c2, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vminuh" => (0x10000242, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vminuw" => (0x10000282, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmladduhm" => (0x10000022, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vmr" => (0x10000484, RcBit::Bit0, &[VField::R21, VField::Vab]),
+        "vmrgew" => (0x1000078c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmrghb" => (0x1000000c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmrghh" => (0x1000004c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmrghw" => (0x1000008c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmrglb" => (0x1000010c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmrglh" => (0x1000014c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmrglw" => (0x1000018c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmrgow" => (0x1000068c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmsummbm" => (0x10000025, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vmsumshm" => (0x10000028, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vmsumshs" => (0x10000029, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vmsumubm" => (0x10000024, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vmsumudm" => (0x10000023, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vmsumuhm" => (0x10000026, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vmsumuhs" => (0x10000027, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vmul10cuq" => (0x10000001, RcBit::Bit0, &[VField::R21, VField::R16]),
+        "vmul10ecuq" => (0x10000041, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmul10euq" => (0x10000241, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmul10uq" => (0x10000201, RcBit::Bit0, &[VField::R21, VField::R16]),
+        "vmulesb" => (0x10000308, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmulesh" => (0x10000348, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmulesw" => (0x10000388, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmuleub" => (0x10000208, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmuleuh" => (0x10000248, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmuleuw" => (0x10000288, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmulosb" => (0x10000108, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmulosh" => (0x10000148, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmulosw" => (0x10000188, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmuloub" => (0x10000008, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmulouh" => (0x10000048, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmulouw" => (0x10000088, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vmuluwm" => (0x10000089, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vnand" => (0x10000584, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vncipher" => (0x10000548, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vncipherlast" => (0x10000549, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vnegd" => (0x10070602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vnegw" => (0x10060602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vnmsubfp" => (0x1000002f, RcBit::None, &[VField::R21, VField::R16, VField::R6, VField::R11]),
+        "vnor" => (0x10000504, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vnot" => (0x10000504, RcBit::Bit0, &[VField::R21, VField::Vab]),
+        "vor" => (0x10000484, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vorc" => (0x10000544, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vperm" => (0x1000002b, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vpermr" => (0x1000003b, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vpermxor" => (0x1000002d, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vpkpx" => (0x1000030e, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpksdss" => (0x100005ce, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpksdus" => (0x1000054e, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpkshss" => (0x1000018e, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpkshus" => (0x1000010e, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpkswss" => (0x100001ce, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpkswus" => (0x1000014e, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpkudum" => (0x1000044e, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpkudus" => (0x100004ce, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpkuhum" => (0x1000000e, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpkuhus" => (0x1000008e, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpkuwum" => (0x1000004e, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpkuwus" => (0x100000ce, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpmsumb" => (0x10000408, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpmsumd" => (0x100004c8, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpmsumh" => (0x10000448, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpmsumw" => (0x10000488, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vpopcntb" => (0x10000703, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vpopcntd" => (0x100007c3, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vpopcnth" => (0x10000743, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vpopcntw" => (0x10000783, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vprtybd" => (0x10090602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vprtybq" => (0x100a0602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vprtybw" => (0x10080602, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vrefp" => (0x1000010a, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vrfim" => (0x100002ca, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vrfin" => (0x1000020a, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vrfip" => (0x1000028a, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vrfiz" => (0x1000024a, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vrlb" => (0x10000004, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vrld" => (0x100000c4, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vrldmi" => (0x100000c5, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vrldnm" => (0x100001c5, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vrlh" => (0x10000044, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vrlw" => (0x10000084, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vrlwmi" => (0x10000085, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vrlwnm" => (0x10000185, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vrsqrtefp" => (0x1000014a, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vsbox" => (0x100005c8, RcBit::Bit0, &[VField::R21, VField::R16]),
+        "vsel" => (0x1000002a, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vshasigmad" => (0x100006c2, RcBit::Bit0, &[VField::R21, VField::R16, VField::St19, VField::Imm11]),
+        "vshasigmaw" => (0x10000682, RcBit::Bit0, &[VField::R21, VField::R16, VField::St19, VField::Imm11]),
+        "vsl" => (0x100001c4, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vslb" => (0x10000104, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsld" => (0x100005c4, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsldoi" => (0x1000002c, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::Shb]),
+        "vslh" => (0x10000144, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vslo" => (0x1000040c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vslv" => (0x10000744, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vslw" => (0x10000184, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vspltb" => (0x1000020c, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm4]),
+        "vsplth" => (0x1000024c, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm3]),
+        "vspltisb" => (0x1000030c, RcBit::Bit0, &[VField::R21, VField::Imm5]),
+        "vspltish" => (0x1000034c, RcBit::Bit0, &[VField::R21, VField::Imm5]),
+        "vspltisw" => (0x1000038c, RcBit::Bit0, &[VField::R21, VField::Imm5]),
+        "vspltw" => (0x1000028c, RcBit::Bit0, &[VField::R21, VField::R11, VField::Imm2]),
+        "vsr" => (0x100002c4, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsrab" => (0x10000304, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsrad" => (0x100003c4, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsrah" => (0x10000344, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsraw" => (0x10000384, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsrb" => (0x10000204, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsrd" => (0x100006c4, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsrh" => (0x10000244, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsro" => (0x1000044c, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsrv" => (0x10000704, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsrw" => (0x10000284, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubcuq" => (0x10000540, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubcuw" => (0x10000580, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubecuq" => (0x1000003f, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vsubeuqm" => (0x1000003e, RcBit::None, &[VField::R21, VField::R16, VField::R11, VField::R6]),
+        "vsubfp" => (0x1000004a, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubsbs" => (0x10000700, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubshs" => (0x10000740, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubsws" => (0x10000780, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsububm" => (0x10000400, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsububs" => (0x10000600, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubudm" => (0x100004c0, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubuhm" => (0x10000440, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubuhs" => (0x10000640, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubuqm" => (0x10000500, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubuwm" => (0x10000480, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsubuws" => (0x10000680, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsum2sws" => (0x10000688, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsum4sbs" => (0x10000708, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsum4shs" => (0x10000648, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsum4ubs" => (0x10000608, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vsumsws" => (0x10000788, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "vupkhpx" => (0x1000034e, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vupkhsb" => (0x1000020e, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vupkhsh" => (0x1000024e, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vupkhsw" => (0x1000064e, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vupklpx" => (0x100003ce, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vupklsb" => (0x1000028e, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vupklsh" => (0x100002ce, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vupklsw" => (0x100006ce, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "vxor" => (0x100004c4, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsabsdp" => (0xf0000564, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsabsqp" => (0xfc000648, RcBit::None, &[VField::R21, VField::R11]),
+        "xsadddp" => (0xf0000100, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsaddqp" => (0xfc000008, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsaddqpo" => (0xfc000009, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsaddsp" => (0xf0000000, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xscmpeqdp" => (0xf0000018, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xscmpexpdp" => (0xf00001d8, RcBit::None, &[VField::Bf, VField::S16, VField::S11]),
+        "xscmpexpqp" => (0xfc000148, RcBit::None, &[VField::Bf, VField::R16, VField::R11]),
+        "xscmpgedp" => (0xf0000098, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xscmpgtdp" => (0xf0000058, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xscmpodp" => (0xf0000158, RcBit::None, &[VField::Bf, VField::S16, VField::S11]),
+        "xscmpoqp" => (0xfc000108, RcBit::None, &[VField::Bf, VField::R16, VField::R11]),
+        "xscmpudp" => (0xf0000118, RcBit::None, &[VField::Bf, VField::S16, VField::S11]),
+        "xscmpuqp" => (0xfc000508, RcBit::None, &[VField::Bf, VField::R16, VField::R11]),
+        "xscpsgndp" => (0xf0000580, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xscpsgnqp" => (0xfc0000c8, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "xscvdphp" => (0xf011056c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvdpqp" => (0xfc160688, RcBit::None, &[VField::R21, VField::R11]),
+        "xscvdpsp" => (0xf0000424, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvdpspn" => (0xf000042c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvdpsxds" => (0xf0000560, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvdpsxws" => (0xf0000160, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvdpuxds" => (0xf0000520, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvdpuxws" => (0xf0000120, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvhpdp" => (0xf010056c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvqpdp" => (0xfc140688, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "xscvqpdpo" => (0xfc140689, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "xscvqpsdz" => (0xfc190688, RcBit::None, &[VField::R21, VField::R11]),
+        "xscvqpswz" => (0xfc090688, RcBit::None, &[VField::R21, VField::R11]),
+        "xscvqpudz" => (0xfc110688, RcBit::None, &[VField::R21, VField::R11]),
+        "xscvqpuwz" => (0xfc010688, RcBit::None, &[VField::R21, VField::R11]),
+        "xscvsdqp" => (0xfc0a0688, RcBit::None, &[VField::R21, VField::R11]),
+        "xscvspdp" => (0xf0000524, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvspdpn" => (0xf000052c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvsxddp" => (0xf00005e0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvsxdsp" => (0xf00004e0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvudqp" => (0xfc020688, RcBit::None, &[VField::R21, VField::R11]),
+        "xscvuxddp" => (0xf00005a0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xscvuxdsp" => (0xf00004a0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsdivdp" => (0xf00001c0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsdivqp" => (0xfc000448, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsdivqpo" => (0xfc000449, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsdivsp" => (0xf00000c0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsiexpdp" => (0xf000072c, RcBit::None, &[VField::Xt6, VField::R16, VField::R11]),
+        "xsiexpqp" => (0xfc0006c8, RcBit::None, &[VField::R21, VField::R16, VField::R11]),
+        "xsmaddadp" => (0xf0000108, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmaddasp" => (0xf0000008, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmaddmdp" => (0xf0000148, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmaddmsp" => (0xf0000048, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmaddqp" => (0xfc000308, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsmaddqpo" => (0xfc000309, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsmaxcdp" => (0xf0000400, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmaxdp" => (0xf0000500, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmaxjdp" => (0xf0000480, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmincdp" => (0xf0000440, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmindp" => (0xf0000540, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsminjdp" => (0xf00004c0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmsubadp" => (0xf0000188, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmsubasp" => (0xf0000088, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmsubmdp" => (0xf00001c8, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmsubmsp" => (0xf00000c8, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmsubqp" => (0xfc000348, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsmsubqpo" => (0xfc000349, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsmuldp" => (0xf0000180, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsmulqp" => (0xfc000048, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsmulqpo" => (0xfc000049, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsmulsp" => (0xf0000080, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsnabsdp" => (0xf00005a4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsnabsqp" => (0xfc080648, RcBit::None, &[VField::R21, VField::R11]),
+        "xsnegdp" => (0xf00005e4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsnegqp" => (0xfc100648, RcBit::None, &[VField::R21, VField::R11]),
+        "xsnmaddadp" => (0xf0000508, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsnmaddasp" => (0xf0000408, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsnmaddmdp" => (0xf0000548, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsnmaddmsp" => (0xf0000448, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsnmaddqp" => (0xfc000388, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsnmaddqpo" => (0xfc000389, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsnmsubadp" => (0xf0000588, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsnmsubasp" => (0xf0000488, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsnmsubmdp" => (0xf00005c8, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsnmsubmsp" => (0xf00004c8, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xsnmsubqp" => (0xfc0003c8, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsnmsubqpo" => (0xfc0003c9, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xsrdpi" => (0xf0000124, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsrdpic" => (0xf00001ac, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsrdpim" => (0xf00001e4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsrdpip" => (0xf00001a4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsrdpiz" => (0xf0000164, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsredp" => (0xf0000168, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsresp" => (0xf0000068, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsrsp" => (0xf0000464, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsrsqrtedp" => (0xf0000128, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xsrsqrtesp" => (0xf0000028, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xssqrtdp" => (0xf000012c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xssqrtqp" => (0xfc1b0648, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "xssqrtqpo" => (0xfc1b0649, RcBit::Bit0, &[VField::R21, VField::R11]),
+        "xssqrtsp" => (0xf000002c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xssubdp" => (0xf0000140, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xssubqp" => (0xfc000408, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xssubqpo" => (0xfc000409, RcBit::Bit0, &[VField::R21, VField::R16, VField::R11]),
+        "xssubsp" => (0xf0000040, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xstdivdp" => (0xf00001e8, RcBit::None, &[VField::Bf, VField::S16, VField::S11]),
+        "xstsqrtdp" => (0xf00001a8, RcBit::None, &[VField::Bf, VField::S11]),
+        "xststdcdp" => (0xf00005a8, RcBit::None, &[VField::Bf, VField::S11, VField::Imm7]),
+        "xststdcqp" => (0xfc000588, RcBit::None, &[VField::Bf, VField::R11, VField::Imm7]),
+        "xststdcsp" => (0xf00004a8, RcBit::None, &[VField::Bf, VField::S11, VField::Imm7]),
+        "xsxexpdp" => (0xf000056c, RcBit::None, &[VField::R21, VField::S11]),
+        "xsxexpqp" => (0xfc020648, RcBit::None, &[VField::R21, VField::R11]),
+        "xsxsigdp" => (0xf001056c, RcBit::None, &[VField::R21, VField::S11]),
+        "xsxsigqp" => (0xfc120648, RcBit::None, &[VField::R21, VField::R11]),
+        "xvabsdp" => (0xf0000764, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvabssp" => (0xf0000664, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvadddp" => (0xf0000300, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvaddsp" => (0xf0000200, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvadduhm" => (0xf0000458, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvadduwm" => (0xf0000418, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvcmpeqdp" => (0xf0000318, RcBit::Bit10, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvcmpeqsp" => (0xf0000218, RcBit::Bit10, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvcmpgedp" => (0xf0000398, RcBit::Bit10, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvcmpgesp" => (0xf0000298, RcBit::Bit10, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvcmpgtdp" => (0xf0000358, RcBit::Bit10, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvcmpgtsp" => (0xf0000258, RcBit::Bit10, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvcpsgndp" => (0xf0000780, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvcpsgnsp" => (0xf0000680, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvcvbf16spn" => (0xf010076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvdpsp" => (0xf0000624, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvdpsxds" => (0xf0000760, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvdpsxws" => (0xf0000360, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvdpuxds" => (0xf0000720, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvdpuxws" => (0xf0000320, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvhpsp" => (0xf018076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvspbf16" => (0xf011076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvspdp" => (0xf0000724, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvsphp" => (0xf019076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvspsxds" => (0xf0000660, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvspsxws" => (0xf0000260, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvspuxds" => (0xf0000620, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvspuxws" => (0xf0000220, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvsxddp" => (0xf00007e0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvsxdsp" => (0xf00006e0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvsxwdp" => (0xf00003e0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvsxwsp" => (0xf00002e0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvuxddp" => (0xf00007a0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvuxdsp" => (0xf00006a0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvuxwdp" => (0xf00003a0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvcvuxwsp" => (0xf00002a0, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvdivdp" => (0xf00003c0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvdivsp" => (0xf00002c0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xviexpdp" => (0xf00007c0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xviexpsp" => (0xf00006c0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmaddadp" => (0xf0000308, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmaddasp" => (0xf0000208, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmaddmdp" => (0xf0000348, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmaddmsp" => (0xf0000248, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmaxdp" => (0xf0000700, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmaxsp" => (0xf0000600, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmindp" => (0xf0000740, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvminsp" => (0xf0000640, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmovdp" => (0xf0000780, RcBit::None, &[VField::Xt6, VField::Sab]),
+        "xvmovsp" => (0xf0000680, RcBit::None, &[VField::Xt6, VField::Sab]),
+        "xvmsubadp" => (0xf0000388, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmsubasp" => (0xf0000288, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmsubmdp" => (0xf00003c8, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmsubmsp" => (0xf00002c8, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmuldp" => (0xf0000380, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmulhsh" => (0xf00005d8, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmulhsw" => (0xf0000598, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmulhuh" => (0xf00003d0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmulhuw" => (0xf0000390, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmulsp" => (0xf0000280, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmuluhm" => (0xf0000558, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvmuluwm" => (0xf0000518, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvnabsdp" => (0xf00007a4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvnabssp" => (0xf00006a4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvnegdp" => (0xf00007e4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvnegsp" => (0xf00006e4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvnmaddadp" => (0xf0000708, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvnmaddasp" => (0xf0000608, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvnmaddmdp" => (0xf0000748, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvnmaddmsp" => (0xf0000648, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvnmsubadp" => (0xf0000788, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvnmsubasp" => (0xf0000688, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvnmsubmdp" => (0xf00007c8, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvnmsubmsp" => (0xf00006c8, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvrdpi" => (0xf0000324, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrdpic" => (0xf00003ac, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrdpim" => (0xf00003e4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrdpip" => (0xf00003a4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrdpiz" => (0xf0000364, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvredp" => (0xf0000368, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvresp" => (0xf0000268, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrlw" => (0xf00005c0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvrspi" => (0xf0000224, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrspic" => (0xf00002ac, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrspim" => (0xf00002e4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrspip" => (0xf00002a4, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrspiz" => (0xf0000264, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrsqrtedp" => (0xf0000328, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvrsqrtesp" => (0xf0000228, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvsqrtdp" => (0xf000032c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvsqrtsp" => (0xf000022c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvsubdp" => (0xf0000340, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvsubsp" => (0xf0000240, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvsubuhm" => (0xf00004d8, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvsubuwm" => (0xf0000498, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xvtdivdp" => (0xf00003e8, RcBit::None, &[VField::Bf, VField::S16, VField::S11]),
+        "xvtdivsp" => (0xf00002e8, RcBit::None, &[VField::Bf, VField::S16, VField::S11]),
+        "xvtsqrtdp" => (0xf00003a8, RcBit::None, &[VField::Bf, VField::S11]),
+        "xvtsqrtsp" => (0xf00002a8, RcBit::None, &[VField::Bf, VField::S11]),
+        "xvtstdcdp" => (0xf00007a8, RcBit::None, &[VField::Xt6, VField::S11, VField::Dcmxs]),
+        "xvtstdcsp" => (0xf00006a8, RcBit::None, &[VField::Xt6, VField::S11, VField::Dcmxs]),
+        "xvxexpdp" => (0xf000076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvxexpsp" => (0xf008076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvxsigdp" => (0xf001076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xvxsigsp" => (0xf009076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xxbrd" => (0xf017076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xxbrh" => (0xf007076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xxbrq" => (0xf01f076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xxbrw" => (0xf00f076c, RcBit::None, &[VField::Xt6, VField::S11]),
+        "xxextractuw" => (0xf0000294, RcBit::None, &[VField::Xt6, VField::S11, VField::Imm4]),
+        "xxinsertw" => (0xf00002d4, RcBit::None, &[VField::Xt6, VField::S11, VField::Imm4]),
+        "xxland" => (0xf0000410, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxlandc" => (0xf0000450, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxleqv" => (0xf00005d0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxlnand" => (0xf0000590, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxlnor" => (0xf0000510, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxlnot" => (0xf0000510, RcBit::None, &[VField::Xt6, VField::Sab]),
+        "xxlor" => (0xf0000490, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxlorc" => (0xf0000550, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxlxor" => (0xf00004d0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxmr" => (0xf0000490, RcBit::None, &[VField::Xt6, VField::Sab]),
+        "xxmrghd" => (0xf0000050, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxmrghw" => (0xf0000090, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxmrgld" => (0xf0000350, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxmrglw" => (0xf0000190, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxperm" => (0xf00000d0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxpermdi" => (0xf0000050, RcBit::None, &[VField::Xt6, VField::S16, VField::S11, VField::Dm]),
+        "xxpermr" => (0xf00001d0, RcBit::None, &[VField::Xt6, VField::S16, VField::S11]),
+        "xxsel" => (0xf0000030, RcBit::None, &[VField::Xt6, VField::S16, VField::S11, VField::S6]),
+        "xxsldwi" => (0xf0000010, RcBit::None, &[VField::Xt6, VField::S16, VField::S11, VField::Dm]),
+        "xxspltd" => (0xf0000050, RcBit::None, &[VField::Xt6, VField::Sab, VField::Dmex]),
+        "xxspltib" => (0xf00002d0, RcBit::None, &[VField::Xt6, VField::Imm8]),
+        "xxspltw" => (0xf0000290, RcBit::None, &[VField::Xt6, VField::S11, VField::Imm2]),
+        "xxswapd" => (0xf0000250, RcBit::None, &[VField::Xt6, VField::Sab]),
+        _ => return None,
+    };
+    if ops.len() != fields.len() {
+        return Some(Err(err_op(full)));
+    }
+    if rc && rcbit == RcBit::None {
+        return Some(Err(format!("`{full}': instruction has no Rc form")));
+    }
+    let mut word = base;
+    if rc {
+        word |= match rcbit {
+            RcBit::Bit0 => 1,
+            RcBit::Bit10 => 1 << 10,
+            RcBit::None => 0,
+        };
+    }
+    for (f, op) in fields.iter().zip(ops.iter()) {
+        match vec_field(*f, op, ctx, full) {
+            Ok(bits) => word |= bits,
+            Err(e) => return Some(Err(e)),
+        }
+    }
+    enc.push(word);
+    Some(Ok(()))
 }
 
 // ---------------------------------------------------------------------
