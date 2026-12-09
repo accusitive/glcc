@@ -64,7 +64,7 @@ impl MirBackend for CraneliftBackend {
             os: match target.os {
                 Os::Linux => glcc_lower_cl::Os::Linux,
                 Os::Windows => glcc_lower_cl::Os::Windows,
-                Os::Ps3 => return Err("cranelift does not support big-endian PowerPC64".into()),
+                Os::Ps3 | Os::Xenon => return Err("cranelift does not support big-endian PowerPC64".into()),
             },
             env: match target.env {
                 Env::Msvc => glcc_lower_cl::Env::Msvc,

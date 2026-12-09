@@ -1658,8 +1658,8 @@ fn expand_ppc64(cx: &RenderCx, index: usize, modifier: Option<char>) -> String {
 
 /// Assemble PowerPC64 text into `.text` bytes plus fragment relocs
 /// and side sections (the caller resolves relocation names).
-pub fn assemble_ppc64(text: &str, ps3: bool) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
-    assemble_fragment(text, if ps3 { GArch::Ppc64Ps3 } else { GArch::Ppc64 })
+pub fn assemble_ppc64(text: &str, arch: GArch) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
+    assemble_fragment(text, arch)
 }
 
 /// The complete assembled blob for one PPC64 block: rendered template
@@ -1674,7 +1674,7 @@ pub fn blob_ppc64(
     is_goto: bool,
     unique: u32,
     preg_of: &dyn Fn(usize) -> PReg,
-    ps3: bool,
+    arch: GArch,
 ) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
     let cx = RenderCx { slots, preg_of, labels, unique };
     let selector = if is_goto {
@@ -1708,7 +1708,7 @@ pub fn blob_ppc64(
             let _ = writeln!(f, "--- asm {unique} ---\n{text}");
         }
     }
-    assemble_ppc64(&text, ps3)
+    assemble_ppc64(&text, arch)
 }
 
 #[cfg(test)]
@@ -1923,7 +1923,7 @@ mod tests {
             AsmSlot { kind: AsmSlotKind::Reg, width: Width::W32, is_use: true, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
         ];
         let preg_of = |i: usize| if i == 0 { PReg::gpr(3) } else { PReg::gpr(4) };
-        let (bytes, relocs, sides, _) = blob_ppc64("cntlzw %0, %1", &slots, &[], false, false, 0, &preg_of, false).expect("cntlzw assembles");
+        let (bytes, relocs, sides, _) = blob_ppc64("cntlzw %0, %1", &slots, &[], false, false, 0, &preg_of, GArch::Ppc64).expect("cntlzw assembles");
         // cntlzw r3, r4
         assert_eq!(bytes, [0x7C, 0x83, 0x00, 0x34]);
         assert!(relocs.is_empty() && sides.is_empty());
@@ -1938,7 +1938,7 @@ mod tests {
             AsmSlot { kind: AsmSlotKind::Reg, width: Width::W32, is_use: true, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
             AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
         ];
-        let (bytes, _, _, _) = blob_ppc64("cmpwi %0, 0\n\tbeq %l[done]", &slots, &["done".to_string()], false, true, 7, &|_| PReg::gpr(11), false).expect("goto blob assembles");
+        let (bytes, _, _, _) = blob_ppc64("cmpwi %0, 0\n\tbeq %l[done]", &slots, &["done".to_string()], false, true, 7, &|_| PReg::gpr(11), GArch::Ppc64).expect("goto blob assembles");
         assert!(!bytes.is_empty());
     }
 

@@ -28,7 +28,7 @@ enum StackArg {
 /// Load one doubleword piece of an aggregate argument. The last piece
 /// of a non-multiple-of-8 aggregate is loaded byte-exactly into a
 /// zeroed temporary, so reads never run past the object.
-fn load_chunk(sel: &mut FuncSel, addr: &crate::machine::MemOperand, total: u64, i: usize) -> crate::machine::VReg {
+pub(super) fn load_chunk(sel: &mut FuncSel, addr: &crate::machine::MemOperand, total: u64, i: usize) -> crate::machine::VReg {
     let off = 8 * i as i64;
     if total.saturating_sub(8 * i as u64) >= 8 {
         let tmp = sel.alloc_vreg();
@@ -89,6 +89,9 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     let mut ops: smallvec::SmallVec<[Operand; 4]> = smallvec::SmallVec::new();
     let sret = matches!(sel.isa.abi().ret_loc(&sig.ret), RetLoc::Memory);
 
+    // Xenon small aggregates arrive right-justified in r3 but are
+    // slot-backed values in MIR; materialize them after the call.
+    let mut agg_post: Option<(crate::machine::VReg, u32, Ty)> = None;
     if let Some(res) = result {
         check_no_quad(&sig.ret);
         match sel.isa.abi().ret_loc(&sig.ret) {
@@ -98,7 +101,14 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     ValLoc::Reg(vr) => vr,
                     ValLoc::Slot(_) => sel.alloc_vreg_class(preg.class),
                 };
-                sel.set_reg(res, pin);
+                let ty = mir.values[res].ty.clone();
+                if ty.is_aggregate() {
+                    let slot = sel.slot(ty.size_bytes().next_multiple_of(8).max(8) as u32, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
+                    sel.set_slot(res, slot);
+                    agg_post = Some((pin, slot, ty));
+                } else {
+                    sel.set_reg(res, pin);
+                }
                 ops.push(Operand::FixedReg(Reg::V(pin), preg));
             }
             RetLoc::Regs(pregs, n) => {
@@ -194,9 +204,9 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     reg_args.push(PReg::gpr(3 + (slot + c) as u8));
                 }
                 if in_regs < 2 {
-                    let disp = abi::param_slot_disp(slot + in_regs);
+                    let disp = abi::param_slot_disp(slot + in_regs, sel.isa.xenon());
                     stack.push(StackArg::Homed(home, disp, 16 - 8 * in_regs as u64));
-                    stack_end = stack_end.max(abi::param_slot_disp(slot + 2));
+                    stack_end = stack_end.max(abi::param_slot_disp(slot + 2, sel.isa.xenon()));
                 }
                 slot += 2;
                 continue;
@@ -214,11 +224,11 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     }
                 }
                 if in_regs < chunks {
-                    let disp = abi::param_slot_disp(slot + in_regs);
+                    let disp = abi::param_slot_disp(slot + in_regs, sel.isa.xenon());
                     let src_off = 8 * in_regs as i64;
                     let len = total - src_off as u64;
                     stack.push(StackArg::Aggregate(*arg, ty.clone(), disp, src_off, len));
-                    stack_end = stack_end.max(abi::param_slot_disp(slot + chunks));
+                    stack_end = stack_end.max(abi::param_slot_disp(slot + chunks, sel.isa.xenon()));
                 }
                 slot += chunks;
                 continue;
@@ -239,9 +249,9 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     ops.push(Operand::Reg(Reg::V(bits)));
                     reg_args.push(PReg::gpr(3 + slot as u8));
                 } else {
-                    let disp = abi::scalar_slot_disp(slot, ty.size_bytes());
+                    let disp = abi::scalar_slot_disp(slot, ty.size_bytes(), sel.isa.xenon());
                     stack.push(StackArg::Scalar(*arg, ty.clone(), disp));
-                    stack_end = stack_end.max(abi::param_slot_disp(slot) + 8);
+                    stack_end = stack_end.max(abi::param_slot_disp(slot, sel.isa.xenon()) + 8);
                 }
                 if fp < regs::VEC_ARG_REGS.len() {
                     ops.push(Operand::Reg(Reg::V(sel.value_vreg(mir, *arg))));
@@ -254,9 +264,9 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     ops.push(Operand::Reg(Reg::V(v)));
                     reg_args.push(PReg::gpr(3 + slot as u8));
                 } else {
-                    let disp = abi::scalar_slot_disp(slot, ty.size_bytes());
+                    let disp = abi::scalar_slot_disp(slot, ty.size_bytes(), sel.isa.xenon());
                     stack.push(StackArg::Scalar(*arg, ty.clone(), disp));
-                    stack_end = stack_end.max(abi::param_slot_disp(slot) + 8);
+                    stack_end = stack_end.max(abi::param_slot_disp(slot, sel.isa.xenon()) + 8);
                 }
             }
             slot += 1;
@@ -298,10 +308,10 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                         }
                     }
                     if (n as usize) < chunks {
-                        let disp = abi::param_slot_disp(slot + n as usize);
+                        let disp = abi::param_slot_disp(slot + n as usize, sel.isa.xenon());
                         let src_off = 8 * n as i64;
                         stack.push(StackArg::Aggregate(*arg, ty.clone(), disp, src_off, total - src_off as u64));
-                        stack_end = stack_end.max(abi::param_slot_disp(slot + chunks));
+                        stack_end = stack_end.max(abi::param_slot_disp(slot + chunks, sel.isa.xenon()));
                     }
                     slot += chunks;
                 }
@@ -310,19 +320,19 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                         let vr = sel.value_vreg(mir, *arg);
                         let home = super::vmx::vec_slot(sel);
                         super::vmx::store_vec(sel, vr, home);
-                        let disp = abi::param_slot_disp(slot);
+                        let disp = abi::param_slot_disp(slot, sel.isa.xenon());
                         stack.push(StackArg::Homed(home, disp, 16));
-                        stack_end = stack_end.max(abi::param_slot_disp(slot + 2));
+                        stack_end = stack_end.max(abi::param_slot_disp(slot + 2, sel.isa.xenon()));
                         slot += 2;
                     } else if ty.is_aggregate() {
-                        let disp = abi::param_slot_disp(slot);
+                        let disp = abi::param_slot_disp(slot, sel.isa.xenon());
                         stack.push(StackArg::Aggregate(*arg, ty.clone(), disp, 0, ty.size_bytes()));
                         stack_end = stack_end.max(disp + ty.size_bytes().next_multiple_of(8) as i64);
                         slot += abi::aggregate_slots(&ty).max(1);
                     } else {
-                        let disp = abi::scalar_slot_disp(slot, ty.size_bytes());
+                        let disp = abi::scalar_slot_disp(slot, ty.size_bytes(), sel.isa.xenon());
                         stack.push(StackArg::Scalar(*arg, ty.clone(), disp));
-                        stack_end = stack_end.max(abi::param_slot_disp(slot) + 8);
+                        stack_end = stack_end.max(abi::param_slot_disp(slot, sel.isa.xenon()) + 8);
                         slot += 1;
                     }
                 }
@@ -330,12 +340,14 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
         }
     }
 
-    // Every callee stores its LR at callerSP+16, and variadic callees
-    // additionally spill registers to callerSP+48; the unified
-    // parameter area starts at callerSP+48. Reserve the whole
-    // temporary area (at least the 112-byte register save area) for
+    // Every callee stores its LR in its linkage area, and variadic
+    // callees additionally spill registers into the unified
+    // parameter area (callerSP+48 on ELFv1, callerSP+16 on Xenon,
+    // where the LR save is below the SP instead). Reserve the
+    // whole temporary area (at least the eight register slots) for
     // every call so the callee never writes into our own frame.
-    let need = (stack_end.max(112) + 15) / 16 * 16;
+    let min_need = abi::param_slot_disp(8, sel.isa.xenon());
+    let need = (stack_end.max(min_need) + 15) / 16 * 16;
     let sp = PReg::gpr(regs::SP);
     if need > 0 {
         sel.emit(MInst::new(
@@ -421,6 +433,29 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     let mut call_inst = MInst::new(op_id(op), Width::W64, ops);
     call_inst.call_args = Some(reg_args);
     sel.emit(call_inst);
+
+    if let Some((pin, slot, ty)) = agg_post {
+        let size = ty.size_bytes();
+        let src = if size < 8 {
+            let shifted = sel.alloc_vreg();
+            sel.emit(MInst::new(
+                op_id(Op::ShlI),
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(Reg::V(shifted)), Operand::Reg(Reg::V(pin)), Operand::Imm((8 - size) as i64 * 8)],
+            ));
+            shifted
+        } else {
+            pin
+        };
+        sel.emit(MInst::new(
+            op_id(Op::Store),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(src)),
+                Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None }),
+            ],
+        ));
+    }
 
     if need > 0 {
         sel.emit(MInst::new(

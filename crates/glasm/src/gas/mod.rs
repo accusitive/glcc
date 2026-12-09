@@ -55,7 +55,7 @@ impl LexMode {
             // PowerPC GAS: `#` comments, bare registers/immediates,
             // `%hi(sym)`-style modifiers lexed as register tokens —
             // the same lexer shape as RISC-V.
-            Arch::Ppc64 | Arch::Ppc64Ps3 => LexMode::Riscv,
+            Arch::Ppc64 | Arch::Ppc64Ps3 | Arch::Ppc64Xenon => LexMode::Riscv,
         }
     }
 }

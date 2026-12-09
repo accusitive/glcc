@@ -72,6 +72,39 @@ pub(crate) fn msvc_link(job: &Job) -> bool {
     cfg!(windows) && job.target.os == Os::Windows && job.target.env == Env::Msvc && std::env::var_os("GLCC_CC").is_none()
 }
 
+/// Whether the final link is a Xenon link: XDK `link.exe`
+/// (`/MACHINE:PPCBE /SUBSYSTEM:XBOX`) produces the `.exe` that
+/// `imagexex.exe` turns into a `.xex`. The linker binary comes from
+/// `$GLCC_LD` (a wrapper script can exec it under wine), else a
+/// bare `link.exe` on `PATH`.
+pub(crate) fn xenon_link(job: &Job) -> bool {
+    job.target.os == Os::Xenon
+}
+
+/// XDK library directories for the Xenon link: `$GLCC_XDK_LIB`
+/// (split on `:`/`;`) when set, else the conventional locations
+/// (the crosskit VM's extracted XDK and a blue-style vendored tree),
+/// kept only when they exist.
+pub(crate) fn xenon_libpaths() -> Vec<PathBuf> {
+    if let Some(v) = std::env::var_os("GLCC_XDK_LIB") {
+        let v = v.to_string_lossy();
+        let dirs: Vec<PathBuf> = v.split([':', ';']).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
+        if !dirs.is_empty() {
+            return dirs;
+        }
+    }
+    [
+        "/home/xrunner/XDK/lib/xbox",
+        "/home/xrunner/vc/lib",
+        "tools/crosskit/build/XDK/lib/xbox",
+        "tools/crosskit/build/vstree/Program Files/Microsoft Visual Studio 10.0/VC/lib",
+    ]
+    .iter()
+    .map(PathBuf::from)
+    .filter(|p| p.is_dir())
+    .collect()
+}
+
 /// MSVC linker binary; `GLCC_LD` overrides (e.g. `lld-link`), the same
 /// knob `-fuse-ld` feeds on the gcc-shaped path.
 pub(crate) fn msvc_linker() -> OsString {

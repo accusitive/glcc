@@ -123,8 +123,7 @@ pub(super) fn select_asm(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             PReg::gpr(11)
         }
     });
-    let ps3 = sel.isa.ps3();
-    let (sym_relocs, side_sections, text_symbols) = match crate::asm::blob_ppc64(&block.template, &plan.slots, &block.labels, block.is_basic, is_goto, unique, &probe_of, ps3) {
+    let (sym_relocs, side_sections, text_symbols) = match crate::asm::blob_ppc64(&block.template, &plan.slots, &block.labels, block.is_basic, is_goto, unique, &probe_of, sel.isa.asm_arch()) {
         Ok((_, relocs, sides, text_symbols)) => {
             let resolve_one = |rel: &crate::asm::FragmentReloc| -> (crate::machine::AsmSymReloc, crate::machine::SymOperand) {
                 let local = rel.local.clone().or_else(|| {

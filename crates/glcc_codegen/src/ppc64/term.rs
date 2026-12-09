@@ -91,6 +91,18 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
                                 ));
                                 sel.emit(MInst::new(OpId::RET, Width::W64, smallvec::smallvec![]));
                             }
+                            // Xenon small aggregates return in one GP
+                            // register, right-justified (see abi.rs).
+                            RetLoc::Reg(preg) => {
+                                let src = sel.mem_of(mir, v);
+                                let tmp = super::call::load_chunk(sel, &src, ty.size_bytes(), 0);
+                                sel.emit(MInst::new(
+                                    OpId::MOVE,
+                                    Width::W64,
+                                    smallvec::smallvec![Operand::Reg(Reg::P(preg)), Operand::Reg(Reg::V(tmp))],
+                                ));
+                                sel.emit(MInst::new(OpId::RET, Width::W64, smallvec::smallvec![]));
+                            }
                             other => panic!("glcc native backend: aggregate return {other:?} on ppc64"),
                         }
                     } else {

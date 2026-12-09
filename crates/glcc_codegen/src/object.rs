@@ -280,6 +280,14 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
 
     emit_init_array(&mut asm, isa, mir, &func_syms, data_reloc64);
 
+    // Xenon objects carry MSVC's default-library directives so
+    // `link.exe` pulls the XDK runtime (and the C library whose
+    // startup calls `main`) without extra command-line libraries.
+    if isa.xenon() {
+        let section = ensure_section(&mut asm, ".drectve", SectionFlags::Custom { write: false, exec: false, nobits: false, align: None });
+        asm.sections[section].data = b"   /DEFAULTLIB:\"OLDNAMES\" /DEFAULTLIB:\"LIBCMT\" /DEFAULTLIB:\"XAPILIB\" /DEFAULTLIB:\"XBOXKRNL\" ".to_vec();
+    }
+
     crate::eh::emit(&mut asm, isa, mir, &global_syms, &mut frames)?;
 
     if census {
@@ -459,6 +467,31 @@ fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuil
 }
 
 
+
+/// COFF PPCBE REFHI/REFLO relocation addresses name the whole
+/// instruction; our internal field offsets name the low halfword
+/// inside it, so those two kinds shift back by one halfword.
+fn pair_adjust(isa: &'static dyn TargetIsa, kind: RelocKind) -> i64 {
+    if isa.pair_reloc(kind).is_some() { -2 } else { 0 }
+}
+
+/// Append the COFF PPCBE `PAIR` companion a REFHI/REFLO relocation
+/// needs (same field, null symbol), when the target asks for one.
+fn push_pair(out: &mut Vec<Reloc>, isa: &'static dyn TargetIsa, kind: RelocKind, template: Reloc) {
+    if let Some(pair_ty) = isa.pair_reloc(kind) {
+        out.push(Reloc {
+            section: template.section,
+            offset: template.offset,
+            size: template.size,
+            pcrel: false,
+            addend: 0,
+            target: RelocTarget::Abs,
+            r_type: pair_ty,
+            elf_type: 0,
+        });
+    }
+}
+
 /// Patch intra-function branch fields in the function's own bytes and
 /// queue relocations for everything else.
 #[allow(clippy::too_many_arguments)]
@@ -608,9 +641,10 @@ fn resolve_function_refs(
                     .unwrap_or_else(|| *side_bases.get(section.as_str()).unwrap_or(&0));
                 (target_sect, base + *label + req.addend)
             };
+            let field_va = (func_start + *field_off) as i64 + pair_adjust(isa, req.sym.reloc);
             tb.out_relocs.push(Reloc {
                 section: 0,
-                offset: (func_start + *field_off) as i64,
+                offset: field_va,
                 size,
                 pcrel,
                 addend,
@@ -618,6 +652,7 @@ fn resolve_function_refs(
                 r_type,
                 elf_type: 0,
             });
+            push_pair(&mut tb.out_relocs, isa, req.sym.reloc, Reloc { section: 0, offset: field_va, size, pcrel, addend, target: RelocTarget::Section(target_sect), r_type, elf_type: 0 });
             continue;
         }
         // Descriptor targets (ELFv1/PPC64, PS3): branch fields name
@@ -677,9 +712,10 @@ fn resolve_function_refs(
             }
         };
         let (r_type, pcrel, size) = isa.reloc(req.sym.reloc);
+        let field_va = (func_start + *field_off) as i64 + pair_adjust(isa, req.sym.reloc);
         tb.out_relocs.push(Reloc {
             section: 0,
-            offset: (func_start + *field_off) as i64,
+            offset: field_va,
             size,
             pcrel,
             addend: req.addend,
@@ -687,6 +723,7 @@ fn resolve_function_refs(
             r_type,
             elf_type: 0,
         });
+        push_pair(&mut tb.out_relocs, isa, req.sym.reloc, Reloc { section: 0, offset: field_va, size, pcrel, addend: req.addend, target: RelocTarget::Abs, r_type, elf_type: 0 });
     }
     // Inline-asm side sections: relocate fields that live in those
     // sections. Fragment-local targets are rebased to their output
@@ -742,9 +779,10 @@ fn resolve_function_refs(
                 (RelocTarget::Symbol(sym), rel.addend)
             };
             let (r_type, pcrel, size) = isa.reloc(symop.reloc);
+            let field_va = base + rel.offset as i64 + pair_adjust(isa, symop.reloc);
             tb.out_relocs.push(Reloc {
                 section: *idx,
-                offset: base + rel.offset as i64,
+                offset: field_va,
                 size,
                 pcrel,
                 addend,
@@ -752,6 +790,7 @@ fn resolve_function_refs(
                 r_type,
                 elf_type: 0,
             });
+            push_pair(&mut tb.out_relocs, isa, symop.reloc, Reloc { section: *idx, offset: field_va, size, pcrel, addend, target: RelocTarget::Abs, r_type, elf_type: 0 });
         }
     }
 }
@@ -1250,7 +1289,7 @@ fn emit_init_array(asm: &mut AsmModule, isa: &'static dyn TargetIsa, mir: &glcc_
     let name = if isa.coff() { ".ctors" } else { ".init_array" };
     let section = ensure_section(asm, name, SectionFlags::Data);
     asm.sections[section].align = 8;
-    let (width, rt): (u8, u32) = if isa.ps3() { (4, isa.data_relocs().1) } else { (8, r_type) };
+    let (width, rt): (u8, u32) = if isa.pointer_bytes() == 4 { (4, isa.data_relocs().1) } else { (8, r_type) };
     for f in &mir.init_funcs {
         let at = asm.sections[section].data.len() as i64;
         asm.sections[section].data.extend_from_slice(&vec![0u8; width as usize]);

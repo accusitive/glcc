@@ -18,7 +18,7 @@ pub(crate) fn assemble_in_process(input: &OsStr, output: &Path, target: Target) 
     let arch = integrated_as_arch(target).ok_or_else(|| format!("glasm has no assembler for {}", target.triple()))?;
     let src = std::fs::read_to_string(input)
         .map_err(|e| format!("cannot read '{}': {e}", Path::new(input).display()))?;
-    let assembled = if target.os == Os::Windows {
+    let assembled = if target.os == Os::Windows || target.os == Os::Xenon {
         glasm::gas::assemble_to_coff(&src, arch)
     } else {
         glasm::gas::assemble_to_elf(&src, arch)
@@ -40,7 +40,11 @@ pub(crate) fn integrated_as_arch(target: Target) -> Option<glasm::Arch> {
     match target.arch {
         Arch::X86_64 => Some(glasm::Arch::X86_64),
         Arch::Aarch64 => Some(glasm::Arch::Aarch64),
-        Arch::Ppc64 => Some(if target.os == Os::Ps3 { glasm::Arch::Ppc64Ps3 } else { glasm::Arch::Ppc64 }),
+        Arch::Ppc64 => Some(match target.os {
+            Os::Ps3 => glasm::Arch::Ppc64Ps3,
+            Os::Xenon => glasm::Arch::Ppc64Xenon,
+            _ => glasm::Arch::Ppc64,
+        }),
         _ => None,
     }
 }
@@ -50,6 +54,7 @@ pub(crate) fn integrated_as_arch(target: Target) -> Option<glasm::Arch> {
 pub(crate) fn integrated_as_ok(job: &Job) -> bool {
     let format_ok = match job.target.os {
         Os::Linux | Os::Ps3 => true,
+        Os::Xenon => job.target.arch == Arch::Ppc64,
         Os::Windows => job.target.arch == Arch::X86_64,
     };
     job.integrated_as && format_ok && integrated_as_arch(job.target).is_some()
