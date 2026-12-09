@@ -3,7 +3,7 @@
 //! process_ea) over the generated instruction tables in `insns_gen`.
 
 use crate::encoding::{Encoded, FixupReq};
-use crate::expr::{EvalCtx, Expr, RValue};
+use crate::expr::{EvalCtx, Expr, ModKind, RValue};
 use crate::insn::{Operand, X86Insn, eaf, op};
 use crate::insns_gen::{self, Template, if_};
 use std::cell::Cell;
@@ -177,6 +177,12 @@ pub struct Val {
     /// A cross-section difference (`ext - .`): to_rvalue restores
     /// the RelDiff/RelDiffExtern form instead of a plain reference.
     pub diff: bool,
+    /// An `@suffix` relocation modifier on the source expression.
+    pub mod_kind: Option<ModKind>,
+    /// Defining symbol for section-relative values, if any (used
+    /// by the finalizer's @PLT defined-global check; to_rvalue
+    /// still emits section references like GNU as).
+    pub sym: Option<usize>,
 }
 
 impl Val {
@@ -187,9 +193,10 @@ impl Val {
                 known: true,
                 ..Default::default()
             },
-            RValue::SectVal { sect, off, .. } => Val {
+            RValue::SectVal { sect, off, sym } => Val {
                 value: *off,
                 segment: Some(*sect),
+                sym: *sym,
                 ..Default::default()
             },
             RValue::ExternRef { sym, off } => Val {
@@ -224,7 +231,7 @@ impl Val {
         if let Some(sym) = self.extern_sym {
             RValue::ExternRef { sym, off: self.value }
         } else if let Some(sect) = self.segment {
-            RValue::SectVal { sect, off: self.value, sym: None }
+            RValue::SectVal { sect, off: self.value, sym: self.sym }
         } else {
             RValue::Const(self.value)
         }
@@ -241,6 +248,8 @@ struct NOperand {
     eaflags: u32,
     /// Immediate or displacement value (nasm's single `offset` field).
     off: Val,
+    /// The operand's `@suffix` relocation modifier, if any.
+    mod_kind: Option<ModKind>,
     /// EVEX decorators (copied from the source operand).
     mask: i32,
     zero: bool,
@@ -335,6 +344,8 @@ struct InsState {
     loc_off: i64,
     /// Legacy map number from the 0355-0357 bytecodes (0 = none).
     vex_cm: u8,
+    /// REX2 (APX) prefix requested by `\350`/`\351` bytecodes.
+    rex2: bool,
     /// VEX/XOP/EVEX prefix state from the `\240`..`\270` bytecodes.
     vex: Option<VexState>,
     /// GAS-dialect template preference (GNU canonical forms over
@@ -451,8 +462,10 @@ fn eval_operand(o: &Operand, ctx: &EvalCtx) -> Result<NOperand, String> {
     };
     let eval_expr = |e: &Expr, ctx: &mut EvalCtx| -> Result<Val, String> {
         unknown.set(false);
-        let rv = e.eval(ctx)?;
+        let (kind, stripped) = e.strip_mod();
+        let rv = stripped.eval(ctx)?;
         let mut v = Val::from_rvalue(&rv);
+        v.mod_kind = kind;
         v.unknown = unknown.get();
         Ok(v)
     };
@@ -468,6 +481,7 @@ fn eval_operand(o: &Operand, ctx: &EvalCtx) -> Result<NOperand, String> {
             scale: o.scale,
             eaflags: o.eaflags,
             off: Val::default(),
+            mod_kind: None,
             mask: o.mask,
             zero: o.zero,
             bcast: o.bcast,
@@ -489,6 +503,7 @@ fn eval_operand(o: &Operand, ctx: &EvalCtx) -> Result<NOperand, String> {
             indexreg: o.indexreg,
             scale: o.scale,
             eaflags: o.eaflags,
+            mod_kind: off.mod_kind,
             off,
             mask: o.mask,
             zero: o.zero,
@@ -522,6 +537,7 @@ fn eval_operand(o: &Operand, ctx: &EvalCtx) -> Result<NOperand, String> {
             indexreg: o.indexreg,
             scale: o.scale,
             eaflags: o.eaflags,
+            mod_kind: v.mod_kind,
             off: v,
             mask: o.mask,
             zero: o.zero,
@@ -585,7 +601,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
             ea.sib_present = false;
             ea.bytes = 4;
             ea.modrm = (0 << 6) | ((rfield as u8 & 7) << 3) | 5;
-            ea.rip = ins.bits == 64 && ins.addr_size == 64;
+            ea.rip = ins.bits == 64 && (ins.addr_size == 64 || input.eaflags & eaf::REL != 0);
         }
         return Ok(());
     }
@@ -830,20 +846,23 @@ fn out_imm(enc: &mut Encoder, o: &NOperand, size: u8, field_kind: u8) {
     if o.off.known && o.off.segment.is_none() && o.off.extern_sym.is_none() {
         enc.bytes_field(o.off.value, size);
     } else {
-        enc.field_layout(&o.off, size, false, crate::encoding::FieldLayout::Flat, field_kind);
+        let layout = o.mod_kind.map(crate::encoding::FieldLayout::X86Mod).unwrap_or(crate::encoding::FieldLayout::Flat);
+        enc.field_layout(&o.off, size, false, layout, field_kind);
     }
 }
 
 /// Relative field: the fixup machinery patches same-section references
 /// statically and emits PC-relative relocations otherwise.
 fn out_rel(enc: &mut Encoder, o: &NOperand, size: u8) {
-    enc.field(&o.off, size, true);
+    let layout = o.mod_kind.map(crate::encoding::FieldLayout::X86Mod).unwrap_or(crate::encoding::FieldLayout::Flat);
+    enc.field_layout(&o.off, size, true, layout, 0);
 }
 
 /// Branch displacement field (marked so the finalizer picks PLT32 for
 /// symbol targets, like GNU as).
 fn out_branch(enc: &mut Encoder, o: &NOperand, size: u8) {
-    enc.field_layout(&o.off, size, true, crate::encoding::FieldLayout::X86Branch, 0);
+    let layout = o.mod_kind.map(crate::encoding::FieldLayout::X86Mod).unwrap_or(crate::encoding::FieldLayout::X86Branch);
+    enc.field_layout(&o.off, size, true, layout, 0);
 }
 
 /// Emit the VEX/XOP or EVEX prefix bytes (nasm gencode).
@@ -937,7 +956,20 @@ fn emit_rex(enc: &mut Encoder, ins: &InsState) {
         return;
     }
     let rex = ins.rex & (REX_MASK | REX_L);
-    if rex == (REX_L | REX_R) {
+    if ins.rex2 {
+        // APX REX2: D5 followed by the extension byte (R4/X4/B4 in
+        // bits 6/5/4, W/R/X/B in bits 3..0).
+        let r = ins.rex;
+        let b2 = ((r & REX_R1 != 0) as u8) << 6
+            | ((r & REX_X1 != 0) as u8) << 5
+            | ((r & REX_B1 != 0) as u8) << 4
+            | ((r & REX_W != 0) as u8) << 3
+            | ((r & REX_R != 0) as u8) << 2
+            | ((r & REX_X != 0) as u8) << 1
+            | ((r & REX_B != 0) as u8);
+        enc.raw(0xd5);
+        enc.raw(b2);
+    } else if rex == (REX_L | REX_R) {
         enc.raw(0xf0);
     } else if rex & REX_P != 0 {
         enc.raw(rex as u8);
@@ -957,6 +989,17 @@ fn emit_rex(enc: &mut Encoder, ins: &InsState) {
 /// (gencode). Returns the instruction length. Bytecode values are the
 /// octal codes from `x86/bytecode.txt`.
 fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> Result<i64, String> {
+    // APX: a legacy encoding with a register 16..31 synthesizes a
+    // REX2 prefix (the NASM templates carry no REX2 bytecode).
+    if template_enc(temp) == 0
+        && ins.ops.iter().any(|o| {
+            [o.basereg, o.indexreg]
+                .iter()
+                .any(|&r| r >= 0 && crate::insns_gen::REGS[r as usize].val >= 16)
+        })
+    {
+        ins.rex2 = true;
+    }
     let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
     let mut length: i64 = 0;
     let mut pos = 0usize;
@@ -1358,9 +1401,9 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 };
                 ins.rex |= REX_P | bit;
             }
-            // \350..\351: REX2.
+            // \350..\351: REX2 (APX register-extension prefix).
             0xe8 | 0xe9 => {
-                return Err("REX2-encoded instructions are not supported".into());
+                ins.rex2 = true;
             }
             // \355..\357: legacy map number.
             0xed..=0xef => {
@@ -1424,11 +1467,32 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                     o.eaflags |= eaf::SIB;
                 }
                 process_ea(&mut o, rfield, rflags, ins)?;
+                // `@tlscall`: the displacement field vanishes (mod 0)
+                // and the TLSDESC_CALL relocation sits on the whole
+                // instruction instead.
+                let tlscall = o.mod_kind == Some(crate::expr::ModKind::TlsDescCall);
+                if tlscall {
+                    ins.ea.bytes = 0;
+                    ins.ea.sib_present = false;
+                    ins.ea.modrm &= 0x3f;
+                }
                 ins.rex |= ins.ea.rex;
                 length += 1 + i64::from(ins.ea.sib_present) + ins.ea.bytes as i64;
                 if let Some(e) = &mut enc {
                     emit_rex(e, ins);
                     e.raw(ins.ea.modrm);
+                    if tlscall {
+                        e.fixups.push(FixupReq {
+                            at: 0,
+                            size: 0,
+                            val: o.off.to_rvalue(),
+                            pcrel: false,
+                            field_kind: 0,
+                            rel32s: false,
+                            rel_base: 0,
+                            layout: crate::encoding::FieldLayout::X86Mod(crate::expr::ModKind::TlsDescCall),
+                        });
+                    }
                     if ins.ea.sib_present {
                         e.raw(ins.ea.sib);
                     }
@@ -1484,6 +1548,11 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 length += 2;
             }
         }
+    } else if ins.rex2 {
+        // REX2 replaces the REX byte with a two-byte prefix.
+        ins.rex &= !REX_L;
+        ins.rex |= REX_P;
+        length += 2;
     } else if ins.rex & REX_MASK != 0 {
         // A REX prefix is required whenever any REX bit is set. A
         // lone forced REX with a high register is simply dropped
@@ -1548,6 +1617,7 @@ impl InsState {
             loc_sect: self.loc_sect,
             loc_off: self.loc_off,
             vex_cm: 0,
+            rex2: false,
             vex: None,
             gnu_pref: self.gnu_pref,
             force_dir: self.force_dir,
@@ -1634,6 +1704,30 @@ fn jmp_match(ins: &InsState, temp: &Template, mnemonic: &str) -> i32 {
         }
     }
     MOK_GOOD
+}
+
+/// Whether the template's bytecode requests a REX2 prefix
+/// (`\350`/`\351` bytecodes).
+fn template_has_rex2(temp: &Template) -> bool {
+    let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
+    let mut pos = 0usize;
+    while pos < codes.len() {
+        let c = codes[pos];
+        pos += 1;
+        match c {
+            0 => break,
+            1..=4 => pos += c as usize,
+            5..=7 => {}
+            8..=11 => pos += 1,
+            0xa0..=0xa3 | 0xa8 => pos += 4,
+            0xb0..=0xb3 | 0xb8 => pos += 2,
+            0xc4..=0xc7 => pos += 2,
+            0o171..=0o173 => pos += 1,
+            0xe8 | 0xe9 => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether operand `idx` is used as the r/m operand of a ModRM
@@ -1724,7 +1818,9 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         if o.ty & !ttype & (op::COLON | op::TO) != 0 {
             return MERR_INVALOP;
         }
-        // Register-number constraints from the template operand type.
+        // Register-number constraints from the template operand type
+        // (RN_L16 templates have no encoding for registers 16..31;
+        // other legacy templates synthesize REX2 in walk()).
         if ttype & op::RN_L16 != 0 {
             let hi = [o.basereg, o.indexreg].iter().filter(|&&r| r >= 0).map(|&r| insns_gen::REGS[r as usize].val).max().unwrap_or(0);
             if hi >= 16 {
@@ -2437,6 +2533,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
         loc_sect: ctx.cur_sect,
         loc_off: ctx.cur_off,
         vex_cm: 0,
+        rex2: false,
         vex: None,
         gnu_pref,
         force_dir,
@@ -2543,7 +2640,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
     // disp32 fields take 32S unless the instruction is lea without
     // REX.W; immediate32 fields take 32S only when sign-extended
     // to 64 bits (REX.W, or push). Data fields stay plain 32.
-    if sized.bits == 64 && sized.addr_size == 64 && sized.vex.is_none() {
+    if sized.bits == 64 && sized.addr_size == 64 {
         let rex_w = sized.rex & REX_W != 0;
         let mn_name = insns_gen::MNEMONICS[insn.opcode];
         for f in &mut enc.fixups {

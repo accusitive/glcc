@@ -35,6 +35,24 @@ pub enum ModKind {
     Got,
     /// `:got_lo12:sym` — GOT entry offset (ldr).
     GotLo12,
+    // x86-64 `@suffix` relocation modifiers (`foo@plt`, ...).
+    Plt,
+    Gotpcrel,
+    Gotoff,
+    Gotplt,
+    TlsGd,
+    TlsLd,
+    TlsDesc,
+    TlsDescCall,
+    TlsLe,
+    TlsDm,
+    Tpoff,
+    Dtpoff,
+    Gottpoff,
+    Gotntpoff,
+    Indntpoff,
+    /// Internal: `.slong` data fields take R_X86_64_32S.
+    SLong32S,
 }
 
 #[derive(Clone, Debug)]
@@ -174,6 +192,89 @@ pub struct EvalCtx<'a> {
 impl Expr {
     /// Evaluates, unwrapping a single top-level relocation modifier
     /// (returned alongside the value so encoders can pick the layout).
+    /// Remove every Mod node from the tree, returning the first
+    /// modifier found (later ones are redundant): the relocated
+    /// value is the same expression without its `@suffix`es.
+    pub fn strip_mod(&self) -> (Option<ModKind>, Expr) {
+        match self {
+            Expr::Mod { kind, inner } => {
+                // The modifier nearest the symbol wins (an outer
+                // `.slong` wrapper loses to an inner `@got`).
+                let (ik, stripped) = inner.strip_mod();
+                (ik.or(Some(*kind)), stripped)
+            }
+            Expr::Add(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::Add(Box::new(a), Box::new(b)))
+            }
+            Expr::Sub(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::Sub(Box::new(a), Box::new(b)))
+            }
+            Expr::Mul(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::Mul(Box::new(a), Box::new(b)))
+            }
+            Expr::Div(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::Div(Box::new(a), Box::new(b)))
+            }
+            Expr::Shl(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::Shl(Box::new(a), Box::new(b)))
+            }
+            Expr::Shr(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::Shr(Box::new(a), Box::new(b)))
+            }
+            Expr::And(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::And(Box::new(a), Box::new(b)))
+            }
+            Expr::Or(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::Or(Box::new(a), Box::new(b)))
+            }
+            Expr::Xor(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::Xor(Box::new(a), Box::new(b)))
+            }
+            Expr::Neg(a) => {
+                let (k, a) = a.strip_mod();
+                (k, Expr::Neg(Box::new(a)))
+            }
+            Expr::BitNot(a) => {
+                let (k, a) = a.strip_mod();
+                (k, Expr::BitNot(Box::new(a)))
+            }
+            Expr::Cmp { op, l, r } => {
+                let (kl, l) = l.strip_mod();
+                let (kr, r) = r.strip_mod();
+                (kl.or(kr), Expr::Cmp { op: *op, l: Box::new(l), r: Box::new(r) })
+            }
+            Expr::LogAnd(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::LogAnd(Box::new(a), Box::new(b)))
+            }
+            Expr::LogOr(a, b) => {
+                let (ka, a) = a.strip_mod();
+                let (kb, b) = b.strip_mod();
+                (ka.or(kb), Expr::LogOr(Box::new(a), Box::new(b)))
+            }
+            other => (None, other.clone()),
+        }
+    }
+
     pub fn eval_mod(&self, ctx: &EvalCtx) -> Result<(Option<ModKind>, RValue), String> {
         match self {
             Expr::Mod { kind, inner } => Ok((Some(*kind), inner.eval(ctx)?)),

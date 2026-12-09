@@ -1193,7 +1193,9 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                         if bname == regs::RIP {
                             rel = true;
                         } else if bname == "eip" {
-                            // 32-bit RIP: absolute 32-bit displacement.
+                            // 32-bit RIP-relative (addr32 prefix but
+                            // still RIP-relative displacement).
+                            rel = true;
                             implied_addr32 = true;
                         } else {
                             let r = regs::lookup(bname).ok_or_else(|| format!("unknown register `%{bname}'"))?;
@@ -1224,6 +1226,7 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                             rel = true;
                         } else if lower == "eip" {
                             t.bump();
+                            rel = true;
                             implied_addr32 = true;
                         } else if let Some((r, forced)) = noprefix_reg(&lower, bits, arch) {
                             t.bump();
@@ -2456,6 +2459,7 @@ fn parse_intel_bracket(t: &mut GToks, lineno: usize, numlabels: &NumLabels, alia
                         return Err("invalid effective address with %eip base".into());
                     }
                     saw_eip = true;
+                    rel = true;
                     *implied_addr32 = true;
                 }
                 TermReg::Eiz(is32) => {

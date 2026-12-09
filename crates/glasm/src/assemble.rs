@@ -3,7 +3,7 @@
 
 use crate::arch::{Backend, Insn};
 use crate::encoding::FieldLayout;
-use crate::expr::{EvalCtx, Expr, RValue, SymLookup, SymbolVal};
+use crate::expr::{EvalCtx, Expr, ModKind, RValue, SymLookup, SymbolVal};
 use crate::insn::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -651,17 +651,17 @@ fn run_pass(
                 }
             }
             Stmt::Data { size, items, line } => {
-                let mut vals: Vec<(Option<RValue>, u8, Vec<u8>)> = Vec::new();
+                let mut vals: Vec<(Option<RValue>, Option<ModKind>, u8, Vec<u8>)> = Vec::new();
                 for item in items {
                     match item {
-                        DataItem::Str(bytes) => vals.push((None, *size, bytes.clone())),
-                        DataItem::Expr(e) => match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
-                            Ok(v) => vals.push((Some(v), *size, Vec::new())),
+                        DataItem::Str(bytes) => vals.push((None, None, *size, bytes.clone())),
+                        DataItem::Expr(e) => match eval_mod_expr(symbols, undefined, cur_sect, cur_off, e) {
+                            Ok((kind, v)) => vals.push((Some(v), kind, *size, Vec::new())),
                             Err(m) => errors.push(AsmError { line: *line, msg: m }),
                         },
                     }
                 }
-                for (v, size, bytes) in vals {
+                for (v, kind, size, bytes) in vals {
                     match v {
                         None => {
                             let data = &mut sections[cur_sect].data;
@@ -670,7 +670,7 @@ fn run_pass(
                                 *(&mut cur_off) += 1;
                             }
                         }
-                        Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, v, size, backend.endianness() == object::Endianness::Big),
+                        Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, v, size, backend.endianness() == object::Endianness::Big, kind),
                     }
                 }
             }
@@ -827,13 +827,13 @@ fn run_pass(
                     }
                 };
                 // Inner data items are evaluated once here and repeated.
-                let mut vals: Vec<(Option<RValue>, u8, Vec<u8>)> = Vec::new();
+                let mut vals: Vec<(Option<RValue>, Option<ModKind>, u8, Vec<u8>)> = Vec::new();
                 if let Stmt::Data { size, items, .. } = inner.as_ref() {
                     for item in items {
                         match item {
-                            DataItem::Str(bytes) => vals.push((None, *size, bytes.clone())),
-                            DataItem::Expr(e) => match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
-                                Ok(v) => vals.push((Some(v), *size, Vec::new())),
+                            DataItem::Str(bytes) => vals.push((None, None, *size, bytes.clone())),
+                            DataItem::Expr(e) => match eval_mod_expr(symbols, undefined, cur_sect, cur_off, e) {
+                                Ok((kind, v)) => vals.push((Some(v), kind, *size, Vec::new())),
                                 Err(m) => errors.push(AsmError { line: *line, msg: m }),
                             },
                         }
@@ -842,7 +842,7 @@ fn run_pass(
                 for _ in 0..count {
                     match inner.as_ref() {
                         Stmt::Data { .. } => {
-                            for (v, size, bytes) in &vals {
+                            for (v, kind, size, bytes) in &vals {
                                 match v {
                                     None => {
                                         for b in bytes {
@@ -850,7 +850,7 @@ fn run_pass(
                                             cur_off += 1;
                                         }
                                     }
-                                    Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, *v, *size, backend.endianness() == object::Endianness::Big),
+                                    Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, *v, *size, backend.endianness() == object::Endianness::Big, *kind),
                                 }
                             }
                         }
@@ -1139,6 +1139,19 @@ fn eval_expr(syms: &[Symbol], undefined: &RefCell<Vec<String>>, cur_sect: usize,
     e.eval(&ctx)
 }
 
+fn eval_mod_expr(syms: &[Symbol], undefined: &RefCell<Vec<String>>, cur_sect: usize, cur_off: i64, e: &Expr) -> Result<(Option<ModKind>, RValue), String> {
+    let tab = SymTab { syms, undefined };
+    let ctx = EvalCtx {
+        cur_sect,
+        cur_off,
+        syms: &tab,
+        optimistic: true,
+        unknown_hit: None,
+    };
+    let (kind, stripped) = e.strip_mod();
+    Ok((kind, stripped.eval(&ctx)?))
+}
+
 fn emit_fill(sections: &mut [Section], sect: usize, cur_off: &mut i64, mut pad: i64, pattern: &[u8]) {
     let pattern: &[u8] = match sections[sect].flags {
         SectionFlags::Text | SectionFlags::Custom { exec: true, .. } => pattern,
@@ -1178,7 +1191,7 @@ fn insn_raw_fixup(fixups: &mut Vec<Fixup>, sections: &mut [Section], cur_sect: u
 
 /// Emits one data field of `size` bytes, recording a fixup when the value
 /// is not a plain constant. Constants land in target byte order.
-fn emit_field(sections: &mut [Section], sect: usize, cur_off: &mut i64, fixups: &mut Vec<Fixup>, val: RValue, size: u8, big_endian: bool) {
+fn emit_field(sections: &mut [Section], sect: usize, cur_off: &mut i64, fixups: &mut Vec<Fixup>, val: RValue, size: u8, big_endian: bool, kind: Option<ModKind>) {
     let data = &mut sections[sect].data;
     match &val {
         RValue::Const(v) => {
@@ -1196,7 +1209,7 @@ fn emit_field(sections: &mut [Section], sect: usize, cur_off: &mut i64, fixups: 
                 val: v.clone(),
                 pcrel: false,
                 rel_base: 0,
-                layout: FieldLayout::Flat,
+                layout: kind.map(FieldLayout::X86Mod).unwrap_or(FieldLayout::Flat),
                 insn: None,
                 field_kind: 0,
                 rel32s: false,

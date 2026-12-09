@@ -54,7 +54,7 @@ const IGNORED_DIRECTIVES: &[&str] = &[
 /// GNU as.
 fn data_directives(arch: Arch) -> &'static [(&'static str, u8)] {
     match arch {
-        Arch::X86_64 => &[("byte", 1), ("half", 2), ("word", 2), ("short", 2), ("value", 2), ("2byte", 2), ("long", 4), ("int", 4), ("4byte", 4), ("slong", 4), ("quad", 8), ("8byte", 8)],
+        Arch::X86_64 => &[("byte", 1), ("half", 2), ("word", 2), ("short", 2), ("value", 2), ("2byte", 2), ("long", 4), ("int", 4), ("4byte", 4), ("quad", 8), ("8byte", 8)],
         // GNU as calls the 2-byte directive `.hword` on AArch64 and
         // `.half` on RISC-V.
         Arch::Aarch64 => &[("byte", 1), ("hword", 2), ("half", 2), ("short", 2), ("value", 2), ("word", 4), ("long", 4), ("int", 4), ("quad", 8), ("xword", 8)],
@@ -523,6 +523,21 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
                 }
             }
             Ok(Stmt::Data { size: 16, items, line: line_no })
+        }
+        // `.slong`: 4-byte data whose relocations are R_X86_64_32S.
+        "slong" => {
+            let mut items = Vec::new();
+            loop {
+                let e = t.expr(lineno, numlabels)?;
+                items.push(DataItem::Expr(Expr::Mod {
+                    kind: crate::expr::ModKind::SLong32S,
+                    inner: Box::new(e),
+                }));
+                if !t.eat_punct(",") {
+                    break;
+                }
+            }
+            Ok(Stmt::Data { size: 4, items, line: line_no })
         }
         // `.dc.a`: pointer-sized data (8 bytes except RISC-V 32).
         "dc.a" => {

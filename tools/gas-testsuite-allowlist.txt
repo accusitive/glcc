@@ -42,17 +42,14 @@ i386/hle.s
 i386/ifunc-3.s
 i386/ifunc.s
 i386/ilp32/immed64.s
-i386/ilp32/x32-tls.s
 i386/ilp32/x86-64.s
 i386/immed64.s
 i386/insn-32.s
 i386/insn-64.s
 i386/insn-rex2.s
 i386/intel-expr.s
-i386/intel-got64.s
 i386/intel-suffix.s
 i386/jump16.s
-i386/mixed-mode-reloc.s
 i386/modrm.s
 i386/movdir-16bit.s
 i386/movrs-inval.s
@@ -81,7 +78,6 @@ i386/property-vfmaddps.s
 i386/raoint.s
 i386/rela.s
 i386/relax-3.s
-i386/reloc64.s
 i386/size-1.s
 i386/size-2.s
 i386/size-3.s
@@ -93,10 +89,8 @@ i386/sse2avx.s
 i386/unaligned-vector-move.s
 i386/unique.s
 i386/vp2intersect.s
-i386/x86-64-addend.s
 i386/x86-64-addr32.s
 i386/x86-64-align-branch-2.s
-i386/x86-64-align-branch-3.s
 i386/x86-64-align-branch-7.s
 i386/x86-64-align-branch-8.s
 i386/x86-64-align-branch-9.s
@@ -113,7 +107,6 @@ i386/x86-64-apx-jmpabs.s
 i386/x86-64-apx-ndd-optimize.s
 i386/x86-64-apx-ndd.s
 i386/x86-64-apx-nf.s
-i386/x86-64-apx-pushp-popp.s
 i386/x86-64-apx-rex2.s
 i386/x86-64-apx-zu.s
 i386/x86-64-arch-3.s
@@ -157,7 +150,6 @@ i386/x86-64-branch.s
 i386/x86-64-bundle.s
 i386/x86-64-disp.s
 i386/x86-64-dw2-compress-2.s
-i386/x86-64-enqcmd.s
 i386/x86-64-evex-lig-2.s
 i386/x86-64-evex-wig.s
 i386/x86-64-f16c.s
@@ -165,8 +157,6 @@ i386/x86-64-fma4.s
 i386/x86-64-fma-scalar.s
 i386/x86-64-fsgs.s
 i386/x86-64-gotpcrel-2.s
-i386/x86-64-gotpcrel.s
-i386/x86-64-gottpoff.s
 i386/x86-64-hle.s
 i386/x86-64-intel64.s
 i386/x86-64-jump.s
@@ -175,7 +165,6 @@ i386/x86-64-lfence-load.s
 i386/x86-64-lkgs.s
 i386/x86-64-localpic.s
 i386/x86-64-macro-1.s
-i386/x86-64-movdir.s
 i386/x86-64-movd.s
 i386/x86-64-movrs-avx10_2-256.s
 i386/x86-64-movrs-avx10_2-512.s
@@ -208,8 +197,6 @@ i386/x86-64-segovr.s
 i386/x86-64-size-5.s
 i386/x86-64-sse2avx.s
 i386/x86-64-sse3.s
-i386/x86-64-tlsdesc.s
-i386/x86-64-tls.s
 i386/x86-64-vp2intersect.s
 i386/x86-64-waitpkg.s
 i386/x86-64-xop.s
