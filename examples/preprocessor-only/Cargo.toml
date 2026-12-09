@@ -1,0 +1,16 @@
+# Standalone example: depends on `glcc_pp` only (plus its own deps).
+# The `[workspace]` table detaches it from the repo workspace, so
+# `cargo build` here does not build the rest of the pipeline.
+[workspace]
+
+[package]
+name = "preprocessor_only_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+glcc_pp = { path = "../../crates/glcc_pp" }
+
+[[bin]]
+name = "preprocessor-only"
+path = "src/main.rs"

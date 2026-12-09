@@ -12,6 +12,14 @@ are not part of `cargo test`: each builds with `make`, cleans with
 | `triangle/` | a C++/SDL2 OpenGL triangle compiled with glcpp |
 | `prism/` | prism shader dialect: C shaders compiled to the shader IR's ISA text with `-fprism --emit-isa` |
 | `async/` | the `-fglcc-async` extension: a basic demo, twin infinite loops, and a multithreaded executor |
+| `preprocessor-only/` | embedding `glcc_pp` alone from Rust: expands a C file (standalone cargo package) |
+| `parser-only/` | embedding `glcc_pp` + `glcc_frontend`: parse/check a C file and summarize the `Sema` IR |
+| `brainfuck/` | a std-only Rust transpiler: brainfuck → C, then the `glcc` driver compiles it to a binary |
+| `mir-only/` | generating MIR with `glcc_mir`, verifying/optimizing it, and emitting+linking a binary via `glcc_backend` (no inline-asm feature) |
+
+The last four are Rust embedding demos (see `docs/embedding.md`):
+each is a standalone cargo package with its own `Makefile`
+(`make`, `make run`, `make clean`, products in `build/`).
 
 Each Makefile prefers the tool from the repo's build tree (`cargo build`)
 and falls back to `glcc` or `glcpp` on `PATH`.

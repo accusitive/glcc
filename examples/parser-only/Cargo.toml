@@ -1,0 +1,17 @@
+# Standalone example: depends on `glcc_pp` + `glcc_frontend` only.
+# The `[workspace]` table detaches it from the repo workspace, so
+# `cargo build` here does not build MIR lowering or any backend.
+[workspace]
+
+[package]
+name = "parser_only_example"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+glcc_pp = { path = "../../crates/glcc_pp" }
+glcc_frontend = { path = "../../crates/glcc_frontend" }
+
+[[bin]]
+name = "parser-only"
+path = "src/main.rs"

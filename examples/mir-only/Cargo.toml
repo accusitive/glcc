@@ -1,0 +1,19 @@
+# Standalone example: depends on `glcc_mir` + `glcc_backend` (native
+# adapter only, and deliberately without the `inline-asm` feature —
+# the generated MIR contains no asm, so the assembler instruction
+# tables are not linked). The `[workspace]` table detaches it from
+# the repo workspace. See `docs/embedding.md`.
+[workspace]
+
+[package]
+name = "mir_only_example"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "mir-only"
+path = "src/main.rs"
+
+[dependencies]
+glcc_mir = { path = "../../crates/glcc_mir" }
+glcc_backend = { path = "../../crates/glcc_backend", default-features = false, features = ["native"] }

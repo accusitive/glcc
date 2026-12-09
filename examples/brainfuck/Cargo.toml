@@ -1,0 +1,14 @@
+# Standalone example: no glcc crates at all. The transpiler is plain
+# std Rust; it writes C and invokes the `glcc` driver binary (the
+# repo's build tree first, then PATH) to turn that C into a program.
+# The `[workspace]` table detaches it from the repo workspace.
+[workspace]
+
+[package]
+name = "brainfuck_example"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "brainfuck-to-c"
+path = "src/main.rs"
