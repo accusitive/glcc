@@ -267,6 +267,17 @@ External suites (shell-driven, not cargo):
   modules) plus subdirectories that ship their own `.exp` harness. `--list`
   previews selection; `--allow FILE` suppresses known failures
   (`gxx-testsuite-failures.txt` is generated, not committed).
+- `tools/gas-testsuite.bash` — binutils' assembler testsuite (`gas/`) run
+  differentially against glasm: each `*.s` is assembled by GNU `as` and by
+  glasm (flags from the sibling `.d` `#as:` line go to GNU `as` only) and
+  every section's bytes plus relocation tables must match. The suite is
+  GPLv3+ and never vendored: the script downloads a binutils release into
+  `target/binutils-testsuite/` (extracting only `gas/testsuite`) like
+  `gcc-testsuite-fetch.bash`; `tools/gas-testsuite-allowlist.txt` tracks
+  known glasm gaps (regenerate with `--gen-allowlist`;
+  `gas-testsuite-failures.txt` is generated, not committed). Not the
+  DejaGnu harness: `*.S` files, tests GNU `as` rejects (error cases and
+  `.exp`-flagged tests), and 32-bit objects are skipped.
 - `tests/sqlite/` — build SQLite amalgamation with glcc and run veryquick.
 - `tools/pp-diff.bash` — differential preprocessor test vs `clang -E`.
 - `tools/stage2.bash` — stage2 bootstrap probe: compiles EDG's own sources

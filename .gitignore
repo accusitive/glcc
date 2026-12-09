@@ -5,6 +5,7 @@
 /torture-failures.txt
 /ctestsuite-failures.txt
 /gxx-testsuite-failures.txt
+/gas-testsuite-failures.txt
 /perf.data
 /perf.data.old
 /crates/glcc_explorer/glcc-explorer.wasm
