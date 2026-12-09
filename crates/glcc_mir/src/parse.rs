@@ -1887,6 +1887,11 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
             };
             emit_value(module, ctx, cur, InstKind::Alloca { pointee, count }, n, ty, line)?;
         }
+        "alloca.dyn" => {
+            let (n, ty) = need_result(result, &op, line)?;
+            let size = need_val_operand(module, ctx, c, "alloca.dyn size")?;
+            emit_value(module, ctx, cur, InstKind::DynamicAlloca { size }, n, ty, line)?;
+        }
         "load" => {
             let (n, ty) = need_result(result, &op, line)?;
             let mut flags = MemFlags::plain();

@@ -147,6 +147,7 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
                 format!("alloca {} x<{count}>", ty_str(pointee))
             }
         }
+        InstKind::DynamicAlloca { size } => format!("alloca.dyn {}", val_name(func, *size)),
         InstKind::Load { addr, flags } => format!("load{} {}", if flags.volatile { ".vol" } else { "" }, val_name(func, *addr)),
         InstKind::Store { addr, val, flags } => {
             format!("store{} {} {}", if flags.volatile { ".vol" } else { "" }, val_name(func, *addr), val_name(func, *val))

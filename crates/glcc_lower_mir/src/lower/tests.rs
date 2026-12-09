@@ -801,6 +801,16 @@ fn lower_module_for(src: &str, target: fe::target::Target) -> mir::Module {
     lower_translation_unit(&sema, &interner, &tu)
 }
 
+/// `lower_module` with the native backend's stack-alloca lowering.
+fn lower_module_stack_alloca(src: &str) -> mir::Module {
+    let mut interner = fe::lexer::Interner::new();
+    let mut sema = fe::sema::Sema::leak_for_tests();
+    let tokens = fe::lexer::Lexer::new(src, &mut interner).lex_all();
+    let mut parser = fe::parse::Parser::new(src, tokens, sema.arena, &mut sema, &mut interner);
+    let tu = parser.parse_translation_unit();
+    lower_translation_unit_with(&sema, &interner, &tu, crate::LowerOptions { naked_in_place: true, stack_alloca: true })
+}
+
 /// `lower_module` for C2y sources.
 fn lower_module_c2y(src: &str) -> mir::Module {
     let mut interner = fe::lexer::Interner::new();
@@ -1248,6 +1258,21 @@ fn vla_frees_at_every_return() {
     let f = dump.split("func @main").next().unwrap();
     assert_eq!(f.matches(&format!("call.ext e{free}(")).count(), 3, "{f}");
     assert_eq!(f.matches("brif").count(), 1, "{f}");
+}
+
+#[test]
+fn stack_alloca_emits_dynamic_alloca_instead_of_malloc() {
+    let src = "int f(int n){ char *p = __builtin_alloca(n); p[0] = 1; return p[0]; } int main(){return f(3);}";
+    let has_dyn = |m: &mir::Module| m.funcs.iter().any(|f| f.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| matches!(f.insts[*i].kind, mir::InstKind::DynamicAlloca { .. })));
+    let heap_names = |m: &mir::Module| m.externs.iter().filter(|e| e.name == "malloc" || e.name == "free").count();
+
+    let stack = lower_module_stack_alloca(src);
+    assert!(has_dyn(&stack), "stack lowering emits DynamicAlloca");
+    assert_eq!(heap_names(&stack), 0, "stack lowering needs no allocator");
+
+    let heap = lower_module(src);
+    assert!(!has_dyn(&heap), "default lowering stays heap-shaped");
+    assert_eq!(heap_names(&heap), 2, "heap lowering imports malloc and free");
 }
 
 #[test]

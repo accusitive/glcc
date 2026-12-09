@@ -133,6 +133,10 @@ pub(crate) fn emit_inst<M: Module>(
         mir::InstKind::Fptrunc(a) => Some(self.emit_fptrunc(builder, clif, rt, a, &result_ty)),
         mir::InstKind::Fpext(a) => Some(self.emit_fpext(builder, clif, rt, a, &result_ty)),
         mir::InstKind::Alloca { pointee, count } => Some(self.emit_alloca(builder, &pointee, count, data.result)),
+        // Only produced when the caller opted into stack alloca for a
+        // backend that encodes it (native); Cranelift builds keep the
+        // heap lowering in glcc_lower_mir, which never emits this.
+        mir::InstKind::DynamicAlloca { .. } => panic!("DynamicAlloca reached the Cranelift backend; heap alloca lowering lives in glcc_lower_mir"),
         mir::InstKind::Load { addr, flags } => Some(self.emit_load(builder, addr, &flags, &result_ty)),
         mir::InstKind::Store { addr, val, flags } => {
             self.emit_store(builder, addr, val, &flags);

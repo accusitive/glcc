@@ -77,7 +77,7 @@ impl TextBuilder {
     }
 }
 
-pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, kernel_code_model: bool, want_asm: bool) -> Result<Emitted, String> {
+pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, kernel_code_model: bool, want_asm: bool, asm_text: &str) -> Result<Emitted, String> {
     // The printer's text is only wanted by humans (GLCC_NATIVE_DUMP)
     // or by callers that asked for it; the driver path throws it away,
     // so skip building ~11 MB of formatted text when nobody wants it.
@@ -270,6 +270,10 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             crate::debug::collect_global(debug, gi, g);
         }
         crate::debug::attach(&mut asm, debug, mir, isa)?;
+    }
+
+    if !asm_text.trim().is_empty() {
+        merge_file_scope_asm(&mut asm, asm_text, isa.asm_arch())?;
     }
 
     let object = if isa.coff() {
@@ -840,6 +844,112 @@ fn referenced_globals(mir: &glcc_mir::Module) -> std::collections::HashSet<glcc_
         }
     }
     used
+}
+
+/// Assemble the TU's file-scope asm text with glasm and merge the
+/// resulting module into the codegen module: section contents append
+/// to same-named sections (creating them when absent), symbols dedupe
+/// against the module's rows by name, and relocations are remapped
+/// onto the merged sections and symbols. This replaces the driver's
+/// assemble-then-`ld -r` sidecar merge for the native backend, whose
+/// `ld -r` FILE symbols made objtool mistake the output for a linked
+/// object.
+fn merge_file_scope_asm(asm: &mut AsmModule, text: &str, garch: glasm::Arch) -> Result<(), String> {
+    let stmts = glasm::gas::parse_module(text, garch).map_err(|errs| errs.iter().map(|e| format!("line {}: {}", e.line, e.msg)).collect::<Vec<_>>().join("; "))?;
+    let extra = glasm::assemble::assemble_with(&stmts, garch, false).map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "))?;
+
+    // Sections: same-named ones append; record the byte base each
+    // asm section lands at so its symbol values and reloc offsets
+    // shift by it.
+    let mut sect_map: Vec<(usize, i64)> = Vec::with_capacity(extra.sections.len());
+    for sec in &extra.sections {
+        match asm.sections.iter().position(|s| s.name == sec.name) {
+            Some(ti) => {
+                let base = asm.sections[ti].data.len() as i64;
+                asm.sections[ti].align = asm.sections[ti].align.max(sec.align);
+                asm.sections[ti].data.extend_from_slice(&sec.data);
+                sect_map.push((ti, base));
+            }
+            None => {
+                sect_map.push((asm.sections.len(), 0));
+                asm.sections.push(Section { name: sec.name.clone(), flags: sec.flags.clone(), align: sec.align, data: sec.data.clone() });
+            }
+        }
+    }
+    let sect_base = |si: Option<usize>| si.map_or(0, |s| sect_map[s].1);
+
+    // Symbols: a definition upgrades a same-named undefined global
+    // placeholder the codegen created for C references (even when the
+    // asm definition itself is local — the old sidecar path
+    // globalized such labels); other locals get fresh rows.
+    // Undefined asm references bind to a same-named defined row (a
+    // TU-local static the asm names), else become extern rows.
+    let find_named = |asm: &AsmModule, name: &str, defined_only: bool| asm.symbols.iter().position(|s| s.name == name && (!defined_only || s.defined));
+    let mut sym_map: Vec<usize> = Vec::with_capacity(extra.symbols.len());
+    for sym in &extra.symbols {
+        if sym.defined && sym.common.is_none() {
+            // An assembler-local definition still satisfies a global
+            // undefined placeholder the C code references it through
+            // (the driver's old sidecar path globalized such labels);
+            // upgrade the placeholder row in place.
+            if let Some(ti) = asm.symbols.iter().position(|s| s.name == sym.name && !s.defined && (s.global || s.extern_)) {
+                let t = &mut asm.symbols[ti];
+                t.defined = true;
+                t.extern_ = false;
+                t.seen = true;
+                t.weak |= sym.weak;
+                t.sect = sym.sect.map(|s| sect_map[s].0);
+                t.value = sym.value + sect_base(sym.sect);
+                sym_map.push(ti);
+                continue;
+            }
+            if (sym.global || sym.weak)
+                && let Some(ti) = asm.symbols.iter().position(|s| s.name == sym.name && s.defined && (s.global || s.weak))
+            {
+                let _ = ti;
+                return Err(format!("duplicate symbol `{}` from file-scope asm", sym.name));
+            }
+        } else if !sym.defined && sym.common.is_none() {
+            if let Some(ti) = find_named(asm, &sym.name, true).or_else(|| find_named(asm, &sym.name, false)) {
+                sym_map.push(ti);
+                continue;
+            }
+        }
+        let row = Symbol {
+            name: sym.name.clone(),
+            defined: sym.defined,
+            seen: true,
+            extern_: sym.extern_,
+            global: sym.global,
+            weak: sym.weak,
+            vis: sym.vis,
+            common: sym.common,
+            tls: sym.tls,
+            sect: sym.sect.map(|s| sect_map[s].0),
+            value: sym.value + sect_base(sym.sect),
+        };
+        asm.symbols.push(row);
+        sym_map.push(asm.symbols.len() - 1);
+    }
+
+    for r in &extra.relocs {
+        let (target, addend) = match r.target {
+            RelocTarget::Symbol(i) => (RelocTarget::Symbol(sym_map[i]), r.addend),
+            RelocTarget::Section(s) => (RelocTarget::Section(sect_map[s].0), r.addend + sect_map[s].1),
+            RelocTarget::Abs => (RelocTarget::Abs, r.addend),
+        };
+        asm.relocs.push(Reloc {
+            section: sect_map[r.section].0,
+            offset: r.offset + sect_map[r.section].1,
+            size: r.size,
+            pcrel: r.pcrel,
+            addend,
+            target,
+            r_type: r.r_type,
+            elf_type: r.elf_type,
+        });
+    }
+    Ok(())
 }
 
 fn sym_index(

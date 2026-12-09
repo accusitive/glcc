@@ -993,6 +993,10 @@ fn remap_simple_materialized(caller: &mut crate::ir::Function, snapshot: &crate:
             let x = materialize_operand(caller, snapshot, map, *fut);
             InstKind::Await { fut: x }
         }
+        InstKind::DynamicAlloca { size } => {
+            let x = materialize_operand(caller, snapshot, map, *size);
+            InstKind::DynamicAlloca { size: x }
+        }
         InstKind::EhTypeId { typeinfo } => InstKind::EhTypeId { typeinfo: *typeinfo },
         other => panic!("inline of {other:?} needs operand mapping"),
     }

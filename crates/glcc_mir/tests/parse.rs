@@ -310,6 +310,7 @@ fn memory_ops_and_flags() {
          \x20 memcpy %2, %2, len=8\n\
          \x20 memset %2, byte=0, len=16\n\
          \x20 %3:ptr(i32) = alloca [4 x i32] x<2>\n\
+         \x20 %4:ptr(i8) = alloca.dyn %1\n\
          \x20 ret %1\n",
     );
     let func = &module.funcs[Func::from_usize(0)];
@@ -318,6 +319,9 @@ fn memory_ops_and_flags() {
     assert!(matches!(&func.insts[block.insts[4]].kind, InstKind::Alloca { count: 256, .. }));
     assert!(matches!(&func.insts[block.insts[6]].kind, InstKind::Memset { byte: 0, len: 16, .. }));
     assert!(matches!(&func.insts[block.insts[7]].kind, InstKind::Alloca { count: 2, .. }));
+    assert!(matches!(&func.insts[block.insts[8]].kind, InstKind::DynamicAlloca { .. }));
+    let text = glcc_mir::display::dump_module(&module);
+    assert!(text.contains("alloca.dyn"), "{text}");
 }
 
 #[test]

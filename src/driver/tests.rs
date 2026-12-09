@@ -443,6 +443,103 @@ fn naked_function_emits_its_asm_verbatim() {
     assert_eq!(text, [0x8d, 0x47, 0x01, 0xc3], "naked body was rewritten: {text:02x?}");
 }
 
+/// File-scope asm merges into the native object in process: the
+/// driver returns no assembler text for the sidecar path, the
+/// asm-defined symbol is defined in the object, and no `ld -r` merge
+/// leaves a second FILE symbol behind (objtool reads >1 FILE symbol
+/// as a linked object).
+#[cfg(feature = "native")]
+#[test]
+fn file_scope_asm_merges_into_native_object() {
+    let src = r#"
+        asm(".globl get_answer\nget_answer:\n mov $42, %eax\n ret");
+        extern int get_answer(void);
+        int call_it(void) { return get_answer(); }
+    "#;
+    let (bytes, asm_text) = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles");
+    assert!(asm_text.is_empty(), "native backend consumed the asm text: {asm_text:?}");
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let files = obj.symbols().filter(|s| s.kind() == object::SymbolKind::File).count();
+    assert!(files <= 1, "merged sidecar left {files} FILE symbols");
+    let sym = obj.symbols().find(|s| s.name().unwrap_or_default() == "get_answer").expect("get_answer symbol");
+    assert!(sym.section_index().is_some(), "get_answer is defined");
+    let text = obj.section_by_name(".text").expect(".text").data().expect(".text data");
+    let at = sym.address() as usize;
+    assert_eq!(&text[at..at + 6], &[0xb8, 42, 0, 0, 0, 0xc3], "get_answer body: {:02x?}", &text[at..at + 6]);
+}
+
+/// An assembler-local definition satisfies the C code's global
+/// undefined reference to the same name (the kernel's `int3_magic`
+/// shape): merging must upgrade the placeholder row, not leave the
+/// reference undefined next to a duplicate local.
+#[cfg(feature = "native")]
+#[test]
+fn file_scope_asm_local_definition_satisfies_extern_reference() {
+    let src = r#"
+        asm("localfn:\n mov $9, %eax\n ret");
+        extern int localfn(void);
+        int call_it(void) { return localfn(); }
+    "#;
+    let (bytes, asm_text) = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles");
+    assert!(asm_text.is_empty(), "native backend consumed the asm text: {asm_text:?}");
+    use object::{Object as _, ObjectSymbol as _};
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let sym = obj.symbols().find(|s| s.name().unwrap_or_default() == "localfn").expect("localfn symbol");
+    assert!(sym.section_index().is_some(), "localfn is defined, not an undefined reference");
+}
+
+/// Native alloca is a stack adjustment, not a heap allocation: the
+/// object carries no `malloc`/`free` undefineds (the kernel's
+/// `do_syscall_64` alloca was the motivating undefined reference).
+/// The helper also exercises inlining of `DynamicAlloca` at -O2.
+#[cfg(feature = "native")]
+#[test]
+fn native_alloca_needs_no_allocator() {
+    let src = r#"
+        static int touch(int n) {
+            char *p = __builtin_alloca(n);
+            p[0] = 3;
+            return p[0] + (int)(sizeof(char*) == 8 ? 0 : 1);
+        }
+        int call_it(void) { return touch(24); }
+    "#;
+    let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::Speed, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles")
+        .0;
+    use object::{Object as _, ObjectSymbol as _};
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let bad: Vec<_> = obj.symbols().filter(|s| s.is_undefined() && matches!(s.name().unwrap_or_default(), "malloc" | "free")).collect();
+    assert!(bad.is_empty(), "stack alloca left allocator undefineds: {:?}", bad.iter().map(|s| s.name().unwrap_or_default()).collect::<Vec<_>>());
+}
+
+/// File-scope asm can append a new section holding a relocation
+/// against a TU-local static: the kernel's initcall entries have
+/// exactly this shape (`.section .initcall...; .long stub - .`).
+#[cfg(feature = "native")]
+#[test]
+fn file_scope_asm_side_section_relocates_to_static() {
+    let src = r#"
+        static int stub(void) { return 7; }
+        asm(".section \".initcalltest\",\"a\"\n.globl myentry\nmyentry:\n.quad stub\n.previous");
+        int call_it(void) { return stub(); }
+    "#;
+    let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles")
+        .0;
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let sect = obj.section_by_name(".initcalltest").expect(".initcalltest section");
+    assert_eq!(sect.size(), 8);
+    let relocs: Vec<_> = sect.relocations().collect();
+    assert_eq!(relocs.len(), 1);
+    let object::RelocationTarget::Symbol(idx) = relocs[0].1.target() else { panic!("relocation is not against a symbol") };
+    let target = obj.symbol_by_index(idx).expect("relocation target");
+    assert_eq!(target.name().unwrap_or_default(), "stub", "relocation names the TU-local static");
+}
+
 #[cfg(feature = "native")]
 #[test]
 fn kernel_code_model_uses_absolute_address_constants() {

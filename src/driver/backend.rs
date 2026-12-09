@@ -94,9 +94,12 @@ fn cranelift_hint() -> &'static str {
 }
 
 /// Lower a finished MIR module to object bytes through the selected
-/// backend. `asm_text` is the translation unit's file-scope assembly;
-/// backends that consume it (Cranelift) return it prefixed to
-/// [`Emitted::asm`], which the caller assembles separately.
+/// backend. `asm_text` is the translation unit's file-scope assembly.
+/// Backends that opt in via `takes_asm_prefix` receive it in
+/// `EmitOptions` and own its fate (Cranelift returns it prefixed to
+/// `Emitted::asm` for the caller to assemble separately; the native
+/// backend merges it into the object itself). For backends that don't
+/// opt in, the caller assembles it ahead of their `Emitted::asm`.
 ///
 /// Shared by the C path (frontend-lowered MIR) and the EDG C++ path (MIR
 /// parsed from cpfe's emitter output).
@@ -118,14 +121,18 @@ pub(crate) fn emit_object(
         eprintln!("glcc: error: the {} backend does not yet support this target{}", backend.name(), cranelift_hint());
         return Err(());
     }
-    let options = EmitOptions { target, debug, pic, kernel_code_model, opt_level };
-    // File-scope and naked asm is per-TU GAS text for the driver's
-    // assembler step. Backends that consume it as a prefix still get
-    // it here; the native backend leaves it untouched for the driver.
-    let mut asm = asm_text;
+    let takes_asm = mir_backend.takes_asm_prefix();
+    let options = EmitOptions {
+        target,
+        debug,
+        pic,
+        kernel_code_model,
+        opt_level,
+        asm_text: if takes_asm { asm_text.clone() } else { String::new() },
+    };
     match mir_backend.emit(&mir_module, &options) {
         Ok(Emitted { object, asm: generated }) => {
-            asm.push_str(&generated);
+            let asm = if takes_asm { generated } else { format!("{asm_text}{generated}") };
             Ok((object, asm))
         }
         Err(error) => {

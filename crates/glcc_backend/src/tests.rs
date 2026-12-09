@@ -116,8 +116,10 @@ fn takes_asm_prefix_defaults_to_false() {
 
 #[cfg(feature = "native")]
 #[test]
-fn native_does_not_take_the_asm_prefix() {
-    assert!(!crate::NativeBackend.takes_asm_prefix());
+fn native_takes_the_asm_prefix() {
+    // The native backend assembles file-scope asm in process and
+    // merges it into the object, so the driver must hand it over.
+    assert!(crate::NativeBackend.takes_asm_prefix());
 }
 
 #[cfg(feature = "template")]

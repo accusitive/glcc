@@ -1074,9 +1074,11 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         slot
     }
 
-    /// `alloca`: a heap block whose first word links the previous one,
-    /// so every return can drain the list. Sixteen bytes of header keep
-    /// malloc's 16-byte alignment for the caller's bytes.
+    /// `alloca`: by default a heap block whose first word links the
+    /// previous one, so every return can drain the list (sixteen
+    /// bytes of header keep malloc's 16-byte alignment for the
+    /// caller's bytes). With `stack_alloca` it is a MIR
+    /// `DynamicAlloca` for backends that adjust the stack pointer.
     pub(crate) fn lower_alloca(
         &self,
         module: &mut mir::ModuleBuilder,
@@ -1088,9 +1090,15 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         size: &fe::check::CheckedExpr,
     ) -> mir::Value {
         let ptr_ty = mir::Ty::ptr(mir::Ty::Void);
+        let size = self.expr_value(module, func, frame, funcs, externs, globals, size);
+        if self.stack_alloca {
+            // The backend owns the stack adjustment; nothing is
+            // tracked or drained here (the frame restore at every
+            // return reclaims the space).
+            return self.emit(func, frame, mir::InstKind::DynamicAlloca { size }, ptr_ty);
+        }
         let byte_ty = mir::Ty::ptr(mir::Ty::int(8));
         let head = self.alloca_head(func, frame);
-        let size = self.expr_value(module, func, frame, funcs, externs, globals, size);
         let header = self.iconst(func, 64, 16);
         let total = self.emit(func, frame, mir::InstKind::Add(size, header), mir::Ty::int(64));
         let malloc = self.extern_fn(module, "malloc", vec![mir::Ty::int(64)], ptr_ty.clone());

@@ -276,6 +276,16 @@ pub enum InstKind {
         pointee: Ty,
         count: u64,
     },
+    /// Runtime-sized stack allocation of `size` bytes (C `alloca`):
+    /// the result is a `ptr` valid until the enclosing function
+    /// returns. Unlike the static [`InstKind::Alloca`] above it is
+    /// never promotable and always has side effects (it moves the
+    /// stack pointer), so passes must keep and never hoist it.
+    /// Backends without a stack-slot strategy lower it to a heap
+    /// allocation instead.
+    DynamicAlloca {
+        size: Value,
+    },
     Load {
         addr: Value,
         flags: MemFlags,
@@ -560,6 +570,7 @@ impl InstKind {
                 f(*else_val);
             }
             InstKind::Alloca { .. } => {}
+            InstKind::DynamicAlloca { size } => f(*size),
             InstKind::Load { addr, .. } => f(*addr),
             InstKind::Store { addr, val, .. } => {
                 f(*addr);
@@ -1202,6 +1213,7 @@ pub(crate) fn remap_inst(kind: &InstKind, swap: impl Fn(Value) -> Value) -> Inst
             pointee: pointee.clone(),
             count: *count,
         },
+        InstKind::DynamicAlloca { size } => InstKind::DynamicAlloca { size: swap(*size) },
         InstKind::Load { addr, flags } => InstKind::Load { addr: swap(*addr), flags: *flags },
         InstKind::Store { addr, val, flags } => InstKind::Store {
             addr: swap(*addr),

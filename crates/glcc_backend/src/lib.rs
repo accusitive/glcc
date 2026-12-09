@@ -177,7 +177,7 @@ pub type BackendError = String;
 ///
 /// Construct with [`EmitOptions::new`] (or `Default` for the host
 /// target) and override fields as needed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmitOptions {
     /// Machine target: instruction set, OS/ABI family, and toolchain
     /// flavor. The same value the frontend used to lay out types.
@@ -196,6 +196,11 @@ pub struct EmitOptions {
     /// optimized by the driver's pipeline; this selects the backend's
     /// own machine-level tuning where it has any.
     pub opt_level: OptLevel,
+    /// The translation unit's file-scope assembler text (top-level
+    /// `asm(...)` statements and, on backends without in-place naked
+    /// functions, naked function bodies). Empty unless the backend's
+    /// [`MirBackend::takes_asm_prefix`] is true.
+    pub asm_text: String,
 }
 
 impl EmitOptions {
@@ -208,6 +213,7 @@ impl EmitOptions {
             pic: false,
             kernel_code_model: false,
             opt_level: OptLevel::None,
+            asm_text: String::new(),
         }
     }
 }
@@ -239,13 +245,18 @@ pub trait MirBackend: Send + Sync {
     /// than producing a broken object.
     fn emit(&self, module: &Module, options: &EmitOptions) -> Result<Emitted, BackendError>;
 
-    /// Whether this backend wants the translation unit's file-scope
-    /// assembler text (naked/file-scope `asm`) carried in front of the
-    /// [`Emitted::asm`] it returns.
+    /// Whether this backend consumes the translation unit's file-scope
+    /// assembler text (naked/file-scope `asm`), delivered in
+    /// [`EmitOptions::asm_text`].
     ///
-    /// The Cranelift backend lowers that text as part of its own
-    /// lowering, so it opts in; object-only backends leave this `false`
-    /// and the driver keeps the text on its separate `.s` path.
+    /// Consumers are responsible for the text's fate: Cranelift carries
+    /// it in front of the [`Emitted::asm`] it returns (its lowering
+    /// cannot express raw text, so the driver assembles that as a
+    /// sidecar object), while the native backend assembles it in
+    /// process and merges it into the object itself, returning empty
+    /// `Emitted::asm`. Backends that leave this `false` get empty
+    /// `asm_text`, and the driver keeps the text on its separate `.s`
+    /// path in front of their `Emitted::asm`.
     fn takes_asm_prefix(&self) -> bool {
         false
     }

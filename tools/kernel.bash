@@ -106,7 +106,7 @@ if [[ " \$* " == *"arch/x86/realmode/"* || " \$* " == *"arch/x86/boot/"* || " \$
 	args=()
 	for a in "\$@"; do
 		case \$a in
-		-f*integrated-as | --target=* | -fbackend=*) continue ;;
+		--param=* | -f*integrated-as | --target=* | -fbackend=*) continue ;;
 		esac
 		args+=("\$a")
 	done

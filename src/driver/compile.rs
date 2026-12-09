@@ -89,6 +89,10 @@ pub(crate) fn lower_source_to_mir(
     // other native targets, whose asm planner is not written yet) cannot,
     // so their naked definitions stay in the per-TU `.s`.
     let naked_in_place = backend == Backend::Native && target.arch == glcc_frontend::target::Arch::X86_64;
+    // Stack alloca needs an rbp-anchored frame whose epilogue restores
+    // rsp from rbp (native x86-64 SysV); other targets keep the heap
+    // lowering until their frame/EH handling covers dynamic rsp.
+    let stack_alloca = naked_in_place && target.os == glcc_frontend::target::Os::Linux;
     // File-scope asm becomes assembler text for the per-TU `.s`
     // pipeline: neither object format carries raw text.
     let mut asm_text = String::new();
@@ -102,7 +106,7 @@ pub(crate) fn lower_source_to_mir(
     if let Some(path) = std::env::var_os("GLCC_TOPASM_DUMP") {
         let _ = std::fs::write(path, &asm_text);
     }
-    let mut mir_module = glcc_lower_mir::lower_translation_unit_with(&sema, &interner, &tu, glcc_lower_mir::LowerOptions { naked_in_place });
+    let mut mir_module = glcc_lower_mir::lower_translation_unit_with(&sema, &interner, &tu, glcc_lower_mir::LowerOptions { naked_in_place, stack_alloca });
     // Coroutines become start/resume pairs before any optimization,
     // and regardless of the opt level: `await` has no lowering of
     // its own, and the pass is inert without `-fglcc-async` (no

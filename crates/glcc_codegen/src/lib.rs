@@ -76,8 +76,17 @@ pub fn emit_module_with_debug(mir: &glcc_mir::Module, arch: Arch, debug: bool) -
 /// The driver backend passes false (it discards the listing), while
 /// `emit_module` / tests that inspect the listing pass true.
 pub fn emit_module_with_options(mir: &glcc_mir::Module, arch: Arch, debug: bool, kernel_code_model: bool, want_asm: bool) -> Result<CodegenOutput, String> {
+    emit_module_with_asm_text(mir, arch, debug, kernel_code_model, want_asm, "")
+}
+
+/// Like [`emit_module_with_options`], plus the translation unit's
+/// file-scope assembler text (top-level `asm(...)` statements and, on
+/// targets without in-place naked functions, naked bodies). The text
+/// is assembled with glasm and merged into the object in process, so
+/// the driver needs no sidecar object for it.
+pub fn emit_module_with_asm_text(mir: &glcc_mir::Module, arch: Arch, debug: bool, kernel_code_model: bool, want_asm: bool, asm_text: &str) -> Result<CodegenOutput, String> {
     let isa = arch.isa();
-    let emitted = object::emit(mir, isa, debug, kernel_code_model, want_asm)?;
+    let emitted = object::emit(mir, isa, debug, kernel_code_model, want_asm, asm_text)?;
     Ok(CodegenOutput {
         object: emitted.object,
         asm: emitted.asm,

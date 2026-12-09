@@ -28,6 +28,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         // The slot is preassigned in `FuncSel::new`; the address is
         // rematerialized at each use by `value_vreg`.
         InstKind::Alloca { .. } => true,
+        InstKind::DynamicAlloca { size } => {
+            dynamic_alloca(sel, mir, inst, *size);
+            true
+        }
         InstKind::GetElementPtr { .. } => {
             gep(sel, mir, inst);
             true
@@ -599,6 +603,26 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         // the pattern table.
         _ => false,
     }
+}
+
+/// `alloca(size)`: round the size up to 16, subtract it from rsp,
+/// align rsp down to 16, and materialize the result as rsp. Locals
+/// live at rbp-relative slots and every epilogue restores rsp from
+/// rbp, so the space is reclaimed at every return; the ELF CFI
+/// switches CFA to rbp in the prologue, so the adjustment needs no
+/// unwind notation. No page probing yet: a multi-page allocation
+/// relies on the caller's first touch at the returned pointer.
+fn dynamic_alloca(sel: &mut FuncSel, mir: &Function, inst: Inst, size: Value) {
+    let size = sel.value_vreg(mir, size);
+    let rounded = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::AddI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(rounded)), Operand::Reg(Reg::V(size)), Operand::Imm(15)]));
+    let aligned = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::AndI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(aligned)), Operand::Reg(Reg::V(rounded)), Operand::Imm(-16)]));
+    let rsp = Operand::Reg(Reg::P(PReg::gpr(regs::RSP)));
+    sel.emit(MInst::new(op_id(Op::SubRR), Width::W64, smallvec::smallvec![rsp.clone(), rsp.clone(), Operand::Reg(Reg::V(aligned))]));
+    sel.emit(MInst::new(op_id(Op::AndI), Width::W64, smallvec::smallvec![rsp.clone(), rsp.clone(), Operand::Imm(-16)]));
+    let dst = result_vreg(sel, mir, inst);
+    sel.emit(MInst::new(op_id(Op::MovRR), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), rsp]));
 }
 
 fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {

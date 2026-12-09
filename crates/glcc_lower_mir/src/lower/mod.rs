@@ -55,6 +55,13 @@ pub struct LowerOptions {
     /// per-TU assembler text. Only a backend that encodes inline asm in
     /// place (the native backend) may set this.
     pub naked_in_place: bool,
+    /// Lower `alloca` to a dynamic stack allocation
+    /// (`mir::InstKind::DynamicAlloca`) instead of the heap scheme
+    /// (`malloc` + a list drained at every return). Only a backend
+    /// that encodes a real stack adjustment for it (the native
+    /// backend) may set this; the heap scheme stays the default so
+    /// backends without one (Cranelift) keep working.
+    pub stack_alloca: bool,
 }
 
 /// Shared lowering context: checked semantic facts plus global symbols.
@@ -68,6 +75,8 @@ pub struct Lowerer<'s, 'i> {
     pub(crate) str_count: Cell<u64>,
     /// Debug type table dedup: frontend type to emitted entry.
     pub(crate) debug_ty_cache: RefCell<Vec<(fe::parse::Ty, mir::DebugTypeId)>>,
+    /// See `LowerOptions::stack_alloca`.
+    pub(crate) stack_alloca: bool,
 }
 
 /// One function frame: a slot address per local, the block new
@@ -180,6 +189,7 @@ pub fn naked_asm_text(sema: &fe::sema::Sema, interner: &fe::lexer::Interner, tu:
         interner,
         str_count: Cell::new(0),
         debug_ty_cache: RefCell::new(Vec::new()),
+        stack_alloca: false,
     };
     // COFF has no symbol type or size; `.type`/`.size` are ELF directives
     // that GNU as rejects as junk for a PE target. There `.globl` alone
@@ -278,6 +288,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
         interner,
         str_count: Cell::new(0),
         debug_ty_cache: RefCell::new(Vec::new()),
+        stack_alloca: opts.stack_alloca,
     };
     let mut module = mir::ModuleBuilder::new();
     let mut funcs: HashMap<fe::sema::DeclId, mir::Func> = HashMap::new();

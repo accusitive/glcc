@@ -111,7 +111,9 @@ impl MirBackend for CraneliftBackend {
         builder.unwind_info(!support::has_personality(module));
 
         let mut obj = ObjectModule::new(builder);
-        let mut asm = String::new();
+        // File-scope asm rides in front of the wrapper text the
+        // lowering appends; the driver assembles the concatenation.
+        let mut asm = options.asm_text.clone();
         let mut unwind = Vec::new();
         let mut eh = Vec::new();
         let bytes = if options.debug {
