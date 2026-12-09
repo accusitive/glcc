@@ -47,6 +47,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::Icmp { pred, .. } => {
+            if super::vmx::is_vector(&mir.values[mir.insts[inst].result.expect("icmp has a result")].ty) {
+                super::vmx::vec_icmp(sel, mir, inst, *pred);
+                return true;
+            }
             if sel.is_fused(mir.insts[inst].result.expect("icmp has a result")) {
                 return true;
             }
@@ -69,6 +73,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Umulh(..) | InstKind::Smulh(..) => {
             mulh(sel, mir, inst);
+            true
+        }
+        InstKind::Trunc(_) | InstKind::Zext(_) | InstKind::Sext(_) if super::vmx::is_vector(&mir.values[mir.insts[inst].result.expect("cast result")].ty) => {
+            super::vmx::convert(sel, mir, inst, single_value(mir, inst));
             true
         }
         InstKind::Trunc(_) => {
@@ -133,6 +141,16 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             // Same-width integer/pointer casts were preassigned to the
             // source register: the identity needs no instruction.
             if dst == src && !matches!(mir.values[src_v].ty, Ty::Float(_)) {
+                return true;
+            }
+            if super::vmx::is_vector(&mir.values[src_v].ty) && super::vmx::is_vector(&mir.values[mir.insts[inst].result.expect("cast has a result")].ty) {
+                if dst != src {
+                    sel.emit(MInst::new(
+                        op_id(Op::VMovRR),
+                        Width::W128,
+                        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Reg(Reg::V(src))],
+                    ));
+                }
                 return true;
             }
             let src_float = matches!(mir.values[src_v].ty, Ty::Float(_));
@@ -254,6 +272,16 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             adjust_sp(sel, 112);
             true
         }
+        InstKind::FAdd(..) | InstKind::FSub(..) | InstKind::FMul(..) | InstKind::FDiv(..) | InstKind::FNeg(_)
+            if super::vmx::is_vector(&mir.values[single_value(mir, inst)].ty) =>
+        {
+            if matches!(kind, InstKind::FNeg(_)) {
+                super::vmx::unary_op(sel, mir, inst);
+            } else {
+                super::vmx::float_binop(sel, mir, inst);
+            }
+            true
+        }
         InstKind::FAdd(..) | InstKind::FSub(..) | InstKind::FMul(..) | InstKind::FDiv(..) | InstKind::FNeg(_) => {
             let (op, a, b) = match kind {
                 InstKind::FAdd(a, b) => (Op::FAddRR, Some(*a), Some(*b)),
@@ -291,8 +319,16 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ));
             true
         }
-        InstKind::Fcmp { .. } => {
-            fcmp(sel, mir, inst);
+        InstKind::Fcmp { pred, .. } => {
+            if super::vmx::is_vector(&mir.values[mir.insts[inst].result.expect("fcmp result")].ty) {
+                super::vmx::vec_fcmp(sel, mir, inst, *pred);
+            } else {
+                fcmp(sel, mir, inst);
+            }
+            true
+        }
+        InstKind::SItoF(_) | InstKind::UItoF(_) if super::vmx::is_vector(&mir.values[single_value(mir, inst)].ty) => {
+            super::vmx::convert(sel, mir, inst, single_value(mir, inst));
             true
         }
         InstKind::SItoF(_) | InstKind::UItoF(_) => {
@@ -307,6 +343,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ));
             true
         }
+        InstKind::SFtoI(_) | InstKind::UFtoI(_) if super::vmx::is_vector(&mir.values[single_value(mir, inst)].ty) => {
+            super::vmx::convert(sel, mir, inst, single_value(mir, inst));
+            true
+        }
         InstKind::SFtoI(_) | InstKind::UFtoI(_) => {
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
             let dst_bits = scalar_bits_of(mir, mir.insts[inst].result.expect("cast has a result"));
@@ -317,6 +357,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 if dst_bits <= 32 { Width::W32 } else { Width::W64 },
                 smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(src_bits)],
             ));
+            true
+        }
+        InstKind::Fptrunc(_) | InstKind::Fpext(_) if super::vmx::is_vector(&mir.values[single_value(mir, inst)].ty) => {
+            super::vmx::convert(sel, mir, inst, single_value(mir, inst));
             true
         }
         InstKind::Fptrunc(_) => {
@@ -342,6 +386,12 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let res = mir.insts[inst].result.expect("load has a result");
             let ty = mir.values[res].ty.clone();
             check_no_quad(&ty);
+            if super::vmx::is_vector(&ty) {
+                let dst = result_vreg(sel, mir, inst);
+                let mem = sel.mem_of(mir, *addr);
+                sel.emit(MInst::new(op_id(Op::VLoad), Width::W128, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+                return true;
+            }
             if matches!(ty, Ty::Float(_)) {
                 let dst = result_vreg(sel, mir, inst);
                 let mem = sel.mem_of(mir, *addr);
@@ -378,6 +428,12 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::Store { addr, val, .. } => {
             let ty = mir.values[*val].ty.clone();
             check_no_quad(&ty);
+            if super::vmx::is_vector(&ty) {
+                let v = sel.value_vreg(mir, *val);
+                let mem = sel.mem_of(mir, *addr);
+                sel.emit(MInst::new(op_id(Op::VStore), Width::W128, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(mem)]));
+                return true;
+            }
             if matches!(ty, Ty::Float(_)) {
                 let v = sel.value_vreg(mir, *val);
                 let mem = sel.mem_of(mir, *addr);
@@ -427,7 +483,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                     disp: base.disp + off as i64,
                     ..base
                 };
-                if matches!(field_ty, Ty::Float(_)) {
+                if super::vmx::is_vector(&field_ty) {
+                    sel.emit(MInst::new(op_id(Op::VLoad), Width::W128, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+                } else if matches!(field_ty, Ty::Float(_)) {
                     let width = if matches!(field_ty, Ty::Float(FloatKind::F64)) { Width::W64 } else { Width::W32 };
                     sel.emit(MInst::new(op_id(Op::FLoad), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
                 } else {
@@ -464,7 +522,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 copy_bytes(sel, &field_dst, &field_src, field_ty.size_bytes(), glcc_mir::ty::ty_align(&field_ty).max(1) as u64);
             } else {
                 let v = sel.value_vreg(mir, *elem);
-                if matches!(field_ty, Ty::Float(_)) {
+                if super::vmx::is_vector(&field_ty) {
+                    sel.emit(MInst::new(op_id(Op::VStore), Width::W128, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(field_dst)]));
+                } else if matches!(field_ty, Ty::Float(_)) {
                     let width = if matches!(field_ty, Ty::Float(FloatKind::F64)) { Width::W64 } else { Width::W32 };
                     sel.emit(MInst::new(op_id(Op::FStore), width, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(field_dst)]));
                 } else {
@@ -485,6 +545,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             shift(sel, mir, inst);
             true
         }
+        InstKind::Neg(_) if super::vmx::is_vector(&mir.values[single_value(mir, inst)].ty) => {
+            super::vmx::unary_op(sel, mir, inst);
+            true
+        }
         InstKind::Neg(_) => {
             let dst = result_vreg(sel, mir, inst);
             let src = single_operand(sel, mir, inst);
@@ -493,6 +557,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 result_width(mir, inst),
                 smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))],
             ));
+            true
+        }
+        InstKind::Not(_) if super::vmx::is_vector(&mir.values[single_value(mir, inst)].ty) => {
+            super::vmx::unary_op(sel, mir, inst);
             true
         }
         InstKind::Not(_) => {
@@ -505,6 +573,21 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ));
             true
         }
+        InstKind::Bswap(_) if super::vmx::is_vector(&mir.values[single_value(mir, inst)].ty) => {
+            let src_v = single_value(mir, inst);
+            let (elem, lanes) = super::vmx::elem_of(&mir.values[src_v].ty);
+            if elem.size_bytes() < 4 {
+                panic!("glcc native backend: vector bswap of {}-byte lanes is not yet supported on ppc64", elem.size_bytes());
+            }
+            let dst = result_vreg(sel, mir, inst);
+            let width = super::vmx::elem_width(&elem);
+            super::vmx::scalarize_unary_into(sel, dst, src_v, mir, &elem, &elem, lanes, |sel, x| {
+                let r = sel.alloc_vreg();
+                sel.emit(MInst::new(op_id(Op::Bswap), width, smallvec::smallvec![Operand::Reg(Reg::V(r)), Operand::Reg(Reg::V(x))]));
+                r
+            });
+            true
+        }
         InstKind::Bswap(_) => {
             let dst = result_vreg(sel, mir, inst);
             let src = single_operand(sel, mir, inst);
@@ -515,11 +598,27 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ));
             true
         }
+        InstKind::Splat(scalar) => {
+            super::vmx::splat(sel, mir, inst, *scalar);
+            true
+        }
+        InstKind::ExtractLane { vec, lane } => {
+            super::vmx::extract_lane(sel, mir, inst, *vec, *lane);
+            true
+        }
+        InstKind::ShuffleVector { lhs, rhs, lanes } => {
+            super::vmx::shuffle(sel, mir, inst, *lhs, *rhs, lanes);
+            true
+        }
         _ => panic!("glcc native backend: cannot select {:?} on ppc64", kind),
     }
 }
 
 fn select(sel: &mut FuncSel, mir: &Function, inst: Inst, cond: glcc_mir::Value, then_val: glcc_mir::Value, else_val: glcc_mir::Value) {
+    if super::vmx::is_vector(&mir.values[mir.insts[inst].result.expect("select has a result")].ty) {
+        super::vmx::vec_select(sel, mir, inst, cond, then_val, else_val);
+        return;
+    }
     let dst = result_vreg(sel, mir, inst);
     let then_vr = sel.value_vreg(mir, then_val);
     let else_vr = sel.value_vreg(mir, else_val);

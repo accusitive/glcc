@@ -616,6 +616,9 @@ impl PrismCheck<'_, '_> {
                 self.walk_expr(base);
                 self.walk_expr(rhs);
             }
+            CheckedExprKind::Altivec { .. } => {
+                self.err("AltiVec builtins are not available in prism shaders", expr.span);
+            }
             CheckedExprKind::PrismSample { global: _, coord } => self.walk_expr(coord),
             CheckedExprKind::Splat { expr } => self.walk_expr(expr),
         }

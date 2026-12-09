@@ -1465,6 +1465,11 @@ fn remap_expr_ident<'a>(expr: &CheckedExpr<'a>, arena: &'a bumpalo::Bump, inits:
             returns_address: *returns_address,
         },
         CheckedExprKind::Unary(op, e) => CheckedExprKind::Unary(*op, arena.alloc(remap_expr_ident(e, arena, inits, map))),
+        CheckedExprKind::Altivec { op, args, aux } => CheckedExprKind::Altivec {
+            op: *op,
+            args: remap_expr_slice(args, arena, inits, map),
+            aux: *aux,
+        },
         CheckedExprKind::Await(e) => CheckedExprKind::Await(arena.alloc(remap_expr_ident(e, arena, inits, map))),
         // prism nodes: a sample's resource binding remaps like any
         // binding reference (parameters never hold resources, so the

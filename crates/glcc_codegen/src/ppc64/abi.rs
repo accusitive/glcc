@@ -29,6 +29,7 @@ impl AbiImpl for Ppc64Abi {
                 }
                 RetLoc::Reg(PReg::vec(1))
             }
+            Ty::Vector { .. } => RetLoc::Reg(regs::VMX_RET),
             // ELFv1 returns every aggregate (including homogeneous
             // float aggregates) through a caller-provided buffer.
             Ty::Struct { .. } | Ty::Array { .. } | Ty::WideInt { .. } => RetLoc::Memory,
@@ -57,6 +58,16 @@ impl AbiImpl for Ppc64Abi {
                 }
                 if fp_used < regs::VEC_ARG_REGS.len() {
                     ParamLoc::Reg(regs::VEC_ARG_REGS[fp_used])
+                } else {
+                    ParamLoc::Stack
+                }
+            }
+            Ty::Vector { .. } => {
+                // `fp_used` carries the vector counter for vector
+                // parameters (the trait has two budgets; PPC64 sees
+                // three register files). Callers pass accordingly.
+                if fp_used < regs::VMX_ARG_REGS.len() {
+                    ParamLoc::Reg(regs::VMX_ARG_REGS[fp_used])
                 } else {
                     ParamLoc::Stack
                 }
@@ -110,6 +121,10 @@ impl AbiImpl for Ppc64Abi {
         PReg::vec(1)
     }
 
+    fn vmx_ret_reg(&self) -> PReg {
+        regs::VMX_RET
+    }
+
     fn caller_saved(&self) -> &'static [PReg] {
         regs::ALL_CALLER_SAVED
     }
@@ -140,10 +155,13 @@ impl AbiImpl for Ppc64Abi {
         pre.push(store_preg(regs::TOC, sp, 8));
         // Old r31 lives in the gap just below fp.
         pre.push(store_preg(regs::CALL_SCRATCH, fp, -8));
-        for (i, preg) in saved.iter().enumerate() {
-            let disp = -16 - 8 * i as i64;
-            let op = if preg.class == crate::machine::RegClass::Vec { Op::FStore } else { Op::Store };
-            pre.push(MInst::new(op_id(op), Width::W64, vec![Operand::Reg(Reg::P(*preg)), Operand::Mem(fp_mem(fp, disp))]));
+        for (preg, disp) in save_layout(&saved).1 {
+            let (op, width) = match preg.class {
+                crate::machine::RegClass::Vmx => (Op::VStore, Width::W128),
+                crate::machine::RegClass::Vec => (Op::FStore, Width::W64),
+                crate::machine::RegClass::Gpr => (Op::Store, Width::W64),
+            };
+            pre.push(MInst::new(op_id(op), width, vec![Operand::Reg(Reg::P(preg)), Operand::Mem(fp_mem(fp, disp))]));
         }
         f.blocks[0].insts.splice(0..0, pre);
     }
@@ -158,10 +176,13 @@ impl AbiImpl for Ppc64Abi {
                     continue;
                 }
                 let mut restore: Vec<MInst> = Vec::new();
-                for (k, preg) in saved.iter().enumerate().rev() {
-                    let disp = -16 - 8 * k as i64;
-                    let op = if preg.class == crate::machine::RegClass::Vec { Op::FLoad } else { Op::Load };
-                    restore.push(MInst::new(op_id(op), Width::W64, vec![Operand::Reg(Reg::P(*preg)), Operand::Mem(fp_mem(fp, disp))]));
+                for (preg, disp) in save_layout(&saved).1.iter().rev() {
+                    let (op, width) = match preg.class {
+                        crate::machine::RegClass::Vmx => (Op::VLoad, Width::W128),
+                        crate::machine::RegClass::Vec => (Op::FLoad, Width::W64),
+                        crate::machine::RegClass::Gpr => (Op::Load, Width::W64),
+                    };
+                    restore.push(MInst::new(op_id(op), width, vec![Operand::Reg(Reg::P(*preg)), Operand::Mem(fp_mem(fp, *disp))]));
                 }
                 // LR and the old fp live in the linkage/gap area.
                 restore.push(MInst::new(
@@ -211,7 +232,23 @@ fn add_i(d: PReg, a: PReg, imm: i64) -> MInst {
     MInst::new(op_id(Op::AddI), Width::W64, vec![Operand::Reg(Reg::P(d)), Operand::Reg(Reg::P(a)), Operand::Imm(imm)])
 }
 
-fn used_callee_saved(f: &MFunction) -> Vec<PReg> {
+/// Layout of the callee-saved store area below the frame pointer:
+/// `(save_area_bytes, [(preg, disp)])` with displacements from `fp`
+/// (old r31 lives at fp-8). VMX registers get 16-byte slots; the
+/// rest 8-byte slots, each aligned to its size.
+pub(crate) fn save_layout(saved: &[PReg]) -> (u32, Vec<(PReg, i64)>) {
+    let mut off: i64 = 16;
+    let mut slots = Vec::with_capacity(saved.len());
+    for preg in saved {
+        let size: i64 = if preg.class == crate::machine::RegClass::Vmx { 16 } else { 8 };
+        off = (off + size - 1) / size * size;
+        slots.push((*preg, -off));
+        off += size;
+    }
+    ((off - 16) as u32, slots)
+}
+
+pub(crate) fn used_callee_saved(f: &MFunction) -> Vec<PReg> {
     let mut used = std::collections::HashSet::<(u8, u8)>::new();
     for b in &f.blocks {
         for inst in &b.insts {
@@ -262,4 +299,11 @@ pub(crate) fn param_slot_disp(slot: usize) -> i64 {
 /// `long` fills the slot.
 pub(crate) fn scalar_slot_disp(slot: usize, size_bytes: u64) -> i64 {
     param_slot_disp(slot) + (8 - size_bytes.min(8)) as i64
+}
+
+/// Round `slot` up to the parameter's alignment in slot units
+/// (16-byte-aligned vectors and aggregates start on even slots).
+pub(crate) fn param_slot_pad(slot: usize, ty: &Ty) -> usize {
+    let a = (glcc_mir::ty::ty_align(ty) / 8).max(1) as usize;
+    slot.div_ceil(a) * a
 }

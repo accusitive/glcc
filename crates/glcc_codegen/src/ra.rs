@@ -68,7 +68,8 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                 let preg = alloc.as_reg().expect("reg allocation");
                 let class = match preg.class() {
                     regalloc2::RegClass::Int => crate::machine::RegClass::Gpr,
-                    _ => crate::machine::RegClass::Vec,
+                    regalloc2::RegClass::Vector => crate::machine::RegClass::Vmx,
+                    regalloc2::RegClass::Float => crate::machine::RegClass::Vec,
                 };
                 Reg::P(crate::machine::PReg { hw: preg.hw_enc() as u8, class })
             }
@@ -110,8 +111,10 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     for _ in 0..out.num_spillslots {
         f.frame.slots.push(crate::machine::Slot { size: 8, align: 8, offset: 0 });
     }
+    // Spare save slots round-trip whole registers of any class,
+    // including 128-bit vectors, so they are sized for the widest.
     for _ in 0..spare_count {
-        f.frame.slots.push(crate::machine::Slot { size: 8, align: 8, offset: 0 });
+        f.frame.slots.push(crate::machine::Slot { size: 16, align: 16, offset: 0 });
     }
     let mut plans: Vec<Vec<MInst>> = {
         let ra = Adapter::new(f, isa, &remats);
@@ -842,8 +845,8 @@ fn machine_env(reginfo: &RegInfo) -> MachineEnv {
         s
     };
     MachineEnv {
-        preferred_regs_by_class: [set(&reginfo.preferred[0]), set(&reginfo.preferred[1]), PRegSet::empty()],
-        non_preferred_regs_by_class: [set(&reginfo.non_preferred[0]), set(&reginfo.non_preferred[1]), PRegSet::empty()],
+        preferred_regs_by_class: [set(&reginfo.preferred[0]), set(&reginfo.preferred[1]), set(&reginfo.preferred[2])],
+        non_preferred_regs_by_class: [set(&reginfo.non_preferred[0]), set(&reginfo.non_preferred[1]), set(&reginfo.non_preferred[2])],
         scratch_by_class: reginfo.scratch.map(|p| p.map(|p| RaPReg::new(p.hw as usize, ra_class(p.class)))),
         fixed_stack_slots: Vec::new(),
     }
@@ -855,6 +858,7 @@ fn ra_class(c: RegClass) -> RaRegClass {
         // Scalar floats ride regalloc2's Float class (index 1, matching
         // the MachineEnv's per-class arrays).
         RegClass::Vec => RaRegClass::Float,
+        RegClass::Vmx => RaRegClass::Vector,
     }
 }
 
@@ -863,6 +867,7 @@ struct Adapter<'a> {
     ops: &'static OpcodeTable,
     ret_preg: PReg,
     vec_ret_preg: PReg,
+    vmx_ret_preg: PReg,
     /// regalloc2 instruction id → (block, index within block).
     inst_loc: Vec<(BlockId, usize)>,
     block_start: Vec<usize>,
@@ -895,6 +900,7 @@ impl<'a> Adapter<'a> {
             ops,
             ret_preg: isa.abi().ret_reg(),
             vec_ret_preg: isa.abi().vec_ret_reg(),
+            vmx_ret_preg: isa.abi().vmx_ret_reg(),
             inst_loc: Vec::new(),
             block_start: Vec::new(),
             operands: Vec::new(),
@@ -1097,12 +1103,12 @@ impl<'a> Adapter<'a> {
                         Operand::Reg(Reg::V(v)) => {
                             let class = self.vclass(*v);
                             // Scalar floats use regalloc2's Float class,
-                            // vector values its Vector class; both return
-                            // in the target's vector return register.
-                            let ret = if matches!(class, RaRegClass::Float | RaRegClass::Vector) {
-                                self.vec_ret_preg
-                            } else {
-                                self.ret_preg
+                            // vector values its Vector class; each returns
+                            // in the target's corresponding return register.
+                            let ret = match class {
+                                RaRegClass::Float => self.vec_ret_preg,
+                                RaRegClass::Vector => self.vmx_ret_preg,
+                                _ => self.ret_preg,
                             };
                             self.operands.push(RaOperand::new(
                                 RaVReg::new(v.0 as usize, class),

@@ -26,7 +26,7 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
                                     let bytes = (ty.size_bytes() - (i as u64) * 8).min(8);
                                     let tmp = sel.alloc_vreg_class(if preg.class == crate::machine::RegClass::Vec { crate::machine::RegClass::Vec } else { crate::machine::RegClass::Gpr });
                                     match preg.class {
-                                        crate::machine::RegClass::Vec => {
+                                        crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => {
                                             let op = if bytes >= 8 { Op::MovsdL } else { Op::MovssL };
                                             sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: addr.disp + (i as i64) * 8, ..addr.clone() })]));
                                         }

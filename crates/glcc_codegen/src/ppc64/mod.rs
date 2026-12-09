@@ -30,6 +30,7 @@ mod mem;
 mod select;
 mod term;
 mod vaarg;
+mod vmx;
 
 use glcc_mir::Function;
 
@@ -141,6 +142,14 @@ impl TargetIsa for Ppc64 {
 
     fn ps3(&self) -> bool {
         self.ps3
+    }
+
+    fn vector_class(&self) -> crate::machine::RegClass {
+        crate::machine::RegClass::Vmx
+    }
+
+    fn save_area_bytes(&self, f: &MFunction, _saved_callee: u32) -> u32 {
+        abi::save_layout(&abi::used_callee_saved(f)).0
     }
 
     fn big_endian(&self) -> bool {

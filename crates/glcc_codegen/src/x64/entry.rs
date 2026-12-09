@@ -91,13 +91,13 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             }
             ParamLoc::Reg(preg) => match preg.class {
                 crate::machine::RegClass::Gpr => gp += 1,
-                crate::machine::RegClass::Vec => fp += 1,
+                crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp += 1,
             },
             ParamLoc::Regs(pregs, n) => {
                 for preg in pregs.iter().take(n as usize) {
                     match preg.class {
                         crate::machine::RegClass::Gpr => gp += 1,
-                        crate::machine::RegClass::Vec => fp += 1,
+                        crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp += 1,
                     }
                 }
             }
@@ -145,7 +145,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                 }
                 match preg.class {
                     crate::machine::RegClass::Gpr => gp += 1,
-                    crate::machine::RegClass::Vec => fp += 1,
+                    crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp += 1,
                 }
             }
             ParamLoc::Reg(preg) if preg.class == crate::machine::RegClass::Vec && ty.is_aggregate() => {
@@ -177,7 +177,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                         gp_off += 8;
                         gp += 1;
                     }
-                    crate::machine::RegClass::Vec => {
+                    crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => {
                         if mir.sig.variadic && save_area && !no_sse() {
                             fp_save.push((fp_off, vr));
                         }
@@ -210,7 +210,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                     piece_stores.push((pv, preg.class, piece_bytes, slot, i as i64));
                     match preg.class {
                         crate::machine::RegClass::Gpr => gp += 1,
-                        crate::machine::RegClass::Vec => fp += 1,
+                        crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp += 1,
                     }
                 }
             }
@@ -268,7 +268,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     for (pv, class, piece_bytes, slot, i) in piece_stores {
         let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: i * 8, sym: None };
         match class {
-            crate::machine::RegClass::Vec => {
+            crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => {
                 let op = if piece_bytes >= 8 { Op::MovsdS } else { Op::MovssS };
                 sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Mem(dst)]));
             }

@@ -276,6 +276,80 @@ pub enum CheckedKind {
         op: OverflowOp,
         typed: Option<TySpec>,
     },
+    /// A PowerPC AltiVec `__builtin_vec_*` intrinsic (see `AltivecOp`).
+    Altivec(AltivecOp),
+}
+
+/// Which AltiVec operation a `__builtin_vec_*` call names. The
+/// checker (`gnu.rs`) validates shapes and folds constant lanes /
+/// selectors into the node's aux list; the lowerer maps each op to
+/// MIR vector operations (native VMX forms where they exist).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AltivecOp {
+    Add,
+    Sub,
+    Madd,
+    Nmsub,
+    And,
+    Andc,
+    Or,
+    Xor,
+    Nor,
+    Abs,
+    Min,
+    Max,
+    /// Scalar splat (`vec_splats` on a scalar, `vec_splat` 1-arg).
+    Splat,
+    /// Splat lane `aux[0]` of a vector to all lanes.
+    SplatVec,
+    /// `vec_promote(scalar, lane)`: scalar at one lane, zeros else.
+    Promote,
+    /// `vec_extract(v, lane)`.
+    Extract,
+    /// `vec_insert(scalar, v, lane)`.
+    Insert,
+    /// `vec_perm(a, b, sel)`: aux carries the 16 selector bytes.
+    Perm,
+    /// `vec_sel(a, b, mask)`.
+    Sel,
+    /// `vec_sld(a, b, n)`: aux carries the 16 selector bytes.
+    Sld,
+    MergeH,
+    MergeL,
+    CmpGt,
+    CmpGe,
+    CmpEq,
+    /// `vec_ctf`: integer vector to float (round-nearest inherent).
+    CtF,
+    /// `vec_cts`: float to signed int, round-to-nearest-even.
+    CtS,
+    /// `vec_ctu`: float to unsigned int, round-to-nearest-even.
+    CtU,
+    Ceil,
+    Floor,
+    Round,
+    Trunc,
+    /// `vec_sl(v, scalar count)`.
+    Sl,
+    /// `vec_sr(v, scalar count)`.
+    Sr,
+    /// `vec_sll(v, vector count)`.
+    Sll,
+    /// `vec_srl(v, vector count)`.
+    Srl,
+    /// `vec_sra(v, vector count)`.
+    Sra,
+    /// `vec_lvsl(addr)`.
+    Lvsl,
+    /// `vec_lvsr(addr)`.
+    Lvsr,
+    /// `vec_ld(offset, ptr)`: unaligned 16-byte load.
+    Ld,
+    /// `vec_st(v, offset, ptr)`: unaligned 16-byte store.
+    St,
+    /// `__builtin_altivec_vspltis{b,h,w}(imm)`: immediate splat;
+    /// aux carries the signed immediate.
+    SplatI,
 }
 
 /// What a builtin is, independent of its spelling. The frontend and the
@@ -447,6 +521,54 @@ pub static BUILTINS: &[BuiltinSpec] = &[
     row("__builtin_choose_expr", &[], BuiltinClass::Checked(CheckedKind::ChooseExpr), Guard::Always),
     row("__builtin_shuffle", &[], BuiltinClass::Checked(CheckedKind::Shuffle), Guard::Always),
     row("__builtin_shufflevector", &[], BuiltinClass::Checked(CheckedKind::ShuffleVector), Guard::Always),
+    // PowerPC AltiVec intrinsics (`<altivec.h>` spellings). The
+    // checker rejects them off-target; see `check_altivec_builtin`.
+    row("__builtin_vec_add", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Add)), Guard::Always),
+    row("__builtin_vec_sub", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Sub)), Guard::Always),
+    row("__builtin_vec_madd", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Madd)), Guard::Always),
+    row("__builtin_vec_nmsub", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Nmsub)), Guard::Always),
+    row("__builtin_vec_and", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::And)), Guard::Always),
+    row("__builtin_vec_andc", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Andc)), Guard::Always),
+    row("__builtin_vec_or", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Or)), Guard::Always),
+    row("__builtin_vec_xor", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Xor)), Guard::Always),
+    row("__builtin_vec_nor", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Nor)), Guard::Always),
+    row("__builtin_vec_abs", &["__builtin_vec_abss"], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Abs)), Guard::Always),
+    row("__builtin_vec_min", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Min)), Guard::Always),
+    row("__builtin_vec_max", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Max)), Guard::Always),
+    row("__builtin_vec_splat", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::SplatVec)), Guard::Always),
+    row("__builtin_vec_splats", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Splat)), Guard::Always),
+    row("__builtin_vec_promote", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Promote)), Guard::Always),
+    row("__builtin_vec_extract", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Extract)), Guard::Always),
+    row("__builtin_vec_insert", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Insert)), Guard::Always),
+    row("__builtin_vec_perm", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Perm)), Guard::Always),
+    row("__builtin_vec_sel", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Sel)), Guard::Always),
+    row("__builtin_vec_sld", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Sld)), Guard::Always),
+    row("__builtin_vec_mergeh", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::MergeH)), Guard::Always),
+    row("__builtin_vec_mergel", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::MergeL)), Guard::Always),
+    row("__builtin_vec_unpackh", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::MergeH)), Guard::Always),
+    row("__builtin_vec_unpackl", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::MergeL)), Guard::Always),
+    row("__builtin_vec_cmpgt", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::CmpGt)), Guard::Always),
+    row("__builtin_vec_cmpge", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::CmpGe)), Guard::Always),
+    row("__builtin_vec_cmpeq", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::CmpEq)), Guard::Always),
+    row("__builtin_vec_ctf", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::CtF)), Guard::Always),
+    row("__builtin_vec_cts", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::CtS)), Guard::Always),
+    row("__builtin_vec_ctu", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::CtU)), Guard::Always),
+    row("__builtin_vec_ceil", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Ceil)), Guard::Always),
+    row("__builtin_vec_floor", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Floor)), Guard::Always),
+    row("__builtin_vec_round", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Round)), Guard::Always),
+    row("__builtin_vec_trunc", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Trunc)), Guard::Always),
+    row("__builtin_vec_sl", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Sl)), Guard::Always),
+    row("__builtin_vec_sr", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Sr)), Guard::Always),
+    row("__builtin_vec_sll", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Sll)), Guard::Always),
+    row("__builtin_vec_srl", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Srl)), Guard::Always),
+    row("__builtin_vec_sra", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Sra)), Guard::Always),
+    row("__builtin_vec_lvsl", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Lvsl)), Guard::Always),
+    row("__builtin_vec_lvsr", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Lvsr)), Guard::Always),
+    row("__builtin_vec_ld", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::Ld)), Guard::Always),
+    row("__builtin_vec_st", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::St)), Guard::Always),
+    row("__builtin_altivec_vspltisb", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::SplatI)), Guard::Always),
+    row("__builtin_altivec_vspltish", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::SplatI)), Guard::Always),
+    row("__builtin_altivec_vspltisw", &[], BuiltinClass::Checked(CheckedKind::Altivec(AltivecOp::SplatI)), Guard::Always),
     row("__builtin_convertvector", &[], BuiltinClass::Checked(CheckedKind::ConvertVector), Guard::Always),
     row("__builtin_nontemporal_store", &[], BuiltinClass::Checked(CheckedKind::NontemporalStore), Guard::Always),
     row("__builtin_prefetch", &[], BuiltinClass::Checked(CheckedKind::Prefetch), Guard::Always),
@@ -569,6 +691,7 @@ impl<'a> Sema<'a> {
             Checked(ClassifyType) => self.check_classify_type(args, interner, span),
             Checked(ChooseExpr) => self.check_choose_expr(args, interner, span),
             Checked(Shuffle) => self.check_shuffle(args, interner, span),
+            Checked(Altivec(op)) => self.check_altivec_builtin(op, name, args, interner, span),
             Checked(ShuffleVector) => self.check_shufflevector(args, interner, span),
             Checked(ConvertVector) => self.check_convertvector(args, interner, span),
             Checked(NontemporalStore) => self.check_nontemporal_store(args, interner, span),

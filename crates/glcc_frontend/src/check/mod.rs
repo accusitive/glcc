@@ -56,7 +56,7 @@ mod sync;
 
 pub use atomic::{AtomicOp, RmwOp};
 pub use builtins::{
-    BuiltinClass, BuiltinSpec, CheckedKind, ComplexKind, ElementwiseKind, FpConstKind, FpPredicate, Guard, OverflowOp, PrismKind, Proto, ScalarKind,
+    AltivecOp, BuiltinClass, BuiltinSpec, CheckedKind, ComplexKind, ElementwiseKind, FpConstKind, FpPredicate, Guard, OverflowOp, PrismKind, Proto, ScalarKind,
     TySpec, VaKind, builtin_class, builtin_spec,
 };
 pub(crate) use prototypes::builtin_prototype;
@@ -355,6 +355,14 @@ pub enum CheckedExprKind<'a> {
     /// prism scalar-to-vector splat (`-fprism`): `expr` (a scalar) is
     /// broadcast to this node's vector type (`v.xy = 1.0f`).
     Splat { expr: &'a CheckedExpr<'a> },
+    /// A PowerPC AltiVec builtin (`__builtin_vec_*`): the operation
+    /// plus its checked operands. `aux` carries folded constants
+    /// (selector bytes for perm/sld, a lane index, an immediate).
+    Altivec {
+        op: crate::check::builtins::AltivecOp,
+        args: &'a [CheckedExpr<'a>],
+        aux: Option<&'a [u32]>,
+    },
 }
 
 // ---- small type predicates (free functions; no Sema state needed) ----

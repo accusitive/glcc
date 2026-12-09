@@ -3028,6 +3028,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             CheckedExprKind::PrismSample { coord, .. } => self.check_flow_expr(coord, labels, gotos, scope, fv),
             CheckedExprKind::Splat { expr } => self.check_flow_expr(expr, labels, gotos, scope, fv),
+            CheckedExprKind::Altivec { args, .. } => {
+                for a in *args {
+                    self.check_flow_expr(a, labels, gotos, scope, fv);
+                }
+            }
             // Taking a label's address is a use of it, checked exactly
             // like a `goto`: the label must exist in this function.
             CheckedExprKind::LabelAddr(name) => gotos.push((*name, expr.span)),
@@ -5280,6 +5285,22 @@ impl<'a, 'b> Parser<'a, 'b> {
             if self.peek_ext("__signed__") {
                 self.tokens.advance();
                 ds.type_specifier.push(TypeSpecifier::Signed);
+                continue;
+            }
+            // AltiVec `__vector` element prefix and the `__pixel`
+            // element type (`__vector __pixel` is `vec_pixel8`).
+            if self.peek_ext("__vector") {
+                self.tokens.advance();
+                ds.vector = true;
+                if matches!(self.tokens.peek_val(), Some(Token::Keyword(Keyword::_Bool))) || self.peek_ext("bool") {
+                    self.tokens.advance();
+                    ds.vector_bool = true;
+                }
+                continue;
+            }
+            if self.peek_ext("__pixel") {
+                self.tokens.advance();
+                ds.type_specifier.push(TypeSpecifier::Builtin(Ty::UnsignedShort));
                 continue;
             }
             // MSVC calling-convention keywords (`vadefs.h`:
@@ -7899,6 +7920,32 @@ impl<'a, 'b> Parser<'a, 'b> {
         }
         let span = specs.span().merge(decl.span());
         let base = self.unwrap_diag(resolve_type_specifiers(&specs.type_specifier, span));
+        let base = if specs.vector {
+            // `__vector T` (and `__vector bool T`, whose element is
+            // the unsigned counterpart of T): a 16-byte AltiVec type.
+            let elem = if specs.vector_bool {
+                match base.unqualified() {
+                    Ty::Char | Ty::SignedChar | Ty::Bool => Ty::UnsignedChar,
+                    Ty::Short => Ty::UnsignedShort,
+                    Ty::Int => Ty::UnsignedInt,
+                    Ty::Long => Ty::UnsignedLong,
+                    Ty::LongLong => Ty::UnsignedLongLong,
+                    _ => base.clone(),
+                }
+            } else {
+                base.clone()
+            };
+            let elem = elem.unqualified().clone();
+            match self.sema.type_size(&elem, self.intern) {
+                Some(elem_size) if elem_size > 0 && 16 % elem_size == 0 && matches!(elem, Ty::Bool | Ty::Char | Ty::SignedChar | Ty::UnsignedChar | Ty::Short | Ty::UnsignedShort | Ty::Int | Ty::UnsignedInt | Ty::Long | Ty::UnsignedLong | Ty::LongLong | Ty::UnsignedLongLong | Ty::Float | Ty::Double | Ty::Float16) => Ty::Vector {
+                    elem: Box::new(elem),
+                    len: (16 / elem_size) as u32,
+                },
+                _ => return self.fail(span, "`__vector` applies to an integer or floating-point type that fills 16 bytes"),
+            }
+        } else {
+            base
+        };
         // Base qualifiers (`const int`) wrap the base type; declarator
         // operators build outside them, so `const int *p` is a pointer
         // to const int. `restrict` in the specifiers must land on a
@@ -8696,6 +8743,10 @@ pub struct DeclarationSpecifiers {
     /// Atomic semantics are not modeled; N3693 excludes atomic types
     /// from implicit `constexpr`, so the spelling is tracked here.
     pub(crate) atomic: bool,
+    /// AltiVec `__vector` prefix: wrap the element type in a
+    /// 16-byte vector (`__vector bool T` sets `vector_bool`).
+    pub(crate) vector: bool,
+    pub(crate) vector_bool: bool,
     /// GNU attributes interleaved with the specifiers
     /// (`__attribute__((weak)) int x;`): declaration-level effects
     /// (`weak` here) apply to every declarator in the list.

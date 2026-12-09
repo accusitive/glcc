@@ -437,6 +437,109 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
             let s = ops_reg(inst, 0);
             word(out, 0x7C08_03A6 | (s as u32) << 21);
         }
+        Op::VLoad | Op::VStore => {
+            let rt = ops_reg(inst, 0);
+            let Operand::Mem(m) = &inst.ops[1] else {
+                panic!("glcc native backend: vmx load/store without a memory operand")
+            };
+            vmx_load_store(out, rt, m, op_of(inst.op) == Op::VStore);
+        }
+        Op::VMovRR => {
+            // `vor`: also the vector-or op (selection emits it with
+            // two distinct sources; moves repeat one source).
+            let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
+            word(out, 0x1000_0484 | (d as u32) << 21 | (a as u32) << 16 | (b as u32) << 11);
+        }
+        Op::VAddI | Op::VSubI => {
+            let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
+            let base = match (op_of(inst.op), inst.width) {
+                (Op::VAddI, Width::W8) => 0x1000_0000,
+                (Op::VAddI, Width::W16) => 0x1000_0040,
+                (Op::VAddI, Width::W32) => 0x1000_0080,
+                (Op::VSubI, Width::W8) => 0x1000_0400,
+                (Op::VSubI, Width::W16) => 0x1000_0440,
+                (Op::VSubI, Width::W32) => 0x1000_0480,
+                (op, w) => panic!("glcc native backend: vector add/sub {op:?} at width {w:?}"),
+            };
+            vx3(out, base, d, a, b);
+        }
+        Op::VFAdd => vx3m(inst, out, 0x1000_000A),
+        Op::VFSub => vx3m(inst, out, 0x1000_004A),
+        Op::VFMul => {
+            let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
+            word(out, 0x1000_04C4); // vxor v0, v0, v0 (scratch zero)
+            // vmaddfp vd, va, vb, v0: addend field (bits 11-15) is v0.
+            word(out, 0x1000_002E | (d as u32) << 21 | (a as u32) << 16 | (b as u32) << 6);
+        }
+        Op::VAnd => vx3m(inst, out, 0x1000_0404),
+        Op::VAndc => vx3m(inst, out, 0x1000_0444),
+        Op::VXor => vx3m(inst, out, 0x1000_04C4),
+        Op::VNor => vx3m(inst, out, 0x1000_0504),
+        Op::VCmpGtU | Op::VCmpGtS | Op::VCmpEq => {
+            let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
+            let base = match (op_of(inst.op), inst.width) {
+                (Op::VCmpGtU, Width::W8) => 0x1000_0206,
+                (Op::VCmpGtU, Width::W16) => 0x1000_0246,
+                (Op::VCmpGtU, Width::W32) => 0x1000_0286,
+                (Op::VCmpGtS, Width::W8) => 0x1000_0306,
+                (Op::VCmpGtS, Width::W16) => 0x1000_0346,
+                (Op::VCmpGtS, Width::W32) => 0x1000_0386,
+                (Op::VCmpEq, Width::W8) => 0x1000_0006,
+                (Op::VCmpEq, Width::W16) => 0x1000_0046,
+                (Op::VCmpEq, Width::W32) => 0x1000_0086,
+                (op, w) => panic!("glcc native backend: vector compare {op:?} at width {w:?}"),
+            };
+            vx3(out, base, d, a, b);
+        }
+        Op::VCmpGtF => vx3m(inst, out, 0x1000_02C6),
+        Op::VCmpEqF => vx3m(inst, out, 0x1000_00C6),
+        Op::VSplat => {
+            let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
+            let base = match inst.width {
+                Width::W8 => 0x1000_020C,
+                Width::W16 => 0x1001_024C,
+                Width::W32 => 0x1002_028C,
+                w => panic!("glcc native backend: vsplat at width {w:?}"),
+            };
+            word(out, base | (d as u32) << 21 | (s as u32) << 11);
+        }
+        Op::VSplatI => {
+            let d = ops_reg(inst, 0);
+            let imm = ops_imm(inst, 1) as u32 & 31;
+            let base = match inst.width {
+                Width::W8 => 0x1000_030C,
+                Width::W16 => 0x1000_034C,
+                Width::W32 => 0x1000_038C,
+                w => panic!("glcc native backend: vspltis at width {w:?}"),
+            };
+            word(out, base | (d as u32) << 21 | imm << 16);
+        }
+        Op::VSel | Op::VPerm => {
+            let (d, a, b, c) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2), ops_reg(inst, 3));
+            let base = if op_of(inst.op) == Op::VSel { 0x1000_002A } else { 0x1000_002B };
+            word(out, base | (d as u32) << 21 | (a as u32) << 16 | (b as u32) << 11 | (c as u32) << 6);
+        }
+        Op::VShl | Op::VSrl | Op::VSra => {
+            let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
+            let base = match (op_of(inst.op), inst.width) {
+                (Op::VShl, Width::W8) => 0x1000_0104,
+                (Op::VShl, Width::W16) => 0x1000_0144,
+                (Op::VShl, Width::W32) => 0x1000_0184,
+                (Op::VSrl, Width::W8) => 0x1000_0204,
+                (Op::VSrl, Width::W16) => 0x1000_0244,
+                (Op::VSrl, Width::W32) => 0x1000_0284,
+                (Op::VSra, Width::W8) => 0x1000_0304,
+                (Op::VSra, Width::W16) => 0x1000_0344,
+                (Op::VSra, Width::W32) => 0x1000_0384,
+                (op, w) => panic!("glcc native backend: vector shift {op:?} at width {w:?}"),
+            };
+            vx3(out, base, d, a, b);
+        }
+        Op::VLvsl | Op::VLvsr => {
+            let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
+            let base = if op_of(inst.op) == Op::VLvsl { 0x7C00_000C } else { 0x7C00_004C };
+            word(out, base | (d as u32) << 21 | (s as u32) << 11);
+        }
         Op::Bswap => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
             let addr = scratch_addr(f, out);
@@ -634,6 +737,28 @@ fn mem_base(m: &crate::machine::MemOperand) -> u8 {
     }
 }
 
+fn vx3(out: &mut EncOut, base: u32, d: u8, a: u8, b: u8) {
+    word(out, base | (d as u32) << 21 | (a as u32) << 16 | (b as u32) << 11);
+}
+
+fn vx3m(inst: &MInst, out: &mut EncOut, base: u32) {
+    let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
+    vx3(out, base, d, a, b);
+}
+
+fn vmx_load_store(out: &mut EncOut, rt: u8, m: &crate::machine::MemOperand, is_store: bool) {
+    assert!(m.index.is_none() && m.sym.is_none(), "glcc native backend: vmx spill addressing");
+    let base = mem_base(m);
+    let addr = if m.disp == 0 {
+        base
+    } else {
+        add_imm(out, regs::SCRATCH, base, m.disp);
+        regs::SCRATCH
+    };
+    let opcode = if is_store { 0x7C00_01CE } else { 0x7C00_00CE };
+    word(out, opcode | (rt as u32) << 21 | (addr as u32) << 11);
+}
+
 fn load_store(out: &mut EncOut, rt: u8, m: &crate::machine::MemOperand, width: Width, float: bool, is_store: bool) {
     assert!(m.index.is_none(), "glcc native backend: indexed load/store not supported");
     assert!(m.sym.is_none(), "glcc native backend: symbolic load/store not supported");
@@ -686,10 +811,10 @@ fn store_disp(out: &mut EncOut, base_word: u32, rt: u8, base: u8, disp: i64) {
 
 /// Address of the target-private 8-byte scratch slot, returned in r11.
 /// The slot sits just below the saved callee registers: layout reserves
-/// `8 + 8*saved + extra` bytes under the frame pointer, with the extra
-/// 8 bytes dedicated to this scratch.
+/// the saved-callee area plus the extra 8 bytes dedicated to this
+/// scratch under the frame pointer.
 fn scratch_addr(f: &MFunction, out: &mut EncOut) -> u8 {
-    let disp = -(16 + 8 * f.frame.saved_callee as i64);
+    let disp = -(16 + f.frame.saved_callee_bytes as i64);
     add_imm(out, regs::SCRATCH, regs::R31, disp);
     regs::SCRATCH
 }
@@ -704,10 +829,15 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         (Reg::P(d), Reg::P(s)) if d.class == crate::machine::RegClass::Vec => {
             word(out, 0xFC00_0090 | (d.hw as u32) << 21 | (s.hw as u32) << 11);
         }
+        (Reg::P(d), Reg::P(s)) if d.class == crate::machine::RegClass::Vmx => {
+            word(out, 0x1000_0484 | (d.hw as u32) << 21 | (s.hw as u32) << 16 | (s.hw as u32) << 11);
+        }
         (Reg::P(d), Reg::P(s)) => mr(out, d.hw, s.hw),
         (Reg::P(d), Reg::Spill(s)) => {
             let m = fp_spill(f, s);
-            if d.class == crate::machine::RegClass::Vec {
+            if d.class == crate::machine::RegClass::Vmx {
+                vmx_load_store(out, d.hw, &m, false);
+            } else if d.class == crate::machine::RegClass::Vec {
                 load_store(out, d.hw, &m, Width::W64, true, false);
             } else {
                 load_store(out, d.hw, &m, Width::W64, false, false);
@@ -715,7 +845,9 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         (Reg::Spill(s), Reg::P(src)) => {
             let m = fp_spill(f, s);
-            if src.class == crate::machine::RegClass::Vec {
+            if src.class == crate::machine::RegClass::Vmx {
+                vmx_load_store(out, src.hw, &m, true);
+            } else if src.class == crate::machine::RegClass::Vec {
                 load_store(out, src.hw, &m, Width::W64, true, true);
             } else {
                 load_store(out, src.hw, &m, Width::W64, false, true);
@@ -764,6 +896,9 @@ mod tests {
     }
     fn v(hw: u8) -> Operand {
         Operand::Reg(Reg::P(PReg::vec(hw)))
+    }
+    fn x(hw: u8) -> Operand {
+        Operand::Reg(Reg::P(PReg::vmx(hw)))
     }
     fn imm(i: i64) -> Operand {
         Operand::Imm(i)
@@ -903,6 +1038,33 @@ mod tests {
             &enc1(m(Op::Blr, Width::W64, vec![g(9)])),
             &[0x7D2B_4B78, 0xE92B_0000, 0xE84B_0008, 0xE96B_0010, 0x7D29_03A6, 0x4E80_0421],
         );
+    }
+
+    #[test]
+    fn vmx_words() {
+        // Words harvested from ppu-lv2-as output for (v3, v4, v5, v6).
+        expect(&enc1(m(Op::VLoad, Width::W128, vec![x(3), mem(4, 0)])), &[0x7C60_20CE]);
+        expect(&enc1(m(Op::VStore, Width::W128, vec![x(3), mem(4, 0)])), &[0x7C60_21CE]);
+        expect(&enc1(m(Op::VLvsl, Width::W128, vec![x(3), g(4)])), &[0x7C60_200C]);
+        expect(&enc1(m(Op::VMovRR, Width::W128, vec![x(3), x(4), x(5)])), &[0x1064_2C84]);
+        expect(&enc1(m(Op::VAddI, Width::W32, vec![x(3), x(4), x(5)])), &[0x1064_2880]);
+        expect(&enc1(m(Op::VAddI, Width::W8, vec![x(3), x(4), x(5)])), &[0x1064_2800]);
+        expect(&enc1(m(Op::VSubI, Width::W16, vec![x(3), x(4), x(5)])), &[0x1064_2C40]);
+        expect(&enc1(m(Op::VFAdd, Width::W32, vec![x(3), x(4), x(5)])), &[0x1064_280A]);
+        expect(&enc1(m(Op::VFSub, Width::W32, vec![x(3), x(4), x(5)])), &[0x1064_284A]);
+        // Cell VMX has no vmulfp: vxor-zero then vmaddfp vd,va,vb,v0.
+        expect(&enc1(m(Op::VFMul, Width::W32, vec![x(3), x(4), x(5)])), &[0x1000_04C4, 0x1064_016E]);
+        expect(&enc1(m(Op::VCmpGtU, Width::W32, vec![x(3), x(4), x(5)])), &[0x1064_2A86]);
+        expect(&enc1(m(Op::VCmpGtS, Width::W8, vec![x(3), x(4), x(5)])), &[0x1064_2B06]);
+        expect(&enc1(m(Op::VCmpEq, Width::W16, vec![x(3), x(4), x(5)])), &[0x1064_2846]);
+        expect(&enc1(m(Op::VCmpGtF, Width::W32, vec![x(3), x(4), x(5)])), &[0x1064_2AC6]);
+        expect(&enc1(m(Op::VSel, Width::W128, vec![x(3), x(4), x(5), x(6)])), &[0x1064_29AA]);
+        expect(&enc1(m(Op::VPerm, Width::W128, vec![x(3), x(4), x(5), x(6)])), &[0x1064_29AB]);
+        expect(&enc1(m(Op::VSplat, Width::W32, vec![x(3), g(4)])), &[0x1062_228C]);
+        expect(&enc1(m(Op::VSplat, Width::W8, vec![x(3), g(4)])), &[0x1060_220C]);
+        expect(&enc1(m(Op::VSplatI, Width::W32, vec![x(3), imm(-1)])), &[0x107F_038C]);
+        expect(&enc1(m(Op::VShl, Width::W16, vec![x(3), x(4), x(5)])), &[0x1064_2944]);
+        expect(&enc1(m(Op::VSra, Width::W8, vec![x(3), x(4), x(5)])), &[0x1064_2B04]);
     }
 
     #[test]

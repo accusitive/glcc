@@ -54,7 +54,17 @@ pub fn image_to_big(ty: &Ty, bytes: &mut [u8]) {
                 reverse(&mut bytes[start..end], 8);
             }
         }
-        Ty::Vector { elem, .. } => image_to_big(elem, bytes),
+        Ty::Vector { elem, lanes } => {
+            let stride = elem.size_bytes().max(1) as usize;
+            for i in 0..*lanes as usize {
+                let start = i * stride;
+                if start >= bytes.len() {
+                    break;
+                }
+                let end = (start + stride).min(bytes.len());
+                image_to_big(elem, &mut bytes[start..end]);
+            }
+        }
         Ty::Void | Ty::BuiltinVaList { .. } => {}
     }
 }

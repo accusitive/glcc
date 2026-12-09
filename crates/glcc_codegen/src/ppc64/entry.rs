@@ -43,7 +43,18 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             ));
             gp_pins.push((k, vr));
         }
-        let final_slot = variadic_params(sel, mir, &params, sret, &mut deferred);
+        let mut final_slot = variadic_params(sel, mir, &params, sret, &mut deferred);
+        // Functions fetching vector `va_arg`s start the anonymous
+        // area on a 16-byte boundary (even slot); scalar-only
+        // variadics keep the unrounded slot (see ppu-lv2-gcc dumps
+        // for f1/vsum in docs/ps3.md).
+        let fetches_vector = mir.insts.iter().any(|i| {
+            matches!(&i.kind, glcc_mir::InstKind::VaArg { .. })
+                && i.result.is_some_and(|r| super::vmx::is_vector(&mir.values[r].ty))
+        });
+        if fetches_vector {
+            final_slot = final_slot.div_ceil(2) * 2;
+        }
         sel.va_overflow_disp = abi::param_slot_disp(final_slot);
     } else {
         ordinary_params(sel, mir, &params, sret, &mut deferred);
@@ -98,7 +109,9 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             }
             Deferred::LoadScalar { dst, ty, disp } => {
                 let is_float = matches!(ty, Ty::Float(_));
-                let (op, width) = if is_float {
+                let (op, width) = if super::vmx::is_vector(&ty) {
+                    (Op::VLoad, Width::W128)
+                } else if is_float {
                     (Op::FLoad, if matches!(ty, Ty::Float(FloatKind::F64)) { Width::W64 } else { Width::W32 })
                 } else {
                     (Op::Load, value_width(&ty))
@@ -161,10 +174,13 @@ fn piece_shift_bits(total: u64) -> i64 {
 fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bool, deferred: &mut Vec<Deferred>) {
     let mut stack: Vec<(Value, Ty, i64)> = Vec::new();
     let mut fp = 0usize;
+    let mut vmx = 0usize;
     let mut slot = sret as usize;
     for &p in params {
         let ty = mir.values[p].ty.clone();
-        match sel.isa.abi().param_loc(slot, fp, &ty) {
+        slot = abi::param_slot_pad(slot, &ty);
+        let budget = if super::vmx::is_vector(&ty) { vmx } else { fp };
+        match sel.isa.abi().param_loc(slot, budget, &ty) {
             ParamLoc::Stack => {
                 let disp = if ty.is_aggregate() {
                     abi::param_slot_disp(slot)
@@ -172,13 +188,21 @@ fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
                     abi::scalar_slot_disp(slot, ty.size_bytes())
                 };
                 stack.push((p, ty.clone(), disp));
-                slot += if ty.is_aggregate() { abi::aggregate_slots(&ty).max(1) } else { 1 };
+                slot += if super::vmx::is_vector(&ty) {
+                    2
+                } else if ty.is_aggregate() {
+                    abi::aggregate_slots(&ty).max(1)
+                } else {
+                    1
+                };
             }
             ParamLoc::Reg(preg) => {
-                if preg.class == crate::machine::RegClass::Vec {
-                    fp += 1;
+                match preg.class {
+                    crate::machine::RegClass::Vec => fp += 1,
+                    crate::machine::RegClass::Vmx => vmx += 1,
+                    crate::machine::RegClass::Gpr => {}
                 }
-                slot += 1;
+                slot += if super::vmx::is_vector(&ty) { 2 } else { 1 };
             }
             ParamLoc::Regs(pregs, n) => {
                 for preg in pregs.iter().take(n as usize) {
@@ -192,10 +216,13 @@ fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
     }
 
     fp = 0;
+    vmx = 0;
     slot = sret as usize;
     for &p in params {
         let ty = mir.values[p].ty.clone();
-        match sel.isa.abi().param_loc(slot, fp, &ty) {
+        slot = abi::param_slot_pad(slot, &ty);
+        let budget = if super::vmx::is_vector(&ty) { vmx } else { fp };
+        match sel.isa.abi().param_loc(slot, budget, &ty) {
             ParamLoc::Reg(preg) => {
                 let vr = sel.value_vreg(mir, p);
                 sel.emit(MInst::new(
@@ -203,10 +230,12 @@ fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
                     Width::W64,
                     smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(preg))],
                 ));
-                if preg.class == crate::machine::RegClass::Vec {
-                    fp += 1;
+                match preg.class {
+                    crate::machine::RegClass::Vec => fp += 1,
+                    crate::machine::RegClass::Vmx => vmx += 1,
+                    crate::machine::RegClass::Gpr => {}
                 }
-                slot += 1;
+                slot += if super::vmx::is_vector(&ty) { 2 } else { 1 };
             }
             ParamLoc::Regs(pregs, n) => {
                 // Pieces are moved a whole doubleword at a time, so the
@@ -271,8 +300,30 @@ fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
 fn variadic_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bool, deferred: &mut Vec<Deferred>) -> usize {
     let mut slot = sret as usize;
     let mut fp = 0usize;
+    let mut vmx = 0usize;
     for &p in params {
         let ty = mir.values[p].ty.clone();
+        slot = abi::param_slot_pad(slot, &ty);
+        if super::vmx::is_vector(&ty) {
+            let vr = sel.value_vreg(mir, p);
+            if vmx < regs::VMX_ARG_REGS.len() {
+                let preg = regs::VMX_ARG_REGS[vmx];
+                vmx += 1;
+                sel.emit(MInst::new(
+                    OpId::MOVE,
+                    Width::W128,
+                    smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(preg))],
+                ));
+            } else {
+                deferred.push(Deferred::LoadScalar {
+                    dst: vr,
+                    ty: ty.clone(),
+                    disp: abi::param_slot_disp(slot),
+                });
+            }
+            slot += 2;
+            continue;
+        }
         let chunks = abi::aggregate_slots(&ty).max(1);
         if ty.is_aggregate() {
             let start = abi::param_slot_disp(slot);

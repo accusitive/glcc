@@ -78,7 +78,7 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     }
     let cur = load_cur(sel, mir, ap);
 
-    if ty.is_aggregate() {
+    if ty.is_aggregate() || super::vmx::is_vector(&ty) {
         let align = glcc_mir::ty::ty_align(&ty).max(1);
         let mut ptr = cur;
         if align > 8 {
@@ -100,7 +100,9 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ptr = rounded;
         }
         let slot = sel.slot(ty.size_bytes().max(1) as u32, align.max(8) as u32);
-        sel.set_slot(res, slot);
+        if !super::vmx::is_vector(&ty) {
+            sel.set_slot(res, slot);
+        }
         let dst = crate::machine::MemOperand {
             base: Some(Reg::FI(slot)),
             index: None,
@@ -119,6 +121,12 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             sym: None,
         };
         copy_bytes(sel, &dst, &src, ty.size_bytes(), align.min(8));
+        if super::vmx::is_vector(&ty) {
+            // Vector results live in VMX registers, not slots (the
+            // slot is only the copy staging area).
+            let vdst = result_vreg(sel, mir, inst);
+            sel.emit(MInst::new(op_id(Op::VLoad), Width::W128, smallvec::smallvec![Operand::Reg(Reg::V(vdst)), Operand::Mem(dst)]));
+        }
         let next = add_const(sel, ptr, ty.size_bytes().next_multiple_of(8) as i64);
         store_cur(sel, mir, ap, next);
         return true;

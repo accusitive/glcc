@@ -1,6 +1,7 @@
 use super::*;
 use smallvec::SmallVec;
 
+mod altivec;
 mod assign;
 mod binary;
 mod call;
@@ -204,6 +205,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             ),
             fe::check::CheckedExprKind::ShuffleVector { args, indices } => self.lower_shuffle_vector(
                 module, func, frame, funcs, externs, globals, args, indices, mir_ty,
+            ),
+            fe::check::CheckedExprKind::Altivec { op, args, aux } => self.lower_altivec(
+                module, func, frame, funcs, externs, globals, *op, args, *aux, mir_ty,
             ),
             fe::check::CheckedExprKind::StmtExpr { items } => {
                 // GNU statement expression: lower items in order like

@@ -168,6 +168,37 @@ int sw(int x) {
     }
 }
 
+
+typedef __vector float VF4;
+typedef __vector signed int VI4;
+typedef __vector unsigned char VUB16;
+typedef unsigned int VU4 __attribute__((vector_size(16)));
+
+VF4 vaddf(VF4 a, VF4 b) { return a + b; }
+VF4 vmulf(VF4 a, VF4 b) { return a * b; }
+VU4 vaddi(VU4 a, VU4 b) { return a + b; }
+VU4 vmuli(VU4 a, VU4 b) { return a * b; }
+VF4 vshuffle(VF4 a, VF4 b) {
+    VU4 mask = {2, 3, 4, 5};
+    return __builtin_shuffle(a, b, mask);
+}
+long vcmp(VF4 a, VF4 b) {
+    VU4 m = (VU4)(a > b);
+    return m[0] == 0xffffffffu && m[1] == 0 && m[2] == 0xffffffffu && m[3] == 0;
+}
+long vvariadic(int n, ...) {
+    __builtin_va_list ap;
+    __builtin_va_start(ap, n);
+    VF4 s = (VF4){0, 0, 0, 0};
+    for (int i = 0; i < n; i++)
+        s = s + __builtin_va_arg(ap, VF4);
+    __builtin_va_end(ap);
+    return (long)(s[0] + s[3]);
+}
+struct SV { VF4 v; long x; };
+long usesv(struct SV s) { return (long)s.v[2] + s.x; }
+struct SV mksv(VF4 v, long x) { struct SV s; s.v = v; s.x = x; return s; }
+
 int main(void) {
     /* Data model: ILP32 with 64-bit registers. */
     if (sizeof(long) != 4) return 100;
@@ -252,6 +283,78 @@ int main(void) {
         if ((double)(ld * 2.0L) != 3.0) return 37;
     }
 
+
+    {
+        VF4 a = {1, 2, 3, 4};
+        VF4 b = {10, 20, 30, 40};
+        VF4 c = vaddf(a, b);
+        if (c[0] != 11 || c[1] != 22 || c[2] != 33 || c[3] != 44) return 40;
+        VF4 d = vmulf(a, b);
+        if (d[0] != 10 || d[3] != 160) return 41;
+        VU4 e = vaddi((VU4){1, 2, 3, 4}, (VU4){100, 200, 300, 400});
+        if (e[2] != 303) return 42;
+        VU4 f = vmuli((VU4){3, 4, 5, 6}, (VU4){10, 10, 10, 10});
+        if (f[1] != 40 || f[3] != 60) return 43;
+        VF4 h = vshuffle(a, b);
+        if (h[0] != 3 || h[1] != 4 || h[2] != 10 || h[3] != 20) return 45;
+        if (vcmp(a, (VF4){0, 5, 1, 9}) != 1) return 46;
+        if (vvariadic(2, a, b) != 11 + 44) return 47;
+        if (usesv(mksv(a, 5)) != 8) return 48;
+        VF4 lit = {7, 8, 9, 10};
+        if (lit[2] != 9) return 49;
+        VUB16 ub = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
+        VUB16 ub2 = {16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
+        VUB16 uc = ub + ub2;
+        if (uc[0] != 17 || uc[15] != 17) return 50;
+    }
+
+    {
+        VF4 a = {1, 2, 3, 4};
+        VF4 b = {10, 20, 30, 40};
+        VF4 c = __builtin_vec_add(a, b);
+        if (c[0] != 11 || c[3] != 44) return 60;
+        VF4 d = __builtin_vec_madd(a, b, (VF4){1, 1, 1, 1});
+        if (d[0] != 11 || d[2] != 91) return 61;
+        VF4 e = __builtin_vec_perm(a, b, (VUB16){16, 17, 18, 19, 20, 21, 22, 23, 0, 1, 2, 3, 4, 5, 6, 7});
+        if (e[0] != 10 || e[1] != 20 || e[2] != 1 || e[3] != 2) return 62;
+        VF4 f = __builtin_vec_sel(a, b, (VU4){0xffffffffu, 0, 0xffffffffu, 0});
+        if (f[0] != 1 || f[1] != 20 || f[2] != 3 || f[3] != 40) return 63;
+        VU4 h = (VU4)__builtin_vec_cmpgt(a, b);
+        if (h[0] != 0 || h[1] != 0) return 64;
+        VU4 h2 = (VU4)__builtin_vec_cmpgt(b, a);
+        if (h2[0] != 0xffffffffu || h2[3] != 0xffffffffu) return 65;
+        float i1 = __builtin_vec_extract(a, 2);
+        if (i1 != 3) return 66;
+        VF4 j = __builtin_vec_splat(a, 1);
+        if (j[0] != 2 || j[3] != 2) return 67;
+        VF4 k = __builtin_vec_promote(9.0f, 3);
+        if (k[3] != 9 || k[0] != 0) return 68;
+        VI4 l = __builtin_vec_cts((VF4){1.6f, 2.4f, -1.6f, 2.5f});
+        if (l[0] != 2 || l[1] != 2 || l[2] != -2 || l[3] != 2) return 69;
+        VF4 m = __builtin_vec_ctf((VU4){1, 2, 3, 4});
+        if (m[2] != 3) return 70;
+        VU4 n = __builtin_vec_splats(5u);
+        if (n[1] != 5) return 71;
+        VF4 o = __builtin_vec_sld(a, b, 4);
+        if (o[0] != 2 || o[3] != 10) return 72;
+        VF4 pp = __builtin_vec_min(a, b);
+        if (pp[0] != 1 || pp[3] != 4) return 73;
+        VF4 q = __builtin_vec_abs((VF4){-1.5f, 2.5f, -3.5f, 4.5f});
+        if (q[0] != 1.5f || q[2] != 3.5f) return 74;
+        VU4 r = __builtin_vec_sl((VU4){1, 2, 3, 4}, 2);
+        if (r[1] != 8) return 75;
+        VF4 t = __builtin_vec_mergel(a, b);
+        if (t[0] != 1 || t[1] != 10 || t[2] != 2 || t[3] != 20) return 76;
+        VF4 u = __builtin_vec_mergeh(a, b);
+        if (u[0] != 3 || u[1] != 30 || u[2] != 4 || u[3] != 40) return 77;
+        VU4 v = __builtin_vec_ld(0, (const VU4 *)&a);
+        if (v[2] != 0x40400000u) return 78;
+        unsigned char buf[16];
+        __builtin_vec_st((VU4){9, 8, 7, 6}, 0, buf);
+        if (buf[3] != 9 || buf[7] != 8) return 79;
+        VF4 w = __builtin_vec_insert(99.0f, a, 1);
+        if (w[1] != 99 || w[0] != 1) return 80;
+    }
     char src[32], dst[32];
     for (int k = 0; k < 32; k++)
         src[k] = (char)k;

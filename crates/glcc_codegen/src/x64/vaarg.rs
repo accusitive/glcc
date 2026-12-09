@@ -108,7 +108,7 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     let mut piece_off = 0i64;
     for (class, piece_len) in &pieces {
         let (cursor, stride, idx) = match class {
-            crate::machine::RegClass::Vec => {
+            crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => {
                 let i = fp_idx;
                 fp_idx += 1;
                 (fp64, 16, i)

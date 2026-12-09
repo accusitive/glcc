@@ -20,6 +20,9 @@ enum StackArg {
     /// Whole or partial aggregate image at `disp`, copied from
     /// `src_off` for `len` bytes of the source object.
     Aggregate(Value, Ty, i64, i64, u64),
+    /// A VMX vector already homed in frame slot 0 of `len` bytes at
+    /// `src_off`, copied to `disp` in the outgoing area.
+    Homed(u32, i64, u64),
 }
 
 /// Load one doubleword piece of an aggregate argument. The last piece
@@ -124,6 +127,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     }
 
     let mut fp = 0usize;
+    let mut vmx = 0usize;
     let mut reg_args: smallvec::SmallVec<[PReg; 8]> = smallvec::SmallVec::new();
     reg_args.extend(target_preg);
     let mut stack: Vec<StackArg> = Vec::new();
@@ -166,6 +170,37 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             let ty = sig.params.get(idx).cloned().unwrap_or_else(|| mir.values[*arg].ty.clone());
             idx += 1;
             check_no_quad(&ty);
+            slot = abi::param_slot_pad(slot, &ty);
+            if super::vmx::is_vector(&ty) {
+                let vr = sel.value_vreg(mir, *arg);
+                if vmx < regs::VMX_ARG_REGS.len() {
+                    ops.push(Operand::Reg(Reg::V(vr)));
+                    reg_args.push(regs::VMX_ARG_REGS[vmx]);
+                    vmx += 1;
+                }
+                let home = super::vmx::vec_slot(sel);
+                super::vmx::store_vec(sel, vr, home);
+                let addr = crate::machine::MemOperand {
+                    base: Some(Reg::FI(home)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None,
+                };
+                let in_regs = if slot < 8 { (8 - slot).min(2) } else { 0 };
+                for c in 0..in_regs {
+                    let tmp = load_chunk(sel, &addr, 16, c);
+                    ops.push(Operand::Reg(Reg::V(tmp)));
+                    reg_args.push(PReg::gpr(3 + (slot + c) as u8));
+                }
+                if in_regs < 2 {
+                    let disp = abi::param_slot_disp(slot + in_regs);
+                    stack.push(StackArg::Homed(home, disp, 16 - 8 * in_regs as u64));
+                    stack_end = stack_end.max(abi::param_slot_disp(slot + 2));
+                }
+                slot += 2;
+                continue;
+            }
             if ty.is_aggregate() {
                 let chunks = abi::aggregate_slots(&ty).max(1);
                 let total = ty.size_bytes();
@@ -233,17 +268,22 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             let ty = sig.params.get(idx).cloned().unwrap_or_else(|| mir.values[*arg].ty.clone());
             idx += 1;
             check_no_quad(&ty);
+            slot = abi::param_slot_pad(slot, &ty);
             // GP registers are assigned by unified slot (r3+slot),
-            // while FPRs use their own counter; param_loc's first
-            // budget is therefore the slot index here.
-            match sel.isa.abi().param_loc(slot, fp, &ty) {
+            // while FPRs and VMX registers use their own counters;
+            // param_loc's budgets are the slot index and, for
+            // vector parameters, the VMX counter.
+            let budget = if super::vmx::is_vector(&ty) { vmx } else { fp };
+            match sel.isa.abi().param_loc(slot, budget, &ty) {
                 ParamLoc::Reg(preg) => {
-                    if preg.class == crate::machine::RegClass::Vec {
-                        fp += 1;
+                    match preg.class {
+                        crate::machine::RegClass::Vec => fp += 1,
+                        crate::machine::RegClass::Vmx => vmx += 1,
+                        crate::machine::RegClass::Gpr => {}
                     }
                     ops.push(Operand::Reg(Reg::V(sel.value_vreg(mir, *arg))));
                     reg_args.push(preg);
-                    slot += 1;
+                    slot += if super::vmx::is_vector(&ty) { 2 } else { 1 };
                 }
                 ParamLoc::Regs(pregs, n) => {
                     let addr = sel.mem_of(mir, *arg);
@@ -266,7 +306,15 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     slot += chunks;
                 }
                 ParamLoc::Stack => {
-                    if ty.is_aggregate() {
+                    if super::vmx::is_vector(&ty) {
+                        let vr = sel.value_vreg(mir, *arg);
+                        let home = super::vmx::vec_slot(sel);
+                        super::vmx::store_vec(sel, vr, home);
+                        let disp = abi::param_slot_disp(slot);
+                        stack.push(StackArg::Homed(home, disp, 16));
+                        stack_end = stack_end.max(abi::param_slot_disp(slot + 2));
+                        slot += 2;
+                    } else if ty.is_aggregate() {
                         let disp = abi::param_slot_disp(slot);
                         stack.push(StackArg::Aggregate(*arg, ty.clone(), disp, 0, ty.size_bytes()));
                         stack_end = stack_end.max(disp + ty.size_bytes().next_multiple_of(8) as i64);
@@ -345,6 +393,23 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     sym: None,
                 };
                 copy_bytes(sel, &dst, &src, *len, glcc_mir::ty::ty_align(ty).max(1).max(8) as u64);
+            }
+            StackArg::Homed(slot, off, len) => {
+                let src = crate::machine::MemOperand {
+                    base: Some(Reg::FI(*slot)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None,
+                };
+                let dst = crate::machine::MemOperand {
+                    base: Some(Reg::P(sp)),
+                    index: None,
+                    scale: 0,
+                    disp: *off,
+                    sym: None,
+                };
+                copy_bytes(sel, &dst, &src, *len, 8);
             }
         }
     }
