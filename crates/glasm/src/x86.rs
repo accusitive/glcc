@@ -133,13 +133,109 @@ impl Backend for X86Backend {
     }
 }
 
+/// Scan an instruction's prefix bytes (legacy, then REX2 `D5 xx`
+/// or EVEX `62 ..`, then REX) returning
+/// (has_rex2, has_rex, opcode byte, is_evex).
+fn scan_insn_prefixes(data: &[u8], f: &Fixup) -> (bool, bool, u8, bool) {
+    let start = (f.offset - f.at as i64).max(0) as usize;
+    let mut i = start;
+    while i < data.len() && matches!(data[i], 0xf0 | 0xf2 | 0xf3 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0x66 | 0x67) {
+        i += 1;
+    }
+    if i < data.len() && data[i] == 0x62 {
+        // EVEX: opcode follows the four prefix bytes.
+        let op = data.get(i + 4).copied().unwrap_or(0);
+        return (false, false, op, true);
+    }
+    let mut rex2 = false;
+    if i < data.len() && data[i] == 0xd5 {
+        rex2 = true;
+        i += 2;
+    }
+    let mut rex = false;
+    if i < data.len() && (0x40..=0x4f).contains(&data[i]) {
+        rex = true;
+        i += 1;
+    }
+    (rex2, rex, data.get(i).copied().unwrap_or(0), false)
+}
+
 impl X86Backend {
     /// The ELF relocation type for one field, following GNU as: PLT32
     /// for branches to symbols, PC32 for other PC-relative fields,
     /// 32S only for instruction fields against undefined symbols
     /// (data fields and defined symbols take plain 32).
-    fn reloc_type(&self, f: &Fixup, symbol_target: bool, undefined_target: bool, force_pcrel: bool) -> u32 {
+    /// ELF relocation type for an `@suffix` (@GOTPCRELX-style) field.
+    fn x86_mod_type(&self, data: &[u8], f: &Fixup, kind: crate::expr::ModKind) -> u32 {
         use object::elf::*;
+        use crate::expr::ModKind;
+        match kind {
+            ModKind::Plt => R_X86_64_PLT32.0,
+            ModKind::Gotpcrel => {
+                if f.size == 8 {
+                    // R_X86_64_GOTPC64 (28; the object crate's
+                    // GOTPC64 constant is 29, GNU as emits 28).
+                    return 28;
+                }
+                if f.size == 4 && f.pcrel {
+                    // Relaxable rip-relative forms take the X types:
+                    // REX2 selects CODE_4, a plain REX prefix selects
+                    // REX_GOTPCRELX, bare forms GOTPCRELX.
+                    let (rex2, rex, op, evex) = scan_insn_prefixes(data, f);
+                    if op == 0x8b || op == 0xff || ((rex || rex2 || evex) && op == 0x03) {
+                        return if evex {
+                            R_X86_64_CODE_6_GOTPCRELX.0
+                        } else if rex2 {
+                            R_X86_64_CODE_4_GOTPCRELX.0
+                        } else if rex {
+                            R_X86_64_REX_GOTPCRELX.0
+                        } else {
+                            R_X86_64_GOTPCRELX.0
+                        };
+                    }
+                }
+                R_X86_64_GOTPCREL.0
+            }
+            ModKind::Got => if f.size == 8 { R_X86_64_GOT64.0 } else { R_X86_64_GOT32.0 },
+            ModKind::Gotoff => R_X86_64_GOTOFF64.0,
+            ModKind::Gotplt => R_X86_64_GOTPLT64.0,
+            ModKind::TlsGd => R_X86_64_TLSGD.0,
+            ModKind::TlsLd => R_X86_64_TLSLD.0,
+            ModKind::TlsDesc => {
+                let (rex2, _, _, evex) = scan_insn_prefixes(data, f);
+                if evex {
+                    R_X86_64_CODE_6_GOTPC32_TLSDESC.0
+                } else if rex2 {
+                    R_X86_64_CODE_4_GOTPC32_TLSDESC.0
+                } else {
+                    R_X86_64_GOTPC32_TLSDESC.0
+                }
+            }
+            ModKind::TlsDescCall => R_X86_64_TLSDESC_CALL.0,
+            ModKind::SLong32S => R_X86_64_32S.0,
+            ModKind::TlsLe => if f.size == 8 { R_X86_64_TPOFF64.0 } else { R_X86_64_TPOFF32.0 },
+            ModKind::TlsDm => if f.size == 8 { R_X86_64_DTPOFF64.0 } else { R_X86_64_DTPOFF32.0 },
+            ModKind::Tpoff => if f.size == 8 { R_X86_64_TPOFF64.0 } else { R_X86_64_TPOFF32.0 },
+            ModKind::Dtpoff => if f.size == 8 { R_X86_64_DTPOFF64.0 } else { R_X86_64_DTPOFF32.0 },
+            ModKind::Gottpoff | ModKind::Gotntpoff | ModKind::Indntpoff => {
+                let (rex2, _, _, evex) = scan_insn_prefixes(data, f);
+                if evex {
+                    R_X86_64_CODE_6_GOTTPOFF.0
+                } else if rex2 {
+                    R_X86_64_CODE_4_GOTTPOFF.0
+                } else {
+                    R_X86_64_GOTTPOFF.0
+                }
+            }
+            _ => R_X86_64_32.0,
+        }
+    }
+
+    fn reloc_type(&self, f: &Fixup, symbol_target: bool, undefined_target: bool, force_pcrel: bool, mod_type: Option<u32>) -> u32 {
+        use object::elf::*;
+        if let Some(t) = mod_type {
+            return t;
+        }
         if f.pcrel || force_pcrel {
             return match f.size {
                 4 if f.layout == crate::encoding::FieldLayout::X86Branch && symbol_target => R_X86_64_PLT32.0,
@@ -174,6 +270,48 @@ impl X86Backend {
 
     fn finalize_one(&self, data: &mut [u8], f: &Fixup, symbols: &[crate::assemble::Symbol], relocs: &mut Vec<Reloc>) -> Result<(), Vec<String>> {
         let pos = f.offset as usize;
+        // Plain references to _GLOBAL_OFFSET_TABLE_ take the
+        // GOTPC32/GOTPC64 relocation types in GNU as.
+        let got_sym_type = {
+            let sym_name = match &f.val {
+                RValue::ExternRef { sym, .. } | RValue::RelDiffExtern { sym, .. } => Some(symbols[*sym].name.as_str()),
+                RValue::SectVal { sym: Some(i), .. } | RValue::RelDiff { sym: Some(i), .. } => Some(symbols[*i].name.as_str()),
+                _ => None,
+            };
+            if sym_name == Some("_GLOBAL_OFFSET_TABLE_") {
+                Some(if f.size == 8 { 28 } else { 26 })
+            } else {
+                None
+            }
+        };
+        // `@PLT` on a branch to a symbol defined in this object
+        // resolves to a plain PC32 section reference (immediate
+        // and data forms keep PLT32).
+        let plt_defined = f.pcrel && matches!(&f.val, RValue::SectVal { .. });
+        let mod_type = if let crate::encoding::FieldLayout::X86Mod(kind) = f.layout {
+            if kind == crate::expr::ModKind::Plt && plt_defined {
+                // `foo@PLT` to a symbol defined in this object
+                // resolves to a plain PC32 section reference.
+                None
+            } else {
+            // `.slong` diff expressions stay PC-relative (32S only
+            // for plain references), and the GOT symbol type wins
+            // over the `.slong` wrapper.
+            if kind == crate::expr::ModKind::SLong32S
+                && matches!(f.val, RValue::RelDiff { .. } | RValue::RelDiffExtern { .. })
+            {
+                got_sym_type
+            } else if kind == crate::expr::ModKind::SLong32S && got_sym_type.is_some() {
+                got_sym_type
+            } else {
+                Some(self.x86_mod_type(data, f, kind))
+            }
+            }
+        } else {
+            got_sym_type
+        };
+        // GOTPC32 instruction-immediate fields carry addend +2.
+        let got_imm_adj: i64 = if mod_type == Some(26) && f.insn.is_some() && !f.pcrel { 2 } else { 0 };
         match &f.val {
             RValue::Const(v) => {
                 if !fits_signed(*v, f.size) && !fits_unsigned(*v, f.size) {
@@ -198,8 +336,8 @@ impl X86Backend {
                     // fold into their section, like GNU as.
                     let named = sym.filter(|&i| symbols[i].global || symbols[i].extern_);
                     let (target, addend) = match named {
-                        Some(i) => (Target::Symbol(i), f.reloc_addend(off - symbols[i].value)),
-                        None => (Target::Section(*target), f.reloc_addend(*off)),
+                        Some(i) => (Target::Symbol(i), f.reloc_addend(off - symbols[i].value) + got_imm_adj),
+                        None => (Target::Section(*target), f.reloc_addend(*off) + got_imm_adj),
                     };
                     relocs.push(Reloc {
                         section: f.section,
@@ -209,7 +347,7 @@ impl X86Backend {
                         addend,
                         target,
                         r_type: 0,
-                        elf_type: self.reloc_type(f, named.is_some(), false, false),
+                        elf_type: self.reloc_type(f, named.is_some(), false, false, mod_type),
                     });
                     Ok(())
                 }
@@ -221,12 +359,12 @@ impl X86Backend {
                     offset: f.offset,
                     size: f.size,
                     pcrel: f.pcrel,
-                    addend: f.reloc_addend(*off),
+                    addend: f.reloc_addend(*off) + got_imm_adj,
                     target: Target::Symbol(*sym),
                     // Data fields against externs take plain 32;
                     // instruction immediates take 32S.
                     r_type: 0,
-                        elf_type: self.reloc_type(f, true, !data_field, false),
+                        elf_type: self.reloc_type(f, true, !data_field, false, mod_type),
                 });
                 Ok(())
             }
@@ -236,8 +374,8 @@ impl X86Backend {
             RValue::RelDiff { sect, off, sym } => {
                 let named = sym.filter(|&i| symbols[i].global || symbols[i].extern_);
                 let (target, addend) = match named {
-                    Some(i) => (Target::Symbol(i), off - symbols[i].value),
-                    None => (Target::Section(*sect), *off),
+                    Some(i) => (Target::Symbol(i), off - symbols[i].value + f.at as i64),
+                    None => (Target::Section(*sect), *off + f.at as i64),
                 };
                 relocs.push(Reloc {
                     section: f.section,
@@ -247,7 +385,9 @@ impl X86Backend {
                     addend,
                     target,
                     r_type: 0,
-                        elf_type: self.reloc_type(f, named.is_some(), false, true),
+                    // Difference expressions take PC32, not PLT32
+                    // (PLT32 is only for plain symbol targets).
+                    elf_type: self.reloc_type(f, false, false, true, mod_type),
                 });
                 Ok(())
             }
@@ -257,10 +397,12 @@ impl X86Backend {
                     offset: f.offset,
                     size: f.size,
                     pcrel: true,
-                    addend: *off,
+                    // The stored addend already folds in the place
+                    // offset (insn start); advance it to the field.
+                    addend: *off + f.at as i64,
                     target: Target::Symbol(*sym),
                     r_type: 0,
-                        elf_type: self.reloc_type(f, true, false, true),
+                    elf_type: self.reloc_type(f, false, false, true, mod_type),
                 });
                 Ok(())
             }

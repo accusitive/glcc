@@ -1,7 +1,7 @@
 //! Shared encoder output types: the bytes of one instruction and the
 //! fixups the finalizer must resolve into them.
 
-use crate::expr::RValue;
+use crate::expr::{ModKind, RValue};
 
 /// How a resolved fixup value lands in the encoded instruction. x86
 /// displacements/immediates are flat little-endian fields; fixed-width
@@ -87,6 +87,9 @@ pub enum FieldLayout {
     /// the layout carries the ELF relocation type; the field sits at
     /// instruction offset + 2 like the other PPC16 layouts.
     PpcImm16(u32),
+    // x86-64 `@suffix` relocation modifier: the ELF type follows
+    // the modifier, field size, and instruction form.
+    X86Mod(ModKind),
 }
 
 pub struct FixupReq {

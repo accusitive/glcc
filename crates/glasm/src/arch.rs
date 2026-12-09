@@ -144,9 +144,10 @@ pub fn parse_gas_insn(
     noprefix: bool,
     arch_name: &str,
     bits: u8,
+    equ_defs: &crate::gas::EquDefs,
 ) -> Result<crate::insn::Stmt, String> {
     match arch {
-        Arch::X86_64 => crate::gas::parse_x86_insn(g, line_no, lineno, numlabels, aliases, noprefix, arch_name, bits),
+        Arch::X86_64 => crate::gas::parse_x86_insn(g, line_no, lineno, numlabels, aliases, noprefix, arch_name, bits, equ_defs),
         Arch::Riscv32 | Arch::Riscv64 => crate::riscv::parse_insn(g, line_no, lineno, numlabels),
         Arch::Aarch64 => crate::aarch64::parse_insn(g, line_no, lineno, numlabels),
         Arch::Ppc64 | Arch::Ppc64Ps3 => crate::ppc64::parse_insn(g, line_no, lineno, numlabels),

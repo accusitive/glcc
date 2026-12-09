@@ -215,6 +215,7 @@ fn collect_expr(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels,
     while let Some(tok) = t.peek() {
         match tok {
             GTok::Punct(",") if depth == 0 => break,
+            GTok::Float(_) | GTok::FloatBits(..) => break,
             // `(reg)` / `(reg,...)` at depth 0 is a memory operand;
             // any other parenthesis is expression grouping.
             GTok::Punct("(") if depth == 0 && is_mem_paren(t) => break,

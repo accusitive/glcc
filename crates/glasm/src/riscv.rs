@@ -192,7 +192,7 @@ impl GToks<'_> {
         while let Some(tok) = self.peek() {
             match tok {
                 GTok::Punct("(") | GTok::Punct(")") | GTok::Punct(",") | GTok::Reg(_) => break,
-                GTok::BigInt(_) => break,
+                GTok::BigInt(_) | GTok::Float(_) | GTok::FloatBits(..) => break,
                 GTok::Ident(n) => {
                     toks.push(crate::parse::Tok::Ident(n.clone()));
                     self.pos += 1;
@@ -448,6 +448,7 @@ impl Backend for RiscvBackend {
             tls: false,
             sect: None,
             value: 0,
+            alias_of: None,
         });
 
         let mut errors = Vec::new();
@@ -1986,6 +1987,7 @@ fn intern_at(symbols: &mut Vec<Symbol>, sect: usize, off: i64) -> usize {
         tls: false,
         sect: Some(sect),
         value: off,
+        alias_of: None,
     });
     symbols.len() - 1
 }

@@ -3,7 +3,7 @@
 
 use crate::arch::{Backend, Insn};
 use crate::encoding::FieldLayout;
-use crate::expr::{EvalCtx, Expr, RValue, SymLookup, SymbolVal};
+use crate::expr::{EvalCtx, Expr, ModKind, RValue, SymLookup, SymbolVal};
 use crate::insn::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -47,6 +47,9 @@ pub struct Symbol {
     pub tls: bool,
     pub sect: Option<usize>,
     pub value: i64,
+    /// `.set`/`.equ` alias to another symbol (`.equ r, xtrn`):
+    /// lookups resolve through to the target symbol.
+    pub alias_of: Option<usize>,
 }
 
 /// Where a finalized field points.
@@ -83,6 +86,34 @@ struct SymTab<'a> {
     undefined: &'a RefCell<Vec<String>>,
 }
 
+impl SymTab<'_> {
+    fn lookup_named(&self, name: &str) -> Option<SymbolVal> {
+        let mut index = self.syms.iter().position(|s| s.name == name)?;
+        // Follow `.set` symbol aliases to their target.
+        for _ in 0..16 {
+            match self.syms[index].alias_of {
+                Some(target) => index = target,
+                None => break,
+            }
+        }
+        let s = &self.syms[index];
+        if !s.defined && !s.extern_ {
+            // Forward/weak-undefined reference: record it so the
+            // stable pass can adopt it as an extern if it never
+            // gets defined (weak-undefined symbols included).
+            self.undefined.borrow_mut().push(name.to_string());
+        }
+        Some(SymbolVal {
+            index,
+            defined: s.defined,
+            extern_: s.extern_,
+            sect: s.sect,
+            value: s.value,
+            seen: s.seen,
+        })
+    }
+}
+
 impl SymLookup for SymTab<'_> {
     fn lookup(&self, name: &str) -> Option<SymbolVal> {
         // A register name in an expression is its GAS register number
@@ -93,21 +124,25 @@ impl SymLookup for SymTab<'_> {
                 return Some(SymbolVal { index: 0, defined: true, extern_: false, sect: None, value: n, seen: true });
             }
         }
-        let found = self.syms.iter().position(|s| s.name == name).map(|index| {
-            let s = &self.syms[index];
-            SymbolVal {
-                index,
-                defined: s.defined,
-                extern_: s.extern_,
-                sect: s.sect,
-                value: s.value,
-                seen: s.seen,
+        match self.lookup_named(name) {
+            Some(v) => Some(v),
+            None => {
+                self.undefined.borrow_mut().push(name.to_string());
+                None
             }
-        });
-        if found.is_none() {
-            self.undefined.borrow_mut().push(name.to_string());
         }
-        found
+    }
+
+    fn lookup_bare(&self, name: &str) -> Option<SymbolVal> {
+        // Quoted names (`"%eax"`) are literal symbols: no register
+        // number resolution.
+        match self.lookup_named(name) {
+            Some(v) => Some(v),
+            None => {
+                self.undefined.borrow_mut().push(name.to_string());
+                None
+            }
+        }
     }
 }
 
@@ -241,7 +276,7 @@ pub fn assemble_with(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: 
             let d = match f.val {
                 RValue::SectVal { sect, off, .. } if sect == f.section => Some(off - f.pcrel_base()),
                 RValue::SectVal { .. } | RValue::ExternRef { .. } | RValue::RelDiff { .. } | RValue::RelDiffExtern { .. } => Some(i64::MAX),
-                RValue::Const(_) => None,
+                RValue::Const(v) => Some(v - f.pcrel_base()),
             };
             if let Some(d) = d {
                 let insn = f.insn.unwrap_or(usize::MAX);
@@ -315,6 +350,7 @@ fn intern(symbols: &mut Vec<Symbol>, name: &str) -> usize {
         tls: false,
         sect: None,
         value: 0,
+        alias_of: None,
     });
     symbols.len() - 1
 }
@@ -354,7 +390,9 @@ fn run_pass(
     // Whether the last item emitted into each section was an
     // instruction (x86 alignment padding depends on it).
     let mut prev_insn: HashMap<usize, bool> = HashMap::new();
-    for stmt in stmts {
+    // `.bundle_lock` alignment state (bundle size 2^exp, default 32).
+    let mut bundle_align: i64 = 32;
+    for (stmt_idx, stmt) in stmts.iter().enumerate() {
         match stmt {
             Stmt::Insn(_) => {
                 prev_insn.insert(cur_sect, true);
@@ -381,6 +419,61 @@ fn run_pass(
                 s.value = cur_off;
             }
             Stmt::Global(..) | Stmt::Weak(..) | Stmt::Extern(..) | Stmt::Visibility { .. } | Stmt::IntelSyntax(..) | Stmt::Arch(..) => {}
+            Stmt::BundleLock(on, _) => {
+                if *on {
+                    // The locked sequence must fit within one
+                    // bundle: pad before it when it would cross a
+                    // bundle boundary (lengths estimated by encoding
+                    // ahead with current symbol estimates).
+                    let mut seq_len: i64 = 0;
+                    let mut est_off = cur_off;
+                    for s in &stmts[stmt_idx + 1..] {
+                        match s {
+                            Stmt::BundleLock(false, _) => break,
+                            Stmt::BundleLock(true, _) => break,
+                            Stmt::Insn(ins) => {
+                                let tab = SymTab { syms: symbols, undefined };
+                                let ctx = EvalCtx {
+                                    cur_sect,
+                                    cur_off: est_off,
+                                    syms: &tab,
+                                    optimistic: true,
+                                    unknown_hit: None,
+                                };
+                                match backend.encode(ins, &ctx, 0) {
+                                    Ok(e) => {
+                                        seq_len += e.bytes.len() as i64;
+                                        est_off += e.bytes.len() as i64;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            Stmt::Data { size, items, .. } => {
+                                let n: i64 = items
+                                    .iter()
+                                    .map(|it| match it {
+                                        DataItem::Str(b) => b.len() as i64,
+                                        DataItem::Expr(_) => *size as i64,
+                                    })
+                                    .sum();
+                                seq_len += n;
+                                est_off += n;
+                            }
+                            _ => break,
+                        }
+                    }
+                    let pos = cur_off.rem_euclid(bundle_align);
+                    if seq_len > 0 && pos + seq_len > bundle_align {
+                        let pad = bundle_align - pos;
+                        let bytes = backend.align_pad(pad, prev_insn.get(&cur_sect).copied().unwrap_or(false));
+                        sections[cur_sect].data.extend_from_slice(&bytes);
+                        cur_off += bytes.len() as i64;
+                    }
+                }
+            }
+            Stmt::BundleAlign(exp, _) => {
+                bundle_align = 1i64 << (*exp).clamp(0, 12);
+            }
             Stmt::Section(spec) => {
                 prev_sect = Some(cur_sect);
                 cur_sect = ensure_section(sections, &spec.name, spec.flags.clone());
@@ -431,6 +524,7 @@ fn run_pass(
                         s.extern_ = false;
                         s.sect = None;
                         s.value = c;
+                        s.alias_of = None;
                     }
                     Ok(RValue::SectVal { sect, off, .. }) => {
                         let i = intern(symbols, name);
@@ -440,22 +534,20 @@ fn run_pass(
                         s.extern_ = false;
                         s.sect = Some(sect);
                         s.value = off;
+                        s.alias_of = None;
                     }
                     Ok(RValue::ExternRef { sym, .. }) | Ok(RValue::RelDiffExtern { sym, .. }) => {
-                        // `.set alias, external` is an alias for a symbol
-                        // defined in another object (the kernel's weak
-                        // `compat_sys_* = sys_ni_syscall`). Emit the
-                        // alias spelling as another undefined reference
-                        // to the target name; the linker unifies them.
-                        let target = symbols[sym].name.clone();
+                        // `.set alias, external`: lookups of the alias
+                        // resolve to the target symbol (the kernel's
+                        // weak `compat_sys_* = sys_ni_syscall` shape).
                         let i = intern(symbols, name);
                         let s = &mut symbols[i];
-                        s.name = target;
-                        s.defined = false;
+                        s.defined = true;
                         s.seen = true;
-                        s.extern_ = true;
+                        s.extern_ = false;
                         s.sect = None;
                         s.value = 0;
+                        s.alias_of = Some(sym);
                     }
                     // Cross-section differences (`.set size_sym, .-sym`
                     // written while a side section is active) have no
@@ -540,6 +632,17 @@ fn run_pass(
                             emit_fill(sections, cur_sect, &mut cur_off, pad, &[0]);
                         }
                     }
+                    Ok(RValue::Const(c)) => {
+                        let pad = c - cur_off;
+                        if pad < 0 {
+                            errors.push(AsmError {
+                                line: *line,
+                                msg: "org moves the location counter backwards".into(),
+                            });
+                        } else {
+                            emit_fill(sections, cur_sect, &mut cur_off, pad, &[0]);
+                        }
+                    }
                     Ok(_) => errors.push(AsmError {
                         line: *line,
                         msg: "org target must be a constant or a same-section label".into(),
@@ -548,17 +651,17 @@ fn run_pass(
                 }
             }
             Stmt::Data { size, items, line } => {
-                let mut vals: Vec<(Option<RValue>, u8, Vec<u8>)> = Vec::new();
+                let mut vals: Vec<(Option<RValue>, Option<ModKind>, u8, Vec<u8>)> = Vec::new();
                 for item in items {
                     match item {
-                        DataItem::Str(bytes) => vals.push((None, *size, bytes.clone())),
-                        DataItem::Expr(e) => match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
-                            Ok(v) => vals.push((Some(v), *size, Vec::new())),
+                        DataItem::Str(bytes) => vals.push((None, None, *size, bytes.clone())),
+                        DataItem::Expr(e) => match eval_mod_expr(symbols, undefined, cur_sect, cur_off, e) {
+                            Ok((kind, v)) => vals.push((Some(v), kind, *size, Vec::new())),
                             Err(m) => errors.push(AsmError { line: *line, msg: m }),
                         },
                     }
                 }
-                for (v, size, bytes) in vals {
+                for (v, kind, size, bytes) in vals {
                     match v {
                         None => {
                             let data = &mut sections[cur_sect].data;
@@ -567,7 +670,7 @@ fn run_pass(
                                 *(&mut cur_off) += 1;
                             }
                         }
-                        Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, v, size, backend.endianness() == object::Endianness::Big),
+                        Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, v, size, backend.endianness() == object::Endianness::Big, kind),
                     }
                 }
             }
@@ -724,13 +827,13 @@ fn run_pass(
                     }
                 };
                 // Inner data items are evaluated once here and repeated.
-                let mut vals: Vec<(Option<RValue>, u8, Vec<u8>)> = Vec::new();
+                let mut vals: Vec<(Option<RValue>, Option<ModKind>, u8, Vec<u8>)> = Vec::new();
                 if let Stmt::Data { size, items, .. } = inner.as_ref() {
                     for item in items {
                         match item {
-                            DataItem::Str(bytes) => vals.push((None, *size, bytes.clone())),
-                            DataItem::Expr(e) => match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
-                                Ok(v) => vals.push((Some(v), *size, Vec::new())),
+                            DataItem::Str(bytes) => vals.push((None, None, *size, bytes.clone())),
+                            DataItem::Expr(e) => match eval_mod_expr(symbols, undefined, cur_sect, cur_off, e) {
+                                Ok((kind, v)) => vals.push((Some(v), kind, *size, Vec::new())),
                                 Err(m) => errors.push(AsmError { line: *line, msg: m }),
                             },
                         }
@@ -739,7 +842,7 @@ fn run_pass(
                 for _ in 0..count {
                     match inner.as_ref() {
                         Stmt::Data { .. } => {
-                            for (v, size, bytes) in &vals {
+                            for (v, kind, size, bytes) in &vals {
                                 match v {
                                     None => {
                                         for b in bytes {
@@ -747,7 +850,7 @@ fn run_pass(
                                             cur_off += 1;
                                         }
                                     }
-                                    Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, *v, *size, backend.endianness() == object::Endianness::Big),
+                                    Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, *v, *size, backend.endianness() == object::Endianness::Big, *kind),
                                 }
                             }
                         }
@@ -1036,6 +1139,19 @@ fn eval_expr(syms: &[Symbol], undefined: &RefCell<Vec<String>>, cur_sect: usize,
     e.eval(&ctx)
 }
 
+fn eval_mod_expr(syms: &[Symbol], undefined: &RefCell<Vec<String>>, cur_sect: usize, cur_off: i64, e: &Expr) -> Result<(Option<ModKind>, RValue), String> {
+    let tab = SymTab { syms, undefined };
+    let ctx = EvalCtx {
+        cur_sect,
+        cur_off,
+        syms: &tab,
+        optimistic: true,
+        unknown_hit: None,
+    };
+    let (kind, stripped) = e.strip_mod();
+    Ok((kind, stripped.eval(&ctx)?))
+}
+
 fn emit_fill(sections: &mut [Section], sect: usize, cur_off: &mut i64, mut pad: i64, pattern: &[u8]) {
     let pattern: &[u8] = match sections[sect].flags {
         SectionFlags::Text | SectionFlags::Custom { exec: true, .. } => pattern,
@@ -1075,7 +1191,7 @@ fn insn_raw_fixup(fixups: &mut Vec<Fixup>, sections: &mut [Section], cur_sect: u
 
 /// Emits one data field of `size` bytes, recording a fixup when the value
 /// is not a plain constant. Constants land in target byte order.
-fn emit_field(sections: &mut [Section], sect: usize, cur_off: &mut i64, fixups: &mut Vec<Fixup>, val: RValue, size: u8, big_endian: bool) {
+fn emit_field(sections: &mut [Section], sect: usize, cur_off: &mut i64, fixups: &mut Vec<Fixup>, val: RValue, size: u8, big_endian: bool, kind: Option<ModKind>) {
     let data = &mut sections[sect].data;
     match &val {
         RValue::Const(v) => {
@@ -1093,7 +1209,7 @@ fn emit_field(sections: &mut [Section], sect: usize, cur_off: &mut i64, fixups: 
                 val: v.clone(),
                 pcrel: false,
                 rel_base: 0,
-                layout: FieldLayout::Flat,
+                layout: kind.map(FieldLayout::X86Mod).unwrap_or(FieldLayout::Flat),
                 insn: None,
                 field_kind: 0,
                 rel32s: false,

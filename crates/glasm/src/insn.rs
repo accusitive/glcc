@@ -322,6 +322,11 @@ pub enum Stmt {
     /// GAS `.arch <name>`: CPU restriction for following lines. Only
     /// affects which bare names count as registers in noprefix mode.
     Arch(String, u32),
+    /// GAS `.bundle_lock [on|off]` / `.bundle_unlock`: align the
+    /// next instruction to the bundle boundary (`.bundle_align_mode`).
+    BundleLock(bool, u32),
+    /// GAS `.bundle_align_mode <exp>`: bundle size is 2^exp bytes.
+    BundleAlign(i64, u32),
     /// GAS `.insn`: a raw encoding with fully computed prefix/opcode
     /// bytes; only the ModRM displacement field is resolved at
     /// assembly time (it may be symbolic).
@@ -376,6 +381,8 @@ impl Stmt {
             | Stmt::Visibility { line: l, .. }
             | Stmt::IntelSyntax(_, _, l)
             | Stmt::Arch(_, l)
+            | Stmt::BundleLock(_, l)
+            | Stmt::BundleAlign(_, l)
             | Stmt::InsnRaw { line: l, .. }
             | Stmt::PopSection(l)
             | Stmt::Previous(l) => *l,

@@ -18,33 +18,11 @@ use crate::regs;
 /// in for the register in any operand position).
 pub type RegAliases = std::collections::HashMap<String, i32>;
 
-/// Scan the expanded statements for `.set name, %reg` /
-/// `name = %reg` register aliases.
-pub(crate) fn scan_reg_aliases(texts: &[&str], mode: LexMode) -> RegAliases {
-    let mut out = RegAliases::new();
-    for text in texts {
-        for part in split_statements(text, mode) {
-            let part = part.trim();
-            let (name, value) = if let Some((n, v)) = part.split_once('=') {
-                (n.trim(), v.trim())
-            } else if let Some(rest) = part.strip_prefix(".set") {
-                let Some((n, v)) = rest.trim().split_once(',') else { continue };
-                (n.trim(), v.trim())
-            } else {
-                continue;
-            };
-            if !value.starts_with('%') || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
-                continue;
-            }
-            if let Some(r) = regs::lookup(value[1..].trim()) {
-                out.insert(name.to_string(), r as i32);
-            }
-        }
-    }
-    out
-}
+/// Current `.set`/`.equ` definitions (position-sensitive), for
+/// Intel-mode constant immediates and bracket expansions.
+pub type EquDefs = std::collections::HashMap<String, Expr>;
 
-pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &NumLabels, arch: Arch, aliases: &RegAliases, intel: bool, noprefix: bool, arch_name: &str, bits: u8, gcc16: bool) -> Result<Vec<Stmt>, String> {
+pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &NumLabels, arch: Arch, aliases: &RegAliases, equ_defs: &EquDefs, intel: bool, noprefix: bool, arch_name: &str, bits: u8, gcc16: bool) -> Result<Vec<Stmt>, String> {
     let g = lex_line(line, LexMode::for_arch(arch))?;
     let mut i = 0;
     let mut out = Vec::new();
@@ -82,13 +60,13 @@ pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &Nu
             out.push(parse_directive(&g[i..], line_no, lineno, numlabels, arch, intel)?);
         }
         GTok::Ident(word) if !intel && is_far_mnemonic(word) => {
-            out.extend(parse_ljmp(&g[i..], line_no, lineno, numlabels, bits, gcc16, noprefix, arch_name)?);
+            out.extend(parse_ljmp(&g[i..], line_no, lineno, numlabels, bits, gcc16, noprefix, arch_name, equ_defs)?);
         }
         _ => {
             if intel && arch == Arch::X86_64 {
-                out.push(super::parse_intel_insn(&g[i..], line_no, lineno, numlabels, aliases, bits, gcc16)?);
+                out.push(super::parse_intel_insn(&g[i..], line_no, lineno, numlabels, aliases, equ_defs, bits, gcc16)?);
             } else {
-                out.push(crate::arch::parse_gas_insn(arch, &g[i..], line_no, lineno, numlabels, aliases, noprefix, arch_name, bits)?);
+                out.push(crate::arch::parse_gas_insn(arch, &g[i..], line_no, lineno, numlabels, aliases, noprefix, arch_name, bits, equ_defs)?);
             }
         }
     }
@@ -129,6 +107,7 @@ impl GToks<'_> {
             while end < g.len() {
                 match &g[end] {
                     GTok::Ident(_)
+                    | GTok::Str(_)
                     | GTok::Int(_)
                     | GTok::NumRef(..)
                     // Registers appear in `.if` comparisons
@@ -205,6 +184,36 @@ impl GToks<'_> {
         self.expr_toks(&inner, lineno, numlabels)
     }
 
+    /// One balanced `[ ... ]` group at `pos`, parsed as a grouped
+    /// displacement (`[+1](%eax)` in AT&T syntax).
+    pub(crate) fn bracket_group(&mut self, lineno: usize, numlabels: &NumLabels) -> Result<Expr, String> {
+        if !matches!(self.g.get(self.pos), Some(GTok::Punct("["))) {
+            return Err("expected `['".into());
+        }
+        let start = self.pos;
+        let mut depth = 0usize;
+        let mut end = start;
+        while end < self.g.len() {
+            match &self.g[end] {
+                GTok::Punct("[") => depth += 1,
+                GTok::Punct("]") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        if depth != 0 {
+            return Err("unbalanced `['".into());
+        }
+        let inner: Vec<GTok> = self.g[start + 1..end].to_vec();
+        self.pos = end + 1;
+        self.expr_toks(&inner, lineno, numlabels)
+    }
+
     fn expr_toks(&self, slice: &[GTok], lineno: usize, numlabels: &NumLabels) -> Result<Expr, String> {
         let mut toks = Vec::new();
         for t in slice {
@@ -219,6 +228,10 @@ impl GToks<'_> {
                 // (`.if \base == %rsp`); they resolve to their GAS
                 // numbers in the preprocessor's symbol lookup.
                 GTok::Reg(name) => toks.push(Tok::Ident(format!("%{name}"))),
+                // A quoted string in an expression is a literal
+                // symbol name (`mov "%eax", %eax` is a load from the
+                // symbol `%eax`, not the register).
+                GTok::Str(bytes) => toks.push(Tok::Quoted(String::from_utf8_lossy(bytes).into_owned())),
                 GTok::Ident(n) => toks.push(Tok::Ident(n.clone())),
                 GTok::Int(v) => toks.push(Tok::Int(*v)),
                 GTok::NumRef(d, fwd) => {

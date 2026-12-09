@@ -18,6 +18,9 @@ pub(crate) enum Tok {
     Ident(String),
     Int(i64),
     Str(Vec<u8>),
+    /// A quoted GAS symbol name (`"%eax"`): evaluates as that literal
+    /// symbol, never as a register.
+    Quoted(String),
     Punct(&'static str),
 }
 
@@ -291,15 +294,50 @@ fn parse_unary(t: &mut Toks) -> Result<Expr, String> {
         if !t.eat_punct(")") {
             return Err("expected `)'".into());
         }
-        return Ok(e);
+        return Ok(parse_at_suffix(t, e));
     }
     match t.bump() {
         Some(Tok::Int(i)) => Ok(Expr::Int(i)),
         Some(Tok::Punct("$")) => Ok(Expr::Here),
         Some(Tok::Punct("$$")) => Ok(Expr::SectStart),
-        Some(Tok::Ident(name)) => Ok(Expr::Sym(name)),
+        Some(Tok::Ident(name)) => Ok(parse_at_suffix(t, Expr::Sym(name))),
+        Some(Tok::Quoted(name)) => Ok(parse_at_suffix(t, Expr::QuotedSym(name))),
         _ => Err("expected expression".into()),
     }
+}
+
+/// x86-64 `@suffix` relocation modifiers (`foo@plt`, `foo@GOTPCREL`):
+/// wrap the preceding atom in Expr::Mod for recognized names.
+fn parse_at_suffix(t: &mut Toks, mut e: Expr) -> Expr {
+    use crate::expr::ModKind;
+    loop {
+        let name = match t.peek() {
+            Some(Tok::Ident(n)) if n.starts_with('@') => n.clone(),
+            _ => break,
+        };
+        let kind = match name[1..].to_ascii_lowercase().as_str() {
+            "plt" => ModKind::Plt,
+            "gotpcrel" => ModKind::Gotpcrel,
+            "got" => ModKind::Got,
+            "gotoff" => ModKind::Gotoff,
+            "gotplt" => ModKind::Gotplt,
+            "tlsgd" => ModKind::TlsGd,
+            "tlsldm" | "tlsld" => ModKind::TlsLd,
+            "tlsdesc" => ModKind::TlsDesc,
+            "tlscall" => ModKind::TlsDescCall,
+            "tlsle" => ModKind::TlsLe,
+            "tlsdm" => ModKind::TlsDm,
+            "tpoff" => ModKind::Tpoff,
+            "dtpoff" => ModKind::Dtpoff,
+            "gottpoff" => ModKind::Gottpoff,
+            "gotntpoff" => ModKind::Gotntpoff,
+            "indntpoff" => ModKind::Indntpoff,
+            _ => break,
+        };
+        t.bump();
+        e = Expr::Mod { kind, inner: Box::new(e) };
+    }
+    e
 }
 
 // ---------------------------------------------------------------------

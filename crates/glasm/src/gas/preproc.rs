@@ -51,6 +51,32 @@ pub(crate) struct Preproc {
     pending_prefix: Option<String>,
 }
 
+/// Fold `.`/`$$` to 0 for preprocessor constant evaluation (the
+/// preproc model has no location counter; `.equiv x, . > 1` in a
+/// fresh section reads as 0).
+fn fold_here(e: crate::expr::Expr) -> crate::expr::Expr {
+    use crate::expr::Expr;
+    match e {
+        Expr::Here | Expr::SectStart => Expr::Int(0),
+        Expr::Mod { kind, inner } => Expr::Mod { kind, inner: Box::new(fold_here(*inner)) },
+        Expr::Add(a, b) => Expr::Add(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        Expr::Sub(a, b) => Expr::Sub(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        Expr::Mul(a, b) => Expr::Mul(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        Expr::Div(a, b) => Expr::Div(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        Expr::Shl(a, b) => Expr::Shl(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        Expr::Shr(a, b) => Expr::Shr(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        Expr::And(a, b) => Expr::And(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        Expr::Or(a, b) => Expr::Or(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        Expr::Xor(a, b) => Expr::Xor(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        Expr::Neg(a) => Expr::Neg(Box::new(fold_here(*a))),
+        Expr::BitNot(a) => Expr::BitNot(Box::new(fold_here(*a))),
+        Expr::Cmp { op, l, r } => Expr::Cmp { op, l: Box::new(fold_here(*l)), r: Box::new(fold_here(*r)) },
+        Expr::LogAnd(a, b) => Expr::LogAnd(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        Expr::LogOr(a, b) => Expr::LogOr(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
+        other => other,
+    }
+}
+
 impl Preproc {
     /// Seeds a `--defsym` definition (visible to `.ifdef`/`.if`).
     pub(crate) fn define(&mut self, name: &str, value: i64) {
@@ -274,7 +300,19 @@ impl Preproc {
                     // GAS splits statements on top-level `;` before
                     // anything else: a macro call followed by more
                     // statements must not swallow them as arguments.
-                    let stmts = split_statements(&code, self.mode);
+                    let mut stmts = split_statements(&code, self.mode);
+                    // A statement starting with `/` comments out the
+                    // rest of the line (`/aad;aam`): drop it and the
+                    // statements after it before splitting.
+                    if self.mode == LexMode::X86
+                        && let Some(end) = stmts.iter().position(|s| s.trim_start().starts_with('/'))
+                    {
+                        stmts.truncate(end);
+                        if stmts.is_empty() {
+                            i += 1;
+                            continue;
+                        }
+                    }
                     if stmts.len() > 1 {
                         let rest: Vec<PPLine> = stmts[1..].iter().map(|s| (s.to_string(), line)).collect();
                         let mut first_stmts: Vec<PPLine> = vec![(stmts[0].to_string(), line)];
@@ -554,6 +592,7 @@ impl Preproc {
         let g = lex_line(text, self.mode).map_err(|msg| fatal(line, msg))?;
         let mut t = GToks { g: &g, pos: 0 };
         let expr = t.expr(line as usize, &NumLabels::empty()).map_err(|msg| fatal(line, msg))?;
+        let expr = fold_here(expr);
         let syms = PPSyms(&self.syms);
         let ctx = EvalCtx {
             cur_sect: 0,
@@ -564,6 +603,9 @@ impl Preproc {
         };
         match expr.eval(&ctx).map_err(|msg| fatal(line, msg))? {
             RValue::Const(v) => Ok(v),
+            // `.` reads as offset 0 in the preprocessor's model
+            // (`.equiv is_64bit, . > 1` in a fresh section).
+            RValue::SectVal { off, .. } => Ok(off),
             _ => Err(fatal(line, "conditional expression is not constant")),
         }
     }
@@ -1122,7 +1164,11 @@ fn assignment(code: &str) -> Option<(&str, &str)> {
 fn set_directive(code: &str) -> Option<(&str, &str)> {
     let (_, rest) = split_leading_labels(code);
     let rest = rest.trim_start();
-    let rest = rest.strip_prefix(".set").or_else(|| rest.strip_prefix(".equ"))?;
+    let rest = rest
+        .strip_prefix(".equiv")
+        .or_else(|| rest.strip_prefix(".eqv"))
+        .or_else(|| rest.strip_prefix(".equ"))
+        .or_else(|| rest.strip_prefix(".set"))?;
     if !rest.starts_with([' ', '\t']) {
         return None;
     }

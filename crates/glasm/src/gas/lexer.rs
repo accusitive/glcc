@@ -63,6 +63,13 @@ pub(crate) fn strip_block_comments(src: &str) -> String {
 pub enum GTok {
     Ident(String),
     Int(i64),
+    /// A floating-point literal (only `.float`/`.double`/`.tfloat`
+    /// data directives accept it).
+    Float(f64),
+    /// A `0x:` hex bit pattern for float data directives: the value
+    /// and its written digit count (the pattern is left-aligned to
+    /// the directive's width).
+    FloatBits(u128, u8),
     /// A literal wider than 64 bits (only `.octa` accepts it).
     BigInt(u128),
     /// Numeric local label reference: `1b` / `1f`.
@@ -142,10 +149,35 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
             }
             b'0'..=b'9' => {
                 let start = i;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'.') {
-                    i += 1;
+                while i < b.len() {
+                    // An exponent sign belongs to the number
+                    // (`1.5e-3`); a lone `-` still separates.
+                    if (b[i] == b'+' || b[i] == b'-') && i > start && matches!(b[i - 1], b'e' | b'E') {
+                        i += 1;
+                        continue;
+                    }
+                    if b[i].is_ascii_alphanumeric() || b[i] == b'.' {
+                        i += 1;
+                        continue;
+                    }
+                    break;
                 }
                 let text = &line[start..i];
+                // `0x:HEX` float bit-pattern literal.
+                if (text == "0x" || text == "0X") && b.get(i) == Some(&b':') {
+                    let hstart = i + 1;
+                    let mut j = hstart;
+                    while j < b.len() && b[j].is_ascii_hexdigit() {
+                        j += 1;
+                    }
+                    let hex = &line[hstart..j];
+                    if !hex.is_empty() {
+                        let v = u128::from_str_radix(hex, 16).unwrap_or(0);
+                        out.push(GTok::FloatBits(v, hex.len() as u8));
+                        i = j;
+                        continue;
+                    }
+                }
                 // `1b`/`1f` (and `42b`/`42f`) numeric local label
                 // references; GNU as allows any number of digits.
                 if let Some(rest) = text.strip_suffix(['b', 'f']) {
@@ -162,6 +194,11 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                 }
                 if let Some(v) = gas_parse_number(text) {
                     out.push(GTok::Int(v));
+                } else if !text.starts_with("0x")
+                    && (text.contains('.') || text.bytes().any(|c| c == b'e' || c == b'E'))
+                    && let Ok(v) = text.parse::<f64>()
+                {
+                    out.push(GTok::Float(v));
                 } else {
                     // A literal wider than 64 bits: only `.octa`
                     // consumes it (BigInt carries the raw value).
@@ -250,6 +287,28 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                 i += 1;
             }
             _ if is_ident_start(c) || c == b'@' => {
+                // Leading-dot float literals (`.0001`, `.5e2`).
+                if c == b'.' && b.get(i + 1).is_some_and(|d| d.is_ascii_digit()) {
+                    let start = i;
+                    i += 1;
+                    while i < b.len() {
+                        if (b[i] == b'+' || b[i] == b'-') && matches!(b[i - 1], b'e' | b'E') {
+                            i += 1;
+                            continue;
+                        }
+                        if b[i].is_ascii_alphanumeric() || b[i] == b'.' {
+                            i += 1;
+                            continue;
+                        }
+                        break;
+                    }
+                    let text = &line[start..i];
+                    match text.parse::<f64>() {
+                        Ok(v) => out.push(GTok::Float(v)),
+                        Err(_) => out.push(GTok::Ident(text.to_string())),
+                    }
+                    continue;
+                }
                 let start = i;
                 i += 1;
                 while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {

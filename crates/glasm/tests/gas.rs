@@ -203,6 +203,45 @@ fn noprefix_registers() {
     );
 }
 
+#[test]
+fn equ_alias_semantics() {
+    // Position-sensitive `.equ` register aliases (redefinitions do
+    // not rewrite earlier uses), alias chains defined out of order,
+    // and a quoted `.equ` constant as a scale factor.
+    let src = r#"
+        .text
+        .equ r, -1
+        movl (r), %eax
+        .equ z, y
+        .equ y, x
+        .equ x, %st(1)
+        fadd x
+        fmul y
+        .equ "scale(1)", 1
+        mov (%eax, %ecx, "scale(1)"), %edx
+        .intel_syntax noprefix
+        .equ r, edx
+        mov r, [r+r*8]
+        .equ r, edx + 4
+        mov eax, [r]
+    "#;
+    let bytes = glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let text = obj.section_by_name(".text").expect(".text");
+    let data = text.data().expect("text data");
+    assert_eq!(
+        data,
+        [
+            0x8b, 0x04, 0x25, 0xff, 0xff, 0xff, 0xff, // movl -1(abs), %eax
+            0xd8, 0xc1, // fadd %st(1)
+            0xd8, 0xc9, // fmul %st(1)
+            0x67, 0x8b, 0x14, 0x08, // mov (%eax,%ecx,1), %edx
+            0x67, 0x8b, 0x14, 0xd2, // mov (%edx,%edx,8), %edx (intel mov r,[..])
+            0x67, 0x8b, 0x42, 0x04, // mov 4(%edx), %eax
+        ]
+    );
+}
+
 // Links and runs a Linux ELF program; other hosts cannot.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
