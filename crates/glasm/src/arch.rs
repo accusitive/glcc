@@ -63,6 +63,7 @@ pub enum Insn {
     X86(crate::insn::X86Insn),
     Riscv(crate::riscv::Insn),
     Aarch64(crate::aarch64::Insn),
+    Ppc64(crate::ppc64::Insn),
 }
 
 impl Insn {
@@ -71,6 +72,7 @@ impl Insn {
             Insn::X86(i) => i.line,
             Insn::Riscv(i) => i.line,
             Insn::Aarch64(i) => i.line,
+            Insn::Ppc64(i) => i.line,
         }
     }
 }
@@ -144,6 +146,6 @@ pub fn parse_gas_insn(
         Arch::X86_64 => crate::gas::parse_x86_insn(g, line_no, lineno, numlabels, aliases),
         Arch::Riscv32 | Arch::Riscv64 => crate::riscv::parse_insn(g, line_no, lineno, numlabels),
         Arch::Aarch64 => crate::aarch64::parse_insn(g, line_no, lineno, numlabels),
-        Arch::Ppc64 | Arch::Ppc64Ps3 => Err("glasm: PowerPC64 assembly input is not supported".into()),
+        Arch::Ppc64 | Arch::Ppc64Ps3 => crate::ppc64::parse_insn(g, line_no, lineno, numlabels),
     }
 }

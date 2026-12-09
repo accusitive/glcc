@@ -75,6 +75,59 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Like `check_case`, but the reference assembler is a full argv
+/// prefix (e.g. `llvm-mc -triple=... -filetype=obj` for targets with
+/// no cross GNU as installed).
+pub fn check_case_ref(arch: glasm::Arch, argv: &[&str], name: &str, src: &str) {
+    let dir = std::env::temp_dir();
+    let id = format!("{}-{}", name.replace(['/', ' ', '.'], "_"), std::process::id());
+    let s_path = dir.join(format!("{id}.s"));
+    std::fs::write(&s_path, src).expect("write source");
+
+    let ref_path = dir.join(format!("{id}-ref.o"));
+    let out = Command::new(argv[0]).args(&argv[1..]).args(["-o"]).arg(&ref_path).arg(&s_path).output().expect("run reference assembler");
+    assert!(out.status.success(), "reference assembler failed on {name}: {}", String::from_utf8_lossy(&out.stderr));
+    let ref_obj = read_obj(&std::fs::read(&ref_path).unwrap());
+
+    let ours = glasm::gas::assemble_to_elf(src, arch).unwrap_or_else(|errs| panic!("glasm failed on {name}: {errs:?}"));
+    let our_obj = read_obj(&ours);
+
+    if ref_obj.text != our_obj.text {
+        eprintln!("case: {name}");
+        eprintln!("source:\n{src}");
+        eprintln!("  ref: {}", hex(&ref_obj.text));
+        eprintln!("  ours: {}", hex(&our_obj.text));
+        panic!(".text bytes differ for case `{name}'");
+    }
+    if ref_obj.relocs != our_obj.relocs {
+        eprintln!("case: {name}");
+        eprintln!("source:\n{src}");
+        eprintln!("  ref relocs: {:?}", ref_obj.relocs);
+        eprintln!("  our relocs: {:?}", our_obj.relocs);
+        panic!("relocations differ for case `{name}'");
+    }
+    std::fs::remove_file(&s_path).ok();
+    std::fs::remove_file(&ref_path).ok();
+}
+
+/// Runs every case with an argv-prefix reference assembler,
+/// collecting failures so all mismatches are reported. Skipped
+/// quietly when the reference program is missing.
+pub fn run_ref(arch: glasm::Arch, argv: &[&str], cases: &[(&str, &str)]) {
+    if !have(argv[0]) {
+        return;
+    }
+    let mut failures = Vec::new();
+    for (name, src) in cases {
+        if std::panic::catch_unwind(|| check_case_ref(arch, argv, name, src)).is_err() {
+            failures.push(*name);
+        }
+    }
+    if !failures.is_empty() {
+        panic!("differential cases failed: {failures:?}");
+    }
+}
+
 /// Runs every case, collecting failures so all mismatches are reported.
 pub fn run(arch: glasm::Arch, as_name: &str, march: &str, cases: &[(&str, &str)]) {
     if !have(as_name) {

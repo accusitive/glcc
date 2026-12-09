@@ -216,7 +216,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::AtomicRmw { .. } | InstKind::AtomicCas { .. } => {
             panic!("glcc native backend: atomic read-modify-write is not yet supported")
         }
-        InstKind::InlineAsm { .. } => panic!("glcc native backend: inline asm is not yet supported on ppc64"),
+        InstKind::InlineAsm { .. } => {
+            super::asm::select_asm(sel, mir, inst);
+            true
+        }
         InstKind::VaStart { ap } => {
             va_start(sel, mir, *ap);
             true

@@ -105,24 +105,27 @@ during bring-up; see the VM `~/out/ps3probe` interop/rev sources.
 
 ## GCM triangle (verified in RPCS3)
 
-`tests/ps3/triangle.c` renders a GCM triangle (passthrough vertex
-shader, constant-orange fragment shader; ucode in
-`tests/ps3/tri_shaders.h`, produced by `sce-cgc -profile
-sce_vp_rsx`/`sce_fp_rsx`) with **no Sony-compiled code**: glcc
-compiles the TU, Sony's linker driver only links
+A GCM triangle (passthrough vertex shader, constant-orange
+fragment shader; ucode produced by `sce-cgc -profile
+sce_vp_rsx`/`sce_fp_rsx`) renders with **no Sony-compiled code**:
+glcc compiles the TU, Sony's linker driver only links
 `libgcm_cmd.a`/`libgcm_sys_stub.a`/`libsysutil_stub.a`, and
 `make_fself` packages the SELF. Verified under RPCS3/Xvfb by
 framebuffer capture (orange `(255,64,0)` triangle on the
-`(16,32,64)` clear color).
+`(16,32,64)` clear color). The program itself lives outside this
+repo (licensing) in the sibling `green` repo,
+`games/triangle/source/ps3/triangle.c`, built by its `construct`
+tool with glcc running in the VM (see green's README).
 
 Two ABI facts this surfaced:
 
 - The `libgcm_cmd.a` command symbols are the SDK's *internal*
   context-taking forms (`cellGcmSetSurface(ctx, ...)`); the public
   no-context API is header-inline wrappers passing
-  `*gCellGcmCurrentContext`. `triangle.c` mirrors those wrappers
-  with `__asm__`-labelled declarations because the real headers'
-  inline `cntlzw` asm does not compile on PPC64 yet.
+  `*gCellGcmCurrentContext`. The green triangle TU mirrors those wrappers
+  with `__asm__`-labelled declarations instead of including
+  `<cell/gcm.h>` (whose inline command functions are heavy and
+  still being brought up under glcc).
 - PPC64 calls must save/restore `r2` around the branch: a PRX stub
   tail-jumps to the module function with the module's TOC and does
   not restore the caller's (Sony callers reload `r2` from
@@ -137,10 +140,16 @@ Two ABI facts this surfaced:
   multiply, compares, `vsel`/`vperm` encodings, slot scalarization
   for the rest), but `madd` is unfused, `<altivec.h>`'s exotic
   builtins (pack/unpack, `vec_msum`, DST stream hints, ...) are not
-  catalogued, and the SDK's inline command headers still cannot be
-  included (their `cntlzw` inline asm). See the triangle note below.
-- **No inline asm** on PPC64 (selection panics loudly), no
-  exception handling, no `long double` beyond `double`.
+  catalogued. The SDK headers' `cntlzw` inline asm now compiles
+  (native-backend inline asm, below); full `<cell/gcm.h>` inclusion
+  is untested. See the triangle note below.
+- **Inline asm (native backend)**: `r`/`f`/`v`/`m`/`i` constraints,
+  ties, pins, `asm goto`, symbolic immediates (incl. `@toc@ha/@l`)
+  and clobbers work in place via glasm (see `docs/inline-asm.md`);
+  GOT16 fragment relocations are emitted but Sony's linker rejects
+  them (PS3 uses TOC16). Templates containing calls must declare
+  caller-saved clobbers. No exception handling, no `long double`
+  beyond `double`.
 - **No TLS**: `_Thread_local` gets absolute addressing, which is
   wrong on PS3 (TLS is `r13`-relative there).
 - **Static executables only**: no PRX/shared-module linking.

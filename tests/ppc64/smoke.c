@@ -118,11 +118,41 @@ int sw(int x) {
     }
 }
 
+
+/* Inline asm (PPC64 native backend): register/FPR classes, ties,
+ * memory operands, symbolic immediates, calls, and asm goto. */
+int asm_extval = 77;
+int asm_extfn(int x) { return x + 100; }
+typedef float asmVF4 __attribute__((vector_size(16)));
+static asmVF4 asm_vadd(asmVF4 a, asmVF4 b) { asmVF4 c; __asm__ ("vaddfp %0, %1, %2" : "=v"(c) : "v"(a), "v"(b)); return c; }
+static int asm_clz(int x) { int n; __asm__ ("cntlzw %0, %1" : "=r"(n) : "r"(x)); return n; }
+static double asm_fabs(double x) { double y; __asm__ ("fabs %0, %1" : "=f"(y) : "f"(x)); return y; }
+static int asm_tie(int x) { __asm__ ("addi %0, %0, 3" : "+r"(x)); return x; }
+static int asm_mem_load(int *p) { int v; __asm__ ("lwz %0, %1" : "=r"(v) : "m"(*p)); return v; }
+static void asm_mem_store(int *p, int v) { __asm__ ("stw %1, %0" : "=m"(*p) : "r"(v)); }
+static void *asm_sym(void) { void *p; __asm__ ("lis %0, %a1@ha\n\taddi %0, %0, %a1@l" : "=r"(p) : "i"(&asm_extval)); return p; }
+static int asm_branch(int x) { int y; __asm__ ("mr r3, %1\n\tbl asm_extfn\n\tmr %0, r3" : "=r"(y) : "r"(x) : "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "lr", "ctr"); return y; }
+static int asm_goto(int x) { int y = 1; __asm__ goto ("cmpwi %1, 0\n\tbeq %l[zero]" : "+r"(y) : "r"(x) : : zero); return y; zero: return 2; }
+
 int main(void) {
     long s = 0;
     for (int i = 0; i < 10; i++)
         s += i;
     if (s != 45) return 1;
+    {
+        if (asm_clz(1) != 31 || asm_clz(0) != 32) return 90;
+        if (asm_fabs(-2.5) != 2.5) return 91;
+        if (asm_tie(4) != 7) return 92;
+        int cell = 123;
+        if (asm_mem_load(&cell) != 123) return 93;
+        asm_mem_store(&cell, 55);
+        if (cell != 55) return 94;
+        if (asm_sym() != (void *)&asm_extval) return 95;
+        if (asm_branch(1) != 101) return 96;
+        if (asm_goto(0) != 2) return 97;
+        if (asm_goto(9) != 1) return 98;
+        { asmVF4 va = {1, 2, 3, 4}, vb = {10, 20, 30, 40}; asmVF4 vc = asm_vadd(va, vb); if (vc[0] != 11 || vc[3] != 44) return 84; }
+    }
     if (sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) != 55) return 2;
     if (fact(6) != 720) return 3;
     if (usep(mk(4, 2)) != 42) return 4;

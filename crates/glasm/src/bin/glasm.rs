@@ -35,7 +35,7 @@ fn main() -> ExitCode {
             }
             "-h" | "--help" => {
                 println!("usage: glasm [-f elf64] [-a arch] [--gas] [-o outfile] infile");
-                println!("arch: x86_64 (default) | riscv32 | riscv64 | aarch64 | ppc64");
+                println!("arch: x86_64 (default) | riscv32 | riscv64 | aarch64 | ppc64 | ppc64ps3");
                 println!("--gas: parse GAS/AT&T syntax (also selects it for x86_64)");
                 return ExitCode::SUCCESS;
             }

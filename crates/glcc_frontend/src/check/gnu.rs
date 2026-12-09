@@ -584,12 +584,18 @@ impl<'a> Sema<'a> {
                 (Ty::Vector { elem: Box::new(unsigned), len: lanes }, None)
             }
             CtF => {
-                arity(1)?;
+                // GCC's form takes an optional rounding-mode argument;
+                // our conversions are round-to-nearest-even already.
+                if !(1..=2).contains(&checked.len()) {
+                    return Err(err("takes 1 or 2 arguments"));
+                }
                 let (_, lanes) = vec_shape(0)?;
                 (Ty::Vector { elem: Box::new(Ty::Float), len: lanes }, None)
             }
             CtS | CtU => {
-                arity(1)?;
+                if !(1..=2).contains(&checked.len()) {
+                    return Err(err("takes 1 or 2 arguments"));
+                }
                 let (_, lanes) = vec_shape(0)?;
                 let elem = if matches!(op, CtS) { Ty::Int } else { Ty::UnsignedInt };
                 (Ty::Vector { elem: Box::new(elem), len: lanes }, None)

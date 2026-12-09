@@ -48,6 +48,8 @@ const IGNORED_DIRECTIVES: &[&str] = &[
     "operand_check",
     "noopt",
     "bundle_align_mode",
+    // PowerPC `.machine "power8"` CPU selection (no encoding effect).
+    "machine",
 ];
 
 /// `.word` is 2 bytes on x86 and 4 bytes on the fixed-width ISAs, like
@@ -58,7 +60,7 @@ fn data_directives(arch: Arch) -> &'static [(&'static str, u8)] {
         // GNU as calls the 2-byte directive `.hword` on AArch64 and
         // `.half` on RISC-V.
         Arch::Aarch64 => &[("byte", 1), ("hword", 2), ("half", 2), ("short", 2), ("value", 2), ("word", 4), ("long", 4), ("int", 4), ("quad", 8), ("xword", 8)],
-        _ => &[("byte", 1), ("half", 2), ("hword", 2), ("short", 2), ("value", 2), ("word", 4), ("long", 4), ("int", 4), ("quad", 8), ("xword", 8)],
+        _ => &[("byte", 1), ("half", 2), ("hword", 2), ("short", 2), ("value", 2), ("word", 4), ("long", 4), ("int", 4), ("quad", 8), ("llong", 8), ("xword", 8)],
     }
 }
 

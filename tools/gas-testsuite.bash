@@ -25,7 +25,8 @@
 #     `.exp` files rather than `#as:` lines, so they are rejected
 #     here for lack of those flags.
 #   - 32-bit objects are skipped: glasm emits ELF64 only.
-#   - ppc64 is not a target: glasm has no PowerPC GAS frontend.
+#   - ppc64 (big-endian) only: glasm has no little-endian PowerPC
+#     frontend, so --target=ppc64le is rejected.
 #   - `.include` needs the file's own directory (both assemblers run
 #     there); glasm's GAS frontend has no `.include` support yet, so
 #     such files show up as glasm failures until it grows one.
@@ -33,7 +34,7 @@
 # Usage:
 #   tools/gas-testsuite.bash [options] [pattern ...]
 #
-#   --target=ARCH     x86_64 | aarch64 | riscv64 | riscv32 (host arch)
+#   --target=ARCH     x86_64 | aarch64 | riscv64 | riscv32 | ppc64 (host arch)
 #   --version=VER     binutils release (default 2.47)
 #   --dir=DIR         download cache (default target/binutils-testsuite)
 #   --subdir=NAME     corpus under gas/testsuite/gas (default per
@@ -181,14 +182,33 @@ case "$TARGET_OPT" in
   riscv32)
     GLASM_ARCH="riscv32"; DEF_SUBDIR="riscv"
     REF_CANDIDATES="riscv32-linux-gnu-as riscv32-elf-as";;
-  ppc64|ppc64le|powerpc64)
-    echo "gas-testsuite: glasm has no PowerPC GAS frontend yet; ppc64 is not a runnable target" >&2
+  ppc64|powerpc64)
+    GLASM_ARCH="ppc64"; DEF_SUBDIR="ppc"
+    REF_CANDIDATES="powerpc64-linux-gnu-as";;
+  ppc64le|powerpc64le)
+    echo "gas-testsuite: glasm has no little-endian PowerPC frontend; ppc64le is not supported" >&2
     exit 2;;
   *)
-    echo "gas-testsuite: unknown target '$TARGET_OPT' (expected x86_64, aarch64, riscv64 or riscv32)" >&2
+    echo "gas-testsuite: unknown target '$TARGET_OPT' (expected x86_64, aarch64, riscv64, riscv32 or ppc64)" >&2
     exit 2;;
 esac
 ((${#SUBDIRS[@]})) || SUBDIRS=("$DEF_SUBDIR")
+
+# ppc64 keeps its own (much larger, young) allowlist so the x86/aarch64
+# baseline stays clean; --gen-allowlist writes there for this target.
+if [[ "$GLASM_ARCH" == "ppc64" ]]; then
+  PPC_ALLOW_FILE="$ROOT/tools/gas-testsuite-ppc64-allowlist.txt"
+  if ((ALLOW_FILE_SET)); then
+    :
+  elif ((GEN_ALLOW)); then
+    ALLOW_FILE="$PPC_ALLOW_FILE"
+  elif [[ -f "$PPC_ALLOW_FILE" ]]; then
+    while IFS= read -r line; do
+      line="${line%%#*}"
+      for w in ${line//,/ }; do [[ -n "$w" ]] && ALLOW+=("$w"); done
+    done < "$PPC_ALLOW_FILE"
+  fi
+fi
 
 # The host `as` is a valid reference only when it targets this arch;
 # otherwise prefer the cross assemblers listed above.

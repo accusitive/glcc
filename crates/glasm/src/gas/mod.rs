@@ -50,9 +50,10 @@ impl LexMode {
             Arch::X86_64 => LexMode::X86,
             Arch::Riscv32 | Arch::Riscv64 => LexMode::Riscv,
             Arch::Aarch64 => LexMode::A64,
-            // Unsupported for input, but the lexer mode still has to be
-            // a valid value; `#` immediates are the least surprising.
-            Arch::Ppc64 | Arch::Ppc64Ps3 => LexMode::A64,
+            // PowerPC GAS: `#` comments, bare registers/immediates,
+            // `%hi(sym)`-style modifiers lexed as register tokens —
+            // the same lexer shape as RISC-V.
+            Arch::Ppc64 | Arch::Ppc64Ps3 => LexMode::Riscv,
         }
     }
 }

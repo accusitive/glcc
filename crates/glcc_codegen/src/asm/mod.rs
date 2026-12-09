@@ -582,6 +582,7 @@ pub fn plan_x86_64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mo
                     is_def: false,
                     early: false,
                     pin: target_slot.pin,
+                    class: target_slot.class,
                     rides: Some(target),
                     name: operand.name.clone(),
                 });
@@ -662,6 +663,7 @@ TEMPLATE:
                 Kind::Imm => sym_imm.unwrap_or_else(|| AsmSlotKind::Imm(imm.expect("immediate operand without a value"))),
             },
             width: width_of(size),
+            class: crate::machine::RegClass::Gpr,
             is_use,
             is_def,
             early: is_output && constraint.early,
@@ -745,7 +747,7 @@ TEMPLATE:
     }
 
     if !block.labels.is_empty() {
-        slots.push(AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None });
+        slots.push(AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, class: crate::machine::RegClass::Gpr, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None });
     }
 
     AsmPlan { slots, clobbers }
@@ -930,6 +932,10 @@ pub struct FragmentReloc {
     pub size: u8,
     pub pcrel: bool,
     pub addend: i64,
+    /// The ELF relocation type glasm assigned (arch-specific; PPC64
+    /// selection maps these to `RelocKind`s, where size+pc-rel alone
+    /// cannot tell `ADDR16_HA` from `ADDR16_LO`).
+    pub r_type: u32,
     /// `None`: the relocation targets the named symbol in `sym`.
     /// `Some((section, offset))`: it targets a fragment-local label
     /// defined at that position — the caller synthesizes a symbol.
@@ -965,9 +971,13 @@ pub struct FragmentSymbol {
 /// relocations, and any side sections the fragment created (the caller
 /// resolves relocation names).
 pub fn assemble_x86_64(text: &str) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
-    let stmts = glasm::gas::parse_module(text, GArch::X86_64)
+    assemble_fragment(text, GArch::X86_64)
+}
+
+fn assemble_fragment(text: &str, arch: GArch) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
+    let stmts = glasm::gas::parse_module(text, arch)
         .map_err(|errs| errs.iter().map(|e| format!("line {}: {}", e.line, e.msg)).collect::<Vec<_>>().join("; "))?;
-    let module = glasm::assemble::assemble_with(&stmts, GArch::X86_64, false)
+    let module = glasm::assemble::assemble_with(&stmts, arch, false)
         .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "))?;
     let local_of = |r: &glasm::assemble::Reloc| -> Result<Option<(String, i64)>, String> {
         match &r.target {
@@ -1000,6 +1010,7 @@ pub fn assemble_x86_64(text: &str) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<F
             size: r.size,
             pcrel: r.pcrel,
             addend: r.addend,
+            r_type: r.r_type,
             local: local_of(r)?,
             sym: name_of(r)?,
         };
@@ -1111,6 +1122,593 @@ pub fn blob_x86_64(
         }
     }
     assemble_x86_64(&text)
+}
+
+// ---------------------------------------------------------------------------
+// PowerPC64
+// ---------------------------------------------------------------------------
+//
+// Parallel to the x86-64 planner above: same slot protocol, PPC64
+// constraint letters and register classes. The template is rendered
+// post-RA and assembled by glasm's PPC64 GAS backend (core integer/FP
+// today; VMX/VSX mnemonics ride in via glasm). Notable differences
+// from x86-64: registers render bare (`r3`, `f1`, `v2` — no `%`),
+// immediates render bare (no `$`), and memory operands render
+// `0(rN)` (the address rides in a GPR, displacement zero).
+
+/// Canonical template name of a PPC64 register by class.
+fn ppc_reg_name(preg: PReg) -> String {
+    match preg.class {
+        crate::machine::RegClass::Gpr => format!("r{}", preg.hw),
+        crate::machine::RegClass::Vec => format!("f{}", preg.hw),
+        crate::machine::RegClass::Vmx => format!("v{}", preg.hw),
+    }
+}
+
+/// Parse a PPC64 register spelling (`r3`, `f1`, `v2`) to its preg.
+fn ppc_reg_by_name(name: &str) -> Option<PReg> {
+    let (class, rest) = match name.as_bytes().first() {
+        Some(b'r') => (crate::machine::RegClass::Gpr, &name[1..]),
+        Some(b'f') => (crate::machine::RegClass::Vec, &name[1..]),
+        Some(b'v') => (crate::machine::RegClass::Vmx, &name[1..]),
+        _ => return None,
+    };
+    let hw: u8 = rest.parse().ok()?;
+    if hw > 31 {
+        return None;
+    }
+    Some(PReg { hw, class })
+}
+
+struct PpcConstraint {
+    kind: Kind,
+    /// Register class for `Kind::Reg` operands.
+    class: crate::machine::RegClass,
+    pin: Option<PReg>,
+    tie: Option<u32>,
+    inout: bool,
+    early: bool,
+    reg_alt: bool,
+    mem_alt: bool,
+}
+
+fn parse_constraint_ppc_checked(constraint: &str) -> Result<PpcConstraint, String> {
+    let mut rest = constraint;
+    let mut inout = false;
+    let mut early = false;
+    loop {
+        if let Some(r) = rest.strip_prefix('=') {
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('+') {
+            inout = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('&') {
+            early = true;
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(PpcConstraint {
+            kind: Kind::Reg,
+            class: crate::machine::RegClass::Gpr,
+            pin: None,
+            tie: rest.parse().ok(),
+            inout,
+            early,
+            reg_alt: true,
+            mem_alt: false,
+        });
+    }
+    // A register-variable pin rewritten by lowering (`r5`, `f1`, `v2`).
+    if let Some(preg) = ppc_reg_by_name(rest) {
+        return Ok(PpcConstraint {
+            kind: Kind::Reg,
+            class: preg.class,
+            pin: Some(preg),
+            tie: None,
+            inout,
+            early,
+            reg_alt: true,
+            mem_alt: false,
+        });
+    }
+    let mut kind: Option<Kind> = None;
+    let mut class = crate::machine::RegClass::Gpr;
+    let mut reg_alt = false;
+    let mut mem_alt = false;
+    while let Some(first) = rest.chars().next() {
+        let (letter, tail) = rest.split_at(first.len_utf8());
+        rest = tail;
+        let (k, kc): (Option<Kind>, Option<crate::machine::RegClass>) = match letter {
+            "r" | "q" => {
+                reg_alt = true;
+                (Some(Kind::Reg), Some(crate::machine::RegClass::Gpr))
+            }
+            "g" => {
+                reg_alt = true;
+                mem_alt = true;
+                (Some(Kind::Reg), Some(crate::machine::RegClass::Gpr))
+            }
+            "f" => {
+                reg_alt = true;
+                (Some(Kind::Reg), Some(crate::machine::RegClass::Vec))
+            }
+            "v" => {
+                reg_alt = true;
+                (Some(Kind::Reg), Some(crate::machine::RegClass::Vmx))
+            }
+            "m" | "o" => {
+                mem_alt = true;
+                (Some(Kind::Mem), None)
+            }
+            "i" | "n" | "s" => (Some(Kind::Imm), None),
+            "w" => return Err("asm constraint 'w' selects a VSX register, which is not supported by the native backend yet".to_string()),
+            "b" => return Err("asm constraint 'b' selects a condition-register bit, which is not supported by the native backend yet".to_string()),
+            other => return Err(format!("unsupported asm constraint '{other}'")),
+        };
+        if let Some(kc) = kc {
+            if kind != Some(Kind::Reg) {
+                class = kc;
+            }
+        }
+        // Register classes beat memory, memory beats immediates.
+        if k == Some(Kind::Reg) && kind != Some(Kind::Imm) {
+            kind = k;
+        } else if k.is_some() && kind.is_none() {
+            kind = k;
+        }
+    }
+    Ok(PpcConstraint {
+        kind: kind.ok_or_else(|| "empty asm constraint".to_string())?,
+        class,
+        pin: None,
+        tie: None,
+        inout,
+        early,
+        reg_alt,
+        mem_alt,
+    })
+}
+
+fn parse_constraint_ppc(constraint: &str) -> PpcConstraint {
+    parse_constraint_ppc_checked(constraint).unwrap_or_else(|reason| panic!("glcc native backend: {reason}"))
+}
+
+/// Canonical preg a PPC64 clobber string names; `None` for
+/// `memory`/`cc`/`lr`/`ctr`/`xer`/`crN` (no allocatable class — the
+/// template may set CR/LR/CTR freely for its own branches). Stack
+/// pointer, TOC, and frame-pointer clobbers panic.
+fn parse_clobber_ppc(clobber: &str) -> Option<PReg> {
+    let name = clobber.strip_prefix('%').unwrap_or(clobber);
+    match name {
+        "memory" | "cc" | "lr" | "ctr" | "xer" => None,
+        _ if name.starts_with("cr") && name[2..].chars().all(|c| c.is_ascii_digit()) && name.len() > 2 => None,
+        _ => match ppc_reg_by_name(name) {
+            Some(preg) if preg.class == crate::machine::RegClass::Gpr && matches!(preg.hw, 1 | 2 | 31) => {
+                panic!("glcc native backend: clobbering the {} is not supported", ppc_reg_name(preg))
+            }
+            other => other,
+        },
+    }
+}
+
+/// Registers the template mentions literally (`%%r3`, `%%f1`, `%%v2`),
+/// scanned over a copy with `%`-escapes blanked, mirroring the x86-64
+/// scan: `%N`/`%[name]`/`%l[...]` operand references are blanked too.
+fn mentioned_regs_ppc(template: &str) -> Vec<PReg> {
+    let instructions: String = template
+        .lines()
+        .map(|line| if line.trim_start().starts_with('.') { "" } else { line })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut literal = String::with_capacity(instructions.len());
+    let mut chars = instructions.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            literal.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('%') => {
+                chars.next();
+            }
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if c == ']' {
+                        break;
+                    }
+                }
+            }
+            Some('l') => {
+                chars.next();
+                if chars.peek() == Some(&'[') {
+                    for c in chars.by_ref() {
+                        if c == ']' {
+                            break;
+                        }
+                    }
+                } else {
+                    while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        chars.next();
+                    }
+                }
+            }
+            _ => {
+                while chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    chars.next();
+                }
+                while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    chars.next();
+                }
+            }
+        }
+        literal.push(' ');
+    }
+    let mut found = Vec::new();
+    for hw in 0..32u8 {
+        for preg in [PReg::gpr(hw), PReg::vec(hw), PReg::vmx(hw)] {
+            if mentions_token(&literal, &ppc_reg_name(preg)) && !found.contains(&preg) {
+                found.push(preg);
+            }
+        }
+    }
+    found
+}
+
+/// Plan one asm block for the PowerPC64 native backend. Panics loudly
+/// on shapes the backend cannot honor (stable messages; tests match
+/// on them), mirroring the x86-64 planner.
+pub fn plan_ppc64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Module) -> AsmPlan {
+    use crate::machine::RegClass;
+    let outputs = block.outputs as usize;
+    let mut slots: Vec<AsmSlot> = Vec::with_capacity(block.operands.len());
+
+    for (i, operand) in block.operands.iter().enumerate() {
+        let constraint_text = if operand.constraint.starts_with('[') && operand.constraint.ends_with(']') {
+            let name = &operand.constraint[1..operand.constraint.len() - 1];
+            let target = block
+                .operands
+                .iter()
+                .position(|op| op.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("glcc native backend: asm constraint names unknown operand [{name}]"));
+            target.to_string()
+        } else {
+            operand.constraint.clone()
+        };
+        let constraint = parse_constraint_ppc(&constraint_text);
+        let is_output = i < outputs;
+        if is_output && constraint.tie.is_some() {
+            panic!("glcc native backend: asm output cannot be a matching constraint");
+        }
+        if is_output && constraint.kind == Kind::Imm {
+            panic!("glcc native backend: asm output cannot be an immediate");
+        }
+        if !is_output {
+            if let Some(tie) = constraint.tie {
+                let target = tie as usize;
+                if target >= outputs {
+                    panic!("glcc native backend: asm operand number out of range");
+                }
+                let target_slot = &slots[target];
+                slots.push(AsmSlot {
+                    kind: target_slot.kind.clone(),
+                    width: target_slot.width,
+                    is_use: false,
+                    is_def: false,
+                    early: false,
+                    pin: target_slot.pin,
+                    class: target_slot.class,
+                    rides: Some(target),
+                    name: operand.name.clone(),
+                });
+                continue;
+            }
+        }
+        let size = ty_size(&operand.ty);
+        let mut kind = constraint.kind;
+        let mut imm = None;
+        let mut sym_imm = None;
+        match kind {
+            Kind::Imm if is_int_const(func, operand.value) => {
+                imm = Some(const_int(func, operand.value));
+            }
+            Kind::Imm if constraint.reg_alt => kind = Kind::Reg,
+            Kind::Imm if constraint.mem_alt => kind = Kind::Mem,
+            Kind::Imm => match sym_imm_of(module, func, operand.value) {
+                Some((None, v)) => imm = Some(i64::try_from(v).unwrap_or_else(|_| {
+                    panic!("glcc native backend: asm immediate operand does not fit in 64 bits")
+                })),
+                Some((Some(sym), addend)) => {
+                    let addend = i64::try_from(addend).unwrap_or_else(|_| {
+                        panic!("glcc native backend: asm symbol offset does not fit in 64 bits")
+                    });
+                    sym_imm = Some(AsmSlotKind::SymImm { sym, addend });
+                }
+                None => panic!(
+                    "glcc native backend: asm operand constraint requires an integer constant in {} (operand {i}, constraint {:?}, value {:?})
+TEMPLATE:
+{}",
+                    func.name, operand.constraint, operand.value, block.template
+                ),
+            },
+            _ => {}
+        }
+        if kind == Kind::Reg {
+            if size > 16 {
+                panic!("glcc native backend: asm register operand is wider than a register");
+            }
+            match constraint.class {
+                RegClass::Gpr => {
+                    if size > 8 || matches!(operand.ty, mir::Ty::Array { .. } | mir::Ty::Struct { .. } | mir::Ty::Vector { .. } | mir::Ty::Float(_)) {
+                        panic!("glcc native backend: asm register operand is wider than a register");
+                    }
+                }
+                RegClass::Vec => {
+                    if !matches!(operand.ty, mir::Ty::Float(mir::FloatKind::F32) | mir::Ty::Float(mir::FloatKind::F64)) {
+                        panic!("glcc native backend: asm 'f' operand must have a 32-bit or 64-bit floating-point type");
+                    }
+                }
+                RegClass::Vmx => {
+                    if !matches!(operand.ty, mir::Ty::Vector { .. }) {
+                        panic!("glcc native backend: asm 'v' operand must have a vector type");
+                    }
+                    if size != 16 {
+                        panic!("glcc native backend: asm vector operand is not 128 bits wide");
+                    }
+                }
+            }
+        }
+        let tied_by_input = is_output && block.operands.iter().skip(outputs).any(|op| op.tie == Some(i as u32));
+        let (is_use, is_def) = match kind {
+            Kind::Mem => (true, false),
+            _ => (!is_output || constraint.inout || tied_by_input, is_output),
+        };
+        slots.push(AsmSlot {
+            kind: match kind {
+                Kind::Reg => AsmSlotKind::Reg,
+                Kind::Mem => AsmSlotKind::Mem,
+                Kind::Imm => sym_imm.unwrap_or_else(|| AsmSlotKind::Imm(imm.expect("immediate operand without a value"))),
+            },
+            width: width_of(size),
+            class: if kind == Kind::Reg { constraint.class } else { crate::machine::RegClass::Gpr },
+            is_use,
+            is_def,
+            early: is_output && constraint.early,
+            pin: constraint.pin,
+            rides: None,
+            name: operand.name.clone(),
+        });
+    }
+
+    let mut clobbers: Vec<PReg> = Vec::new();
+    for clobber in &block.clobbers {
+        if let Some(preg) = parse_clobber_ppc(clobber) {
+            if !clobbers.contains(&preg) {
+                clobbers.push(preg);
+            }
+        }
+    }
+
+    // Literally mentioned registers are clobbered even when
+    // undeclared. r1 (stack pointer) is never allocatable, so its
+    // mention needs no clobber (reading it is legitimate); r2 (TOC)
+    // and r31 (frame pointer) are likewise excluded — but a template
+    // that writes them corrupts the frame either way, which no
+    // clobber list can make safe.
+    let explicit_pins: Vec<PReg> = slots.iter().filter_map(|slot| slot.pin).collect();
+    for preg in mentioned_regs_ppc(&block.template) {
+        if preg.class == RegClass::Gpr && matches!(preg.hw, 1 | 2 | 31) {
+            continue;
+        }
+        if !clobbers.contains(&preg) && !explicit_pins.contains(&preg) {
+            clobbers.push(preg);
+        }
+    }
+
+    for pin in &explicit_pins {
+        if clobbers.contains(pin) {
+            panic!(
+                "glcc native backend: asm constraint names the clobbered register {}",
+                ppc_reg_name(*pin)
+            );
+        }
+    }
+
+    if !block.labels.is_empty() {
+        slots.push(AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, class: crate::machine::RegClass::Gpr, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None });
+    }
+
+    AsmPlan { slots, clobbers }
+}
+
+/// Render the template for PowerPC64: `%%`, `%N`, `%cN`/`%nN`/`%aN`
+/// on immediates, `%[name]`, `%l[name]`, and `%=`. Register operands
+/// render bare (`r3`/`f1`/`v2`); memory operands render `0(rN)`.
+pub fn render_ppc64(template: &str, cx: &RenderCx) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('%') => {
+                chars.next();
+                out.push('%');
+            }
+            Some('=') => {
+                chars.next();
+                out.push_str(&cx.unique.to_string());
+            }
+            Some('l') => {
+                chars.next();
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    let name = bracket_name(&mut chars);
+                    let Some(index) = cx.labels.iter().position(|label| *label == name) else {
+                        panic!("glcc native backend: asm template references unknown label [{name}]");
+                    };
+                    out.push_str(&format!(".Lasm{}_{index}", cx.unique));
+                } else {
+                    let mut digits = String::new();
+                    while let Some(c) = chars.peek() {
+                        if c.is_ascii_digit() {
+                            digits.push(*c);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    let Ok(number) = digits.parse::<usize>() else {
+                        panic!(
+                            "expected label number or '[' after %l in asm template
+TEMPLATE:
+{}",
+                            template
+                        );
+                    };
+                    let operands = cx.slots.len() - usize::from(matches!(cx.slots.last(), Some(AsmSlot { kind: AsmSlotKind::Sel, .. })));
+                    let Some(index) = number.checked_sub(operands).filter(|index| *index < cx.labels.len()) else {
+                        panic!("glcc native backend: asm template references unknown label %l{number}");
+                    };
+                    out.push_str(&format!(".Lasm{}_{index}", cx.unique));
+                }
+            }
+            Some('[') => {
+                chars.next();
+                let name = bracket_name(&mut chars);
+                let index = named_slot(cx, &name);
+                out.push_str(&expand_ppc64(cx, index, None));
+            }
+            _ => {
+                let modifier = match chars.peek() {
+                    Some(c) if c.is_ascii_alphabetic() => {
+                        let c = *c;
+                        chars.next();
+                        Some(c)
+                    }
+                    _ => None,
+                };
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    let name = bracket_name(&mut chars);
+                    let index = named_slot(cx, &name);
+                    out.push_str(&expand_ppc64(cx, index, modifier));
+                    continue;
+                }
+                let mut digits = String::new();
+                while let Some(c) = chars.peek() {
+                    if c.is_ascii_digit() {
+                        digits.push(*c);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let Ok(index) = digits.parse::<usize>() else {
+                    panic!("bad `%` sequence in asm template: %{}{modifier:?}
+TEMPLATE:
+{}", digits, template);
+                };
+                if index >= cx.slots.len() {
+                    panic!("glcc native backend: asm template references operand {index} which does not exist");
+                }
+                out.push_str(&expand_ppc64(cx, index, modifier));
+            }
+        }
+    }
+    out
+}
+
+fn expand_ppc64(cx: &RenderCx, index: usize, modifier: Option<char>) -> String {
+    let slot = &cx.slots[index];
+    match &slot.kind {
+        AsmSlotKind::Imm(value) => match modifier {
+            Some('n') => format!("{}", -value),
+            Some('c' | 'a') | None => format!("{value}"),
+            Some(other) => panic!("unsupported asm modifier %{other} on an immediate"),
+        },
+        AsmSlotKind::SymImm { sym, addend } => {
+            let text = if *addend == 0 { sym.clone() } else { format!("{sym}{addend:+}") };
+            match modifier {
+                Some('a' | 'c' | 'p') | None => text,
+                Some(other) => panic!("unsupported asm modifier %{other} on a symbol immediate"),
+            }
+        }
+        AsmSlotKind::Mem => {
+            let preg = (cx.preg_of)(index);
+            if preg.class != crate::machine::RegClass::Gpr {
+                panic!("glcc native backend: asm memory operand address is not in a general-purpose register");
+            }
+            match modifier {
+                None => format!("0({})", ppc_reg_name(preg)),
+                Some(other) => panic!("unsupported asm modifier %{other} on a memory operand"),
+            }
+        }
+        AsmSlotKind::Reg => match modifier {
+            None => ppc_reg_name((cx.preg_of)(index)),
+            Some(other) => panic!("unsupported asm modifier %{other} on a register operand"),
+        },
+        AsmSlotKind::Sel => panic!("glcc native backend: the asm goto selector is not a numbered operand"),
+    }
+}
+
+/// Assemble PowerPC64 text into `.text` bytes plus fragment relocs
+/// and side sections (the caller resolves relocation names).
+pub fn assemble_ppc64(text: &str, ps3: bool) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
+    assemble_fragment(text, if ps3 { GArch::Ppc64Ps3 } else { GArch::Ppc64 })
+}
+
+/// The complete assembled blob for one PPC64 block: rendered template
+/// plus, for `asm goto`, the per-label selector stubs (defined
+/// before the template, so execution falls into no stub) and the
+/// fallthrough clear.
+pub fn blob_ppc64(
+    template: &str,
+    slots: &[AsmSlot],
+    labels: &[String],
+    is_basic: bool,
+    is_goto: bool,
+    unique: u32,
+    preg_of: &dyn Fn(usize) -> PReg,
+    ps3: bool,
+) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
+    let cx = RenderCx { slots, preg_of, labels, unique };
+    let selector = if is_goto {
+        let slot = slots.iter().position(|slot| matches!(slot.kind, AsmSlotKind::Sel)).expect("goto block without a selector slot");
+        Some(ppc_reg_name((cx.preg_of)(slot)))
+    } else {
+        None
+    };
+    let mut text = String::new();
+    if let Some(sel) = &selector {
+        text.push_str(&format!("\tb .Lasm{unique}_entry\n"));
+        for i in 0..labels.len() {
+            text.push_str(&format!(".Lasm{unique}_{i}:\n\tli {sel}, {}\n\tb .Lasm{unique}_merge\n", i + 1));
+        }
+        text.push_str(&format!(".Lasm{unique}_entry:\n"));
+    }
+    if is_basic {
+        text.push_str(template);
+    } else {
+        text.push_str(&render_ppc64(template, &cx));
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if let Some(sel) = &selector {
+        text.push_str(&format!("\tli {sel}, 0\n.Lasm{unique}_merge:\n"));
+    }
+    if let Some(path) = std::env::var_os("GLCC_ASM_TEXT_DUMP") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "--- asm {unique} ---\n{text}");
+        }
+    }
+    assemble_ppc64(&text, ps3)
 }
 
 #[cfg(test)]
@@ -1225,8 +1823,8 @@ mod tests {
     fn renders_and_assembles_a_blob() {
         // Two register operands at stand-in r11: %0 is the output.
         let slots = vec![
-            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: true, is_def: true, early: false, pin: None, rides: None, name: None },
-            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None },
+            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: true, is_def: true, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
+            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
         ];
         let (bytes, relocs, sides, _) = blob_x86_64("movq %1, %0\n\tincq %0", &slots, &[], false, false, 0, &|_| PReg::gpr(11)).expect("assembles");
         assert!(!bytes.is_empty());
@@ -1236,8 +1834,8 @@ mod tests {
     #[test]
     fn goto_blob_clears_and_sets_the_selector() {
         let slots = vec![
-            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None },
-            AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None },
+            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
+            AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
         ];
         // The stub and merge labels resolve inside the blob; the stub
         // writes 1 and the fallthrough clears the selector.
@@ -1247,7 +1845,7 @@ mod tests {
 
     #[test]
     fn renders_immediate_modifiers() {
-        let slots = vec![AsmSlot { kind: AsmSlotKind::Imm(-3), width: Width::W32, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None }];
+        let slots = vec![AsmSlot { kind: AsmSlotKind::Imm(-3), width: Width::W32, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr }];
         let cx = RenderCx { slots: &slots, preg_of: &|_| PReg::gpr(11), labels: &[], unique: 4 };
         assert_eq!(render_x86_64("%0 %c0 %n0 %=", &cx), "$-3 -3 3 4");
     }
@@ -1283,8 +1881,70 @@ mod tests {
     }
 
     #[test]
+    fn ppc_parses_register_classes() {
+        let c = parse_constraint_ppc("=r");
+        assert_eq!(c.kind, Kind::Reg);
+        assert_eq!(c.class, crate::machine::RegClass::Gpr);
+        let c = parse_constraint_ppc("=f");
+        assert_eq!(c.class, crate::machine::RegClass::Vec);
+        let c = parse_constraint_ppc("=v");
+        assert_eq!(c.class, crate::machine::RegClass::Vmx);
+        let c = parse_constraint_ppc("+m");
+        assert_eq!(c.kind, Kind::Mem);
+        assert!(c.inout);
+        let c = parse_constraint_ppc("r5");
+        assert_eq!(c.pin, Some(PReg::gpr(5)));
+        let c = parse_constraint_ppc("0");
+        assert_eq!(c.tie, Some(0));
+    }
+
+    #[test]
+    fn ppc_plan_validates_operand_classes() {
+        let (f, _) = Function::new("t", Signature::new(vec![], mir::Ty::Void));
+        // `f` on an integer operand is a type error.
+        let bad = mir::AsmOperand { value: mir::Value::from_usize(0), constraint: "=f".to_string(), ty: mir::Ty::Int { bits: 64 }, tie: None, name: None };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan_ppc64(&block("", vec![bad], 1, &[]), &f, &mir::Module::new())));
+        assert!(result.is_err(), "'f' on an integer must be rejected");
+        // `r` on a float operand is a type error.
+        let bad = mir::AsmOperand { value: mir::Value::from_usize(0), constraint: "=r".to_string(), ty: mir::Ty::Float(glcc_mir::FloatKind::F64), tie: None, name: None };
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan_ppc64(&block("", vec![bad], 1, &[]), &f, &mir::Module::new())));
+        assert!(result.is_err(), "'r' on a float must be rejected");
+        // `v` on a 128-bit vector is fine.
+        let vec_ty = glcc_mir::Ty::Vector { elem: Box::new(mir::Ty::Float(glcc_mir::FloatKind::F32)), lanes: 4 };
+        let ok = mir::AsmOperand { value: mir::Value::from_usize(0), constraint: "=v".to_string(), ty: vec_ty, tie: None, name: None };
+        let plan = plan_ppc64(&block("", vec![ok], 1, &[]), &f, &mir::Module::new());
+        assert!(matches!(plan.slots[0].kind, AsmSlotKind::Reg));
+    }
+
+    #[test]
+    fn ppc_renders_and_assembles_cntlzw() {
+        let slots = vec![
+            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W32, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
+            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W32, is_use: true, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
+        ];
+        let preg_of = |i: usize| if i == 0 { PReg::gpr(3) } else { PReg::gpr(4) };
+        let (bytes, relocs, sides, _) = blob_ppc64("cntlzw %0, %1", &slots, &[], false, false, 0, &preg_of, false).expect("cntlzw assembles");
+        // cntlzw r3, r4
+        assert_eq!(bytes, [0x7C, 0x83, 0x00, 0x34]);
+        assert!(relocs.is_empty() && sides.is_empty());
+        // Rendered text: registers are bare, no `$` on immediates.
+        let cx = RenderCx { slots: &slots, preg_of: &preg_of, labels: &[], unique: 9 };
+        assert_eq!(render_ppc64("cntlzw %0,%1 %%r5 %=", &cx), "cntlzw r3,r4 %r5 9");
+    }
+
+    #[test]
+    fn ppc_goto_blob_assembles() {
+        let slots = vec![
+            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W32, is_use: true, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
+            AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
+        ];
+        let (bytes, _, _, _) = blob_ppc64("cmpwi %0, 0\n\tbeq %l[done]", &slots, &["done".to_string()], false, true, 7, &|_| PReg::gpr(11), false).expect("goto blob assembles");
+        assert!(!bytes.is_empty());
+    }
+
+    #[test]
     fn high_byte_modifier_rejects_r11() {
-        let slots = vec![AsmSlot { kind: AsmSlotKind::Reg, width: Width::W8, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None }];
+        let slots = vec![AsmSlot { kind: AsmSlotKind::Reg, width: Width::W8, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr }];
         let cx = RenderCx { slots: &slots, preg_of: &|_| PReg::gpr(11), labels: &[], unique: 0 };
         let cx_ref = &cx;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_x86_64("%h0", &cx)));

@@ -207,6 +207,26 @@ pub enum RelocKind {
     /// AArch64 `ldr` low-12 of a GOT-TPOFF entry
     /// (`R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC`).
     TlsIeLo12,
+    /// PowerPC64 `sym@toc@ha`: high-adjusted half of `S+A-TOC`, in
+    /// the instruction's low halfword (inline-asm fragments).
+    PpcTocHa,
+    /// PowerPC64 `sym@toc@l`: low half of `S+A-TOC`.
+    PpcTocLo,
+    /// PowerPC64 `sym@toc@l` in a DS-form instruction (`R_PPC64_TOC16_LO_DS`).
+    PpcTocLoDs,
+    /// PowerPC64 `sym@toc`: unaudjusted low half of `S+A-TOC`.
+    PpcToc,
+    /// PowerPC64 `sym@got@ha`: high-adjusted half of the GOT entry
+    /// offset from TOC (the linker synthesizes the entry).
+    PpcGotHa,
+    /// PowerPC64 `sym@got@l`: low half of the GOT entry offset.
+    PpcGotLo,
+    /// PowerPC64 `sym@got@l` in a DS-form instruction.
+    PpcGotLoDs,
+    /// PowerPC64 `sym@got`: unaudjusted low half of the GOT entry offset.
+    PpcGot,
+    /// PowerPC64 `sym@got` in a DS-form instruction.
+    PpcGotDs,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -327,6 +347,9 @@ pub struct MInst {
 pub struct AsmSlot {
     pub kind: AsmSlotKind,
     pub width: Width,
+    /// Register class of this slot's RA operands (the class a spilled
+    /// operand must round-trip through a scratch register of).
+    pub class: RegClass,
     /// Reads the operand register before the template (inputs, ties,
     /// `+` outputs).
     pub is_use: bool,

@@ -9,6 +9,24 @@
 pub enum ModKind {
     Hi,
     Lo,
+    /// PowerPC `%ha(sym)` / `sym@ha`: high half adjusted so the
+    /// matching `%lo` half sign-extends correctly.
+    Ha,
+    /// PowerPC64 `sym@toc` and friends (chained suffixes combine
+    /// into one kind: `@toc`, `@toc@l`, `@toc@ha`, `@got`,
+    /// `@got@tprel`, `@tprel`, `@dtprel`, ...).
+    Toc,
+    TocLo,
+    TocHa,
+    GotLo,
+    GotHa,
+    GotTprel,
+    Tprel,
+    TprelLo,
+    TprelHa,
+    Dtprel,
+    DtprelLo,
+    DtprelHa,
     PcrelHi,
     PcrelLo,
     /// `:lo12:sym` — low 12 bits of the absolute address.
@@ -217,7 +235,15 @@ impl Expr {
                     (a, RValue::Const(y)) => Ok(add_const(a, -y)),
                     (RValue::SectVal { sect: s1, off: o1, .. }, RValue::SectVal { sect: s2, off: o2, .. }) if s1 == s2 => Ok(RValue::Const(o1 - o2)),
                     (RValue::SectVal { sect: s1, off: o1, sym }, RValue::SectVal { sect: s2, .. }) if s1 != s2 => Ok(RValue::RelDiff { sect: s1, off: o1, sym }),
-                    (RValue::ExternRef { sym, off }, RValue::SectVal { .. }) => Ok(RValue::RelDiffExtern { sym, off }),
+                    (RValue::ExternRef { sym, off }, RValue::SectVal { sect, off: soff, .. }) => {
+                        // `ext - label` in this section: the REL32
+                        // addend is (ext addend) - (label offset) +
+                        // (place offset), so S + A - P lands right.
+                        // For `ext - .` this collapses to the ext
+                        // addend alone.
+                        let add = if sect == ctx.cur_sect { off - soff + ctx.cur_off } else { off };
+                        Ok(RValue::RelDiffExtern { sym, off: add })
+                    }
                     (RValue::Const(x), RValue::SectVal { sect, off, sym }) => Ok(RValue::SectVal { sect, off: x - off, sym }),
                     (RValue::Const(x), RValue::ExternRef { sym, off }) => Ok(RValue::ExternRef { sym, off: x - off }),
                     _ => Err("cannot subtract these values".into()),

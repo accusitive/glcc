@@ -305,13 +305,14 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                             {
                                 struct SpillGroup {
                                     slot: u32,
+                                    slot_idx: usize,
                                     is_use: bool,
                                     is_def: bool,
                                     ops: Vec<usize>,
                                 }
                                 let mut groups: Vec<SpillGroup> = Vec::new();
                                 let mut cursor = 0usize;
-                                for slot in blob.slots.iter() {
+                                for (slot_idx, slot) in blob.slots.iter().enumerate() {
                                     let nops = blob.ops_of(slot);
                                     for k in 0..nops {
                                         let spill = match inst.ops[cursor + k] {
@@ -331,7 +332,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                                 group.is_def |= is_def;
                                                 group.ops.push(idx);
                                             }
-                                            None => groups.push(SpillGroup { slot: spill, is_use, is_def, ops: vec![idx] }),
+                                            None => groups.push(SpillGroup { slot: spill, slot_idx, is_use, is_def, ops: vec![idx] }),
                                         }
                                     }
                                     cursor += nops;
@@ -350,9 +351,62 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                         _ => {}
                                     }
                                 }
-                                let scratches = scratch_registers(reginfo, &used, groups.len(), spare_spill_base, spare_count);
-                                if scratches.len() < groups.len() {
-                                    panic!("glcc native backend: more than one spilled inline-asm operand needs two scratch registers");
+                                // One scratch per spilled group, in the
+                                // group's own register class: a spilled
+                                // FPR/VMX operand must round-trip through
+                                // an FPR/VMX scratch, not a GPR (the
+                                // template renders the scratch's name).
+                                // GPR groups keep the legacy order (fixed
+                                // non-allocatable scratch first, then
+                                // allocatable spares with saves).
+                                let mut scratches: Vec<(PReg, Option<u32>)> = Vec::new();
+                                let mut spare = 0u32;
+                                for group in &groups {
+                                    let class = blob.slots[group.slot_idx].class;
+                                    let free = |p: &PReg, scratches: &Vec<(PReg, Option<u32>)>| {
+                                        !used.contains(p) && !scratches.iter().any(|(q, _)| q == p)
+                                    };
+                                    let mut picked: Option<(PReg, Option<u32>)> = None;
+                                    if class == crate::machine::RegClass::Gpr {
+                                        if let Some(s) = reginfo.scratch[class as usize]
+                                            && free(&s, &scratches)
+                                        {
+                                            picked = Some((s, None));
+                                        }
+                                        if picked.is_none() {
+                                            for info in reginfo.pregs.iter().filter(|p| {
+                                                p.preg.class == crate::machine::RegClass::Gpr
+                                                    && !p.allocatable
+                                                    && p.preg != reginfo.stack_ptr
+                                                    && p.preg != reginfo.frame_ptr
+                                            }) {
+                                                if free(&info.preg, &scratches) {
+                                                    picked = Some((info.preg, None));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    } else if let Some(s) = reginfo.scratch[class as usize]
+                                        && free(&s, &scratches)
+                                    {
+                                        picked = Some((s, None));
+                                    }
+                                    if picked.is_none() {
+                                        for info in reginfo.pregs.iter().filter(|p| p.preg.class == class && p.allocatable) {
+                                            if free(&info.preg, &scratches) {
+                                                if spare >= spare_count {
+                                                    break;
+                                                }
+                                                picked = Some((info.preg, Some(spare_spill_base + spare)));
+                                                spare += 1;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    let Some(picked) = picked else {
+                                        panic!("glcc native backend: more than one spilled inline-asm operand needs two scratch registers");
+                                    };
+                                    scratches.push(picked);
                                 }
                                 for (group, (scratch, save)) in groups.iter().zip(scratches.iter()) {
                                     let spill = Reg::Spill(group.slot);
