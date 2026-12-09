@@ -141,6 +141,68 @@ defsym: .quad 0
     assert_eq!(types, [11, 11, 10, 10, 11, 11, 11]);
 }
 
+#[test]
+fn reldiff_data_relocs() {
+    // `.long tgt - .` is a PC-relative relocation (R_X86_64_PC32),
+    // not an absolute R_X86_64_32: the latter truncates at a high
+    // link base (.altinstructions / prel32 initcall entries).
+    let src = r#"
+        .text
+        .globl tgt
+tgt:    nop
+        .section .altinstructions,"a"
+        .long tgt - .
+        .long extsym - .
+        .quad tgt - .
+    "#;
+    let bytes = glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let rela = obj.section_by_name(".rela.altinstructions").expect(".rela.altinstructions");
+    let data = rela.data().expect("rela data");
+    let types: Vec<u32> = data
+        .chunks_exact(24)
+        .map(|e| u32::from_le_bytes(e[8..12].try_into().unwrap()))
+        .collect();
+    // PC32, PC32, PC64.
+    assert_eq!(types, [2, 2, 24]);
+}
+
+#[test]
+fn noprefix_registers() {
+    // `.att_syntax noprefix`: bare register names, `%axl` low-byte
+    // spellings (forced REX), and the CR-move 0F escape.
+    let src = r#"
+        .att_syntax noprefix
+        .text
+        movq cr8, rax
+        movq rax, cr8
+        mov cr0, rax
+        add $1, %axl
+        shl %cxl, %eax
+        jmp 1f
+        mov r8b, axl
+1:      jmp 1b
+    "#;
+    let bytes = glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let text = obj.section_by_name(".text").expect(".text");
+    let data = text.data().expect("text data");
+    let got: Vec<u8> = data.to_vec();
+    assert_eq!(
+        got,
+        [
+            0x44, 0x0f, 0x20, 0xc0, // movq cr8, rax
+            0x44, 0x0f, 0x22, 0xc0, // movq rax, cr8
+            0x0f, 0x20, 0xc0, // mov cr0, rax
+            0x40, 0x04, 0x01, // add $1, %axl
+            0x40, 0xd3, 0xe0, // shl %cxl, %eax
+            0xeb, 0x03, // jmp 1f
+            0x44, 0x88, 0xc0, // mov r8b, axl
+            0xeb, 0xfe, // jmp 1b
+        ]
+    );
+}
+
 // Links and runs a Linux ELF program; other hosts cannot.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]

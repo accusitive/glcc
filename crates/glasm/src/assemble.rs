@@ -380,7 +380,7 @@ fn run_pass(
                 s.sect = Some(cur_sect);
                 s.value = cur_off;
             }
-            Stmt::Global(..) | Stmt::Weak(..) | Stmt::Extern(..) | Stmt::Visibility { .. } | Stmt::IntelSyntax(..) => {}
+            Stmt::Global(..) | Stmt::Weak(..) | Stmt::Extern(..) | Stmt::Visibility { .. } | Stmt::IntelSyntax(..) | Stmt::Arch(..) => {}
             Stmt::Section(spec) => {
                 prev_sect = Some(cur_sect);
                 cur_sect = ensure_section(sections, &spec.name, spec.flags.clone());
@@ -467,7 +467,7 @@ fn run_pass(
             }
             // Width selection is stamped onto instructions at parse
             // time (see gas::parse_module); nothing to do here.
-            Stmt::Bits(..) => {}
+            Stmt::Bits(..) | Stmt::BitsGcc16(..) | Stmt::Ignored(..) => {}
             Stmt::Align { value, fill, max, line } => {
                 let eval_const = |e: &Expr, errors: &mut Vec<AsmError>| match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
                     Ok(RValue::Const(n)) => Some(n),

@@ -3,18 +3,14 @@
 # regenerate with: tools/gas-testsuite.bash --gen-allowlist
 # Labels only — the suite itself is never committed (GPLv3+).
 i386/287.s
-i386/addr32.s
 i386/amd.s
 i386/arch-14.s
-i386/att-regs.s
 i386/avx10_2-256-sm4.s
 i386/avx10_2-512-sm4.s
-i386/avx-16bit.s
 i386/avx2-wig.s
 i386/avx512_bf16_vl.s
 i386/avx512dq.s
 i386/avx512dq_vl.s
-i386/avx512_fp16_pseudo_ops.s
 i386/avx512_fp16.s
 i386/avx512_fp16_vl.s
 i386/avx512f_vl.s
@@ -41,7 +37,6 @@ i386/dwarf5-line-2.s
 i386/dwarf5-line-3.s
 i386/dwarf5-line-4.s
 i386/ehinterp.s
-i386/enqcmd-16bit.s
 i386/equ.s
 i386/evex-lig-2.s
 i386/evex-lig.s
@@ -65,13 +60,11 @@ i386/immed64.s
 i386/insn-32.s
 i386/insn-64.s
 i386/insn-rex2.s
-i386/intel16.s
 i386/intel-expr.s
 i386/intel-got64.s
 i386/intelpcrel.s
 i386/intel-suffix.s
 i386/jump16.s
-i386/lea16.s
 i386/line-comment.s
 i386/mixed-mode-reloc.s
 i386/modrm.s
@@ -115,7 +108,6 @@ i386/rex.s
 i386/rmpquery.s
 i386/separator.s
 i386/sib.s
-i386/simd16.s
 i386/size-1.s
 i386/size-2.s
 i386/size-3.s
@@ -183,7 +175,6 @@ i386/x86-64-avx512bw-wig.s
 i386/x86-64-avx512dq.s
 i386/x86-64-avx512dq_vl.s
 i386/x86-64-avx512f-nondef.s
-i386/x86-64-avx512_fp16_pseudo_ops.s
 i386/x86-64-avx512_fp16.s
 i386/x86-64-avx512_fp16_vl.s
 i386/x86-64-avx512f_vl.s
@@ -202,10 +193,8 @@ i386/x86-64-branch-6.s
 i386/x86-64-branch.s
 i386/x86-64-bundle.s
 i386/x86-64-cet.s
-i386/x86-64-crx.s
 i386/x86-64-disp32.s
 i386/x86-64-disp.s
-i386/x86-64-drx.s
 i386/x86-64-dw2-compress-2.s
 i386/x86-64-enqcmd.s
 i386/x86-64-equ.s
@@ -254,7 +243,6 @@ i386/x86-64-pcrel.s
 i386/x86-64-property-9.s
 i386/x86-64-pseudos-apx.s
 i386/x86-64-pseudos.s
-i386/x86-64-reg.s
 i386/x86_64.s
 i386/x86-64-segment.s
 i386/x86-64-segovr.s
@@ -262,7 +250,6 @@ i386/x86-64-size-5.s
 i386/x86-64-sse2avx.s
 i386/x86-64-sse3.s
 i386/x86-64-sse-noavx.s
-i386/x86-64-suffix.s
 i386/x86-64-sysenter-amd.s
 i386/x86-64-tbm.s
 i386/x86-64-tdx.s

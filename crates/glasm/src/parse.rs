@@ -666,6 +666,7 @@ fn parse_instruction(t: &mut Toks, line_no: u32) -> Result<Stmt, String> {
         prefixes,
         operands,
         bits: 64,
+        gcc16: false,
         line: line_no,
     })))
 }

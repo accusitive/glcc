@@ -7,7 +7,7 @@ use super::cursor::{GToks, eval_expr_toks, numeric_ref_name};
 use super::directive::parse_directive;
 use super::labels::NumLabels;
 use super::lexer::{lex_line, split_statements};
-use super::x86::{ljmp_off_size, parse_ljmp};
+use super::x86::{is_far_mnemonic, parse_ljmp};
 use crate::arch::Arch;
 use crate::expr::Expr;
 use crate::insn::{DataItem, Stmt};
@@ -44,7 +44,7 @@ pub(crate) fn scan_reg_aliases(texts: &[&str], mode: LexMode) -> RegAliases {
     out
 }
 
-pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &NumLabels, arch: Arch, aliases: &RegAliases, intel: bool) -> Result<Vec<Stmt>, String> {
+pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &NumLabels, arch: Arch, aliases: &RegAliases, intel: bool, noprefix: bool, arch_name: &str, bits: u8, gcc16: bool) -> Result<Vec<Stmt>, String> {
     let g = lex_line(line, LexMode::for_arch(arch))?;
     let mut i = 0;
     let mut out = Vec::new();
@@ -81,14 +81,14 @@ pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &Nu
         GTok::Ident(word) if word.starts_with('.') => {
             out.push(parse_directive(&g[i..], line_no, lineno, numlabels, arch, intel)?);
         }
-        GTok::Ident(word) if ljmp_off_size(word).is_some() => {
-            out.extend(parse_ljmp(&g[i..], line_no, lineno, numlabels)?);
+        GTok::Ident(word) if !intel && is_far_mnemonic(word) => {
+            out.extend(parse_ljmp(&g[i..], line_no, lineno, numlabels, bits, gcc16, noprefix, arch_name)?);
         }
         _ => {
             if intel && arch == Arch::X86_64 {
-                out.push(super::parse_intel_insn(&g[i..], line_no, lineno, numlabels, aliases)?);
+                out.push(super::parse_intel_insn(&g[i..], line_no, lineno, numlabels, aliases, bits, gcc16)?);
             } else {
-                out.push(crate::arch::parse_gas_insn(arch, &g[i..], line_no, lineno, numlabels, aliases)?);
+                out.push(crate::arch::parse_gas_insn(arch, &g[i..], line_no, lineno, numlabels, aliases, noprefix, arch_name, bits)?);
             }
         }
     }
