@@ -186,6 +186,10 @@ fn emit_init_array(product: &mut ObjectProduct, module: &Module, ids: &HashMap<g
             eprintln!("glcc: warning: cannot emit .init_array for PS3");
             return;
         }
+        (Os::Xenon, _) => {
+            eprintln!("glcc: warning: cannot emit .init_array for Xenon");
+            return;
+        }
         (Os::Linux, _) => glcc_lower_cl::InitTable::InitArray,
         (Os::Windows, Env::Gnu) => glcc_lower_cl::InitTable::Ctors,
         (Os::Windows, Env::Msvc) => {
