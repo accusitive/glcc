@@ -6,8 +6,8 @@
 separate OS (`Os::Ps3`) next to Linux, sharing the PPC64 code
 generator with a PS3 flavor (`Arch::Ppc64Ps3`).
 
-Verified against Sony's `ppu-lv2-gcc` 4.1.1 (SDK 470.001, running
-under Wine in the cross-reference VM) and by running glcc-produced
+Verified against Sony's `ppu-lv2-gcc` 4.1.1 under Wine and by
+running glcc-produced
 SELF files in RPCS3, in both call directions (glcc caller ↔ Sony
 callee and Sony caller ↔ glcc callee: unified slots, mixed-class
 overflow, partial-register aggregates, variadics, function
@@ -90,18 +90,15 @@ Package and run (the packaging step is Sony-only and annoying, as
 advertised):
 
 ```sh
-wine ~/ps3/cell/host-win32/bin/make_fself.exe hello.elf hello.self   # in the VM
+wine .../host-win32/bin/make_fself.exe hello.elf hello.self   # in the VM
 rpcs3 hello.self                                                     # TTY output in ~/.cache/rpcs3/TTY.log
 ```
-
-RPCS3's config has a GDB server (`GDB Server: 127.0.0.1:2345`), so
-a PPU-capable gdb can attach to a frozen guest for debugging.
 
 Regression coverage: `tests/ps3/run.sh` (qemu-ppc64, `-R 1G` so
 the guest stack fits in 32-bit pointers) exercises the model and
 ABI glcc-to-glcc; `tests/ppc64/run.sh` covers the shared Linux
 flavor. The Sony/RPCS3 interop checks above were run ad hoc
-during bring-up; see the VM `~/out/ps3probe` interop/rev sources.
+during bring-up.
 
 ## GCM triangle (verified in RPCS3)
 
@@ -113,19 +110,17 @@ glcc compiles the TU, Sony's linker driver only links
 `make_fself` packages the SELF. Verified under RPCS3/Xvfb by
 framebuffer capture (orange `(255,64,0)` triangle on the
 `(16,32,64)` clear color). The program itself lives outside this
-repo (licensing) in the sibling `green` repo,
-`games/triangle/source/ps3/triangle.c`, built by its `construct`
-tool with glcc running in the VM (see green's README).
+repo (licensing), built by its own build tool with glcc running
+in the VM.
 
 Two ABI facts this surfaced:
 
 - The `libgcm_cmd.a` command symbols are the SDK's *internal*
   context-taking forms (`cellGcmSetSurface(ctx, ...)`); the public
   no-context API is header-inline wrappers passing
-  `*gCellGcmCurrentContext`. The green triangle TU mirrors those wrappers
-  with `__asm__`-labelled declarations instead of including
-  `<cell/gcm.h>` (whose inline command functions are heavy and
-  still being brought up under glcc).
+  `*gCellGcmCurrentContext`. That TU includes `<cell/gcm.h>` and
+  calls the context-taking forms with the global context passed
+  explicitly.
 - PPC64 calls must save/restore `r2` around the branch: a PRX stub
   tail-jumps to the module function with the module's TOC and does
   not restore the caller's (Sony callers reload `r2` from
