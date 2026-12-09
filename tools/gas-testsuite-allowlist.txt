@@ -79,7 +79,6 @@ i386/sse2avx-evex.s
 i386/sse2avx.s
 i386/unaligned-vector-move.s
 i386/unique.s
-i386/vp2intersect.s
 i386/x86-64-addr32.s
 i386/x86-64-align-branch-2.s
 i386/x86-64-align-branch-7.s
@@ -107,7 +106,6 @@ i386/x86-64-avx10_2-512-media.s
 i386/x86-64-avx10_2-512-miscs.s
 i386/x86-64-avx10_2-512-satcvt.s
 i386/x86-64-avx10_2-512-sm4.s
-i386/x86-64-avx10_2-evex-promote.s
 i386/x86-64-avx2-wig.s
 i386/x86-64-avx512_bf16_vl.s
 i386/x86-64-avx512bw.s
@@ -176,7 +174,6 @@ i386/x86-64-segovr.s
 i386/x86-64-size-5.s
 i386/x86-64-sse2avx.s
 i386/x86-64-sse3.s
-i386/x86-64-vp2intersect.s
 i386/x86-64-waitpkg.s
 i386/x86-64-xop.s
 i386/xmmhi32.s

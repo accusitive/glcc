@@ -2158,9 +2158,6 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
                     // An unsized memory operand whose template size
                     // matches the expected size is accepted here
                     // despite an arsize-mask mismatch (RAO-INT).
-                    // An unsized memory operand whose template size
-                    // matches the expected size is accepted here
-                    // despite an arsize-mask mismatch (RAO-INT).
                     if !gpr_vec_ok && !(unsized_mem[i] && tsize == expected_size) {
                         return if is_reg { MERR_INVALOP } else { MERR_OPSIZEINVAL };
                     }
@@ -2525,7 +2522,7 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
     for (i, temp) in list.iter().enumerate() {
         let m = matches(temp, ins, insns_gen::MNEMONICS[opcode]);
         if std::env::var_os("GLASM_DEBUG_MATCH").is_some() {
-            eprintln!("tpl{i} m={m} nops={} opd={:?} codes={:?}", temp.operands, &temp.opd[..3], &insns_gen::BYTECODES[temp.code_off as usize..(temp.code_off as usize)+12]);
+            eprintln!("tpl{i} m={m} opd={:?} f01={:?}", &temp.opd[..2], &temp.f[..2]);
         }
         if m == MRELAXED && relaxed_best.is_none() {
             relaxed_best = Some(i);

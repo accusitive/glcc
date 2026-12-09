@@ -2811,13 +2811,14 @@ pub(crate) fn parse_intel_operand(t: &mut GToks, lineno: usize, numlabels: &NumL
     // `expr[base,...]` displacement-before-bracket form
     // (`lea edx, 0b - .Lorg[ecx]` in Intel syntax).
     if !branch && matches!(t.peek(), Some(GTok::Punct("["))) {
-        let mut o = parse_intel_bracket(t, lineno, numlabels, aliases, equ_defs, seg, mem_size, far, implied_addr32)?;
+        let eff_size = if bcst { None } else { mem_size };
+        let mut o = parse_intel_bracket(t, lineno, numlabels, aliases, equ_defs, seg, eff_size, far, implied_addr32)?;
         let inner = o.disp.take().unwrap_or(Expr::Int(0));
         o.disp = Some(Expr::Add(Box::new(e), Box::new(inner)));
         // Adjacent bracket groups (`expr[ecx][4]`): merge registers
         // and displacements like the bracket-first form.
         while matches!(t.peek(), Some(GTok::Punct("["))) {
-            let o2 = parse_intel_bracket(t, lineno, numlabels, aliases, equ_defs, seg, mem_size, far, implied_addr32)?;
+            let o2 = parse_intel_bracket(t, lineno, numlabels, aliases, equ_defs, seg, eff_size, far, implied_addr32)?;
             if o2.basereg >= 0 && o.basereg < 0 && o.indexreg < 0 {
                 o.basereg = o2.basereg;
             } else if o2.basereg >= 0 && o.indexreg < 0 {
@@ -2835,6 +2836,7 @@ pub(crate) fn parse_intel_operand(t: &mut GToks, lineno: usize, numlabels: &NumL
                 o.seg = o2.seg;
             }
         }
+        o.bcast |= bcst;
         return Ok(o);
     }
     if seg != -1 {
