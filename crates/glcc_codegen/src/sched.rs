@@ -27,7 +27,7 @@
 use std::collections::HashMap;
 
 use crate::isa::TargetIsa;
-use crate::machine::{MFunction, MInst, OpId, PReg};
+use crate::machine::{MFunction, MInst, OpId, Operand, PReg, Reg};
 use crate::peephole::inst_regs;
 
 pub fn schedule(f: &mut MFunction, isa: &'static dyn TargetIsa) {
@@ -63,12 +63,22 @@ fn is_memory(isa: &'static dyn TargetIsa, inst: &MInst) -> bool {
     // folded load (`mulsd (%rax), %xmm0`) accesses memory even
     // though its opcode is arithmetic, and must keep its place in
     // the memory order relative to stores. Pure materializations
-    // (lea) carry a memory operand without touching memory.
+    // (lea) carry a memory operand without touching memory. Spill
+    // traffic is a `MOVE` naming a spill slot, not a memory operand,
+    // so it needs recognizing by its `Reg::Spill` operands.
     inst.op == OpId::RELOAD
         || inst.op == OpId::SPILL
         || isa.is_memory_op(inst.op)
-        || (!isa.is_pure_materialize_op(inst.op)
-            && inst.ops.iter().any(|op| matches!(op, crate::machine::Operand::Mem(_))))
+        || inst.ops.iter().any(touches_spill_slot)
+        || (!isa.is_pure_materialize_op(inst.op) && inst.ops.iter().any(|op| matches!(op, Operand::Mem(_))))
+}
+
+fn touches_spill_slot(op: &Operand) -> bool {
+    match op {
+        Operand::Reg(Reg::Spill(_)) | Operand::FixedReg(Reg::Spill(_), _) => true,
+        Operand::Mem(m) => matches!(m.base, Some(Reg::Spill(_))) || matches!(m.index, Some(Reg::Spill(_))),
+        _ => false,
+    }
 }
 
 fn schedule_block(block: &mut crate::machine::MBlock, isa: &'static dyn TargetIsa) {
@@ -270,5 +280,36 @@ mod tests {
         );
         // And the dependent adds stay after the multiply.
         assert_eq!(ops, vec![op_id(Op::MovsdS), op_id(Op::MulSD), op_id(Op::AddSD), op_id(Op::AddSD)]);
+    }
+
+    /// Spill traffic reaches the scheduler as `MOVE` naming a spill
+    /// slot, with no register dependency between the store and the
+    /// reload of the same slot: the reload must not drift ahead of
+    /// the spill just because its use chain is tall.
+    #[test]
+    fn spill_reload_keeps_order() {
+        let rax = pregpr(0);
+        let rcx = pregpr(1);
+        let rdx = pregpr(2);
+        let rbx = pregpr(3);
+        let rsi = pregpr(6);
+        let spill_op = Operand::Reg(Reg::Spill(0));
+        let mov = |dst: Operand, src: Operand| MInst::new(OpId::MOVE, Width::W64, smallvec::smallvec![dst, src]);
+        let def_zero = mov(reg(rax), Operand::Imm(0));
+        let spill = mov(spill_op.clone(), reg(rax));
+        let kill = mov(reg(rax), Operand::Imm(1));
+        let reload = mov(reg(rbx), spill_op);
+        let use1 = mov(reg(rcx), reg(rbx));
+        let use2 = mov(reg(rdx), reg(rcx));
+        let use3 = mov(reg(rsi), reg(rdx));
+        let mut f = one_block(vec![def_zero, spill, kill, reload, use1, use2, use3]);
+        schedule(&mut f, &X64_ISA);
+        let pos = |pred: &dyn Fn(&MInst) -> bool| f.blocks[0].insts.iter().position(|i| pred(i)).expect("inst present");
+        let spill_pos = pos(&|i: &MInst| matches!(&i.ops[..], [Operand::Reg(Reg::Spill(_)), _]));
+        let reload_pos = pos(&|i: &MInst| i.ops.first() == Some(&reg(rbx)));
+        assert!(
+            spill_pos < reload_pos,
+            "spill store must stay before the reload of its slot: spill at {spill_pos}, reload at {reload_pos}"
+        );
     }
 }
