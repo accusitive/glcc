@@ -25,8 +25,8 @@
   <h1>glcc explorer</h1>
   <span class="tag" title="the compiler and disassembler both run here, in wasm">glcc-in-wasm</span>
   <label>opt <select id="opt"><option value="0">-O0</option><option value="1">-O2</option><option value="2">-Oz</option></select></label>
-  <label>target <select id="target"><option value="0" selected>x86_64</option><option value="1">aarch64</option><option value="2">riscv64</option></select></label>
-  <label title="code generator: cranelift (production) or the in-repo native backend (x86_64, aarch64; not riscv64)">backend <select id="backend"><option value="0" selected>cranelift</option><option value="1">native</option></select></label>
+  <label>target <select id="target"><option value="0" selected>x86_64</option><option value="1">aarch64</option><option value="2">riscv64</option><option value="3">ppc64</option></select></label>
+  <label title="code generator: cranelift (production; no ppc64) or the in-repo native backend (x86_64, aarch64, ppc64; not riscv64)">backend <select id="backend"><option value="0" selected>cranelift</option><option value="1">native</option></select></label>
   <label title="-std=: parser dialect and __STDC_VERSION__">std <select id="std"><option value="0" selected>default</option><option value="1">c89</option><option value="2">c99</option><option value="3">c11</option><option value="4">c17</option><option value="5">c23</option><option value="6">c2y</option></select></label>
   <label title="-fglcc-async: __attribute__((async)) coroutines, _Future(T), __builtin_await"><input type="checkbox" id="asyncflag" checked> async</label>
   <button id="go">Compile</button>
@@ -153,13 +153,17 @@ let last = null;
 
 const schedule = () => { clearTimeout(timer); timer = setTimeout(go, 600); };
 
-// The native backend has no RISC-V support, so the target list follows
-// the selected backend instead of failing the compile after the fact.
+// The native backend has no RISC-V support and Cranelift has no
+// ppc64, so the target list follows the selected backend instead of
+// failing the compile after the fact.
 function syncTargets() {
   const nativeBackend = $('backend').value === '1';
   const riscv = $('target').querySelector('option[value="2"]');
+  const ppc = $('target').querySelector('option[value="3"]');
   riscv.disabled = nativeBackend;
+  ppc.disabled = !nativeBackend;
   if (nativeBackend && $('target').value === '2') $('target').value = '0';
+  if (!nativeBackend && $('target').value === '3') $('target').value = '0';
 }
 
 const MARKER_OWNER = 'glcc';
@@ -392,7 +396,7 @@ function registerLanguages() {
         [/\.[A-Za-z_]\w*/, 'variable'],
         [/%[A-Za-z][\w$]*/, 'variable'],
         [/\b(?:r[abcd]x|r[89]|r1[0-5])[dwb]?|\b[er]?(?:ax|bx|cx|dx|si|di|sp|bp|ip)\b|\b[abcd][hl]\b/, 'variable'],
-        [/\b(?:zero|ra|gp|tp|fp)\b|\bs(?:[0-9]|1[01])\b|\ba[0-7]\b|\bt[0-6]\b|\bx(?:[0-9]|[12][0-9]|30)\b|\bw(?:[0-9]|[12][0-9]|30)\b/, 'variable'],
+        [/\b(?:zero|ra|gp|tp|fp)\b|\bs(?:[0-9]|1[01])\b|\ba[0-7]\b|\bt[0-6]\b|\bx(?:[0-9]|[12][0-9]|30)\b|\bw(?:[0-9]|[12][0-9]|30)\b|\br(?:[0-9]|[12][0-9]|3[01])\b|\bf(?:[0-9]|[12][0-9]|3[01])\b|\bv(?:[0-9]|[12][0-9]|3[01])\b|\b(?:lr|ctr|xer)\b|\bcr[0-7]\b/, 'variable'],
         [/-?0x[0-9a-f]+\b/, 'number'],
         [/\b\d+\b/, 'number'],
       ],

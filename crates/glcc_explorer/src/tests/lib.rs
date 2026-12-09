@@ -99,7 +99,7 @@ fn backend_names_and_the_wasm_flag_map_to_backends() {
 
 #[test]
 fn native_backend_emits_an_object() {
-    for target in [FrontendTarget::X86_64, FrontendTarget::AARCH64] {
+    for target in [FrontendTarget::X86_64, FrontendTarget::AARCH64, FrontendTarget::PPC64] {
         let opts = Options {
             backend: Backend::Native,
             target: Some(target),
@@ -121,6 +121,36 @@ fn native_backend_reports_an_unsupported_target() {
     let out = compile("int add(int a, int b) { return a + b; }", &opts);
     assert!(!out.success);
     assert!(out.errors.iter().any(|e| e.contains("does not support")), "errors: {:?}", out.errors);
+}
+
+#[test]
+fn cranelift_backend_reports_ppc64_unsupported() {
+    let opts = Options {
+        backend: Backend::Cranelift,
+        target: Some(FrontendTarget::PPC64),
+        ..opts()
+    };
+    let out = compile("int add(int a, int b) { return a + b; }", &opts);
+    assert!(!out.success);
+    assert!(out.errors.iter().any(|e| e.contains("does not support")), "errors: {:?}", out.errors);
+}
+
+/// The ppc64 object is big-endian ELF64 (`EM_PPC64`): the bytes the
+/// browser disassembler has to parse are not little-endian like the
+/// other three targets.
+#[test]
+fn native_ppc64_object_is_big_endian_elf() {
+    let opts = Options {
+        backend: Backend::Native,
+        target: Some(FrontendTarget::PPC64),
+        ..opts()
+    };
+    let out = compile_object("int add(int a, int b) { return a + b; }", &opts);
+    assert!(out.success, "errors: {:?}", out.errors);
+    assert_eq!(&out.object[0..4], b"\x7fELF");
+    assert_eq!(out.object[4], 2, "ELF64 class");
+    assert_eq!(out.object[5], 2, "big-endian data encoding");
+    assert_eq!(u16::from_be_bytes([out.object[18], out.object[19]]), 21, "EM_PPC64");
 }
 
 #[test]
@@ -226,6 +256,7 @@ fn wasm_codes_map_to_opts_and_targets() {
     assert_eq!(target_from_code(0), FrontendTarget::X86_64);
     assert_eq!(target_from_code(1), FrontendTarget::AARCH64);
     assert_eq!(target_from_code(2), FrontendTarget::RISCV64);
+    assert_eq!(target_from_code(3), FrontendTarget::PPC64);
     assert_eq!(std_from_code(0), None);
     assert_eq!(std_from_code(1), Some(Std::C89));
     assert_eq!(std_from_code(4), Some(Std::C17));
@@ -250,8 +281,11 @@ fn std_gates_the_parser_dialect() {
 
 #[test]
 fn every_target_code_emits_an_object() {
-    for code in 0..3 {
+    // Codes 0-2 run on the default Cranelift backend; ppc64 (3) is
+    // native-only, so it selects that backend explicitly.
+    for code in 0..4 {
         let opts = Options {
+            backend: if code == 3 { Backend::Native } else { Backend::Cranelift },
             target: Some(target_from_code(code)),
             ..opts()
         };

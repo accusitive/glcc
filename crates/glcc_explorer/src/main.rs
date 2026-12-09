@@ -230,10 +230,11 @@ Godbolt-like inspector: C source in, MIR and assembly out.
                     the gnu variants). Also selects `__STDC_VERSION__`
                     (default: no flag, C17 with every extension family)
   --target=T        a Rust triple: x86_64-unknown-linux-gnu,
-                    aarch64-unknown-linux-gnu, or
-                    riscv64gc-unknown-linux-gnu (default native)
-  -fbackend=NAME    cranelift (default) or native (no riscv64; not all
-                    source constructs are supported yet)
+                    aarch64-unknown-linux-gnu,
+                    riscv64gc-unknown-linux-gnu, or
+                    powerpc64-unknown-linux-gnu (default native)
+  -fbackend=NAME    cranelift (default; no ppc64) or native (no
+                    riscv64; not all source constructs are supported yet)
   --serve [--port N]  serve the browser page on 0.0.0.0:N (default 7666)
   --wasm FILE       wasm compiler module to serve (default: {WASM_NAME} next
                     to the crate or in target/wasm32-unknown-unknown/wasm)

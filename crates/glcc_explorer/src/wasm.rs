@@ -56,7 +56,8 @@ pub unsafe extern "C" fn glcc_free(ptr: *mut u8, len: usize) {
 /// Returns the JSON length; the pointer is [`glcc_result_ptr`].
 ///
 /// `opt`: 0 = -O0, 1 = speed, 2 = size. `target`: 0 = x86_64,
-/// 1 = aarch64, 2 = riscv64. `flags`: bit 0 = `-fglcc-async`, bits
+/// 1 = aarch64, 2 = riscv64, 3 = ppc64 (native backend only).
+/// `flags`: bit 0 = `-fglcc-async`, bits
 /// 1..=3 = standard (`std_from_code`), bit 4 = native backend
 /// (`backend_from_flag`). Preprocessing always goes through `glcc_pp`;
 /// clang is not available inside wasm.

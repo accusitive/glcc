@@ -12,7 +12,7 @@ use crate::util::temp_file;
 
 /// Disassemble object bytes via `objdump`, falling back to
 /// `llvm-objdump` (GNU binutils is usually host-target-only, so an
-/// aarch64 or riscv64 object needs LLVM's multi-target objdump).
+/// aarch64, riscv64, or ppc64 object needs LLVM's multi-target objdump).
 /// A missing disassembler becomes the asm panel text instead of an
 /// error, so the wasm page still shows MIR and diagnostics.
 pub fn disassemble(object: &[u8]) -> String {

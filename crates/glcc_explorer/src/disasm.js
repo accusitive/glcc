@@ -19,6 +19,7 @@
   const EM_X86_64 = 62;
   const EM_AARCH64 = 183;
   const EM_RISCV = 243;
+  const EM_PPC64 = 21;
 
   const SHT_PROGBITS = 1;
   const SHT_SYMTAB = 2;
@@ -126,6 +127,43 @@
     52: 'R_RISCV_SUB6',
   };
 
+  const PPC64_RELOCS = {
+    0: 'R_PPC64_NONE',
+    1: 'R_PPC64_ADDR32',
+    2: 'R_PPC64_ADDR24',
+    3: 'R_PPC64_ADDR16',
+    4: 'R_PPC64_ADDR16_LO',
+    5: 'R_PPC64_ADDR16_HI',
+    6: 'R_PPC64_ADDR16_HA',
+    7: 'R_PPC64_ADDR14',
+    10: 'R_PPC64_REL24',
+    11: 'R_PPC64_REL14',
+    14: 'R_PPC64_GOT16',
+    15: 'R_PPC64_GOT16_LO',
+    16: 'R_PPC64_GOT16_HI',
+    17: 'R_PPC64_GOT16_HA',
+    18: 'R_PPC64_PLTREL24',
+    19: 'R_PPC64_COPY',
+    20: 'R_PPC64_GLOB_DAT',
+    21: 'R_PPC64_JMP_SLOT',
+    22: 'R_PPC64_RELATIVE',
+    26: 'R_PPC64_REL32',
+    27: 'R_PPC64_PLT32',
+    28: 'R_PPC64_PLTREL32',
+    38: 'R_PPC64_ADDR64',
+    39: 'R_PPC64_ADDR16_HIGHER',
+    40: 'R_PPC64_ADDR16_HIGHERA',
+    47: 'R_PPC64_TOC16',
+    48: 'R_PPC64_TOC16_LO',
+    49: 'R_PPC64_TOC16_HI',
+    50: 'R_PPC64_TOC16_HA',
+    56: 'R_PPC64_ADDR16_DS',
+    57: 'R_PPC64_ADDR16_LO_DS',
+    58: 'R_PPC64_GOT16_DS',
+    59: 'R_PPC64_GOT16_LO_DS',
+    64: 'R_PPC64_TOC16_LO_DS',
+  };
+
   function archFor(machine) {
     switch (machine) {
       case EM_X86_64:
@@ -133,7 +171,7 @@
           name: 'x86-64',
           format: 'elf64-x86-64',
           capstoneArch: 'ARCH_X86',
-          capstoneMode: 'MODE_64',
+          capstoneModes: ['MODE_64'],
           intel: true,
           branchRelocs: new Set([2, 4, 13, 15, 24]),
           relocNames: X86_64_RELOCS,
@@ -144,7 +182,7 @@
           name: 'aarch64',
           format: 'elf64-littleaarch64',
           capstoneArch: 'ARCH_ARM64',
-          capstoneMode: 'MODE_ARM',
+          capstoneModes: ['MODE_ARM'],
           branchRelocs: new Set([282, 283]),
           relocNames: AARCH64_RELOCS,
           relocPrefix: 'R_AARCH64_',
@@ -154,10 +192,20 @@
           name: 'riscv64',
           format: 'elf64-littleriscv',
           capstoneArch: 'ARCH_RISCV',
-          capstoneMode: 'MODE_RISCV64',
+          capstoneModes: ['MODE_RISCV64'],
           branchRelocs: new Set([16, 17, 18, 19, 44, 45]),
           relocNames: RISCV_RELOCS,
           relocPrefix: 'R_RISCV_',
+        };
+      case EM_PPC64:
+        return {
+          name: 'ppc64',
+          format: 'elf64-powerpc',
+          capstoneArch: 'ARCH_PPC',
+          capstoneModes: ['MODE_64', 'MODE_BIG_ENDIAN'],
+          branchRelocs: new Set([10, 11, 18, 26, 27, 28]),
+          relocNames: PPC64_RELOCS,
+          relocPrefix: 'R_PPC64_',
         };
       default:
         return null;
@@ -179,7 +227,8 @@
       fail('not an ELF object');
     }
     if (bytes[4] !== 2) fail('only 64-bit ELF objects are supported in the browser');
-    if (bytes[5] !== 1) fail('only little-endian ELF objects are supported in the browser');
+    if (bytes[5] !== 1 && bytes[5] !== 2) fail('only little- or big-endian ELF objects are supported in the browser');
+    const littleEndian = bytes[5] === 1;
 
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
     const bound = (offset, size) => {
@@ -191,21 +240,21 @@
     };
     const u16 = (offset) => {
       bound(offset, 2);
-      return view.getUint16(offset, true);
+      return view.getUint16(offset, littleEndian);
     };
     const u32 = (offset) => {
       bound(offset, 4);
-      return view.getUint32(offset, true);
+      return view.getUint32(offset, littleEndian);
     };
     const u64 = (offset) => {
       bound(offset, 8);
-      const value = view.getBigUint64(offset, true);
+      const value = view.getBigUint64(offset, littleEndian);
       if (value > BigInt(MAX_SAFE)) fail('ELF value is too large for the browser parser');
       return Number(value);
     };
     const i64 = (offset) => {
       bound(offset, 8);
-      const value = view.getBigInt64(offset, true);
+      const value = view.getBigInt64(offset, littleEndian);
       if (value > BigInt(MAX_SAFE) || value < BigInt(-MAX_SAFE)) fail('ELF addend is too large');
       return Number(value);
     };
@@ -286,7 +335,7 @@
       const entries = [];
       for (let i = 0; i < count; i++) {
         const at = table.offset + i * entrySize;
-        const info = view.getBigUint64(at + 8, true);
+        const info = view.getBigUint64(at + 8, littleEndian);
         const symbolIndex = Number(info >> 32n);
         const type = Number(info & 0xffffffffn);
         const addend = table.type === SHT_RELA ? i64(at + 16) : 0;
@@ -363,7 +412,7 @@
   }
 
   function isDirectBranch(mnemonic) {
-    return /^(call|j[a-z]+|loop[a-z]*|b|bl|b\.[a-z]+|cbz|cbnz|tbz|tbnz|jal|j|beq|bne|blt|bge|bltu|bgeu|beqz|bnez|blez|bgez|bltz|bgtz|bgt|ble|bgtu|bleu|c\.j|c\.jal|c\.beqz|c\.bnez)$/.test(mnemonic);
+    return /^(call|j[a-z]+|loop[a-z]*|b[a-z]*|b\.[a-z]+|cbz|cbnz|tbz|tbnz|jal|j|beq|bne|blt|bge|bltu|bgeu|beqz|bnez|blez|bgez|bltz|bgtz|bgt|ble|bgtu|bleu|c\.j|c\.jal|c\.beqz|c\.bnez)$/.test(mnemonic);
   }
 
   function targetToken(operands) {
@@ -509,13 +558,17 @@
     const elf = parseElf(bytes);
     const arch = elf.format;
     if (!arch) fail('unsupported ELF machine type ' + elf.machine + ' in the browser');
-    if (typeof capstone[arch.capstoneArch] !== 'number' || typeof capstone[arch.capstoneMode] !== 'number') {
+    if (
+      typeof capstone[arch.capstoneArch] !== 'number' ||
+      !arch.capstoneModes.every((mode) => typeof capstone[mode] === 'number')
+    ) {
       fail('this Capstone build does not support ' + arch.name);
     }
+    const capstoneMode = arch.capstoneModes.reduce((mode, name) => mode | capstone[name], 0);
 
     let decoder = null;
     try {
-      decoder = new capstone.Capstone(capstone[arch.capstoneArch], capstone[arch.capstoneMode]);
+      decoder = new capstone.Capstone(capstone[arch.capstoneArch], capstoneMode);
       if (arch.intel && typeof decoder.option === 'function') {
         decoder.option(capstone.OPT_SYNTAX, capstone.OPT_SYNTAX_INTEL);
       }

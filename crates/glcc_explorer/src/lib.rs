@@ -37,7 +37,8 @@ pub use glcc_mir::OptLevel;
 /// Mirrors the driver's `-fbackend=<name>` for the two backends this
 /// crate links. Cranelift is the production backend and the default;
 /// the native backend is the in-repo machine-code path (x86-64,
-/// AArch64, and ppc64 Linux, plus x86-64 Windows; not RISC-V).
+/// AArch64, and ppc64 Linux, plus x86-64 Windows; not RISC-V, and
+/// Cranelift has no ppc64).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
     #[default]
@@ -258,11 +259,13 @@ pub fn compile_object(source: &str, opts: &Options) -> Output {
 }
 
 /// Target code used across the wasm ABI (`glcc_compile` argument):
-/// 0 = x86_64, 1 = aarch64, 2 = riscv64.
+/// 0 = x86_64, 1 = aarch64, 2 = riscv64, 3 = ppc64 (big-endian
+/// PowerPC64 Linux; the native backend only, Cranelift has no ppc64).
 pub fn target_from_code(code: u32) -> FrontendTarget {
     match code {
         1 => FrontendTarget::AARCH64,
         2 => FrontendTarget::RISCV64,
+        3 => FrontendTarget::PPC64,
         _ => FrontendTarget::X86_64,
     }
 }

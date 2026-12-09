@@ -43,13 +43,17 @@ for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64'], [2, 'riscv64']]) {
 }
 
 // Bit 4 of flags selects the native backend (0 = Cranelift).
-for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64']]) {
+for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64'], [3, 'ppc64']]) {
   const { json, object } = compile('int add(int a, int b) { return a + b; }', 0, target, 1 << 4);
   check(`native ${name} compile succeeds`, json.success, JSON.stringify(json.errors));
   check(`native ${name} emits object bytes`, object.length === json.object_len && object.length > 0, `${object.length} bytes`);
 }
 const { json: nativeRiscvJson } = compile('int add(int a, int b) { return a + b; }', 0, 2, 1 << 4);
 check('native riscv64 reports an unsupported target', !nativeRiscvJson.success && nativeRiscvJson.errors.some((e) => e.includes('does not support')), JSON.stringify(nativeRiscvJson.errors));
+// Cranelift has no ppc64: the page disables that pairing, and the
+// compiler still reports it cleanly when asked directly.
+const { json: craneliftPpcJson } = compile('int add(int a, int b) { return a + b; }', 0, 3);
+check('cranelift ppc64 reports an unsupported target', !craneliftPpcJson.success && craneliftPpcJson.errors.some((e) => e.includes('does not support')), JSON.stringify(craneliftPpcJson.errors));
 
 const { json: optJson } = compile('int add(int a, int b) { return a + b; }', 1, 0);
 check('optimized compile succeeds', optJson.success, JSON.stringify(optJson.errors));
@@ -125,12 +129,15 @@ if (existsSync(capstonePath)) {
   const { disassembleObject } = require('./src/disasm.js');
   const capstone = await MCapstone();
   const DISASM_SRC = 'extern int ext(int);\nint twice(int x) { return ext(x) * 2; }';
-  for (const [target, name, format] of [
-    [0, 'x86_64', 'elf64-x86-64'],
-    [1, 'aarch64', 'elf64-littleaarch64'],
-    [2, 'riscv64', 'elf64-littleriscv'],
+  // FLAGS is the backend bit (ppc64 is native-only); RETURN is each
+  // Capstone spelling of a function return (`blr` on ppc64).
+  for (const [target, name, format, flags, ret] of [
+    [0, 'x86_64', 'elf64-x86-64', 0, 'ret'],
+    [1, 'aarch64', 'elf64-littleaarch64', 0, 'ret'],
+    [2, 'riscv64', 'elf64-littleriscv', 0, 'ret'],
+    [3, 'ppc64', 'elf64-powerpc', 1 << 4, 'blr'],
   ]) {
-    const { json, object } = compile(DISASM_SRC, 0, target);
+    const { json, object } = compile(DISASM_SRC, 0, target, flags);
     check(`${name} disasm compile succeeds`, json.success, JSON.stringify(json.errors));
     let text = '';
     try {
@@ -138,7 +145,7 @@ if (existsSync(capstonePath)) {
     } catch (e) {
       text = 'ERROR: ' + e;
     }
-    const disassembled = text.includes('file format ' + format) && text.includes('ret');
+    const disassembled = text.includes('file format ' + format) && text.includes(ret);
     check(`${name} disassembles in wasm`, disassembled, disassembled ? undefined : text.slice(0, 400));
     const resolved = text.includes('ext');
     check(`${name} resolves the external call`, resolved, resolved ? undefined : text.slice(0, 400));

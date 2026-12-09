@@ -30,8 +30,8 @@ the two extracted files against SHA-256, and places them in
 `crates/glcc_explorer/vendor/`. That package is the Capstone 5.0 line
 (`cs_version()` reports 5.0) compiled with Emscripten by the upstream
 [capstone.js](https://github.com/AlexAltea/capstone.js) `build.py`. It covers
-x86/x86-64, ARM/ARM64, RISC-V, and the other Capstone architectures in one
-3.2 MiB wasm module.
+x86/x86-64, ARM/ARM64, RISC-V, PowerPC, and the other Capstone
+architectures in one 3.2 MiB wasm module.
 
 The Pages workflow copies `page.html`, `disasm.js`, the compiler wasm module,
 and the Capstone files into `dist/`. `glcc-explorer --serve` serves the same
@@ -60,8 +60,10 @@ the pinned package).
 
 ## Object support
 
-The browser path handles 64-bit little-endian relocatable ELF objects for
-x86-64 (`EM_X86_64`), AArch64 (`EM_AARCH64`), and RISC-V (`EM_RISCV`). It:
+The browser path handles 64-bit relocatable ELF objects for
+x86-64 (`EM_X86_64`), AArch64 (`EM_AARCH64`), and RISC-V (`EM_RISCV`), all
+little-endian, and big-endian PowerPC64 (`EM_PPC64`, native backend only).
+It:
 
 - disassembles every `SHF_EXECINSTR` section, continuing past bytes Capstone
   cannot decode by printing them as `.byte`;
