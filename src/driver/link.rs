@@ -324,14 +324,23 @@ fn do_cc_link(ctx: &Ctx, job: &Job, produced: &[(OsString, PathBuf)], asm_object
         link_command(job, &|i| by_index[&i].clone(), out, false, runtime_arg.as_deref(), asm_objects)
     } else {
         let mut use_mold = false;
-        if job.use_ld.is_none() {
+        if job.use_ld.is_none() && job.target.os != glcc_frontend::target::Os::Ps3 {
             if mold_available() {
                 use_mold = true;
             } else {
                 eprintln!("glcc: warning: mold not found in PATH; linking with the default linker");
             }
         }
-        let runtime = if wants_glcc_runtime(job) { find_glcc_runtime("glccrt.o") } else { None };
+        // PS3 links go through the Sony/PSL1GHT gcc driver, which
+        // supplies its own runtime; the staged glccrt.o is a host-arch
+        // object and must not reach it.
+        let runtime = if job.target.os == glcc_frontend::target::Os::Ps3 {
+            None
+        } else if wants_glcc_runtime(job) {
+            find_glcc_runtime("glccrt.o")
+        } else {
+            None
+        };
         let runtime_arg = runtime.as_ref().map(|p| p.as_os_str().to_os_string());
         link_command(job, &|i| by_index[&i].clone(), out, use_mold, runtime_arg.as_deref(), asm_objects)
     };

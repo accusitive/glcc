@@ -41,7 +41,7 @@ impl AbiImpl for SysV {
                 };
                 let all_int = pieces.iter().all(|(c, _)| *c == RegClass::Gpr);
                 let all_vec = pieces.iter().all(|(c, _)| *c == RegClass::Vec);
-                let mut pregs = [PReg::gpr(regs::RAX); 4];
+                let mut pregs = [PReg::gpr(regs::RAX); 8];
                 if all_vec {
                     pregs[0] = PReg::vec(0);
                     pregs[1] = PReg::vec(1);
@@ -57,7 +57,7 @@ impl AbiImpl for SysV {
             Ty::Struct { .. } => RetLoc::Memory,
             // A 16-byte integer is two INTEGER eightbytes: rax then rdx.
             Ty::WideInt { .. } if ty.size_bytes() <= 16 => {
-                RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
+                RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
             }
             _ => panic!("glcc native backend: return type {ty:?} not yet supported"),
         }
@@ -121,7 +121,7 @@ impl AbiImpl for SysV {
                 if gp_used + gp_need > regs::ARG_REGS.len() || fp_used + fp_need > regs::VEC_ARG_REGS.len() {
                     return ParamLoc::Stack;
                 }
-                let mut pregs = [regs::ARG_REGS[0]; 4];
+                let mut pregs = [regs::ARG_REGS[0]; 8];
                 let (mut g, mut f) = (gp_used, fp_used);
                 for (i, (class, _)) in pieces.iter().enumerate() {
                     pregs[i] = if *class == RegClass::Gpr {
@@ -143,7 +143,7 @@ impl AbiImpl for SysV {
                 if gp_used + pieces > regs::ARG_REGS.len() {
                     return ParamLoc::Stack;
                 }
-                ParamLoc::Regs([regs::ARG_REGS[gp_used], regs::ARG_REGS[gp_used + 1], regs::ARG_REGS[0], regs::ARG_REGS[0]], pieces as u8)
+                ParamLoc::Regs([regs::ARG_REGS[gp_used], regs::ARG_REGS[gp_used + 1], regs::ARG_REGS[0], regs::ARG_REGS[0], regs::ARG_REGS[0], regs::ARG_REGS[0], regs::ARG_REGS[0], regs::ARG_REGS[0]], pieces as u8)
             }
             // Larger aggregates travel on the stack, never split.
             Ty::Struct { .. } => ParamLoc::Stack,
@@ -202,18 +202,18 @@ impl AbiImpl for Win64 {
             // has no SSE return class, so a float-only aggregate still
             // comes back in the integer register.
             Ty::Struct { .. } if ty.size_bytes() <= 8 => {
-                RetLoc::Regs([PReg::gpr(regs::RAX); 4], 1)
+                RetLoc::Regs([PReg::gpr(regs::RAX); 8], 1)
             }
             Ty::Struct { .. } if ty.size_bytes() <= 16 => {
-                RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
+                RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
             }
             Ty::Struct { .. } => RetLoc::Memory,
             // Win64 has no multi-register SSE/integer pair rule for
             // integers: a 16-byte integer returns in rax:rdx, like a
             // 16-byte struct.
-            Ty::WideInt { .. } if ty.size_bytes() <= 8 => RetLoc::Regs([PReg::gpr(regs::RAX); 4], 1),
+            Ty::WideInt { .. } if ty.size_bytes() <= 8 => RetLoc::Regs([PReg::gpr(regs::RAX); 8], 1),
             Ty::WideInt { .. } if ty.size_bytes() <= 16 => {
-                RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
+                RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
             }
             _ => panic!("glcc native backend: return type {ty:?} not yet supported"),
         }
@@ -240,7 +240,7 @@ impl AbiImpl for Win64 {
             Ty::Struct { .. } if struct_is_vector(ty) => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             Ty::BuiltinVaList { .. } | Ty::Array { .. } => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             Ty::Struct { .. } if ty.size_bytes() <= 8 => {
-                ParamLoc::Regs([regs::WIN64_ARG_REGS[position]; 4], 1)
+                ParamLoc::Regs([regs::WIN64_ARG_REGS[position]; 8], 1)
             }
             // Wider aggregates arrive as a pointer to a caller-made copy
             // in this argument's slot (see `aggregate_by_ref`).
@@ -248,7 +248,7 @@ impl AbiImpl for Win64 {
             // A 16-byte integer follows the same rule: one argument slot
             // holds the address of the caller's copy.
             Ty::WideInt { .. } if ty.size_bytes() <= 8 => {
-                ParamLoc::Regs([regs::WIN64_ARG_REGS[position]; 4], 1)
+                ParamLoc::Regs([regs::WIN64_ARG_REGS[position]; 8], 1)
             }
             Ty::WideInt { .. } if ty.size_bytes() <= 16 => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             _ => panic!("glcc native backend: parameter type {ty:?} not yet supported"),
@@ -516,14 +516,14 @@ mod tests {
         assert_eq!(win.ret_loc(&float(glcc_mir::FloatKind::F64)), RetLoc::Reg(PReg::vec(0)));
 
         let one = aggregate(8, vec![int(64)], vec![0]);
-        assert_eq!(win.ret_loc(&one), RetLoc::Regs([PReg::gpr(regs::RAX); 4], 1));
+        assert_eq!(win.ret_loc(&one), RetLoc::Regs([PReg::gpr(regs::RAX); 8], 1));
 
         // Win64 has no SSE aggregate return class: a float-only struct
         // still comes back in the integer registers.
         let two_floats = aggregate(16, vec![float(glcc_mir::FloatKind::F64); 2], vec![0, 8]);
         assert_eq!(
             win.ret_loc(&two_floats),
-            RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
+            RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
         );
 
         assert_eq!(win.ret_loc(&aggregate(24, vec![int(64); 3], vec![0, 8, 16])), RetLoc::Memory);
@@ -546,7 +546,7 @@ mod tests {
         let win = Win64;
         let small = aggregate(8, vec![int(64)], vec![0]);
         assert!(!win.aggregate_by_ref(&small));
-        assert_eq!(win.param_loc(0, 0, &small), ParamLoc::Regs([PReg::gpr(regs::RCX); 4], 1));
+        assert_eq!(win.param_loc(0, 0, &small), ParamLoc::Regs([PReg::gpr(regs::RCX); 8], 1));
 
         let wide = aggregate(16, vec![int(64); 2], vec![0, 8]);
         assert!(win.aggregate_by_ref(&wide));
@@ -559,7 +559,7 @@ mod tests {
         let floats = aggregate(16, vec![float(glcc_mir::FloatKind::F64); 2], vec![0, 8]);
         assert_eq!(
             sysv.ret_loc(&floats),
-            RetLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
+            RetLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2)
         );
         let pieces = struct_pieces(&floats).expect("representable");
         assert_eq!(pieces.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![RegClass::Vec, RegClass::Vec]);

@@ -34,6 +34,12 @@ pub(crate) fn link_driver(target: &Target) -> OsString {
         // binutils' canonical triple names the installed cross tools
         return OsString::from(format!("{}-gcc", target.triple()));
     }
+    if target.os == Os::Ps3 {
+        // The PS3 link driver (Sony `ppu-lv2-gcc` via $GLCC_CC, or a
+        // PSL1GHT-style `powerpc64-ps3-elf-gcc`) supplies crt0 and the
+        // CellOS Lv-2 libraries; the host `cc` cannot link PS3 objects.
+        return OsString::from(format!("{}-gcc", target.triple()));
+    }
     OsString::from("cc")
 }
 
@@ -42,6 +48,12 @@ pub(crate) fn link_driver(target: &Target) -> OsString {
 /// flag to forward, so command lines skip [`Job::target_args`].
 pub(crate) fn link_driver_implies_target(target: &Target) -> bool {
     if matches!(target.os, Os::Windows) && target.env == Env::Gnu {
+        return true;
+    }
+    if target.os == Os::Ps3 {
+        // The PS3 gcc driver is target-specific by construction;
+        // forwarding our invented --target triple to it would break
+        // the link (Sony's driver rejects it).
         return true;
     }
     // A GLCC_CC prefixed with the target triple names the same kind of

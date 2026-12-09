@@ -167,6 +167,7 @@ Targets:
                       aarch64-unknown-linux-gnu,
                       riscv64gc-unknown-linux-gnu,
                       powerpc64-unknown-linux-gnu (big-endian),
+                      powerpc64-unknown-ps3 (big-endian, ILP32),
                       x86_64-pc-windows-msvc, or
                       x86_64-pc-windows-gnu. Short names and
                       other spellings are rejected. Host target

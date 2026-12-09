@@ -36,7 +36,12 @@ impl AbiImpl for Ppc64Abi {
         }
     }
 
-    fn param_loc(&self, gp_used: usize, fp_used: usize, ty: &Ty) -> ParamLoc {
+    // `slot` is the parameter's index in the unified parameter
+    // area (counting every earlier parameter, floats included):
+    // GP register r3+slot carries slot < 8, while FPRs f1.. are
+    // assigned by their own counter (`fp_used`).
+    fn param_loc(&self, slot: usize, fp_used: usize, ty: &Ty) -> ParamLoc {
+        let gp_used = slot;
         match ty {
             Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => {
                 if gp_used < regs::ARG_REGS.len() {
@@ -63,21 +68,26 @@ impl AbiImpl for Ppc64Abi {
                     ParamLoc::Stack
                 }
             }
-            // Aggregates up to four doublewords go in consecutive GPRs;
-            // larger ones are copied to the caller's stack area.
+            // Aggregates go in consecutive GPRs (r3+slot..) for as
+            // many doubleword chunks as slots remain (up to eight);
+            // any remaining chunks continue in the stack slots.
+            // Callers must check for a partial `Regs` result
+            // (n < chunks) and spill the rest.
             Ty::Struct { .. } | Ty::WideInt { .. } => {
                 let chunks = ty.size_bytes().div_ceil(8) as usize;
                 if chunks == 0 {
-                    return ParamLoc::Regs([regs::ARG_REGS[0]; 4], 0);
+                    return ParamLoc::Regs([regs::ARG_REGS[0]; 8], 0);
                 }
-                if chunks <= 4 && gp_used + chunks <= regs::ARG_REGS.len() {
-                    let mut pregs = [regs::ARG_REGS[0]; 4];
-                    for i in 0..chunks {
+                let avail = regs::ARG_REGS.len().saturating_sub(gp_used);
+                if avail == 0 {
+                    ParamLoc::Stack
+                } else {
+                    let n = chunks.min(avail);
+                    let mut pregs = [regs::ARG_REGS[0]; 8];
+                    for i in 0..n {
                         pregs[i] = regs::ARG_REGS[gp_used + i];
                     }
-                    ParamLoc::Regs(pregs, chunks as u8)
-                } else {
-                    ParamLoc::Stack
+                    ParamLoc::Regs(pregs, n as u8)
                 }
             }
             _ => panic!("glcc native backend: parameter type {ty:?} not yet supported"),
@@ -233,4 +243,23 @@ fn used_callee_saved(f: &MFunction) -> Vec<PReg> {
 /// parameter area.
 pub(crate) fn aggregate_slots(ty: &Ty) -> usize {
     ty.size_bytes().div_ceil(8) as usize
+}
+
+/// Base displacement (from the caller's SP) of parameter slot
+/// `slot` in the unified parameter area: slots start right after
+/// the 48-byte linkage area and count every argument in declaration
+/// order, integer and float alike, so a stack-passed argument's
+/// slot depends on its position, not on how many registers of its
+/// class were available (verified against ppu-lv2-gcc and clang's
+/// ELFv1 output for a 14th `double`, which lands at SP+152).
+pub(crate) fn param_slot_disp(slot: usize) -> i64 {
+    48 + 8 * slot as i64
+}
+
+/// Displacement of a scalar argument in its slot: values narrower
+/// than a doubleword sit in the slot's low bytes (big-endian), so
+/// a 4-byte `long` on PS3 lives at slot+4 while a Linux 8-byte
+/// `long` fills the slot.
+pub(crate) fn scalar_slot_disp(slot: usize, size_bytes: u64) -> i64 {
+    param_slot_disp(slot) + (8 - size_bytes.min(8)) as i64
 }

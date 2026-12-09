@@ -10,7 +10,7 @@ use super::float::{cond_bit, fcmp, fusable_fcmp};
 use super::helpers::{adjust_sp, check_no_quad, float_width};
 use super::mem::{addr, copy_bytes, gep, mem_intrinsic};
 use super::tables::{Op, op_id};
-use super::vaarg::{va_arg, va_start};
+use super::vaarg::{ap_width, va_arg, va_start};
 
 pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     let kind = &mir.insts[inst].kind;
@@ -210,11 +210,12 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::VaEnd { .. } => true,
         InstKind::VaCopy { dst, src } => {
             // The old-style va_list is a single pointer.
+            let w = ap_width(mir, *src);
             let tmp = sel.alloc_vreg();
             let sm = sel.mem_of(mir, *src);
-            sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(sm)]));
+            sel.emit(MInst::new(op_id(Op::Load), w, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(sm)]));
             let dm = sel.mem_of(mir, *dst);
-            sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(dm)]));
+            sel.emit(MInst::new(op_id(Op::Store), w, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(dm)]));
             true
         }
         InstKind::GetFramePointer => {

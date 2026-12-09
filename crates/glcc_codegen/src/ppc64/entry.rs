@@ -10,16 +10,15 @@ use super::regs;
 use super::tables::{Op, op_id};
 
 enum Deferred {
-    StorePiece { src: VReg, class: crate::machine::RegClass, slot: u32, off: i64 },
+    StorePiece { src: VReg, class: crate::machine::RegClass, slot: u32, off: i64, shift_bits: i64 },
     LoadScalar { dst: VReg, ty: Ty, disp: i64 },
-    CopyStack { slot: u32, disp: i64, len: u64, align: u64 },
+    CopyStack { slot: u32, disp: i64, off: i64, len: u64, align: u64 },
     VariadicAggregate { slot: u32, start: i64, chunks: usize },
 }
 
 pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     let sret = matches!(sel.isa.abi().ret_loc(&mir.sig.ret), RetLoc::Memory);
     let params: Vec<Value> = mir.blocks[mir.entry].params.clone();
-    let named = params.len();
     if sret {
         let vr = sel.alloc_vreg();
         sel.emit(MInst::new(
@@ -44,8 +43,8 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             ));
             gp_pins.push((k, vr));
         }
-        sel.va_overflow_disp = (48 + 8 * ((sret as usize) + named)) as i64;
-        variadic_params(sel, mir, &params, sret, &mut deferred);
+        let final_slot = variadic_params(sel, mir, &params, sret, &mut deferred);
+        sel.va_overflow_disp = abi::param_slot_disp(final_slot);
     } else {
         ordinary_params(sel, mir, &params, sret, &mut deferred);
     }
@@ -62,13 +61,33 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     }
     for item in deferred {
         match item {
-            Deferred::StorePiece { src, class, slot, off } => {
+            Deferred::StorePiece {
+                src,
+                class,
+                slot,
+                off,
+                shift_bits,
+            } => {
                 let dst = crate::machine::MemOperand {
                     base: Some(Reg::FI(slot)),
                     index: None,
                     scale: 0,
                     disp: off,
                     sym: None,
+                };
+                // A ≤8-byte aggregate arrives right-justified in its
+                // register; shift it to the high bytes so the home
+                // slot holds the plain memory image field loads read.
+                let src = if shift_bits > 0 {
+                    let tmp = sel.alloc_vreg_class(class);
+                    sel.emit(MInst::new(
+                        op_id(Op::ShlI),
+                        Width::W64,
+                        smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Reg(Reg::V(src)), Operand::Imm(shift_bits)],
+                    ));
+                    tmp
+                } else {
+                    src
                 };
                 let (op, width) = if class == crate::machine::RegClass::Vec {
                     (Op::FStore, Width::W64)
@@ -90,13 +109,13 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                     smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem(regs::R31, disp))],
                 ));
             }
-            Deferred::CopyStack { slot, disp, len, align } => {
+            Deferred::CopyStack { slot, disp, off, len, align } => {
                 let src = mem(regs::R31, disp);
                 let dst = crate::machine::MemOperand {
                     base: Some(Reg::FI(slot)),
                     index: None,
                     scale: 0,
-                    disp: 0,
+                    disp: off,
                     sym: None,
                 };
                 copy_bytes(sel, &dst, &src, len, align);
@@ -135,41 +154,48 @@ fn mem(base: u8, disp: i64) -> crate::machine::MemOperand {
     }
 }
 
+fn piece_shift_bits(total: u64) -> i64 {
+    if total <= 8 { (8 - total) as i64 * 8 } else { 0 }
+}
+
 fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bool, deferred: &mut Vec<Deferred>) {
-    let mut stack_off = 0i64;
     let mut stack: Vec<(Value, Ty, i64)> = Vec::new();
-    let mut gp = sret as usize;
     let mut fp = 0usize;
+    let mut slot = sret as usize;
     for &p in params {
         let ty = mir.values[p].ty.clone();
-        match sel.isa.abi().param_loc(gp, fp, &ty) {
+        match sel.isa.abi().param_loc(slot, fp, &ty) {
             ParamLoc::Stack => {
-                let align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64;
-                stack_off = (stack_off + align - 1) / align * align;
-                let rounded = ty.size_bytes().next_multiple_of(8) as i64;
-                stack.push((p, ty, stack_off));
-                stack_off += rounded;
+                let disp = if ty.is_aggregate() {
+                    abi::param_slot_disp(slot)
+                } else {
+                    abi::scalar_slot_disp(slot, ty.size_bytes())
+                };
+                stack.push((p, ty.clone(), disp));
+                slot += if ty.is_aggregate() { abi::aggregate_slots(&ty).max(1) } else { 1 };
             }
-            ParamLoc::Reg(preg) => match preg.class {
-                crate::machine::RegClass::Gpr => gp += 1,
-                crate::machine::RegClass::Vec => fp += 1,
-            },
+            ParamLoc::Reg(preg) => {
+                if preg.class == crate::machine::RegClass::Vec {
+                    fp += 1;
+                }
+                slot += 1;
+            }
             ParamLoc::Regs(pregs, n) => {
                 for preg in pregs.iter().take(n as usize) {
-                    match preg.class {
-                        crate::machine::RegClass::Gpr => gp += 1,
-                        crate::machine::RegClass::Vec => fp += 1,
+                    if preg.class == crate::machine::RegClass::Vec {
+                        fp += 1;
                     }
                 }
+                slot += abi::aggregate_slots(&ty);
             }
         }
     }
 
-    gp = sret as usize;
     fp = 0;
+    slot = sret as usize;
     for &p in params {
         let ty = mir.values[p].ty.clone();
-        match sel.isa.abi().param_loc(gp, fp, &ty) {
+        match sel.isa.abi().param_loc(slot, fp, &ty) {
             ParamLoc::Reg(preg) => {
                 let vr = sel.value_vreg(mir, p);
                 sel.emit(MInst::new(
@@ -177,17 +203,17 @@ fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
                     Width::W64,
                     smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(preg))],
                 ));
-                match preg.class {
-                    crate::machine::RegClass::Gpr => gp += 1,
-                    crate::machine::RegClass::Vec => fp += 1,
+                if preg.class == crate::machine::RegClass::Vec {
+                    fp += 1;
                 }
+                slot += 1;
             }
             ParamLoc::Regs(pregs, n) => {
                 // Pieces are moved a whole doubleword at a time, so the
                 // home slot is rounded up to keep the last store inside.
                 let size = ty.size_bytes().next_multiple_of(8).max(8) as u32;
-                let slot = sel.slot(size, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
-                sel.set_slot(p, slot);
+                let home = sel.slot(size, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
+                sel.set_slot(p, home);
                 for (i, preg) in pregs.iter().take(n as usize).enumerate() {
                     let tmp = sel.alloc_vreg_class(preg.class);
                     sel.emit(MInst::new(
@@ -198,27 +224,38 @@ fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
                     deferred.push(Deferred::StorePiece {
                         src: tmp,
                         class: preg.class,
-                        slot,
+                        slot: home,
                         off: 8 * i as i64,
+                        shift_bits: piece_shift_bits(ty.size_bytes()),
                     });
-                    match preg.class {
-                        crate::machine::RegClass::Gpr => gp += 1,
-                        crate::machine::RegClass::Vec => fp += 1,
+                    if preg.class == crate::machine::RegClass::Vec {
+                        fp += 1;
                     }
                 }
+                let chunks = abi::aggregate_slots(&ty);
+                if (n as usize) < chunks {
+                    deferred.push(Deferred::CopyStack {
+                        slot: home,
+                        disp: abi::param_slot_disp(slot + n as usize),
+                        off: 8 * n as i64,
+                        len: ty.size_bytes() - 8 * n as u64,
+                        align: glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64,
+                    });
+                }
+                slot += chunks;
             }
             ParamLoc::Stack => {}
         }
     }
 
-    for (p, ty, off) in stack {
-        let disp = 112 + off;
+    for (p, ty, disp) in stack {
         if ty.is_aggregate() {
             let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
             sel.set_slot(p, slot);
             deferred.push(Deferred::CopyStack {
                 slot,
                 disp,
+                off: 0,
                 len: ty.size_bytes(),
                 align: glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64,
             });
@@ -231,18 +268,19 @@ fn ordinary_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
 
 /// Old-style variadic parameters occupy contiguous doubleword slots;
 /// floats also arrive in FPRs, but va_arg reads the slot copy.
-fn variadic_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bool, deferred: &mut Vec<Deferred>) {
+fn variadic_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bool, deferred: &mut Vec<Deferred>) -> usize {
     let mut slot = sret as usize;
     let mut fp = 0usize;
     for &p in params {
         let ty = mir.values[p].ty.clone();
         let chunks = abi::aggregate_slots(&ty).max(1);
         if ty.is_aggregate() {
-            let start = slot_stack_off(slot);
+            let start = abi::param_slot_disp(slot);
             let slot_idx = sel.slot(ty.size_bytes().next_multiple_of(8).max(8) as u32, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
             sel.set_slot(p, slot_idx);
-            if slot + chunks <= 8 {
-                for c in 0..chunks {
+            let in_regs = if slot < 8 { (8 - slot).min(chunks) } else { 0 };
+            if in_regs > 0 {
+                for c in 0..in_regs {
                     let tmp = sel.alloc_vreg();
                     sel.emit(MInst::new(
                         OpId::MOVE,
@@ -254,10 +292,20 @@ fn variadic_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
                         class: crate::machine::RegClass::Gpr,
                         slot: slot_idx,
                         off: 8 * c as i64,
+                        shift_bits: piece_shift_bits(ty.size_bytes()),
                     });
                 }
-            } else {
+            }
+            if in_regs == 0 {
                 deferred.push(Deferred::VariadicAggregate { slot: slot_idx, start, chunks });
+            } else if in_regs < chunks {
+                deferred.push(Deferred::CopyStack {
+                    slot: slot_idx,
+                    disp: abi::param_slot_disp(slot + in_regs),
+                    off: 8 * in_regs as i64,
+                    len: ty.size_bytes() - 8 * in_regs as u64,
+                    align: glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64,
+                });
             }
             slot += chunks;
             continue;
@@ -281,14 +329,11 @@ fn variadic_params(sel: &mut FuncSel, mir: &Function, params: &[Value], sret: bo
         } else {
             deferred.push(Deferred::LoadScalar {
                 dst: vr,
-                ty,
-                disp: slot_stack_off(slot),
+                ty: ty.clone(),
+                disp: abi::scalar_slot_disp(slot, ty.size_bytes()),
             });
         }
         slot += 1;
     }
-}
-
-fn slot_stack_off(slot: usize) -> i64 {
-    112 + 8 * slot.saturating_sub(8) as i64
+    slot
 }

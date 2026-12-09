@@ -64,6 +64,7 @@ impl MirBackend for CraneliftBackend {
             os: match target.os {
                 Os::Linux => glcc_lower_cl::Os::Linux,
                 Os::Windows => glcc_lower_cl::Os::Windows,
+                Os::Ps3 => return Err("cranelift does not support big-endian PowerPC64".into()),
             },
             env: match target.env {
                 Env::Msvc => glcc_lower_cl::Env::Msvc,
@@ -179,6 +180,10 @@ fn emit_init_array(product: &mut ObjectProduct, module: &Module, ids: &HashMap<g
         return;
     }
     let table = match (target.os, target.env) {
+        (Os::Ps3, _) => {
+            eprintln!("glcc: warning: cannot emit .init_array for PS3");
+            return;
+        }
         (Os::Linux, _) => glcc_lower_cl::InitTable::InitArray,
         (Os::Windows, Env::Gnu) => glcc_lower_cl::InitTable::Ctors,
         (Os::Windows, Env::Msvc) => {

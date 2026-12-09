@@ -11,6 +11,21 @@ use super::tables::{Op, op_id};
 /// Old-style (ELFv1 big-endian) va_list: a single pointer into the
 /// caller's contiguous parameter area. The entry hook set
 /// `va_overflow_disp` to the first anonymous slot relative to fp.
+pub(super) fn ap_width(mir: &Function, ap: Value) -> Width {
+    // The old-style va_list is one pointer: 8 bytes on Linux ELFv1,
+    // 4 bytes (a `char *`) on PS3's ILP32 model. The MIR operand
+    // points at the va_list object, so take the pointee's size.
+    let size = match &mir.values[ap].ty {
+        Ty::Ptr { pointee, .. } => pointee.size_bytes(),
+        ty => ty.size_bytes(),
+    };
+    if size <= 4 {
+        Width::W32
+    } else {
+        Width::W64
+    }
+}
+
 pub(super) fn va_start(sel: &mut FuncSel, mir: &Function, ap: Value) {
     let dst = sel.alloc_vreg();
     sel.emit(MInst::new(
@@ -28,19 +43,19 @@ pub(super) fn va_start(sel: &mut FuncSel, mir: &Function, ap: Value) {
         ],
     ));
     let m = sel.mem_of(mir, ap);
-    sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(m)]));
+    sel.emit(MInst::new(op_id(Op::Store), ap_width(mir, ap), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(m)]));
 }
 
 fn load_cur(sel: &mut FuncSel, mir: &Function, ap: Value) -> crate::machine::VReg {
     let cur = sel.alloc_vreg();
     let m = sel.mem_of(mir, ap);
-    sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Mem(m)]));
+    sel.emit(MInst::new(op_id(Op::Load), ap_width(mir, ap), smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Mem(m)]));
     cur
 }
 
 fn store_cur(sel: &mut FuncSel, mir: &Function, ap: Value, cur: crate::machine::VReg) {
     let m = sel.mem_of(mir, ap);
-    sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Mem(m)]));
+    sel.emit(MInst::new(op_id(Op::Store), ap_width(mir, ap), smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Mem(m)]));
 }
 
 fn add_const(sel: &mut FuncSel, src: crate::machine::VReg, imm: i64) -> crate::machine::VReg {
@@ -93,11 +108,14 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             disp: 0,
             sym: None,
         };
+        // A ≤8-byte aggregate sits right-justified in its slot, the
+        // mirror of the register placement.
+        let within = if ty.size_bytes() <= 8 { (8 - ty.size_bytes()) as i64 } else { 0 };
         let src = crate::machine::MemOperand {
             base: Some(Reg::V(ptr)),
             index: None,
             scale: 0,
-            disp: 0,
+            disp: within,
             sym: None,
         };
         copy_bytes(sel, &dst, &src, ty.size_bytes(), align.min(8));
@@ -107,6 +125,7 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     }
 
     let dst = result_vreg(sel, mir, inst);
+    let within = (8 - ty.size_bytes().min(8)) as i64;
     if matches!(ty, Ty::Float(_)) {
         let width = float_width(mir, res);
         sel.emit(MInst::new(
@@ -118,7 +137,7 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                     base: Some(Reg::V(cur)),
                     index: None,
                     scale: 0,
-                    disp: 0,
+                    disp: within,
                     sym: None
                 })
             ],
@@ -133,7 +152,7 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                     base: Some(Reg::V(cur)),
                     index: None,
                     scale: 0,
-                    disp: 0,
+                    disp: within,
                     sym: None
                 })
             ],

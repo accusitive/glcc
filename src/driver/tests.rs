@@ -999,6 +999,7 @@ fn target_flag() {
     assert_eq!(parse(&["--target=aarch64-unknown-linux-gnu", "a.c"]).target, Target::AARCH64);
     assert_eq!(parse(&["--target", "riscv64gc-unknown-linux-gnu", "a.c"]).target, Target::RISCV64);
     assert_eq!(parse(&["--target=powerpc64-unknown-linux-gnu", "a.c"]).target, Target::PPC64);
+    assert_eq!(parse(&["--target=powerpc64-unknown-ps3", "a.c"]).target, Target::PS3);
     assert_eq!(parse(&["--target=x86_64-unknown-linux-gnu", "a.c"]).target, Target::X86_64);
     assert_eq!(parse(&["--target=x86_64-pc-windows-msvc", "a.c"]).target, Target::WINDOWS_X86_64);
     assert_eq!(parse(&["--target=x86_64-pc-windows-gnu", "a.c"]).target, Target::WINDOWS_X86_64_GNU);
@@ -1261,6 +1262,33 @@ fn native_ppc64_emits_big_endian_elfv1_descriptors() {
     let add = obj.symbol_by_name("add").expect("add symbol");
     assert!(add.is_definition(), "add is defined");
     assert!(add.section_index().is_some(), "function symbols carry a section");
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn native_ps3_emits_celloslv2_two_word_descriptors() {
+    use object::ObjectSection as _;
+    let src = "long add(long a, long b) { return a + b; }\nlong f2(void) { return add(1, 2); }\n";
+    let (bytes, _) = compile_source(src, Flavor::C, Target::PS3, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles");
+    assert_eq!(&bytes[..4], b"\x7fELF");
+    assert_eq!((bytes[4], bytes[5]), (2, 2), "ELF64 big-endian");
+    assert_eq!(bytes[7], 0x66, "EI_OSABI selects CellOS Lv-2");
+    assert_eq!(&bytes[18..20], &[0, 21], "EM_PPC64");
+    let e_flags = u32::from_be_bytes(bytes[48..52].try_into().expect("e_flags"));
+    assert_eq!(e_flags, 0x0100_0000, "Sony ppu-lv2 e_flags");
+    let obj = object::File::parse(&*bytes).expect("object parses");
+    assert_eq!(obj.architecture(), object::Architecture::PowerPc64);
+    let opd = obj.section_by_name(".opd").expect(".opd section");
+    assert_eq!(opd.size(), 16, "two 8-byte PS3 descriptors");
+    assert!(obj.section_by_name(".toc").is_some(), ".toc anchor section");
+    let add = obj.symbol_by_name("add").expect("add symbol");
+    assert!(add.is_definition());
+    // Direct calls name the local-entry code symbol, not the
+    // descriptor (the Sony linker does not retarget through .opd).
+    assert!(obj.symbol_by_name(".f2").is_some(), "local-entry code symbol");
+    let rela_opd = obj.section_by_name(".rela.opd").expect(".rela.opd");
+    assert!(rela_opd.size() > 0, "descriptor relocations present");
 }
 
 #[cfg(feature = "cranelift")]

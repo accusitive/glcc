@@ -45,6 +45,7 @@ class Obj:
         self.path = path
         data = open(path, "rb").read()
         assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 2, f"{path}: not ELF64 big-endian"
+        self.osabi = data[7]
         e_shoff, = struct.unpack_from(">Q", data, 0x28)
         e_shentsize, e_shnum, e_shstrndx = struct.unpack_from(">HHH", data, 0x3A)
         self.sections = []
@@ -108,6 +109,9 @@ def main(argv):
         return 2
     inputs = [Obj(p) for p in argv[1:-1]]
     output = argv[-1]
+    # PS3 objects (EI_OSABI 0x66) use 8-byte descriptors with a 32-bit
+    # code word; Linux ELFv1 objects use 24-byte descriptors.
+    ps3 = any(o.osabi == 0x66 for o in inputs)
     entry_name = None
     # One output section per input section name, laid out in a fixed order.
     order = [".text", ".opd", ".rodata", ".data", ".sdata", ".bss"]
@@ -146,6 +150,10 @@ def main(argv):
         if not name:
             # Section symbol: resolve through its section.
             return None
+        if name == ".TOC":
+            # PS3 descriptor TOC word: no TOC is set up in this test
+            # binary, and PS3 indirect calls do not load r2 from it.
+            return BASE
         if name in globals_:
             return globals_[name]
         if rel["sym_shndx"] == SHN_ABS:
@@ -252,7 +260,11 @@ def main(argv):
         target = S
         for name, m in merged.items():
             if name == ".opd" and m["addr"] <= S < m["addr"] + m["size"]:
-                target = read_u64(S)
+                if ps3:
+                    off, _ = field(S, 4)
+                    target = struct.unpack_from(">I", image, off)[0]
+                else:
+                    target = read_u64(S)
                 break
         if target == S and r["sym_shndx"] != SHN_UNDEF:
             # A plain code symbol may still have been emitted in .text.

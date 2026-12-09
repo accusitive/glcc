@@ -349,6 +349,19 @@ pub trait TargetIsa: Sync {
         false
     }
 
+    /// Descriptor entry size in bytes when `function_descriptors`
+    /// holds (24 for Linux ELFv1, 8 for PS3's two-word descriptor).
+    fn descriptor_bytes(&self) -> u32 {
+        24
+    }
+
+    /// PlayStation 3 (CellOS Lv-2) flavor of this ISA. Only the
+    /// PowerPC64 backend has one today; ppc64 selection code branches
+    /// on it for ILP32 slot placement and descriptor handling.
+    fn ps3(&self) -> bool {
+        false
+    }
+
     /// Extra bytes the frame layout must reserve above the ordinary
     /// slots, for target-private scratch storage (not callee saves).
     fn extra_frame_bytes(&self) -> u32 {
@@ -444,7 +457,7 @@ pub enum RetLoc {
     Reg(PReg),
     /// Small by-value aggregate returned in up to four piece registers
     /// (x86-64 rax/rdx or xmm0/xmm1; AAPCS64 HFAs up to four V regs).
-    Regs([PReg; 4], u8),
+    Regs([PReg; 8], u8),
     /// Returned through a hidden pointer; the pointer comes back in the
     /// first argument register.
     Memory,
@@ -455,6 +468,6 @@ pub enum ParamLoc {
     Reg(PReg),
     /// By-value aggregate pieces in argument order (class per piece
     /// from the classification; up to four — AAPCS64 HFA upper bound).
-    Regs([PReg; 4], u8),
+    Regs([PReg; 8], u8),
     Stack,
 }

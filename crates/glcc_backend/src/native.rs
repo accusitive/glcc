@@ -35,6 +35,7 @@ fn codegen_arch(target: &Target) -> Option<glcc_codegen::Arch> {
         (Arch::X86_64, _) => Some(glcc_codegen::Arch::X86_64),
         (Arch::Aarch64, _) => Some(glcc_codegen::Arch::Aarch64),
         (Arch::Riscv64, _) => None,
+        (Arch::Ppc64, Os::Ps3) => Some(glcc_codegen::Arch::Ppc64Ps3),
         (Arch::Ppc64, _) => Some(glcc_codegen::Arch::Ppc64),
     }
 }
@@ -47,6 +48,8 @@ impl MirBackend for NativeBackend {
     fn supports(&self, target: &Target) -> bool {
         let os_supported = match (target.os, target.arch) {
             (Os::Linux, _) => true,
+            (Os::Ps3, Arch::Ppc64) => true,
+            (Os::Ps3, _) => false,
             // Win64 codegen exists for x86-64 only. Both toolchain
             // flavors use the same calling convention and COFF object
             // format; only the unwind personality differs.

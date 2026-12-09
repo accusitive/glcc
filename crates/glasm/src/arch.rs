@@ -17,6 +17,9 @@ pub enum Arch {
     /// 64-bit big-endian PowerPC (object identity only for now; the
     /// GAS frontend is not implemented).
     Ppc64,
+    /// PlayStation 3 PPE objects: PowerPC64 with the CellOS Lv-2 ELF
+    /// identity (OSABI 0x66, `elf64-powerpc-celloslv2`).
+    Ppc64Ps3,
 }
 
 impl Arch {
@@ -27,6 +30,7 @@ impl Arch {
             "riscv64" => Some(Arch::Riscv64),
             "aarch64" | "arm64" => Some(Arch::Aarch64),
             "ppc64" | "powerpc64" => Some(Arch::Ppc64),
+            "ppc64ps3" | "powerpc64-ps3" => Some(Arch::Ppc64Ps3),
             _ => None,
         }
     }
@@ -38,6 +42,7 @@ impl Arch {
             Arch::Riscv64 => "riscv64",
             Arch::Aarch64 => "aarch64",
             Arch::Ppc64 => "ppc64",
+            Arch::Ppc64Ps3 => "ppc64ps3",
         }
     }
 
@@ -47,6 +52,7 @@ impl Arch {
             Arch::Riscv32 | Arch::Riscv64 => Box::new(crate::riscv::RiscvBackend { arch: *self }),
             Arch::Aarch64 => Box::new(crate::aarch64::A64Backend),
             Arch::Ppc64 => Box::new(crate::ppc64::Ppc64Backend),
+            Arch::Ppc64Ps3 => Box::new(crate::ppc64::Ppc64Ps3Backend),
         }
     }
 }
@@ -100,6 +106,10 @@ pub(crate) trait Backend {
     fn e_flags(&self) -> Option<u32> {
         None
     }
+    /// ELF `EI_OSABI` byte (System V unless overridden).
+    fn osabi(&self) -> object::elf::OsAbi {
+        object::elf::ELFOSABI_NONE
+    }
     /// Fill pattern for padding in executable sections (a NOP).
     fn text_fill(&self) -> &'static [u8];
 }
@@ -118,6 +128,6 @@ pub fn parse_gas_insn(
         Arch::X86_64 => crate::gas::parse_x86_insn(g, line_no, lineno, numlabels, aliases),
         Arch::Riscv32 | Arch::Riscv64 => crate::riscv::parse_insn(g, line_no, lineno, numlabels),
         Arch::Aarch64 => crate::aarch64::parse_insn(g, line_no, lineno, numlabels),
-        Arch::Ppc64 => Err("glasm: PowerPC64 assembly input is not supported".into()),
+        Arch::Ppc64 | Arch::Ppc64Ps3 => Err("glasm: PowerPC64 assembly input is not supported".into()),
     }
 }

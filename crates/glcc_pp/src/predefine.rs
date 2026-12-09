@@ -88,6 +88,13 @@ fn integer_model(d: &mut Vec<(String, String)>, t: &Target) {
     let ulong_t = if lp64 { "long unsigned int" } else { "long long unsigned int" };
     let long_max = if lp64 { "9223372036854775807L" } else { "2147483647L" };
     let ulong_max = if lp64 { "18446744073709551615UL" } else { "18446744073709551615ULL" };
+    // PS3 is ILP32 with `long`-sized `size_t`/`intptr_t` (unlike LLP64
+    // Windows, where they are `long long`).
+    let ps3 = t.os == Os::Ps3;
+    let size_bytes = if ps3 { t.long_size } else { 8 };
+    let size_max = if ps3 { "4294967295U" } else { ulong_max };
+    let intptr_t = if ps3 { "long int" } else { long_t };
+    let uintptr_t = if ps3 { "long unsigned int" } else { ulong_t };
 
     def(d, "__CHAR_BIT__", "8");
     def(d, "__SCHAR_MAX__", "127");
@@ -95,38 +102,38 @@ fn integer_model(d: &mut Vec<(String, String)>, t: &Target) {
     def(d, "__INT_MAX__", "2147483647");
     def(d, "__LONG_MAX__", long_max);
     def(d, "__LONG_LONG_MAX__", "9223372036854775807LL");
-    def(d, "__SIZE_MAX__", ulong_max);
+    def(d, "__SIZE_MAX__", size_max);
     def(d, "__PTRDIFF_MAX__", long_max);
-    def(d, "__INTMAX_MAX__", long_max);
-    def(d, "__UINTMAX_MAX__", ulong_max);
+    def(d, "__INTMAX_MAX__", if ps3 { "9223372036854775807LL" } else { long_max });
+    def(d, "__UINTMAX_MAX__", if ps3 { "18446744073709551615ULL" } else { ulong_max });
     def(d, "__INTPTR_MAX__", long_max);
-    def(d, "__UINTPTR_MAX__", ulong_max);
+    def(d, "__UINTPTR_MAX__", size_max);
 
     def(d, "__SHRT_WIDTH__", "16");
     def(d, "__INT_WIDTH__", "32");
     def(d, "__LONG_WIDTH__", (t.long_size * 8).to_string());
     def(d, "__LLONG_WIDTH__", "64");
-    def(d, "__SIZE_WIDTH__", "64");
-    def(d, "__PTRDIFF_WIDTH__", "64");
+    def(d, "__SIZE_WIDTH__", (size_bytes * 8).to_string());
+    def(d, "__PTRDIFF_WIDTH__", (size_bytes * 8).to_string());
     def(d, "__INTMAX_WIDTH__", "64");
     def(d, "__UINTMAX_WIDTH__", "64");
-    def(d, "__INTPTR_WIDTH__", "64");
-    def(d, "__UINTPTR_WIDTH__", "64");
-    def(d, "__POINTER_WIDTH__", "64");
+    def(d, "__INTPTR_WIDTH__", (t.pointer_size * 8).to_string());
+    def(d, "__UINTPTR_WIDTH__", (t.pointer_size * 8).to_string());
+    def(d, "__POINTER_WIDTH__", (t.pointer_size * 8).to_string());
     def(d, "__SIG_ATOMIC_WIDTH__", "32");
 
     def(d, "__SIZEOF_SHORT__", "2");
     def(d, "__SIZEOF_INT__", "4");
     def(d, "__SIZEOF_LONG__", t.long_size.to_string());
     def(d, "__SIZEOF_LONG_LONG__", "8");
-    def(d, "__SIZEOF_POINTER__", "8");
+    def(d, "__SIZEOF_POINTER__", t.pointer_size.to_string());
     def(d, "__SIZEOF_FLOAT__", "4");
     def(d, "__SIZEOF_DOUBLE__", "8");
     def(d, "__SIZEOF_LONG_DOUBLE__", t.long_double_size.to_string());
-    def(d, "__SIZEOF_SIZE_T__", "8");
-    def(d, "__SIZEOF_PTRDIFF_T__", "8");
+    def(d, "__SIZEOF_SIZE_T__", size_bytes.to_string());
+    def(d, "__SIZEOF_PTRDIFF_T__", size_bytes.to_string());
     def(d, "__SIZEOF_WCHAR_T__", t.wchar_size.to_string());
-    def(d, "__SIZEOF_WINT_T__", if t.env == Env::Gnu { "2" } else { "4" });
+    def(d, "__SIZEOF_WINT_T__", if t.os == Os::Windows && t.env == Env::Gnu { "2" } else { "4" });
     def(d, "__SIZEOF_INT128__", "16");
     def(d, "__BITINT_MAXWIDTH__", "128");
     def(d, "__BOOL_WIDTH__", "8");
@@ -142,17 +149,19 @@ fn integer_model(d: &mut Vec<(String, String)>, t: &Target) {
         def(d, "__BIG_ENDIAN__", "4321");
     }
 
-    def(d, "__SIZE_TYPE__", ulong_t);
-    def(d, "__PTRDIFF_TYPE__", long_t);
+    def(d, "__SIZE_TYPE__", if ps3 { "long unsigned int" } else { ulong_t });
+    def(d, "__PTRDIFF_TYPE__", if ps3 { "long int" } else { long_t });
     def(d, "__INTMAX_TYPE__", long_t);
     def(d, "__UINTMAX_TYPE__", ulong_t);
-    def(d, "__INTPTR_TYPE__", long_t);
-    def(d, "__UINTPTR_TYPE__", ulong_t);
+    def(d, "__INTPTR_TYPE__", intptr_t);
+    def(d, "__UINTPTR_TYPE__", uintptr_t);
     def(d, "__SIG_ATOMIC_TYPE__", "int");
     def(d, "__CHAR16_TYPE__", "unsigned short");
     def(d, "__CHAR32_TYPE__", "unsigned int");
     def(d, "__WINT_TYPE__", "unsigned int");
-    def(d, "__WINT_UNSIGNED__", "1");
+    if !ps3 {
+        def(d, "__WINT_UNSIGNED__", "1");
+    }
     def(d, "__WCHAR_TYPE__", wchar_type(t));
 }
 
@@ -483,6 +492,17 @@ fn os(d: &mut Vec<(String, String)>, t: &Target) {
             // macros instead of hardcoding the MSVC types.
             def(d, "__WCHAR_TYPE__", "unsigned short");
             def(d, "__WINT_TYPE__", "short unsigned int");
+        }
+        Os::Ps3 => {
+            def(d, "__CELLOS_LV2__", "1");
+            def(d, "__PS3__", "1");
+            def(d, "__LP32__", "1");
+            def(d, "_LP32", "1");
+            def(d, "__POINTER_32BIT__", "1");
+            def(d, "__ELF__", "1");
+            def(d, "__CHAR_SIGNED__", "1");
+            def(d, "__WCHAR_TYPE__", "short unsigned int");
+            def(d, "__WINT_TYPE__", "int");
         }
         Os::Windows => {
             def(d, "_WIN32", "1");

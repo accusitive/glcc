@@ -100,6 +100,8 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
 
     // Symbol indices, created lazily as targets appear.
     let mut func_syms: Vec<Option<usize>> = vec![None; mir.funcs.len()];
+    let mut func_code_syms: Vec<Option<usize>> = vec![None; mir.funcs.len()];
+    let mut extern_code_syms: Vec<Option<usize>> = vec![None; mir.externs.len()];
     let mut global_syms: Vec<Option<usize>> = vec![None; mir.globals.len()];
     let mut extern_syms: Vec<Option<usize>> = vec![None; mir.externs.len()];
     let mut func_text_offset: Vec<Option<u32>> = vec![None; mir.funcs.len()];
@@ -115,6 +117,9 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     let used_globals = referenced_globals(mir);
     for (fi, f) in mir.funcs.iter_enumerated() {
         sym_index(&mut asm, &mut func_syms, fi.index(), true, &f.name, f.local, f.weak, false);
+        if descriptors {
+            sym_index(&mut asm, &mut func_code_syms, fi.index(), false, &format!(".{}", f.name), f.local, f.weak, false);
+        }
     }
     for (gi, g) in mir.globals.iter_enumerated() {
         if g.external && !used_globals.contains(&gi) {
@@ -174,7 +179,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             } else {
                 asm.sections[0].data.push(0xCC); // int3 stub
             }
-            define_function(&mut asm, sym, &f.name, start, descriptors, data_reloc64);
+            define_function(&mut asm, sym, func_code_syms[fi.index()], start, descriptors, data_reloc64, data_reloc32, isa.descriptor_bytes());
             continue;
         };
         if want_asm {
@@ -193,15 +198,17 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             start,
             &func_text_offset,
             &func_syms,
+            &func_code_syms,
             &global_syms,
             &mut extern_syms,
+            &mut extern_code_syms,
             &mut named_syms,
             mir,
             f.weak,
         );
         asm.sections[0].data.extend_from_slice(&tb.text);
         asm.relocs.append(&mut tb.out_relocs);
-        define_function(&mut asm, sym, &f.name, start, descriptors, data_reloc64);
+        define_function(&mut asm, sym, func_code_syms[fi.index()], start, descriptors, data_reloc64, data_reloc32, isa.descriptor_bytes());
         if let Some(debug) = &mut debug_info {
             crate::debug::collect_function(debug, f, &mf, mir, tb.text.len() as u32, &tb.srclocs);
         }
@@ -416,8 +423,10 @@ fn resolve_function_refs(
     func_start: u32,
     func_text_offset: &[Option<u32>],
     func_syms: &[Option<usize>],
+    func_code_syms: &[Option<usize>],
     global_syms: &[Option<usize>],
     extern_syms: &mut [Option<usize>],
+    extern_code_syms: &mut [Option<usize>],
     named_syms: &mut NamedSyms,
     mir: &glcc_mir::Module,
     func_weak: bool,
@@ -556,39 +565,56 @@ fn resolve_function_refs(
             });
             continue;
         }
+        // Descriptor targets (ELFv1/PPC64, PS3): branch fields name
+        // the local-entry code symbol `.<name>` directly (the PS3
+        // linker does not retarget through `.opd`), while
+        // address-taking fields keep the descriptor symbol.
+        let branch_field = matches!(req.sym.reloc, RelocKind::PcRel32 | RelocKind::Plt32 | RelocKind::Call26);
+        let code_ref = branch_field && isa.function_descriptors();
         let sym = match &req.sym.target {
-            SymTarget::Named(name) => *named_syms.entry(name.to_string()).or_insert_with(|| {
-                asm.symbols.push(Symbol {
-                    name: name.to_string(),
-                    defined: false,
-                    seen: true,
-                    extern_: true,
-                    global: true,
-                    weak: false,
-                    sect: None,
-                    value: 0,
-                });
-                asm.symbols.len() - 1
-            }),
+            SymTarget::Named(name) => {
+                let key = if code_ref { format!(".{name}") } else { name.to_string() };
+                let name = key.clone();
+                *named_syms.entry(key).or_insert_with(|| {
+                    asm.symbols.push(Symbol {
+                        name,
+                        defined: false,
+                        seen: true,
+                        extern_: true,
+                        global: true,
+                        weak: false,
+                        sect: None,
+                        value: 0,
+                    });
+                    asm.symbols.len() - 1
+                })
+            }
             SymTarget::Func(f) => {
                 // Direct call to a strong definition in this object;
                 // weak definitions stay preemptible for interposition.
                 // Only branch-style fields (rel32, imm26) patch in
                 // place: address-taking fields (aarch64's adrp/add
                 // pair) resolve through their own relocations below.
-                let branch_field = matches!(req.sym.reloc, RelocKind::PcRel32 | RelocKind::Plt32 | RelocKind::Call26);
                 let defined = !mir.funcs[*f].weak && !func_weak && func_text_offset[f.index()].is_some();
                 if defined && branch_field {
                     let value = func_text_offset[f.index()].unwrap() as i64 - func_start as i64 - *field_off as i64 - 4;
                     isa.patch_branch_field(&mut tb.text, *field_off, value);
                     continue;
                 }
-                func_syms[f.index()].expect("referenced function symbol")
+                if code_ref {
+                    func_code_syms[f.index()].expect("referenced function code symbol")
+                } else {
+                    func_syms[f.index()].expect("referenced function symbol")
+                }
             }
             SymTarget::Global(g) => global_syms[g.index()].expect("referenced global symbol"),
             SymTarget::Extern(e) => {
                 let ext = &mir.externs[e.index()];
-                sym_index(asm, extern_syms, e.index(), false, &ext.name, false, ext.weak, true)
+                if code_ref {
+                    sym_index(asm, extern_code_syms, e.index(), false, &format!(".{}", ext.name), false, ext.weak, true)
+                } else {
+                    sym_index(asm, extern_syms, e.index(), false, &ext.name, false, ext.weak, true)
+                }
             }
         };
         let (r_type, pcrel, size) = isa.reloc(req.sym.reloc);
@@ -667,30 +693,53 @@ fn resolve_function_refs(
 
 /// Define a function symbol at its code offset, going through an
 /// ELFv1 function descriptor first on big-endian PowerPC64. The code
-/// symbol is local (`.L<name>`); callers that take its address see the
-/// descriptor, while direct intra-object calls are patched to the code.
-fn define_function(asm: &mut AsmModule, sym: usize, name: &str, start: u32, descriptors: bool, r_type64: u32) {
+/// symbol is the local-entry name (`.<name>`, matching the bind of
+/// the descriptor symbol, as ppu-lv2 emits it); callers that take its
+/// address see the descriptor, while direct calls patch to the code.
+fn define_function(asm: &mut AsmModule, sym: usize, code_symbol: Option<usize>, start: u32, descriptors: bool, r_type64: u32, r_type32: u32, descriptor_bytes: u32) {
     if !descriptors {
         asm.symbols[sym].defined = true;
         asm.symbols[sym].sect = Some(0);
         asm.symbols[sym].value = start as i64;
         return;
     }
-    let code_symbol = asm.symbols.len();
-    asm.symbols.push(Symbol {
-        name: format!(".L{name}"),
-        defined: true,
-        seen: true,
-        extern_: false,
-        global: false,
-        weak: false,
-        sect: Some(0),
-        value: start as i64,
-    });
+    let code_symbol = code_symbol.expect("function code symbol");
+    asm.symbols[code_symbol].defined = true;
+    asm.symbols[code_symbol].sect = Some(0);
+    asm.symbols[code_symbol].value = start as i64;
     let opd = ensure_section(asm, ".opd", SectionFlags::Data);
-    asm.sections[opd].align = 8;
+    asm.sections[opd].align = if descriptor_bytes == 8 { 4 } else { 8 };
     let at = asm.sections[opd].data.len() as i64;
-    asm.sections[opd].data.extend_from_slice(&[0u8; 24]);
+    asm.sections[opd].data.extend_from_slice(&vec![0u8; descriptor_bytes as usize]);
+    if descriptor_bytes == 8 {
+        // PS3 descriptor: two 32-bit words {code, toc}. The toc word
+        // names this module's `.TOC` anchor; PS3 indirect calls from
+        // this backend leave r2 alone (single-module TOC, set by the
+        // startup code), and globals are addressed absolutely.
+        let toc_sym = toc_anchor_symbol(asm);
+        asm.relocs.push(Reloc {
+            section: opd,
+            offset: at,
+            size: 4,
+            pcrel: false,
+            addend: 0,
+            target: RelocTarget::Symbol(code_symbol),
+            r_type: r_type32,
+        });
+        asm.relocs.push(Reloc {
+            section: opd,
+            offset: at + 4,
+            size: 4,
+            pcrel: false,
+            addend: 0,
+            target: RelocTarget::Symbol(toc_sym),
+            r_type: r_type32,
+        });
+        asm.symbols[sym].defined = true;
+        asm.symbols[sym].sect = Some(opd);
+        asm.symbols[sym].value = at;
+        return;
+    }
     asm.relocs.push(Reloc {
         section: opd,
         offset: at,
@@ -705,6 +754,28 @@ fn define_function(asm: &mut AsmModule, sym: usize, name: &str, start: u32, desc
     asm.symbols[sym].defined = true;
     asm.symbols[sym].sect = Some(opd);
     asm.symbols[sym].value = at;
+}
+
+/// The `.TOC` anchor symbol for PS3 descriptors, creating the `.toc`
+/// section (one zero entry) and the symbol on first use.
+fn toc_anchor_symbol(asm: &mut AsmModule) -> usize {
+    if let Some(i) = asm.symbols.iter().position(|s| s.name == ".TOC") {
+        return i;
+    }
+    let toc = ensure_section(asm, ".toc", SectionFlags::Data);
+    asm.sections[toc].data.extend_from_slice(&[0u8; 8]);
+    let idx = asm.symbols.len();
+    asm.symbols.push(Symbol {
+        name: ".TOC".into(),
+        defined: true,
+        seen: true,
+        extern_: false,
+        global: false,
+        weak: false,
+        sect: Some(toc),
+        value: 0,
+    });
+    idx
 }
 
 /// The globals some part of the module names: instruction operands,
@@ -955,17 +1026,18 @@ fn emit_init_array(asm: &mut AsmModule, isa: &'static dyn TargetIsa, mir: &glcc_
     let name = if isa.coff() { ".ctors" } else { ".init_array" };
     let section = ensure_section(asm, name, SectionFlags::Data);
     asm.sections[section].align = 8;
+    let (width, rt): (u8, u32) = if isa.ps3() { (4, isa.data_relocs().1) } else { (8, r_type) };
     for f in &mir.init_funcs {
         let at = asm.sections[section].data.len() as i64;
-        asm.sections[section].data.extend_from_slice(&[0u8; 8]);
+        asm.sections[section].data.extend_from_slice(&vec![0u8; width as usize]);
         asm.relocs.push(Reloc {
             section,
             offset: at,
-            size: 8,
+            size: width,
             pcrel: false,
             addend: 0,
             target: RelocTarget::Symbol(func_syms[f.index()].expect("init func symbol")),
-            r_type,
+            r_type: rt,
         });
     }
 }

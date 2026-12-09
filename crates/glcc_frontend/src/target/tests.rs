@@ -75,6 +75,29 @@ fn ppc64_is_big_endian_elfv1_shape() {
 }
 
 #[test]
+fn ps3_is_ilp32_on_64bit_registers() {
+    // Verified against Sony `ppu-lv2-gcc -dM`/`sizeof` probes (SDK
+    // 470): `__POINTER_32BIT__`, `__LP32__`, `__CHAR_SIGNED__`,
+    // `__WCHAR_TYPE__` unsigned short, `long double` == double.
+    let t = Target::PS3;
+    assert_eq!(t.os, Os::Ps3);
+    assert_eq!((t.int_size, t.int_align), (4, 4));
+    assert_eq!((t.long_size, t.long_align), (4, 4));
+    assert_eq!((t.pointer_size, t.pointer_align), (4, 4));
+    assert_eq!((t.long_long_size, t.long_long_align), (8, 8));
+    assert_eq!((t.long_double_size, t.long_double_align), (8, 8));
+    assert_eq!(t.long_double, LongDoubleKind::F64);
+    assert!(!t.little_endian);
+    assert!((t.char_signed, t.wchar_size, t.wchar_signed) == (true, 2, false));
+    assert_eq!((t.va_list_size, t.va_list_align), (4, 4));
+    assert_eq!(t.rust_triple(), "powerpc64-unknown-ps3");
+    assert_eq!(t.triple(), "powerpc64-ps3-elf");
+    assert_eq!(Target::from_rust_triple("powerpc64-unknown-ps3"), Some(t));
+    assert_eq!(t.size_type(), crate::parse::Ty::UnsignedLong);
+    assert_eq!(t.ptrdiff_type(), crate::parse::Ty::Long);
+}
+
+#[test]
 fn char_signedness_matches_clang() {
     // `(char)-1 < 0` holds only on x86-64; the other targets
     // define `__CHAR_UNSIGNED__`.

@@ -9,7 +9,7 @@ use crate::machine::{MFunction, MInst, Operand, PReg, Reg, RelocKind, Width};
 use super::regs;
 use super::tables::{Op, op_of};
 
-pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
+pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
     if inst.op.is_pseudo() {
         return match inst.op {
             crate::machine::OpId::MOVE => move_encoded(f, inst, out),
@@ -289,10 +289,19 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 })
                 .expect("blr without a register callee");
             mr(out, regs::SCRATCH, callee);
-            load_disp(out, 0xE800_0000, callee, regs::SCRATCH, 0); // ld r12,0(r11)
-            load_disp(out, 0xE800_0000, regs::TOC, regs::SCRATCH, 8); // ld r2,8(r11)
-            load_disp(out, 0xE800_0000, regs::SCRATCH, regs::SCRATCH, 16); // ld r11,16(r11)
-            word(out, 0x7C09_03A6 | (callee as u32) << 21); // mtctr
+            if ps3 {
+                // Two-word descriptor {code, toc}: load the 32-bit
+                // code word and branch through CTR, leaving r2 — the
+                // single module TOC set up by the PS3 startup code —
+                // untouched.
+                load_disp(out, 0x8000_0000, regs::R12, regs::SCRATCH, 0); // lwz r12,0(r11)
+                word(out, 0x7C09_03A6 | ((regs::R12 as u32) << 21)); // mtctr r12
+            } else {
+                load_disp(out, 0xE800_0000, callee, regs::SCRATCH, 0); // ld r12,0(r11)
+                load_disp(out, 0xE800_0000, regs::TOC, regs::SCRATCH, 8); // ld r2,8(r11)
+                load_disp(out, 0xE800_0000, regs::SCRATCH, regs::SCRATCH, 16); // ld r11,16(r11)
+                word(out, 0x7C09_03A6 | (callee as u32) << 21); // mtctr
+            }
             word(out, 0x4E80_0421); // bctrl
         }
         Op::Sync => word(out, 0x7C00_04AC),
@@ -534,10 +543,12 @@ fn shl_i(out: &mut EncOut, d: u8, a: u8, n: u32) {
 }
 
 fn shr_i(out: &mut EncOut, d: u8, a: u8, n: u32) {
-    // srdi d,a,n = rldicl d,a,n,n
+    // srdi d,a,n = rldicl d,a,64-n,n (rotate left by 64-n keeps the
+    // bits a right shift drops into the mask window).
+    let sh = (64 - n) % 64;
     word(
         out,
-        0x7800_0000 | (a as u32) << 21 | (d as u32) << 16 | (n & 0x1F) << 11 | (((n >> 5) & 1) << 1) | mb_field(n),
+        0x7800_0000 | (a as u32) << 21 | (d as u32) << 16 | (sh & 0x1F) << 11 | (((sh >> 5) & 1) << 1) | mb_field(n),
     );
 }
 
@@ -772,7 +783,7 @@ mod tests {
     fn enc1(inst: MInst) -> Vec<u32> {
         let f = f();
         let mut out = EncOut::new();
-        encode(&f, &inst, &mut out);
+        encode(&f, &inst, &mut out, false);
         out.bytes.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect()
     }
     fn expect(words: &[u32], expected: &[u32]) {
@@ -801,6 +812,10 @@ mod tests {
         expect(&enc1(m(Op::AshrRR, Width::W64, vec![g(3), g(4), g(5)])), &[0x7C83_2E34]);
         expect(&enc1(m(Op::ShlI, Width::W64, vec![g(3), g(4), imm(32)])), &[0x7883_07C6]);
         expect(&enc1(m(Op::LshrI, Width::W64, vec![g(3), g(4), imm(32)])), &[0x7883_0022]);
+        // srdi rotates by 64-n: only n=32 coincides with a naive SH=n.
+        expect(&enc1(m(Op::LshrI, Width::W64, vec![g(3), g(4), imm(1)])), &[0x7883_F842]);
+        expect(&enc1(m(Op::LshrI, Width::W64, vec![g(3), g(4), imm(2)])), &[0x7883_F082]);
+        expect(&enc1(m(Op::LshrI, Width::W64, vec![g(3), g(4), imm(63)])), &[0x7883_0FE0]);
         expect(&enc1(m(Op::AsrI, Width::W64, vec![g(3), g(4), imm(32)])), &[0x7C83_0676]);
         expect(&enc1(m(Op::Zrldi, Width::W64, vec![g(3), g(4), imm(48)])), &[0x7883_0420]);
         expect(&enc1(m(Op::Sxtb, Width::W64, vec![g(3), g(4)])), &[0x7C83_0774]);
@@ -869,6 +884,25 @@ mod tests {
         text.copy_from_slice(&0x4800_0000u32.to_be_bytes());
         super::super::PPC64_ISA.patch_branch_field(&mut text, 0, -8 - 4);
         assert_eq!(word_at(&text), 0x4BFF_FFF8);
+    }
+
+    fn enc1_ps3(inst: MInst) -> Vec<u32> {
+        let f = f();
+        let mut out = EncOut::new();
+        encode(&f, &inst, &mut out, true);
+        out.bytes.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect()
+    }
+
+    #[test]
+    fn ps3_indirect_call_words() {
+        // mr r11,r9; lwz r12,0(r11); mtctr r12; bctrl
+        expect(&enc1_ps3(m(Op::Blr, Width::W64, vec![g(9)])), &[0x7D2B_4B78, 0x818B_0000, 0x7D89_03A6, 0x4E80_0421]);
+        // Linux ELFv1: mr r11,r9; ld r12,0(r11); ld r2,8(r11);
+        // ld r11,16(r11); mtctr r12; bctrl
+        expect(
+            &enc1(m(Op::Blr, Width::W64, vec![g(9)])),
+            &[0x7D2B_4B78, 0xE92B_0000, 0xE84B_0008, 0xE96B_0010, 0x7D29_03A6, 0x4E80_0421],
+        );
     }
 
     #[test]
