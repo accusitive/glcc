@@ -61,7 +61,7 @@ driver and make-runner tests find them next to their test executables.
   architecture, so the suite runs without cross tooling. Setting
   `CFLAGS_EXTRA=-fbackend=native` selects the native backend; the script
   moves the `ext/recover` tests aside for native runs (an open miscompile
-  there; see `HANDOFF-native-x64.md`).
+  there; see `docs/HANDOFF-native-x64.md`).
 
 ### Windows extra coverage
 

@@ -87,7 +87,7 @@ Notes:
 - **Prism is not an object backend.** `-fprism` compiles a C shader subset
   through the same frontend and MIR pipeline, then `glcc_prism` consumes the
   MIR directly and emits shader artifacts. See
-  [../prism-plan.md](../prism-plan.md).
+  [prism-plan.md](prism-plan.md).
 
 ## Crates
 

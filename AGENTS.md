@@ -357,6 +357,10 @@ Testing conventions:
   interfaces, invariants, and the "where do I change X?" cookbook.
 - `docs/backend-guide.md` — the `MirBackend` contract, registry/`-fbackend=`
   resolution, MIR guarantees, text output via glasm, and a skeleton backend.
+- `docs/embedding.md` — embedding a single crate: feature flags that gate
+  backends and the assembler tables (`glasm/text-asm` →
+  `glcc_codegen/inline-asm` → `glcc_backend`/`glcc`), plus the Rust
+  embedding examples under `examples/`.
 - `docs/README.md` — the full documentation index and reading order.
 - `docs/async-abi.md` — the `-fglcc-async` stackless coroutine ABI
   (`__attribute__((async))`, `_Future(T)`, `__builtin_await`; lowering in
@@ -371,9 +375,10 @@ Testing conventions:
 - `docs/ci-plan.md` — what CI runs (Linux x86-64/AArch64, Windows) and why.
 - `docs/kernel-bringup.md`, `docs/kernel-blockers.md` — state of the native
   backend against a real Linux kernel build.
-- `prism-plan.md` — the prism shader language/backend design (PrismIR,
+- `docs/prism-plan.md` — the prism shader language/backend design (PrismIR,
   SPIR-V/RSX/Xenos) and remaining phases; `glcc_prism` is the model for a
   non-object MIR consumer.
-- `vector-size-plan.md`, `xmm-native-asm-plan.md` (repo root) — current
+- `docs/vector-size-plan.md`, `docs/xmm-native-asm-plan.md` — current
   work plans (GNU vector extensions; xmm constraints in native inline asm).
+- `docs/plans/` — archived session plans and handoffs.
 - `examples/README.md` — the demo Makefile conventions.

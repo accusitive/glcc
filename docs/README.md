@@ -32,6 +32,7 @@ the inline-asm notes as appropriate.
 | Document | What it is |
 |---|---|
 | [backend-guide.md](backend-guide.md) | How to add a code generator: the `MirBackend` contract, `EmitOptions`/`Emitted`, registry/`-fbackend=` resolution, MIR guarantees and rejection duties, text output via `glasm`, the feature-gated `TemplateBackend` worked example, a minimal skeleton, and an afternoon-backend checklist. |
+| [embedding.md](embedding.md) | Embedding a single crate (preprocessor, frontend, MIR, one backend) without the whole pipeline: the feature flags that gate the assembler tables and backends, how to turn inline asm off, and worked examples under `examples/`. |
 | [edg-mir-backend.md](edg-mir-backend.md) | The C++ path: EDG `cpfe` IL → MIR text via `mir_gen_be`, replacing the generated-C round trip (the legacy path remains as `GLCPP_EDG_BACKEND=cgen`). |
 | [inline-asm.md](inline-asm.md) | Inline-asm design for bare-metal code: the native `inline_asm` instruction path vs out-of-line wrapper asm, constraints, and target coverage. |
 | [inline-asm-plan.md](inline-asm-plan.md) | Implementation plan and status for inline asm (P0–P2), with exact files and acceptance tests. |
@@ -44,7 +45,7 @@ the inline-asm notes as appropriate.
 | [async-abi.md](async-abi.md) | The `-fglcc-async` stackless-coroutine ABI: `__attribute__((async))`, `_Future(T)`, `__builtin_await`, frame/waker hand-off, and the runtime. |
 | [eh-plan.md](eh-plan.md) | Itanium zero-cost exception-handling design for MIR and its Cranelift implementation, plus what remains. |
 | [c-standard-audit.md](c-standard-audit.md) | ISO C conformance audit from C99 through C2y, with per-feature status and known gaps. |
-| [../prism-plan.md](../prism-plan.md) | Prism, the C-subset shader language: PrismIR design, targets (ISA text, SPIR-V, RSX, Xenos), and the remaining phases. Note that it references a future `docs/prism.md`, which does not exist yet. |
+| [prism-plan.md](prism-plan.md) | Prism, the C-subset shader language: PrismIR design, targets (ISA text, SPIR-V, RSX, Xenos), and the remaining phases. Note that it references a future `docs/prism.md`, which does not exist yet. |
 
 ## Testing and CI
 
@@ -63,15 +64,16 @@ the inline-asm notes as appropriate.
 | [ps3.md](ps3.md) | The PlayStation 3 (CellOS Lv-2) target: ILP32-on-ELF64 data model, unified parameter slots, descriptor and linking rules, how to build/package/run under RPCS3, and known limitations. |
 | [xenon.md](xenon.md) | The Xbox 360 (Xenon) target: ILP32-on-COFF-PPCBE data model, MSVC calling convention (16-byte linkage, small-aggregate registers, hardware division), object/linking rules, how to build/package/run under Xenia Canary, and known limitations. |
 | [kernel-blockers.md](kernel-blockers.md) | Per-blocker writeups from the kernel build (symptom, root cause, fix sketch, verification). |
-| [../vector-size-plan.md](../vector-size-plan.md) | Plan for GNU `vector_size` types, aimed at unblocking SSE headers on mingw. |
-| [../xmm-native-asm-plan.md](../xmm-native-asm-plan.md) | Plan for xmm-class operands in the native inline-asm path. |
-| [../HANDOFF-native-x64.md](../HANDOFF-native-x64.md) | Working state and known gaps for the native x86-64 backend. |
-| [../HANDOFF-native-aarch64.md](../HANDOFF-native-aarch64.md) | Working state and known gaps for the native AArch64 backend. |
+| [vector-size-plan.md](vector-size-plan.md) | Plan for GNU `vector_size` types, aimed at unblocking SSE headers on mingw. |
+| [xmm-native-asm-plan.md](xmm-native-asm-plan.md) | Plan for xmm-class operands in the native inline-asm path. |
+| [HANDOFF-native-x64.md](HANDOFF-native-x64.md) | Working state and known gaps for the native x86-64 backend. |
+| [HANDOFF-native-aarch64.md](HANDOFF-native-aarch64.md) | Working state and known gaps for the native AArch64 backend. |
 
 ## Where things live
 
 - Design docs: `docs/` (this directory).
-- Root-level plans and handoffs: `prism-plan.md`, `vector-size-plan.md`,
-  `xmm-native-asm-plan.md`, `HANDOFF-native-*.md`.
+- Plans and handoffs: `prism-plan.md`, `vector-size-plan.md`,
+  `xmm-native-asm-plan.md`, `HANDOFF-native-*.md` (this directory), plus
+  archived session plans under `plans/`.
 - Executable demos: `examples/`; see [../examples/README.md](../examples/README.md).
 - External test runners: `tools/` and `tests/`.
