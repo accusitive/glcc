@@ -39,10 +39,8 @@ const IGNORED_DIRECTIVES: &[&str] = &[
     "stabn",
     "stabs",
     "stabd",
-    // Feature-selection toggles with no encoding effect here: `.arch`
-    // scopes, the `.allow_index_reg` relaxation, SSE/operand checks,
-    // and `.att_syntax` (AT&T is already the dialect parsed).
-    "arch",
+    // Feature-selection toggles with no encoding effect here: the
+    // `.allow_index_reg` relaxation and SSE/operand checks.
     "allow_index_reg",
     "sse_check",
     "operand_check",
@@ -94,8 +92,20 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
         "data" => Ok(section_stmt(".data", SectionKind::Data, None)),
         "bss" => Ok(section_stmt(".bss", SectionKind::Bss, None)),
         "rodata" => Ok(section_stmt(".rodata", SectionKind::Rodata, None)),
-        "intel_syntax" => Ok(Stmt::IntelSyntax(true, line_no)),
-        "att_syntax" => Ok(Stmt::IntelSyntax(false, line_no)),
+        "intel_syntax" | "att_syntax" => {
+            // Optional `noprefix` argument: registers lose their `%`.
+            let noprefix = matches!(t.bump(), Some(GTok::Ident(w)) if w == "noprefix");
+            Ok(Stmt::IntelSyntax(name == "intel_syntax", noprefix, line_no))
+        }
+        "arch" => {
+            let arg = match t.bump() {
+                Some(GTok::Ident(n)) => n.clone(),
+                Some(GTok::Str(b)) => String::from_utf8_lossy(b).into_owned(),
+                Some(GTok::Int(v)) => v.to_string(),
+                _ => String::new(),
+            };
+            Ok(Stmt::Arch(arg, line_no))
+        }
         // Instruction width selectors; only 64-bit encodings exist here.
         "code16" => Ok(Stmt::Bits(16, line_no)),
         "code16gcc" => Ok(Stmt::BitsGcc16(16, line_no)),

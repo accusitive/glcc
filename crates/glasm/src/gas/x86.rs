@@ -42,6 +42,95 @@ pub fn gas_reg_number(name: &str) -> Option<i64> {
     Some(n)
 }
 
+/// GAS low-byte spellings (`%axl` = %al with a forced REX prefix).
+/// Returns the register id and whether a REX byte is forced.
+fn gas_reg_alias(name: &str) -> Option<(usize, bool)> {
+    let low = match name {
+        "axl" => "al",
+        "bxl" => "bl",
+        "cxl" => "cl",
+        "dxl" => "dl",
+        _ => return None,
+    };
+    regs::lookup(low).map(|r| (r, true))
+}
+
+/// Actual register id for a `%`-prefixed GAS register name.
+fn gas_reg(name: &str) -> Option<(usize, bool)> {
+    gas_reg_alias(name).or_else(|| regs::lookup(name).map(|r| (r, false)))
+}
+
+/// Whether `name` is a 64-bit GPR spelling (`rax`, `r8`, `r15d`, ...).
+fn is_gpr64_name(name: &str) -> bool {
+    if matches!(name, "rax" | "rcx" | "rdx" | "rbx" | "rsp" | "rbp" | "rsi" | "rdi") {
+        return true;
+    }
+    let Some(rest) = name.strip_prefix('r') else { return false };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    !digits.is_empty()
+        && digits.parse::<u32>().is_ok_and(|n| (8..=15).contains(&n))
+        && matches!(rest[digits.len()..].as_bytes(), [] | b"b" | b"w" | b"d")
+}
+
+/// Whether `name` is an MMX/SSE/AVX vector register spelling.
+fn is_vector_name(name: &str) -> bool {
+    ["mm", "xmm", "ymm", "zmm", "tmm"].iter().any(|p| {
+        name.strip_prefix(p).is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+/// Bare (noprefix) register recognition: a name counts as a register
+/// only when it is valid in the current code size and `.arch`
+/// restriction; otherwise GNU as reads it as a symbol (`mov eax, ax`
+/// under `.arch i286` is a load from symbol `eax`). Returns the
+/// register id and the forced-REX flag.
+fn noprefix_reg(name: &str, bits: u8, arch: &str) -> Option<(usize, bool)> {
+    let name = name.to_ascii_lowercase();
+    // `%axl`-style spellings need 64-bit mode (the REX prefix).
+    if let Some(res) = gas_reg_alias(&name) {
+        return (bits == 64 && arch != "i286" && arch != "generic32").then_some(res);
+    }
+    if name == "st" {
+        // Bare `st` is st(0), except where the arch has no x87
+        // register names (i286, generic32).
+        if arch == "i286" || arch == "generic32" {
+            return None;
+        }
+        return regs::lookup("st0").map(|r| (r, false));
+    }
+    let is_tr = name.strip_prefix("tr").is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+    if is_tr {
+        // Test registers are register names only under generic32.
+        return (arch == "generic32").then(|| regs::lookup(&name).map(|r| (r, false))).flatten();
+    }
+    let id = regs::lookup(&name)?;
+    match arch {
+        "i286" => {
+            const OK: &[&str] = &[
+                "ax", "bx", "cx", "dx", "sp", "bp", "si", "di", "al", "ah", "bl", "bh", "cl", "ch", "dl", "dh", "es", "cs", "ss", "ds",
+            ];
+            OK.contains(&name.as_str()).then_some((id, false))
+        }
+        "generic32" => {
+            let bad = is_gpr64_name(&name)
+                || is_vector_name(&name)
+                || name == "cr8"
+                || matches!(name.as_str(), "spl" | "bpl" | "sil" | "dil")
+                || name.starts_with("st")
+                || (name.starts_with('k') && name[1..].bytes().all(|b| b.is_ascii_digit()) && name.len() > 1);
+            (!bad).then_some((id, false))
+        }
+        _ => {
+            if bits == 64 {
+                Some((id, false))
+            } else {
+                let bad = is_gpr64_name(&name) || name == "cr8" || matches!(name.as_str(), "spl" | "bpl" | "sil" | "dil");
+                (!bad).then_some((id, false))
+            }
+        }
+    }
+}
+
 /// Whether a register is a 32-bit GPR (implies 32-bit addressing in
 /// GAS when used as a base/index, with an `addr32` prefix).
 fn is_gpr32(r: usize) -> bool {
@@ -89,7 +178,7 @@ fn far_off_size(word: &str, bits: u8, gcc16: bool) -> u8 {
 /// `EA <off> <seg>`, emitted as raw data (the encoder has no
 /// ptr16:N colon-operand form). Indirect forms reuse the ordinary
 /// `jmp`/`call` parser with the FAR flag (`FF /5` / `FF /3`).
-pub(crate) fn parse_ljmp(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLabels, bits: u8, gcc16: bool) -> Result<Vec<Stmt>, String> {
+pub(crate) fn parse_ljmp(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLabels, bits: u8, gcc16: bool, noprefix: bool, arch: &str) -> Result<Vec<Stmt>, String> {
     let GTok::Ident(word) = &g[0] else {
         return Err("expected ljmp".into());
     };
@@ -99,7 +188,7 @@ pub(crate) fn parse_ljmp(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Nu
     if matches!(t.g.get(t.pos), Some(GTok::Star)) {
         let mut toks = vec![GTok::Ident(if is_call { "call".to_string() } else { "jmp".to_string() })];
         toks.extend_from_slice(&g[1..]);
-        let mut stmt = parse_x86_insn(&toks, line_no, lineno, numlabels, &RegAliases::new())?;
+        let mut stmt = parse_x86_insn(&toks, line_no, lineno, numlabels, &RegAliases::new(), noprefix, arch, bits)?;
         if let Stmt::Insn(crate::arch::Insn::X86(insn)) = &mut stmt {
             for operand in &mut insn.operands {
                 operand.ty |= op::FAR;
@@ -467,7 +556,7 @@ const SEG_REGS: [&str; 6] = ["es", "cs", "ss", "ds", "fs", "gs"];
 /// form in GAS.
 const SHIFT_MNEMONICS: [&str; 8] = ["shl", "shr", "sal", "sar", "rol", "ror", "rcl", "rcr"];
 
-pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLabels, aliases: &RegAliases) -> Result<Stmt, String> {
+pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLabels, aliases: &RegAliases, noprefix: bool, arch: &str, bits: u8) -> Result<Stmt, String> {
     // Split off instruction prefixes (lock/rep/...).
     let mut idx = 0;
     let mut prefixes = Vec::new();
@@ -558,6 +647,8 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     let mut pending_sae = false;
     // A 32-bit base/index register (or `%eip`) implies `addr32`.
     let mut implied_addr32 = false;
+    // An `%axl`-style operand forces a REX byte.
+    let mut force_rex_op = false;
     if t.pos < t.g.len() {
         loop {
             if matches!(t.g.get(t.pos), Some(GTok::Punct("{"))) {
@@ -573,12 +664,21 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                 }
                 continue;
             }
-            // Segment override: `%fs:` / `%gs:` ahead of a memory operand.
+            // Segment override: `%fs:` / `%gs:` ahead of a memory operand
+            // (bare `fs:` in noprefix mode).
             let mut seg: i32 = -1;
             if let (Some(GTok::Reg(name)), Some(GTok::Punct(":"))) = (t.g.get(t.pos), t.g.get(t.pos + 1))
                 && SEG_REGS.contains(&name.as_str())
             {
                 let r = regs::lookup(name).expect("segment register name");
+                seg = r as i32;
+                t.bump();
+                t.bump();
+            } else if noprefix
+                && let (Some(GTok::Ident(name)), Some(GTok::Punct(":"))) = (t.g.get(t.pos), t.g.get(t.pos + 1))
+                && SEG_REGS.contains(&name.to_ascii_lowercase().as_str())
+            {
+                let r = regs::lookup(&name.to_ascii_lowercase()).expect("segment register name");
                 seg = r as i32;
                 t.bump();
                 t.bump();
@@ -604,7 +704,14 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                     return Err("segment override on a register operand".into());
                 }
                 let Some(GTok::Reg(name)) = t.bump() else { unreachable!() };
-                let r = regs::lookup(name).ok_or_else(|| format!("unknown register `%{name}'"))?;
+                // `%axl` & friends are the low byte with a forced REX
+                // (64-bit mode only).
+                let (r, forced) = match gas_reg(name) {
+                    Some((r, true)) if bits == 64 => (r, true),
+                    Some((r, false)) => (r, false),
+                    _ => return Err(format!("unknown register `%{name}'")),
+                };
+                force_rex_op |= forced;
                 Operand::reg(r as i32, regs::flags(r))
             } else if let Some(GTok::Ident(name)) = t.g.get(t.pos)
                 && let Some(&r) = aliases.get(name.as_str())
@@ -615,6 +722,19 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                 }
                 t.bump();
                 Operand::reg(r, regs::flags(r as usize))
+            } else if noprefix
+                && (!branch || indirect)
+                && let Some(GTok::Ident(name)) = t.g.get(t.pos)
+                && let Some((r, forced)) = noprefix_reg(name, bits, arch)
+            {
+                // Bare register name in noprefix mode. Branch targets
+                // stay symbolic (`jmp ymm8` jumps to the label).
+                if seg != -1 {
+                    return Err("segment override on a register operand".into());
+                }
+                t.bump();
+                force_rex_op |= forced;
+                Operand::reg(r as i32, regs::flags(r))
             } else {
                 // Memory: `expr(base,index,scale)` or a bare displacement.
                 let had_paren = matches!((t.g.get(t.pos), find_paren(t.g, t.pos)), (_, Some(_)));
@@ -622,7 +742,7 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                 // `(a+b)(%rip)`'s trailing base) or a grouped
                 // displacement (`(a + b)(%rip)`); a group holding a
                 // register is the base.
-                let disp = if matches!(t.g.get(t.pos), Some(GTok::Punct("("))) && !group_holds_reg(t.g, t.pos) && !matches!(t.g.get(t.pos + 1), Some(GTok::Punct(","))) {
+                let disp = if matches!(t.g.get(t.pos), Some(GTok::Punct("("))) && !group_holds_reg(t.g, t.pos, noprefix, arch, bits) && !matches!(t.g.get(t.pos + 1), Some(GTok::Punct(","))) {
                     t.paren_group(lineno, numlabels)?
                 } else {
                     t.expr_ex(lineno, numlabels, false)?
@@ -663,6 +783,24 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                             }
                             base = Some(r);
                         }
+                    } else if noprefix
+                        && let Some(GTok::Ident(name)) = t.g.get(t.pos).cloned()
+                    {
+                        let lower = name.to_ascii_lowercase();
+                        if lower == regs::RIP {
+                            t.bump();
+                            rel = true;
+                        } else if lower == "eip" {
+                            t.bump();
+                            implied_addr32 = true;
+                        } else if let Some((r, forced)) = noprefix_reg(&lower, bits, arch) {
+                            t.bump();
+                            force_rex_op |= forced;
+                            if is_gpr32(r) {
+                                implied_addr32 = true;
+                            }
+                            base = Some(r as i32);
+                        }
                     }
                     if t.eat_punct(",") {
                         // Scale-only form (`(%esp,1)`): a bare scale
@@ -698,6 +836,24 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                                 implied_addr32 = true;
                             }
                             index = Some(r);
+                        } else if noprefix
+                            && let Some(GTok::Ident(name)) = t.g.get(t.pos).cloned()
+                        {
+                            let lower = name.to_ascii_lowercase();
+                            if lower == "riz" || lower == "eiz" {
+                                t.bump();
+                                force_sib = true;
+                                if lower == "eiz" {
+                                    implied_addr32 = true;
+                                }
+                            } else if let Some((r, forced)) = noprefix_reg(&lower, bits, arch) {
+                                t.bump();
+                                force_rex_op |= forced;
+                                if is_gpr32(r) {
+                                    implied_addr32 = true;
+                                }
+                                index = Some(r as i32);
+                            }
                         }
                         if t.eat_punct(",") {
                             if matches!(t.peek(), Some(GTok::Punct("("))) {
@@ -826,6 +982,9 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     }
     if implied_addr32 && !prefixes.iter().any(|p| p == "addr32") {
         prefixes.push("addr32".to_string());
+    }
+    if force_rex_op && !prefixes.iter().any(|p| p == "force_rex") {
+        prefixes.push("force_rex".to_string());
     }
     prefixes.push("gnu_pref".to_string());
 
@@ -1787,7 +1946,7 @@ fn find_paren(g: &[GTok], pos: usize) -> Option<usize> {
 
 /// Whether the balanced group opening at `start` holds a register
 /// token: `(%rsi)` is a base group, `(a + b)` a grouped displacement.
-fn group_holds_reg(g: &[GTok], start: usize) -> bool {
+fn group_holds_reg(g: &[GTok], start: usize, noprefix: bool, arch: &str, bits: u8) -> bool {
     let mut depth = 0usize;
     for t in &g[start..] {
         match t {
@@ -1799,6 +1958,12 @@ fn group_holds_reg(g: &[GTok], start: usize) -> bool {
                 }
             }
             GTok::Reg(_) if depth == 1 => return true,
+            GTok::Ident(name) if depth == 1 && noprefix => {
+                let lower = name.to_ascii_lowercase();
+                if matches!(lower.as_str(), "rip" | "eip" | "riz" | "eiz") || noprefix_reg(&lower, bits, arch).is_some() {
+                    return true;
+                }
+            }
             _ => {}
         }
     }

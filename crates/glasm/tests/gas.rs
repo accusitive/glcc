@@ -167,6 +167,42 @@ tgt:    nop
     assert_eq!(types, [2, 2, 24]);
 }
 
+#[test]
+fn noprefix_registers() {
+    // `.att_syntax noprefix`: bare register names, `%axl` low-byte
+    // spellings (forced REX), and the CR-move 0F escape.
+    let src = r#"
+        .att_syntax noprefix
+        .text
+        movq cr8, rax
+        movq rax, cr8
+        mov cr0, rax
+        add $1, %axl
+        shl %cxl, %eax
+        jmp 1f
+        mov r8b, axl
+1:      jmp 1b
+    "#;
+    let bytes = glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let text = obj.section_by_name(".text").expect(".text");
+    let data = text.data().expect("text data");
+    let got: Vec<u8> = data.to_vec();
+    assert_eq!(
+        got,
+        [
+            0x44, 0x0f, 0x20, 0xc0, // movq cr8, rax
+            0x44, 0x0f, 0x22, 0xc0, // movq rax, cr8
+            0x0f, 0x20, 0xc0, // mov cr0, rax
+            0x40, 0x04, 0x01, // add $1, %axl
+            0x40, 0xd3, 0xe0, // shl %cxl, %eax
+            0xeb, 0x03, // jmp 1f
+            0x44, 0x88, 0xc0, // mov r8b, axl
+            0xeb, 0xfe, // jmp 1b
+        ]
+    );
+}
+
 // Links and runs a Linux ELF program; other hosts cannot.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]

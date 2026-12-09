@@ -44,7 +44,7 @@ pub(crate) fn scan_reg_aliases(texts: &[&str], mode: LexMode) -> RegAliases {
     out
 }
 
-pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &NumLabels, arch: Arch, aliases: &RegAliases, intel: bool, bits: u8, gcc16: bool) -> Result<Vec<Stmt>, String> {
+pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &NumLabels, arch: Arch, aliases: &RegAliases, intel: bool, noprefix: bool, arch_name: &str, bits: u8, gcc16: bool) -> Result<Vec<Stmt>, String> {
     let g = lex_line(line, LexMode::for_arch(arch))?;
     let mut i = 0;
     let mut out = Vec::new();
@@ -82,13 +82,13 @@ pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &Nu
             out.push(parse_directive(&g[i..], line_no, lineno, numlabels, arch, intel)?);
         }
         GTok::Ident(word) if !intel && is_far_mnemonic(word) => {
-            out.extend(parse_ljmp(&g[i..], line_no, lineno, numlabels, bits, gcc16)?);
+            out.extend(parse_ljmp(&g[i..], line_no, lineno, numlabels, bits, gcc16, noprefix, arch_name)?);
         }
         _ => {
             if intel && arch == Arch::X86_64 {
                 out.push(super::parse_intel_insn(&g[i..], line_no, lineno, numlabels, aliases, bits, gcc16)?);
             } else {
-                out.push(crate::arch::parse_gas_insn(arch, &g[i..], line_no, lineno, numlabels, aliases)?);
+                out.push(crate::arch::parse_gas_insn(arch, &g[i..], line_no, lineno, numlabels, aliases, noprefix, arch_name, bits)?);
             }
         }
     }

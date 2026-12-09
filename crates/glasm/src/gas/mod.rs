@@ -114,6 +114,8 @@ pub fn parse_module_with_defs(src: &str, arch: Arch, defs: &[(String, i64)]) -> 
     let mut stmts = Vec::new();
     let mut errors = Vec::new();
     let mut intel = false;
+    let mut noprefix = false;
+    let mut arch_name = String::new();
     let mut cur_bits: u8 = 64;
     let mut gcc16 = false;
     for (lineno, (text, src_line)) in expanded.iter().enumerate() {
@@ -126,11 +128,15 @@ pub fn parse_module_with_defs(src: &str, arch: Arch, defs: &[(String, i64)]) -> 
             if trimmed.starts_with("/ ") || trimmed.starts_with("//") {
                 continue;
             }
-            match parse_line(part, *src_line, lineno, &numlabels, arch, &aliases, intel, cur_bits, gcc16) {
+            match parse_line(part, *src_line, lineno, &numlabels, arch, &aliases, intel, noprefix, &arch_name, cur_bits, gcc16) {
                 Ok(mut ss) => {
                     for s in &mut ss {
                         match s {
-                            Stmt::IntelSyntax(on, _) => intel = *on,
+                            Stmt::IntelSyntax(on, np, _) => {
+                                intel = *on;
+                                noprefix = *np;
+                            }
+                            Stmt::Arch(a, _) => arch_name = a.clone(),
                             Stmt::Bits(b, _) => {
                                 cur_bits = *b;
                                 gcc16 = false;

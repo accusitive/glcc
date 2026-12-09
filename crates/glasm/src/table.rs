@@ -922,9 +922,9 @@ fn emit_rex(enc: &mut Encoder, ins: &InsState) {
         enc.raw(0xf0);
     } else if rex & REX_P != 0 {
         enc.raw(rex as u8);
-    } else if rex != 0 {
-        return; // Not reachable for supported encodings.
     }
+    // A lone REX_L (the `\334` bytecode in the CR-move templates)
+    // needs no REX byte, but the legacy map escape still follows.
     if ins.vex_cm != 0 {
         enc.raw(0x0f);
         if ins.vex_cm > 1 {

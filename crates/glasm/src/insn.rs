@@ -316,8 +316,12 @@ pub enum Stmt {
         line: u32,
     },
     /// GAS `.intel_syntax` (true) / `.att_syntax` (false): dialect
-    /// switch for following lines; no encoding effect itself.
-    IntelSyntax(bool, u32),
+    /// switch for following lines; no encoding effect itself. The
+    /// second flag is `noprefix` (registers written without `%`).
+    IntelSyntax(bool, bool, u32),
+    /// GAS `.arch <name>`: CPU restriction for following lines. Only
+    /// affects which bare names count as registers in noprefix mode.
+    Arch(String, u32),
     /// GAS `.insn`: a raw encoding with fully computed prefix/opcode
     /// bytes; only the ModRM displacement field is resolved at
     /// assembly time (it may be symbolic).
@@ -370,7 +374,8 @@ impl Stmt {
             | Stmt::Lleb { line: l, .. }
             | Stmt::Nops { line: l, .. }
             | Stmt::Visibility { line: l, .. }
-            | Stmt::IntelSyntax(_, l)
+            | Stmt::IntelSyntax(_, _, l)
+            | Stmt::Arch(_, l)
             | Stmt::InsnRaw { line: l, .. }
             | Stmt::PopSection(l)
             | Stmt::Previous(l) => *l,

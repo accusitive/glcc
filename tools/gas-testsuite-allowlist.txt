@@ -5,7 +5,6 @@
 i386/287.s
 i386/amd.s
 i386/arch-14.s
-i386/att-regs.s
 i386/avx10_2-256-sm4.s
 i386/avx10_2-512-sm4.s
 i386/avx2-wig.s
@@ -194,10 +193,8 @@ i386/x86-64-branch-6.s
 i386/x86-64-branch.s
 i386/x86-64-bundle.s
 i386/x86-64-cet.s
-i386/x86-64-crx.s
 i386/x86-64-disp32.s
 i386/x86-64-disp.s
-i386/x86-64-drx.s
 i386/x86-64-dw2-compress-2.s
 i386/x86-64-enqcmd.s
 i386/x86-64-equ.s
@@ -246,7 +243,6 @@ i386/x86-64-pcrel.s
 i386/x86-64-property-9.s
 i386/x86-64-pseudos-apx.s
 i386/x86-64-pseudos.s
-i386/x86-64-reg.s
 i386/x86_64.s
 i386/x86-64-segment.s
 i386/x86-64-segovr.s

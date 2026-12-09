@@ -380,7 +380,7 @@ fn run_pass(
                 s.sect = Some(cur_sect);
                 s.value = cur_off;
             }
-            Stmt::Global(..) | Stmt::Weak(..) | Stmt::Extern(..) | Stmt::Visibility { .. } | Stmt::IntelSyntax(..) => {}
+            Stmt::Global(..) | Stmt::Weak(..) | Stmt::Extern(..) | Stmt::Visibility { .. } | Stmt::IntelSyntax(..) | Stmt::Arch(..) => {}
             Stmt::Section(spec) => {
                 prev_sect = Some(cur_sect);
                 cur_sect = ensure_section(sections, &spec.name, spec.flags.clone());
