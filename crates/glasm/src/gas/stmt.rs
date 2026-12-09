@@ -184,6 +184,36 @@ impl GToks<'_> {
         self.expr_toks(&inner, lineno, numlabels)
     }
 
+    /// One balanced `[ ... ]` group at `pos`, parsed as a grouped
+    /// displacement (`[+1](%eax)` in AT&T syntax).
+    pub(crate) fn bracket_group(&mut self, lineno: usize, numlabels: &NumLabels) -> Result<Expr, String> {
+        if !matches!(self.g.get(self.pos), Some(GTok::Punct("["))) {
+            return Err("expected `['".into());
+        }
+        let start = self.pos;
+        let mut depth = 0usize;
+        let mut end = start;
+        while end < self.g.len() {
+            match &self.g[end] {
+                GTok::Punct("[") => depth += 1,
+                GTok::Punct("]") => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            end += 1;
+        }
+        if depth != 0 {
+            return Err("unbalanced `['".into());
+        }
+        let inner: Vec<GTok> = self.g[start + 1..end].to_vec();
+        self.pos = end + 1;
+        self.expr_toks(&inner, lineno, numlabels)
+    }
+
     fn expr_toks(&self, slice: &[GTok], lineno: usize, numlabels: &NumLabels) -> Result<Expr, String> {
         let mut toks = Vec::new();
         for t in slice {

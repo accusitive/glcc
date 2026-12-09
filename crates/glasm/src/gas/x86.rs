@@ -244,6 +244,8 @@ struct GasInsn {
     keep_order: bool,
     /// `.s` suffix store-direction preference (-1), else 0.
     dir: i8,
+    /// `.d8`/`.d32` displacement form forcer: 1 = disp8, 2 = disp32.
+    disp_force: i8,
 }
 
 /// GAS compare pseudo-ops: `vcmp<pred>_<ps|pd|ss|sd|ph|sh>` maps to
@@ -285,6 +287,7 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
             src_size,
             keep_order,
             dir: 0,
+            disp_force: 0,
         })
     }
     // Two-part forms: movzXY / movsXY (movzbl, movswq, ...), exactly
@@ -387,6 +390,7 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
             src_size: None,
             keep_order: false,
             dir: 0,
+            disp_force: 0,
         });
     }
     // Sized shift/rotate forms (shlq, shrw, ...): the table has
@@ -410,6 +414,8 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
             "movw" | "addw" | "adcw" | "andw" | "cmpw" | "orw" | "sbbw" | "subw" | "xorw" | "testw" | "incw" | "decw" | "negw" | "notw" => Some(op::BITS16),
             "movl" | "addl" | "adcl" | "andl" | "cmpl" | "orl" | "sbbl" | "subl" | "xorl" | "testl" | "incl" | "decl" | "negl" | "notl" => Some(op::BITS32),
             "movd" => Some(op::BITS32),
+            // Plain movsx/movzx size a memory source as a byte.
+            "movsx" | "movzx" => Some(op::BITS8),
             "movq" | "addq" | "adcq" | "andq" | "cmpq" | "orq" | "sbbq" | "subq" | "xorq" | "testq" | "incq" | "decq" | "negq" | "notq" => Some(op::BITS64),
             _ => None,
         };
@@ -434,6 +440,27 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
             return insn(leak(base), Some(size), None, keep);
         }
     }
+    // `.d8`/`.d32` suffix: force the displacement encoding form.
+    {
+        let (base, force) = match mn.strip_suffix(".d8") {
+            Some(b) => (b, 1),
+            None => match mn.strip_suffix(".d32") {
+                Some(b) => (b, 2),
+                None => ("", 0),
+            },
+        };
+        if force != 0 && crate::parse::opcode_index(base).is_some() {
+            return Some(GasInsn {
+                intel: leak(base),
+                cmp_imm: None,
+                mem_size: None,
+                src_size: None,
+                keep_order: false,
+                dir: 0,
+                disp_force: force,
+            });
+        }
+    }
     // `.s` suffix: store-direction preference for bidirectional forms.
     if let Some(base) = mn.strip_suffix(".s") {
         if crate::parse::opcode_index(base).is_some() {
@@ -444,6 +471,7 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
                 src_size: None,
                 keep_order: false,
                 dir: -1,
+                disp_force: 0,
             });
         }
         // Sized base (`addl.s`): strip the size suffix too.
@@ -457,6 +485,7 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
                 src_size: None,
                 keep_order: false,
                 dir: -1,
+                disp_force: 0,
             });
         }
     }
@@ -567,6 +596,140 @@ fn is_branch_mnemonic(intel: &str) -> bool {
 
 /// Register names usable as `%seg:` memory-operand overrides.
 const SEG_REGS: [&str; 6] = ["es", "cs", "ss", "ds", "fs", "gs"];
+
+/// String instructions: GAS accepts explicitly spelled implicit
+/// operands (memory, plus %dx for ins/outs) and encodes the plain
+/// string form.
+const STRING_OPS: &[&str] = &[
+    "movsb", "movsw", "movsd", "movsq", "cmpsb", "cmpsw", "cmpsd", "cmpsq", "lodsb", "lodsw", "lodsd", "lodsq", "stosb", "stosw",
+    "stosd", "stosq", "scasb", "scasw", "scasd", "scasq", "insb", "insw", "insd", "insq", "outsb", "outsw", "outsd", "outsq",
+    "movs", "cmps", "lods", "stos", "scas", "ins", "outs", "xlat", "xlatb",
+];
+
+/// Segment prefix names to keep from spelled string operands
+/// (Intel operand order): an override matching the operand's
+/// implicit role segment (ES for the destination, DS for the
+/// source, roles identified by the SI/DI base register) is
+/// redundant and dropped; others ride on the instruction.
+fn string_seg_names(intel: &str, operands: &[Operand]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, o) in operands.iter().enumerate() {
+        if o.seg < 0 {
+            continue;
+        }
+        let name = regs::info(o.seg as usize).name;
+        let role_dest = if o.basereg >= 0 {
+            regs::val(o.basereg as usize) == 7
+        } else if o.indexreg >= 0 {
+            regs::val(o.indexreg as usize) == 7
+        } else {
+            // Position in Intel order: movs/cmps dest first, the
+            // single-operand forms are dest for stos/scas/ins and
+            // source for lods/outs.
+            i == 0 && (intel.starts_with("movs") || intel.starts_with("cmps") || intel.starts_with("stos") || intel.starts_with("scas") || intel.starts_with("ins"))
+        };
+        let drop = (role_dest && name == "es") || (!role_dest && name == "ds");
+        if !drop {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Prefix adjustments when spelled string operands are dropped:
+/// kept segment overrides, the operand-size prefixes (which do
+/// not apply), and an addr16 prefix when a spelled operand used
+/// 16-bit registers in 32-bit code.
+fn string_drop_prefixes(intel: &str, operands: &[Operand], bits: u8, prefixes: &mut Vec<String>) {
+    prefixes.retain(|p| p != "data16" && p != "data32");
+    for s in string_seg_names(intel, operands) {
+        if !prefixes.contains(&s) {
+            prefixes.push(s);
+        }
+    }
+    if bits == 32 {
+        let has16 = operands.iter().any(|o| {
+            [o.basereg, o.indexreg].iter().any(|&r| {
+                r >= 0
+                    && regs::flags(r as usize) & op::REG_CLASS_GPR != 0
+                    && regs::flags(r as usize) & op::BITS16 != 0
+                    && regs::flags(r as usize) & op::BITS32 == 0
+            })
+        });
+        if has16 && !prefixes.iter().any(|p| p == "addr16" || p == "addr32") {
+            prefixes.push("addr16".to_string());
+        }
+    }
+}
+
+/// Bare string ops (`cmps`, `movs`, ...) encode as the dword form
+/// with no operand-size prefix in any mode (GNU quirk the table's
+/// o32 bytecode does not reproduce in .code16). Returns the full
+/// byte sequence for zero/spelled-memory operands, else None.
+fn bare_string_bytes(
+    mn: &str,
+    operands: &[Operand],
+    bits: u8,
+    prefixes: &[String],
+    seg_prefix: i32,
+    intel_name: &str,
+) -> Option<Vec<u8>> {
+    let opcode: u8 = match mn {
+        "movs" => 0xa5,
+        "cmps" => 0xa7,
+        "lods" => 0xad,
+        "stos" => 0xab,
+        "scas" => 0xaf,
+        "ins" => 0x6d,
+        "outs" => 0x6f,
+        _ => return None,
+    };
+    if !operands.iter().all(|o| o.disp.is_some() || is_dx_reg(o)) {
+        return None;
+    }
+    let seg_byte = |name: &str| match name {
+        "es" => 0x26,
+        "cs" => 0x2e,
+        "ss" => 0x36,
+        "ds" => 0x3e,
+        "fs" => 0x64,
+        _ => 0x65,
+    };
+    let mut out = Vec::new();
+    if prefixes.iter().any(|p| matches!(p.as_str(), "rep" | "repe" | "repz")) {
+        out.push(0xf3);
+    } else if prefixes.iter().any(|p| matches!(p.as_str(), "repne" | "repnz")) {
+        out.push(0xf2);
+    }
+    if operands.is_empty() && seg_prefix >= 0 {
+        out.push(seg_byte(regs::info(seg_prefix as usize).name));
+    }
+    for s in string_seg_names(intel_name, operands) {
+        out.push(seg_byte(&s));
+    }
+    let addr16_needed = bits == 32
+        && operands.iter().any(|o| {
+            [o.basereg, o.indexreg].iter().any(|&r| {
+                r >= 0
+                    && regs::flags(r as usize) & op::REG_CLASS_GPR != 0
+                    && regs::flags(r as usize) & op::BITS16 != 0
+                    && regs::flags(r as usize) & op::BITS32 == 0
+            })
+        });
+    if prefixes.iter().any(|p| p == "addr32") || addr16_needed {
+        out.push(0x67);
+    }
+    out.push(opcode);
+    Some(out)
+}
+
+fn is_dx_reg(o: &Operand) -> bool {
+    o.basereg >= 0
+        && o.disp.is_none()
+        && o.imm.is_none()
+        && regs::val(o.basereg as usize) == 2
+        && regs::flags(o.basereg as usize) & op::BITS16 != 0
+}
 
 /// Shift/rotate mnemonics accepting the one-operand (shift by one)
 /// form in GAS.
@@ -714,6 +877,10 @@ fn manual_noop_bytes(mn: &str, prefixes: &[String], seg_prefix: i32) -> Option<V
         "fsetpm" => &[0x9b, 0xdb, 0xe4],
         "tlbsync" => &[0x0f, 0x01, 0xff],
         "invlpgb" => &[0x0f, 0x01, 0xfe],
+        "tdcall" => &[0x66, 0x0f, 0x01, 0xcc],
+        "seamret" => &[0x66, 0x0f, 0x01, 0xcd],
+        "seamops" => &[0x66, 0x0f, 0x01, 0xce],
+        "seamcall" => &[0x66, 0x0f, 0x01, 0xcf],
         "pvalidate" => &[0xf2, 0x0f, 0x01, 0xff],
         "rdpkru" => &[0x0f, 0x01, 0xee],
         "wrpkru" => &[0x0f, 0x01, 0xef],
@@ -835,14 +1002,15 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     }
     // `pmulhrw` (3DNow) is absent from the NASM table; its operands
     // parse through the normal loop and encode manually below.
-    let gas_insn_opt = if mn == "pmulhrw" {
+    let gas_insn_opt = if mn == "pmulhrw" || mn == "rmpquery" {
         Some(GasInsn {
-            intel: "pmulhrw",
+            intel: if mn == "pmulhrw" { "pmulhrw" } else { "rmpquery" },
             cmp_imm: None,
             mem_size: None,
             src_size: None,
             keep_order: false,
             dir: 0,
+            disp_force: 0,
         })
     } else {
         translate_mnemonic(&mn)
@@ -857,11 +1025,17 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         src_size,
         keep_order,
         dir,
+        disp_force,
     } = gas_insn;
     if dir < 0 {
         prefixes.push("force_swap".to_string());
     }
-    let mut opcode = if mn == "pmulhrw" {
+    match disp_force {
+        1 => prefixes.push("force_disp8".to_string()),
+        2 => prefixes.push("force_disp32".to_string()),
+        _ => {}
+    }
+    let mut opcode = if mn == "pmulhrw" || mn == "rmpquery" {
         0
     } else {
         crate::parse::opcode_index(intel).ok_or_else(|| format!("unknown instruction `{intel}'"))?
@@ -995,7 +1169,9 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                 // `(a+b)(%rip)`'s trailing base) or a grouped
                 // displacement (`(a + b)(%rip)`); a group holding a
                 // register is the base.
-                let disp = if matches!(t.g.get(t.pos), Some(GTok::Punct("("))) && !group_holds_reg(t.g, t.pos, noprefix, arch, bits, aliases) && !matches!(t.g.get(t.pos + 1), Some(GTok::Punct(","))) {
+                let disp = if matches!(t.g.get(t.pos), Some(GTok::Punct("["))) {
+                    t.bracket_group(lineno, numlabels)?
+                } else if matches!(t.g.get(t.pos), Some(GTok::Punct("("))) && !group_holds_reg(t.g, t.pos, noprefix, arch, bits, aliases) && !matches!(t.g.get(t.pos + 1), Some(GTok::Punct(","))) {
                     t.paren_group(lineno, numlabels)?
                 } else {
                     t.expr_ex(lineno, numlabels, false)?
@@ -1256,6 +1432,23 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
             dest.sae = pending_sae;
         }
     }
+    // `fnstsw %ax` / `fstsw %ax` (and the bare forms): DF E0.
+    if prefixes.is_empty()
+        && seg_prefix < 0
+        && matches!(mn.as_str(), "fnstsw" | "fstsw")
+        && (gas_operands.is_empty()
+            || (gas_operands.len() == 1
+                && gas_operands[0].basereg >= 0
+                && gas_operands[0].disp.is_none()
+                && regs::val(gas_operands[0].basereg as usize) == 0
+                && regs::flags(gas_operands[0].basereg as usize) & op::BITS16 != 0))
+    {
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(vec![0xdf, 0xe0])],
+            line: line_no,
+        });
+    }
     // GAS x87 arithmetic register forms (see x87_arith_bytes).
     if prefixes.is_empty() && seg_prefix < 0
         && let Some(bytes) = x87_arith_bytes(&mn, &gas_operands)
@@ -1285,6 +1478,18 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     if SHIFT_MNEMONICS.contains(&intel) && gas_operands.len() == 1 {
         gas_operands.insert(0, Operand::imm(Expr::Int(1)));
     }
+    // One-operand `in`/`out`: the accumulator operand is implicit
+    // at the mode's operand size (`in $0` is in ax,$0 in .code16,
+    // eax elsewhere); operand-size prefix words do not apply.
+    if gas_operands.len() == 1 && matches!(intel, "in" | "out") {
+        prefixes.retain(|p| p != "data16" && p != "data32");
+        let r = regs::lookup(if bits == 16 { "ax" } else { "eax" }).expect("accumulator");
+        if intel == "in" {
+            gas_operands.push(Operand::reg(r as i32, regs::flags(r)));
+        } else {
+            gas_operands.insert(0, Operand::reg(r as i32, regs::flags(r)));
+        }
+    }
     // `clr %reg`: xor the register with itself.
     if matches!(mn.as_str(), "clr" | "clrb" | "clrw" | "clrl" | "clrq") && gas_operands.len() == 1 {
         let op = gas_operands[0].clone();
@@ -1303,6 +1508,25 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     let mut operands = gas_operands;
     if !keep_order {
         operands.reverse();
+    }
+
+    // String instructions with explicitly spelled implicit operands
+    // (`cmpsb (%edi), %es:(%esi)`): GAS accepts memory operands for
+    // the implicit source/destination and encodes the plain string
+    // form. Segment overrides on the spelled operands still ride.
+    if let Some(bytes) = bare_string_bytes(&mn, &operands, bits, &prefixes, seg_prefix, intel) {
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(bytes)],
+            line: line_no,
+        });
+    }
+    if STRING_OPS.contains(&intel)
+        && !operands.is_empty()
+        && operands.iter().all(|o| o.disp.is_some() || is_dx_reg(o))
+    {
+        string_drop_prefixes(intel, &operands, bits, &mut prefixes);
+        operands.clear();
     }
 
     // `movq` with a vector operand is the SSE move, not the integer
@@ -1349,6 +1573,22 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     {
         prefixes.push("rex.w".to_string());
     }
+    // Plain `ptwrite` in .code16 takes no operand-size prefix from
+    // its template (an explicit data16/data32 word still rides).
+    if intel.starts_with("ptwrite")
+        && bits == 16
+        && !prefixes.iter().any(|p| p == "data16" || p == "data32")
+    {
+        prefixes.push("no_osize".to_string());
+    }
+    // Unsuffixed crc32 with a memory source drops the operand-size
+    // prefix in .code16 (GNU quirk shared with bare string ops).
+    if mn == "crc32"
+        && bits == 16
+        && operands.last().is_some_and(|o| o.disp.is_some())
+    {
+        prefixes.push("no_osize".to_string());
+    }
 
     // GAS `movsb`/`movsw`/`movsl` with operands are the sign-extending
     // moves (`movsb %al,%ax` is movsbw), not the string instruction:
@@ -1368,6 +1608,31 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                 src.ty = src.ty & !op::SIZE_MASK | src_bits;
             }
         }
+    }
+
+    // `rmpquery` is F3 0F 01 FD; the EAX/ECX/EDX operands are
+    // implicit and may be spelled (a 32-bit first operand adds the
+    // addr32 prefix, as in GNU as).
+    if mn == "rmpquery" {
+        let bytes: Vec<u8> = match operands.len() {
+            0 => vec![0xf3, 0x0f, 0x01, 0xfd],
+            3 if operands.iter().all(|o| o.basereg >= 0 && o.disp.is_none() && o.imm.is_none()) => {
+                // Intel order after reversal: the written first
+                // operand (%eax form) is last.
+                let first_written = &operands[2];
+                if first_written.ty & op::BITS32 != 0 && first_written.ty & op::BITS64 == 0 {
+                    vec![0x67, 0xf3, 0x0f, 0x01, 0xfd]
+                } else {
+                    vec![0xf3, 0x0f, 0x01, 0xfd]
+                }
+            }
+            _ => return Err("operand type mismatch for `rmpquery'".into()),
+        };
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(bytes)],
+            line: line_no,
+        });
     }
 
     // 3DNow `pmulhrw`: 0F 0F /r imm8(B7), MMX register destination.
@@ -1449,6 +1714,24 @@ const INTEL_SIZES: &[(&str, u64)] = &[
 ];
 
 fn intel_opcode(mn: &str) -> Option<(usize, Option<u64>)> {
+    // Bare string mnemonics take the dword form (as in AT&T mode).
+    {
+        let mapped = match mn {
+            "movs" => Some("movsd"),
+            "cmps" => Some("cmpsd"),
+            "lods" => Some("lodsd"),
+            "stos" => Some("stosd"),
+            "scas" => Some("scasd"),
+            "ins" => Some("insd"),
+            "outs" => Some("outsd"),
+            _ => None,
+        };
+        if let Some(m) = mapped
+            && let Some(i) = crate::parse::opcode_index(m)
+        {
+            return Some((i, None));
+        }
+    }
     // Sized integer forms (`addd`, `movw`, ...): the suffix is the
     // operand size and must reach the memory operand. `movd`/`movq`
     // keep their table entries (SSE forms).
@@ -1500,6 +1783,7 @@ fn intel_opcode(mn: &str) -> Option<(usize, Option<u64>)> {
         let size = match mn {
             "movd" => Some(op::BITS32),
             "movq" => Some(op::BITS64),
+            "movsx" | "movzx" => Some(op::BITS8),
             _ => None,
         };
         return Some((i, size));
@@ -1550,6 +1834,21 @@ fn expr_has_sym(e: &Expr) -> bool {
         Expr::Neg(a) | Expr::BitNot(a) => expr_has_sym(a),
         Expr::Cmp { l, r, .. } => expr_has_sym(l) || expr_has_sym(r),
         Expr::LogAnd(a, b) | Expr::LogOr(a, b) => expr_has_sym(a) || expr_has_sym(b),
+        _ => false,
+    }
+}
+
+/// Whether a bare Intel-mode expression denotes an address
+/// (a symbol possibly adjusted by constants) rather than a value:
+/// label differences (`0b - .Lorg`) are immediates in GNU as.
+fn is_address_expr(e: &Expr) -> bool {
+    match e {
+        Expr::Sym(_) | Expr::QuotedSym(_) => true,
+        Expr::Mod { inner, .. } => is_address_expr(inner),
+        Expr::Add(a, b) | Expr::Sub(a, b) => {
+            (is_address_expr(a) && !expr_has_sym(b)) || (is_address_expr(b) && !expr_has_sym(a))
+        }
+        Expr::Neg(a) => is_address_expr(a),
         _ => false,
     }
 }
@@ -1654,6 +1953,20 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
     if force_store {
         prefixes.push("force_swap".to_string());
     }
+    // `.d8` / `.d32` displacement form forcers.
+    let mn_name = if let Some(b) = mn_name.strip_suffix(".d8") {
+        if intel_opcode(b).is_some() {
+            prefixes.push("force_disp8".to_string());
+        }
+        b.to_string()
+    } else if let Some(b) = mn_name.strip_suffix(".d32") {
+        if intel_opcode(b).is_some() {
+            prefixes.push("force_disp32".to_string());
+        }
+        b.to_string()
+    } else {
+        mn_name
+    };
     // Intel far-direct forms (`lcall seg,off`, `ljmp seg:off`,
     // `call seg,off`): two immediate/symbol operands separated by
     // `,` or `:`, encoded as EA/9A + off + seg raw bytes.
@@ -1696,7 +2009,11 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
             }
         }
     }
-    let (mut opcode, suffix_size) = intel_opcode(&mn_name).ok_or_else(|| format!("unknown or unsupported instruction `{mn}'"))?;
+    let (mut opcode, suffix_size) = if mn_name == "rmpquery" {
+        (0, None)
+    } else {
+        intel_opcode(&mn_name).ok_or_else(|| format!("unknown or unsupported instruction `{mn}'"))?
+    };
     let branch = is_branch_mnemonic(crate::insns_gen::MNEMONICS[opcode]);
     let mut t = GToks { g: &g[idx + 1..], pos: 0 };
     if matches!(t.g.get(t.pos), Some(GTok::Punct(",")))
@@ -1767,6 +2084,77 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
     // REX.W-ignored GPR operands and the movd/movq alias (a qword
     // memory operand or a 64-bit GPR makes `movd` the SSE `movq`).
     let intel_name = crate::insns_gen::MNEMONICS[opcode];
+    // String instructions with spelled implicit operands (see the
+    // AT&T parser): drop memory (and %dx) operands, keep segments.
+    if operands.iter().all(|o| o.ty & op::SIZE_MASK == 0)
+        && let Some(bytes) = bare_string_bytes(&mn_name, &operands, bits, &prefixes, seg_prefix, intel_name)
+    {
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(bytes)],
+            line: line_no,
+        });
+    }
+    if matches!(mn_name.as_str(), "fnstsw" | "fstsw")
+        && (operands.is_empty()
+            || (operands.len() == 1
+                && operands[0].basereg >= 0
+                && operands[0].disp.is_none()
+                && regs::val(operands[0].basereg as usize) == 0
+                && regs::flags(operands[0].basereg as usize) & op::BITS16 != 0))
+    {
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(vec![0xdf, 0xe0])],
+            line: line_no,
+        });
+    }
+    if STRING_OPS.contains(&intel_name)
+        && !operands.is_empty()
+        && operands.iter().all(|o| o.disp.is_some() || is_dx_reg(o))
+    {
+        // A size word (`byte ptr`) selects the sized string form.
+        let sz = operands
+            .iter()
+            .find(|o| o.disp.is_some())
+            .map(|o| o.ty & op::SIZE_MASK)
+            .unwrap_or(0);
+        let form = match sz {
+            op::BITS8 => "b",
+            op::BITS16 => "w",
+            op::BITS64 => "q",
+            _ => "",
+        };
+        if !form.is_empty() {
+            let base = intel_name.trim_end_matches(['d', 'b', 'w', 'q']);
+            if let Some(i) = crate::parse::opcode_index(&format!("{base}{form}")) {
+                opcode = i;
+            }
+        }
+        string_drop_prefixes(intel_name, &operands, bits, &mut prefixes);
+        operands.clear();
+    }
+    // Intel `rmpquery`: F3 0F 01 FD, operands implicit (a 32-bit
+    // first operand adds the addr32 prefix).
+    if mn_name == "rmpquery" {
+        let bytes: Vec<u8> = match operands.len() {
+            0 => vec![0xf3, 0x0f, 0x01, 0xfd],
+            3 if operands.iter().all(|o| o.basereg >= 0 && o.disp.is_none() && o.imm.is_none()) => {
+                let first = &operands[0];
+                if first.ty & op::BITS32 != 0 && first.ty & op::BITS64 == 0 {
+                    vec![0x67, 0xf3, 0x0f, 0x01, 0xfd]
+                } else {
+                    vec![0xf3, 0x0f, 0x01, 0xfd]
+                }
+            }
+            _ => return Err("operand type mismatch for `rmpquery'".into()),
+        };
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(bytes)],
+            line: line_no,
+        });
+    }
     downgrade_gpr64(&mut operands, intel_name);
     // One-operand shifts shift by one in Intel syntax too.
     if SHIFT_MNEMONICS.contains(&intel_name) && operands.len() == 1 {
@@ -1880,6 +2268,11 @@ fn intel_mem_operand(seg: i32, base: Option<i32>, index: Option<(i32, u8)>, disp
     if operand.ty & op::SIZE_MASK == 0 {
         operand.ty |= op::RM_SEL;
     }
+    // An explicit size (size word or mnemonic suffix) is the sole
+    // size marking: GAS template matching keys on it exactly.
+    if let Some(bits) = mem_size {
+        operand.ty = operand.ty & !op::SIZE_MASK | bits;
+    }
     operand
 }
 
@@ -1904,7 +2297,39 @@ fn chunk_reg(chunk: &[GTok], aliases: &RegAliases) -> Option<(TermReg, u8, bool)
         [tok] => (name_of(tok)?, 1u8, false),
         [tok, GTok::Star, GTok::Int(k)] if matches!(*k, 1 | 2 | 4 | 8) => (name_of(tok)?, *k as u8, true),
         [GTok::Int(k), GTok::Star, tok] if matches!(*k, 1 | 2 | 4 | 8) => (name_of(tok)?, *k as u8, true),
-        _ => return None,
+        _ => {
+            // Product of integer factors times one register
+            // (`2*2*%ecx`, `4*%ecx`).
+            let mut prod: i64 = 1;
+            let mut rn: Option<String> = None;
+            let mut expect_factor = true;
+            let mut good = true;
+            for tok in chunk {
+                match tok {
+                    GTok::Star if !expect_factor => expect_factor = true,
+                    GTok::Int(k) if expect_factor => {
+                        prod *= *k;
+                        expect_factor = false;
+                    }
+                    t if expect_factor => {
+                        if rn.is_some() {
+                            good = false;
+                            break;
+                        }
+                        rn = name_of(t);
+                        expect_factor = false;
+                    }
+                    _ => {
+                        good = false;
+                        break;
+                    }
+                }
+            }
+            if !good || expect_factor || !matches!(prod, 1 | 2 | 4 | 8) {
+                return None;
+            }
+            (rn?, prod as u8, true)
+        }
     };
     if let Some(&r) = aliases.get(name.as_str()) {
         return Some((TermReg::Reg(r), scale, explicit));
@@ -2247,6 +2672,13 @@ pub(crate) fn parse_intel_operand(t: &mut GToks, lineno: usize, numlabels: &NumL
                 return Err("segment override on an immediate operand".into());
             }
             t.bump();
+            // `offset flat:symbol`: a segment designator may follow.
+            if matches!(t.g.get(t.pos), Some(GTok::Ident(n)) if n.eq_ignore_ascii_case("flat") || SEG_REGS.contains(&n.to_ascii_lowercase().as_str()))
+                && matches!(t.g.get(t.pos + 1), Some(GTok::Punct(":")))
+            {
+                t.bump();
+                t.bump();
+            }
             let mut o = Operand::imm(t.expr(lineno, numlabels)?);
             if let Some(b) = mem_size {
                 o.ty |= b;
@@ -2271,6 +2703,35 @@ pub(crate) fn parse_intel_operand(t: &mut GToks, lineno: usize, numlabels: &NumL
     // Bare expression: a symbolic expression is an absolute memory
     // operand (or a branch target); a constant is an immediate.
     let e = t.expr(lineno, numlabels)?;
+    // `expr[base,...]` displacement-before-bracket form
+    // (`lea edx, 0b - .Lorg[ecx]` in Intel syntax).
+    if !branch && matches!(t.peek(), Some(GTok::Punct("["))) {
+        let mut o = parse_intel_bracket(t, lineno, numlabels, aliases, equ_defs, seg, mem_size, far, implied_addr32)?;
+        let inner = o.disp.take().unwrap_or(Expr::Int(0));
+        o.disp = Some(Expr::Add(Box::new(e), Box::new(inner)));
+        // Adjacent bracket groups (`expr[ecx][4]`): merge registers
+        // and displacements like the bracket-first form.
+        while matches!(t.peek(), Some(GTok::Punct("["))) {
+            let o2 = parse_intel_bracket(t, lineno, numlabels, aliases, equ_defs, seg, mem_size, far, implied_addr32)?;
+            if o2.basereg >= 0 && o.basereg < 0 && o.indexreg < 0 {
+                o.basereg = o2.basereg;
+            } else if o2.basereg >= 0 && o.indexreg < 0 {
+                o.indexreg = o2.basereg;
+                o.scale = o2.scale;
+            }
+            if o2.indexreg >= 0 && o.indexreg < 0 {
+                o.indexreg = o2.indexreg;
+                o.scale = o2.scale;
+            }
+            if let Some(d2) = &o2.disp {
+                o.disp = Some(Expr::Add(Box::new(o.disp.take().unwrap_or(Expr::Int(0))), Box::new(d2.clone())));
+            }
+            if o2.seg >= 0 && o.seg < 0 {
+                o.seg = o2.seg;
+            }
+        }
+        return Ok(o);
+    }
     if seg != -1 {
         // `ds:foo` / `ds:0x1234`: absolute memory with an override.
         return Ok(intel_mem_operand(seg, None, None, e, mem_size, far, false, false, 1));
@@ -2281,7 +2742,7 @@ pub(crate) fn parse_intel_operand(t: &mut GToks, lineno: usize, numlabels: &NumL
             o.ty |= b;
         }
         Ok(o)
-    } else if expr_has_sym(&e)
+    } else if is_address_expr(&e)
         && !(matches!(&e, Expr::Sym(name) if equ_defs.get(name).is_some_and(|d| const_eval(d).is_some())))
     {
         // A bare name equated to a constant (`.equ r, -2` then

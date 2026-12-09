@@ -636,7 +636,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
             _ => return Err("invalid effective address: bad 16-bit register combination".into()),
         };
         let bp_alone = rm == 6;
-        let mod_ = memory_mod(input.eaflags, o, known, !bp_alone, ea, shift, true);
+        let mod_ = memory_mod(input.eaflags, o, known, !bp_alone, ea, shift, true, ins.prefixes[PPS_NF] == P_NF, ins.prefixes[PPS_ZU] == P_ZU);
         ea.sib_present = false;
         ea.bytes = match mod_ {
             0 => 0,
@@ -674,7 +674,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
         it = -1;
         ix = 0;
     }
-    if it != -1 && (it & 7) == 4 && ix & op::REG_CLASS_GPR != 0 {
+    if it != -1 && it == 4 && ix & op::REG_CLASS_GPR != 0 {
         if s == 1 {
             // Swap ESP into base if scale is 1.
             std::mem::swap(&mut it, &mut bt);
@@ -690,7 +690,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
     if it == -1 && bt != -1 && (bt & 7) != 4 && input.eaflags & eaf::SIB == 0 {
         // No SIB needed.
         let rm = bt & 7;
-        let mod_ = memory_mod(input.eaflags, o, known, rm != 5, ea, shift, ins.addr_size == 16);
+        let mod_ = memory_mod(input.eaflags, o, known, rm != 5, ea, shift, ins.addr_size == 16, ins.prefixes[PPS_NF] == P_NF, ins.prefixes[PPS_ZU] == P_ZU);
         ea.sib_present = false;
         ea.bytes = if mod_ == 2 { 4 } else { mod_ as u32 };
         ea.modrm = (mod_ << 6) | ((rfield as u8 & 7) << 3) | rm as u8;
@@ -720,7 +720,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
             (5u8, 0u8)
         } else {
             let base = (bt & 7) as u8;
-            let mod_ = memory_mod(input.eaflags, o, known, base != 5, ea, shift, ins.addr_size == 16);
+            let mod_ = memory_mod(input.eaflags, o, known, base != 5, ea, shift, ins.addr_size == 16, ins.prefixes[PPS_NF] == P_NF, ins.prefixes[PPS_ZU] == P_ZU);
             (base, mod_)
         };
         ea.sib_present = true;
@@ -735,7 +735,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
 
 /// Selects the ModRM mod for a memory operand with displacement and
 /// records the disp8 bookkeeping (nasm's `memory_mod`).
-fn memory_mod(eaflags: u32, o: i64, known: bool, zerook: bool, ea: &mut Ea, shift: u32, addr16: bool) -> u8 {
+fn memory_mod(eaflags: u32, o: i64, known: bool, zerook: bool, ea: &mut Ea, shift: u32, addr16: bool, force_disp8: bool, force_disp32: bool) -> u8 {
     ea.disp8 = (o >> shift) as i8;
     // A displacement like 0xffffffff truncates to -1 for disp8
     // purposes when the original value is the sign/zero extension
@@ -756,6 +756,14 @@ fn memory_mod(eaflags: u32, o: i64, known: bool, zerook: bool, ea: &mut Ea, shif
     }
     if !known {
         return 2;
+    }
+    // `{disp8}` forces the one-byte form when it fits (even for a
+    // zero displacement); `{disp32}` forces the four-byte form.
+    if force_disp32 && !addr16 {
+        return 2;
+    }
+    if force_disp8 && ea.disp8_ok {
+        return 1;
     }
     if o == 0 && zerook {
         return 0;
@@ -1693,10 +1701,14 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
 
     let mut isize_ = [0u64; 5];
     let mut itype = [0u64; 5];
+    let mut unsized_mem = [false; 5];
+    let mut any_sized = false;
     for i in 0..oprs {
         let o = &ins.ops[i];
         let ttype = temp.opd[i];
         isize_[i] = o.ty & msize_mask;
+        unsized_mem[i] = o.ty & op::MEMORY != 0 && o.ty & op::REGISTER == 0 && isize_[i] == 0;
+        any_sized |= isize_[i] != 0;
         itype[i] = o.ty - isize_[i];
         if o.ty & !ttype & (op::COLON | op::TO) != 0 {
             return MERR_INVALOP;
@@ -1936,6 +1948,38 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
             byteext != 0 && dwoext == 0
         })
     {
+        result - 1
+    } else {
+        result
+    };
+    // GAS unsized memory operands take the operand size of a sized
+    // GPR operand, else the mode's (`add $1, (%bx)` in .code16 is
+    // the 83 /0 imm8s form, not 80; crc32 to %eax takes the F1 form).
+    let expected_size = ins.ops[..oprs]
+        .iter()
+        .find_map(|o| {
+            // A shift-count %cl (always 8-bit) does not size the
+            // memory operand; the mode size does.
+            let is_cl = o.basereg >= 0
+                && o.ty & op::REGISTER != 0
+                && o.ty & msize_mask == op::BITS8
+                && crate::insns_gen::REGS[o.basereg as usize].val == 1;
+            (!is_cl
+                && o.ty & op::REG_CLASS_GPR != 0
+                && o.ty & op::REG_CLASS_VECTOR == 0
+                && o.ty & op::REGISTER != 0
+                && o.ty & msize_mask != 0)
+            .then(|| o.ty & msize_mask)
+        })
+        .filter(|s| s.is_power_of_two())
+        .unwrap_or(opsize);
+    let _ = any_sized;
+    let result = if ins.gnu_pref
+        && result >= MOK_FIRST
+        && (0..oprs).any(|i| {
+            let tsize = temp.opd[i] & msize_mask;
+            unsized_mem[i] && tsize.is_power_of_two() && tsize != expected_size
+        }) {
         result - 1
     } else {
         result
@@ -2248,6 +2292,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
     let mut force_dir: i8 = 0;
     let mut apx_nf = false;
     let mut noimm8s = false;
+    let mut suppress_osize = false;
     for p in &insn.prefixes {
         match p.as_str() {
             "gnu_pref" => gnu_pref = true,
@@ -2257,6 +2302,9 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
             "force_nf" => apx_nf = true,
             "force_noimm8s" => noimm8s = true,
             "force_nooptimize" => {}
+            // Suppress the operand-size prefix byte (GAS drops it
+            // for unsuffixed crc32 memory forms in .code16).
+            "no_osize" => suppress_osize = true,
             "force_disp8" => prefixes[PPS_NF] = P_NF,
             "force_disp32" => prefixes[PPS_ZU] = P_ZU,
             "lock" => prefixes[PPS_LOCK] = P_LOCK,
@@ -2419,6 +2467,11 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
         if let Some(v) = &mut sized.vex {
             v.p[1] |= pp;
         }
+    }
+
+    if suppress_osize {
+        sized.prefixes[PPS_OSIZE] = P_NONE;
+        sized.need_pfx[PPS_OSIZE] = 0;
     }
 
     // Emit.

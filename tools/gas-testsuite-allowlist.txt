@@ -21,7 +21,6 @@ i386/cdr.s
 i386/cet.s
 i386/code16-2.s
 i386/debug1.s
-i386/disp32.s
 i386/dw2-compress-2.s
 i386/dw2-compress-3.s
 i386/dwarf2-line-1.s
@@ -40,13 +39,11 @@ i386/evex-wig.s
 i386/f16c.s
 i386/fma4.s
 i386/fma-scalar.s
-i386/fp.s
 i386/hle.s
 i386/ifunc-3.s
 i386/ifunc.s
 i386/ilp32/immed64.s
 i386/ilp32/x32-tls.s
-i386/ilp32/x86-64-dc_a.s
 i386/ilp32/x86-64-pcrel.s
 i386/ilp32/x86-64.s
 i386/immed64.s
@@ -72,7 +69,6 @@ i386/nops-1.s
 i386/nops-2.s
 i386/nops-3.s
 i386/nops-5.s
-i386/noreg16.s
 i386/noreg64-evex.s
 i386/noreg64.s
 i386/noreg-intel64.s
@@ -83,14 +79,12 @@ i386/optimize-4.s
 i386/optimize-5.s
 i386/pcrel.s
 i386/pr12589-1.s
-i386/pr19498.s
 i386/prefetch.s
 i386/property-vfmaddps.s
 i386/raoint.s
 i386/rela.s
 i386/relax-3.s
 i386/reloc64.s
-i386/rmpquery.s
 i386/size-1.s
 i386/size-2.s
 i386/size-3.s
@@ -99,11 +93,8 @@ i386/sizing.s
 i386/sse2avx-apx.s
 i386/sse2avx-evex.s
 i386/sse2avx.s
-i386/string-ok.s
 i386/sub.s
-i386/tdx.s
 i386/unaligned-vector-move.s
-i386/unary.s
 i386/unique.s
 i386/vp2intersect.s
 i386/x86-64-addend.s
@@ -130,7 +121,6 @@ i386/x86-64-apx-pushp-popp.s
 i386/x86-64-apx-rex2.s
 i386/x86-64-apx-zu.s
 i386/x86-64-arch-3.s
-i386/x86-64-arch-4-1.s
 i386/x86-64-arch-4.s
 i386/x86-64-avx10_2-256-bf16.s
 i386/x86-64-avx10_2-256-cvt.s
@@ -169,8 +159,6 @@ i386/x86-64-branch-4.s
 i386/x86-64-branch-6.s
 i386/x86-64-branch.s
 i386/x86-64-bundle.s
-i386/x86-64-cet.s
-i386/x86-64-disp32.s
 i386/x86-64-disp.s
 i386/x86-64-dw2-compress-2.s
 i386/x86-64-enqcmd.s
@@ -225,8 +213,6 @@ i386/x86-64-segovr.s
 i386/x86-64-size-5.s
 i386/x86-64-sse2avx.s
 i386/x86-64-sse3.s
-i386/x86-64-tbm.s
-i386/x86-64-tdx.s
 i386/x86-64-tlsdesc.s
 i386/x86-64-tls.s
 i386/x86-64-vp2intersect.s

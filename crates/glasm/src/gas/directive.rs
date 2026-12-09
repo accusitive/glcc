@@ -46,6 +46,8 @@ const IGNORED_DIRECTIVES: &[&str] = &[
     "operand_check",
     "noopt",
     "bundle_align_mode",
+    "bundle_lock",
+    "bundle_unlock",
     // PowerPC `.machine "power8"` CPU selection (no encoding effect).
     "machine",
 ];
@@ -54,12 +56,195 @@ const IGNORED_DIRECTIVES: &[&str] = &[
 /// GNU as.
 fn data_directives(arch: Arch) -> &'static [(&'static str, u8)] {
     match arch {
-        Arch::X86_64 => &[("byte", 1), ("half", 2), ("word", 2), ("short", 2), ("value", 2), ("2byte", 2), ("long", 4), ("int", 4), ("4byte", 4), ("quad", 8), ("8byte", 8)],
+        Arch::X86_64 => &[("byte", 1), ("half", 2), ("word", 2), ("short", 2), ("value", 2), ("2byte", 2), ("long", 4), ("int", 4), ("4byte", 4), ("slong", 4), ("quad", 8), ("8byte", 8)],
         // GNU as calls the 2-byte directive `.hword` on AArch64 and
         // `.half` on RISC-V.
         Arch::Aarch64 => &[("byte", 1), ("hword", 2), ("half", 2), ("short", 2), ("value", 2), ("word", 4), ("long", 4), ("int", 4), ("quad", 8), ("xword", 8)],
         _ => &[("byte", 1), ("half", 2), ("hword", 2), ("short", 2), ("value", 2), ("word", 4), ("long", 4), ("int", 4), ("quad", 8), ("llong", 8), ("xword", 8)],
     }
+}
+
+/// 80-bit x87 extended encoding of an f64 value (10 bytes LE):
+/// 64-bit mantissa with explicit integer bit, biased exponent.
+fn f80_bytes(v: f64) -> [u8; 10] {
+    let bits = v.to_bits();
+    let sign = ((bits >> 63) & 1) as u16;
+    let exp = ((bits >> 52) & 0x7ff) as i64;
+    let mant = bits & ((1u64 << 52) - 1);
+    let (mant64, exp80): (u64, i64) = if exp == 0x7ff {
+        // Inf/NaN keep the explicit integer bit set.
+        ((1u64 << 63) | (mant << 11), 0x7fff)
+    } else if exp == 0 {
+        if mant == 0 {
+            (0, 0)
+        } else {
+            // Subnormal: normalize into 1.x form.
+            let mut m = mant;
+            let mut e = -1022i64;
+            while m & (1u64 << 52) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            (m << 11, e + 16383)
+        }
+    } else {
+        ((1u64 << 63) | (mant << 11), exp - 1023 + 16383)
+    };
+    let mut out = [0u8; 10];
+    out[..8].copy_from_slice(&mant64.to_le_bytes());
+    out[8..].copy_from_slice(&(((sign << 15) | (exp80 as u16 & 0x7fff)).to_le_bytes()));
+    out
+}
+
+fn const_int(e: &Expr) -> Option<i64> {
+    match e {
+        Expr::Int(v) => Some(*v),
+        Expr::Neg(a) => const_int(a).map(|v| -v),
+        Expr::Add(a, b) => Some(const_int(a)? + const_int(b)?),
+        Expr::Sub(a, b) => Some(const_int(a)? - const_int(b)?),
+        Expr::Mul(a, b) => Some(const_int(a)? * const_int(b)?),
+        _ => None,
+    }
+}
+
+/// One float-directive value (with optional sign) encoded at the
+/// directive's bit width.
+fn float_value_bytes(t: &mut GToks, name: &str, width: u32) -> Result<Vec<u8>, String> {
+    let neg = t.eat_punct("-");
+    if !neg {
+        t.eat_punct("+");
+    }
+    match t.bump().cloned() {
+        Some(GTok::FloatBits(hex, ndigits)) => {
+            let shift = (width as i32 - 4 * ndigits as i32).max(0);
+            let bits: u128 = if 4 * ndigits as u32 >= width {
+                hex >> (4 * ndigits as u32 - width)
+            } else {
+                hex << shift
+            };
+            Ok(bits.to_le_bytes()[..(width / 8) as usize].to_vec())
+        }
+        Some(GTok::Float(v)) => Ok(float_encode(name, if neg { -v } else { v })),
+        Some(GTok::Int(v)) => Ok(float_encode(name, if neg { -(v as f64) } else { v as f64 })),
+        Some(GTok::Ident(id)) if id.eq_ignore_ascii_case("inf") || id.eq_ignore_ascii_case("infinity") => {
+            Ok(float_encode(name, if neg { f64::NEG_INFINITY } else { f64::INFINITY }))
+        }
+        Some(GTok::Ident(id)) if id.eq_ignore_ascii_case("nan") || id.eq_ignore_ascii_case("qnan") => {
+            // GAS NaN/QNaN at this width: exponent and mantissa all
+            // ones (generated directly, not via an f64 round-trip).
+            Ok(nan_pattern_bytes(name, width, neg, false))
+        }
+        Some(GTok::Ident(id)) if id.eq_ignore_ascii_case("snan") => {
+            // Signaling NaN: all mantissa bits set except the quiet bit.
+            Ok(nan_pattern_bytes(name, width, neg, true))
+        }
+        other => Err(format!("expected floating-point number, got {other:?}")),
+    }
+}
+
+/// GAS NaN/SNaN bit pattern at a directive width (all exponent and
+/// mantissa bits set, except the quiet bit for SNaN).
+fn nan_pattern_bytes(name: &str, width: u32, neg: bool, snan: bool) -> Vec<u8> {
+    let mut v: u128 = match (name, snan) {
+        ("hfloat", true) => 0x7dff,
+        ("bfloat16", true) => 0x7fbf,
+        (_, true) => match width {
+            32 => 0x7fbf_ffff,
+            64 => 0x7ff7_ffff_ffff_ffff,
+            _ => (0x7fffu128 << 64) | 0xbfff_ffff_ffff_ffff,
+        },
+        ("hfloat", false) | ("bfloat16", false) => 0x7fff,
+        (_, false) => match width {
+            32 => 0x7fff_ffff,
+            64 => 0x7fff_ffff_ffff_ffff,
+            _ => (0x7fffu128 << 64) | 0xffff_ffff_ffff_ffff,
+        },
+    };
+    if neg {
+        v |= 1u128 << (width - 1);
+    }
+    v.to_le_bytes()[..(width / 8) as usize].to_vec()
+}
+
+fn float_encode(name: &str, v: f64) -> Vec<u8> {
+    // NaN payloads convert by truncation, not via an f32 cast
+    // (which would quiet a signaling NaN).
+    let bits = v.to_bits();
+    if (bits >> 52) & 0x7ff == 0x7ff && bits & ((1u64 << 52) - 1) != 0 {
+        let sign = ((bits >> 63) as u32) << 31;
+        let mant = bits & ((1u64 << 52) - 1);
+        return match name {
+            "float" | "single" => (sign | 0x7f80_0000 | ((mant >> 29) as u32)).to_le_bytes().to_vec(),
+            "double" => v.to_le_bytes().to_vec(),
+            "hfloat" => f16_bits(v).to_le_bytes().to_vec(),
+            "bfloat16" => bf16_bits(v).to_le_bytes().to_vec(),
+            _ => f80_bytes(v).to_vec(),
+        };
+    }
+    match name {
+        "float" | "single" => (v as f32).to_le_bytes().to_vec(),
+        "double" => v.to_le_bytes().to_vec(),
+        "hfloat" => f16_bits(v).to_le_bytes().to_vec(),
+        "bfloat16" => bf16_bits(v).to_le_bytes().to_vec(),
+        _ => f80_bytes(v).to_vec(),
+    }
+}
+
+/// IEEE binary16 encoding of an f64 value (round-to-nearest-even).
+fn f16_bits(v: f64) -> u16 {
+    // Inf/NaN: payload truncates from the f64 mantissa directly.
+    let vb = v.to_bits();
+    if (vb >> 52) & 0x7ff == 0x7ff {
+        let sign = ((vb >> 48) & 0x8000) as u16;
+        let mant = vb & ((1u64 << 52) - 1);
+        return sign | 0x7c00 | ((mant >> 42) as u16);
+    }
+    let b = (v as f32).to_bits();
+    let sign = ((b >> 16) & 0x8000) as u16;
+    let exp = ((b >> 23) & 0xff) as i32;
+    let frac = b & 0x7f_ffff;
+    if exp == 255 {
+        return sign | 0x7c00 | if frac != 0 { 0x200 | ((frac >> 13) as u16) } else { 0 };
+    }
+    let e = exp - 112;
+    if e >= 31 {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = frac | 0x800000;
+        let shift = (13 - e) as u32;
+        let mut h = (m >> shift) as u16;
+        let rem = m & ((1u32 << shift) - 1);
+        let halfway = 1u32 << (shift - 1);
+        if rem > halfway || (rem == halfway && h & 1 == 1) {
+            h += 1;
+        }
+        return sign | h;
+    }
+    let mut h = ((e as u16) << 10) | ((frac >> 13) as u16);
+    let rem = frac & 0x1fff;
+    if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+        h += 1;
+    }
+    sign | h
+}
+
+/// bfloat16 encoding of an f64 value (round-to-nearest-even).
+fn bf16_bits(v: f64) -> u16 {
+    // Inf/NaN: payload truncates from the f64 mantissa directly.
+    let vb = v.to_bits();
+    if (vb >> 52) & 0x7ff == 0x7ff {
+        let sign = ((vb >> 48) & 0x8000) as u16;
+        let mant = vb & ((1u64 << 52) - 1);
+        return sign | 0x7f80 | ((mant >> 45) as u16);
+    }
+    let b = (v as f32).to_bits();
+    let lsb = (b >> 16) & 1;
+    let rounded = b.wrapping_add(0x7fff + lsb);
+    (rounded >> 16) as u16
 }
 
 fn directive_name(word: &str) -> &str {
@@ -325,6 +510,88 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
                 }
             }
             Ok(Stmt::Data { size: 16, items, line: line_no })
+        }
+        // `.dc.a`: pointer-sized data (8 bytes except RISC-V 32).
+        "dc.a" => {
+            let size = if arch == Arch::Riscv32 { 4 } else { 8 };
+            let mut items = Vec::new();
+            loop {
+                items.push(DataItem::Expr(t.expr(lineno, numlabels)?));
+                if !t.eat_punct(",") {
+                    break;
+                }
+            }
+            Ok(Stmt::Data { size, items, line: line_no })
+        }
+        // `.weakref alias, target`: the alias names the target.
+        "weakref" => {
+            let alias = match t.bump().cloned() {
+                Some(GTok::Ident(n)) => n,
+                _ => return Err("expected symbol name after .weakref".into()),
+            };
+            if !t.eat_punct(",") {
+                return Err("expected `,' after .weakref symbol".into());
+            }
+            let target = match t.bump().cloned() {
+                Some(GTok::Ident(n)) => n,
+                _ => return Err("expected target symbol after .weakref".into()),
+            };
+            Ok(Stmt::Set {
+                name: alias,
+                value: Expr::Sym(target),
+                line: line_no,
+            })
+        }
+        // Floating-point data: `.float`/`.single` (binary32),
+        // `.double` (binary64), `.tfloat`/`.dc.x` (80-bit x87),
+        // `.hfloat` (binary16), `.bfloat16` (bfloat16). Values are
+        // decimal float literals, integers, `Inf`, or `0x:` hex bit
+        // patterns (left-aligned to the directive width).
+        "tfloat" | "double" | "float" | "single" | "hfloat" | "bfloat16" | "dc.x" => {
+            let width: u32 = match name {
+                "float" | "single" => 32,
+                "double" => 64,
+                "hfloat" | "bfloat16" => 16,
+                _ => 80,
+            };
+            let mut items = Vec::new();
+            loop {
+                items.push(DataItem::Str(float_value_bytes(&mut t, name, width)?));
+                if !t.eat_punct(",") {
+                    break;
+                }
+            }
+            Ok(Stmt::Data { size: 1, items, line: line_no })
+        }
+        // `.dcb.x count, value`: the x87 value repeated count times.
+        "dcb.x" => {
+            let count = const_int(&t.expr(lineno, numlabels)?).ok_or("expected count for .dcb.x")?;
+            if !t.eat_punct(",") {
+                return Err("expected `,' after .dcb.x count".into());
+            }
+            let one = float_value_bytes(&mut t, "tfloat", 80)?;
+            let mut bytes = Vec::new();
+            for _ in 0..count.max(0) {
+                bytes.extend_from_slice(&one);
+            }
+            Ok(Stmt::Data {
+                size: 1,
+                items: vec![DataItem::Str(bytes)],
+                line: line_no,
+            })
+        }
+        // `.ds.x count, fill`: count 10-byte blocks of the fill byte.
+        "ds.x" => {
+            let count = const_int(&t.expr(lineno, numlabels)?).ok_or("expected count for .ds.x")?;
+            if !t.eat_punct(",") {
+                return Err("expected `,' after .ds.x count".into());
+            }
+            let fill = const_int(&t.expr(lineno, numlabels)?).ok_or("expected fill value for .ds.x")?;
+            Ok(Stmt::Data {
+                size: 1,
+                items: vec![DataItem::Str(vec![fill as u8; (count.max(0) as usize) * 10])],
+                line: line_no,
+            })
         }
         d if data_directives(arch).iter().any(|(n, _)| *n == d) => {
             let size = data_directives(arch).iter().find(|(n, _)| *n == d).unwrap().1;
