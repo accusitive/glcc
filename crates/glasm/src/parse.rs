@@ -760,6 +760,8 @@ fn parse_operand(t: &mut Toks) -> Result<Operand, String> {
             mask: -1,
             zero: false,
             bcast: false,
+            bcast_n: 0,
+            mem_size: 0,
             round: -1,
             sae: false,
         };
@@ -813,6 +815,8 @@ fn mem_operand(mem: MemParts, size_bits: Option<u64>) -> Operand {
         mask: -1,
         zero: false,
         bcast: false,
+        bcast_n: 0,
+        mem_size: 0,
         round: -1,
         sae: false,
     };

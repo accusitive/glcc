@@ -43,16 +43,12 @@ i386/ifunc.s
 i386/ilp32/immed64.s
 i386/ilp32/x86-64.s
 i386/immed64.s
-i386/insn-32.s
-i386/insn-64.s
-i386/insn-rex2.s
 i386/intel-expr.s
 i386/intel-suffix.s
 i386/jump16.s
 i386/modrm.s
 i386/movdir-16bit.s
 i386/movrs-inval.s
-i386/mpx-16bit.s
 i386/mpx-add-bnd-prefix.s
 i386/noextreg.s
 i386/nojumps.s
@@ -99,7 +95,6 @@ i386/x86-64-apx-evex-egpr.s
 i386/x86-64-apx-evex-promoted-bad.s
 i386/x86-64-apx-evex-promoted.s
 i386/x86-64-apx_f-evex.s
-i386/x86-64-apx-jmpabs-inval.s
 i386/x86-64-apx-ndd-optimize.s
 i386/x86-64-apx-ndd.s
 i386/x86-64-apx-nf.s
@@ -126,7 +121,6 @@ i386/x86-64-avx512bw.s
 i386/x86-64-avx512bw-wig.s
 i386/x86-64-avx512dq.s
 i386/x86-64-avx512dq_vl.s
-i386/x86-64-avx512f-nondef.s
 i386/x86-64-avx512_fp16.s
 i386/x86-64-avx512_fp16_vl.s
 i386/x86-64-avx512f_vl.s
@@ -168,7 +162,6 @@ i386/x86-64-movsxd-intel64.s
 i386/x86-64-mpx-add-bnd-prefix.s
 i386/x86-64-mpx-branch-1.s
 i386/x86-64-mpx-branch-2.s
-i386/x86-64-mpx.s
 i386/x86-64-mwaitx.s
 i386/x86-64-notrack.s
 i386/x86-64-opcode-inval.s

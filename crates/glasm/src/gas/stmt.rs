@@ -57,7 +57,7 @@ pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &Nu
 
     match &g[i] {
         GTok::Ident(word) if word.starts_with('.') => {
-            out.push(parse_directive(&g[i..], line_no, lineno, numlabels, arch, intel)?);
+            out.push(parse_directive(&g[i..], line_no, lineno, numlabels, arch, intel, bits)?);
         }
         GTok::Ident(word) if !intel && is_far_mnemonic(word) => {
             out.extend(parse_ljmp(&g[i..], line_no, lineno, numlabels, bits, gcc16, noprefix, arch_name, equ_defs)?);

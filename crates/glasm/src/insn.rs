@@ -131,6 +131,10 @@ pub struct Operand {
     pub zero: bool,
     /// EVEX broadcast `{1toN}` on this operand.
     pub bcast: bool,
+    /// Broadcast factor N of `{1toN}` (0 when not broadcast).
+    pub bcast_n: u32,
+    /// Explicit Intel size-word byte size (`dword` = 4, ...), 0 if none.
+    pub mem_size: u8,
     /// EVEX embedded rounding `{rn-sae}` etc: 0=rn, 1=rd, 2=ru, 3=rz.
     pub round: i8,
     /// EVEX `{sae}` suppress-all-exceptions on this operand.
@@ -151,6 +155,8 @@ impl Operand {
             mask: -1,
             zero: false,
             bcast: false,
+            bcast_n: 0,
+            mem_size: 0,
             round: -1,
             sae: false,
         }
@@ -169,6 +175,8 @@ impl Operand {
             mask: -1,
             zero: false,
             bcast: false,
+            bcast_n: 0,
+            mem_size: 0,
             round: -1,
             sae: false,
         }

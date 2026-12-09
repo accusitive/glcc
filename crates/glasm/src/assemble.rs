@@ -941,12 +941,12 @@ fn run_pass(
                 let disp_shift = *disp_shift;
                 let start = cur_off;
                 // Immediates first (their sizes feed RIP-relative layout).
-                let mut imm_items: Vec<(Option<i64>, Option<RValue>, usize)> = Vec::new();
+                let mut imm_items: Vec<(Option<i64>, Option<RValue>, usize, Option<bool>)> = Vec::new();
                 let mut imm_total: usize = 0;
                 for (e, hint) in imm.iter() {
                     match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
                         Ok(RValue::Const(v)) => {
-                            let sz = hint.map(|h| h as usize).unwrap_or_else(|| {
+                            let sz = hint.map(|h| (h & 0x7f) as usize).unwrap_or_else(|| {
                                 if (-128..=255).contains(&v) {
                                     1
                                 } else if (-32768..=65535).contains(&v) {
@@ -957,12 +957,13 @@ fn run_pass(
                                     8
                                 }
                             });
-                            imm_items.push((Some(v), None, sz));
+                            imm_items.push((Some(v), None, sz, None));
                             imm_total += sz;
                         }
                         Ok(v) => {
-                            let sz = hint.map(|h| h as usize).unwrap_or(4);
-                            imm_items.push((None, Some(v), sz));
+                            let sz = hint.map(|h| (h & 0x7f) as usize).unwrap_or(4);
+                            let signed = hint.map(|h| h & 0x80 != 0);
+                            imm_items.push((None, Some(v), sz, signed));
                             imm_total += sz;
                         }
                         Err(m) => errors.push(AsmError { line: *line, msg: m }),
@@ -1072,7 +1073,7 @@ fn run_pass(
                                     }
                                     (Ok(v), _) => {
                                         let rel_base = ((cur_off - start) as usize + disp_size + imm_size) as u32;
-                                        insn_raw_fixup(&mut fixups, sections.as_mut_slice(), cur_sect, &mut cur_off, v.clone(), disp_size as u8, *rel, at, rel_base);
+                                        insn_raw_fixup(&mut fixups, sections.as_mut_slice(), cur_sect, &mut cur_off, v.clone(), disp_size as u8, *rel, at, rel_base, 0, false);
                                     }
                                     (Err(m), _) => {
                                         errors.push(AsmError { line: *line, msg: m.clone() });
@@ -1086,7 +1087,7 @@ fn run_pass(
                         }
                     }
                 }
-                for (imm_const, imm_val, sz) in imm_items {
+                for (imm_const, imm_val, sz, signed) in imm_items {
                     if let Some(v) = imm_const {
                         for i in 0..sz {
                             sections[cur_sect].data.push((v >> (i * 8)) as u8);
@@ -1094,7 +1095,11 @@ fn run_pass(
                         }
                     } else if let Some(v) = imm_val {
                         let at = (cur_off - start) as u32;
-                        insn_raw_fixup(&mut fixups, sections.as_mut_slice(), cur_sect, &mut cur_off, v, sz as u8, false, at, at);
+                        let (field_kind, rel32s) = match signed {
+                            Some(s) => (2, s),
+                            None => (0, false),
+                        };
+                        insn_raw_fixup(&mut fixups, sections.as_mut_slice(), cur_sect, &mut cur_off, v, sz as u8, false, at, at, field_kind, rel32s);
                     }
                 }
                 prev_insn.insert(cur_sect, true);
@@ -1169,7 +1174,7 @@ fn emit_fill(sections: &mut [Section], sect: usize, cur_off: &mut i64, mut pad: 
 /// Manual fixup for `.insn` fields (tagged with a dummy instruction
 /// index so instruction-field reloc types apply).
 #[allow(clippy::too_many_arguments)]
-fn insn_raw_fixup(fixups: &mut Vec<Fixup>, sections: &mut [Section], cur_sect: usize, cur_off: &mut i64, val: RValue, size: u8, pcrel: bool, at: u32, rel_base: u32) {
+fn insn_raw_fixup(fixups: &mut Vec<Fixup>, sections: &mut [Section], cur_sect: usize, cur_off: &mut i64, val: RValue, size: u8, pcrel: bool, at: u32, rel_base: u32, field_kind: u8, rel32s: bool) {
     fixups.push(Fixup {
         section: cur_sect,
         offset: *cur_off,
@@ -1180,8 +1185,8 @@ fn insn_raw_fixup(fixups: &mut Vec<Fixup>, sections: &mut [Section], cur_sect: u
         rel_base,
         layout: FieldLayout::Flat,
         insn: Some(usize::MAX),
-        field_kind: 0,
-        rel32s: false,
+        field_kind,
+        rel32s,
     });
     for _ in 0..size {
         sections[cur_sect].data.push(0);

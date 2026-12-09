@@ -1419,6 +1419,8 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                     mask: -1,
                     zero: false,
                     bcast: false,
+                    bcast_n: 0,
+                    mem_size: 0,
                     round: -1,
                     sae: false,
                 };
@@ -2289,9 +2291,23 @@ fn intel_mem_operand(seg: i32, base: Option<i32>, index: Option<(i32, u8)>, disp
         mask: -1,
         zero: false,
         bcast: false,
+        bcast_n: 0,
+        mem_size: 0,
         round: -1,
         sae: false,
     };
+    if let Some(bits) = mem_size {
+        operand.mem_size = match bits & op::SIZE_MASK {
+            x if x == op::BITS8 => 1,
+            x if x == op::BITS16 => 2,
+            x if x == op::BITS32 => 4,
+            x if x == op::BITS64 => 8,
+            x if x == op::BITS128 => 16,
+            x if x == op::BITS256 => 32,
+            x if x == op::BITS512 => 64,
+            _ => 0,
+        };
+    }
     match (basereg, index) {
         (b, Some((ir, _))) if b >= 0 => operand.ty &= (regs::flags(b as usize) | regs::flags(ir as usize)) | !op::RN_L16,
         (b, _) if b >= 0 => operand.ty &= regs::flags(b as usize) | !op::RN_L16,
@@ -2857,7 +2873,10 @@ pub(crate) fn parse_evex_decorators(t: &mut GToks, operand: &mut Operand) -> Res
                 }
                 Some(GTok::Ident(name)) if name == "z" => operand.zero = true,
                 Some(GTok::Ident(name)) if name == "sae" => operand.sae = true,
-                Some(GTok::Ident(name)) if name.starts_with("1to") => operand.bcast = true,
+                Some(GTok::Ident(name)) if name.starts_with("1to") => {
+                    operand.bcast = true;
+                    operand.bcast_n = name[3..].parse().unwrap_or(0);
+                }
                 Some(GTok::Ident(name)) if name.len() >= 2 && name.starts_with('k') && name[1..].bytes().all(|b| b.is_ascii_digit()) => {
                     let r = regs::lookup(&name).ok_or_else(|| format!("unknown register `{name}'"))?;
                     operand.mask = r as i32;
