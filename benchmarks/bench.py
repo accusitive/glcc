@@ -89,6 +89,8 @@ def main():
                 print(f"  !! {case}/{name}: {e}")
                 row[name] = {"error": str(e)}
         results[case] = row
+        if "stdout" in row.get("glcc", {}) and "stdout" in row.get("gcc", {}) and row["glcc"]["stdout"] != row["gcc"]["stdout"]:
+            print(f"  !! {case}/glcc output mismatch: {row['glcc']['stdout']!r} != gcc {row['gcc']['stdout']!r}")
         g = row.get("glcc", {}).get("time"); c = row.get("gcc", {}).get("time")
         ratio = f"{g/c:5.2f}x" if g and c else "  ?  "
         cells = []

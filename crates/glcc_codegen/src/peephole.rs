@@ -229,6 +229,179 @@ pub fn drop_redundant_vec_copies(f: &mut MFunction, isa: &'static dyn TargetIsa)
     }
 }
 
+/// Drop post-RA instructions whose result is never read.
+///
+/// Selection materializes every constant into a register even when
+/// the consumer's encoding takes the immediate directly, leaving
+/// `mov $5, %eax` definitions whose value dies unused (entry blocks
+/// are full of them, and a recursive leaf pays for several per
+/// call). A liveness pass over physical registers finds them: an
+/// instruction is dropped when it is a plain copy, a spill reload,
+/// or a pure materialization (`is_pure_materialize_op` — mov-imm and
+/// lea on x86-64), its destination is dead at that point, and it
+/// carries no other role (branch, call, asm). Dropping a copy also
+/// drops its source from the live set, so chains of dead copies
+/// collapse in the same backward scan.
+///
+/// The frame and stack pointers are seeded live-out of every block:
+/// frame-index memory operands name the frame pointer implicitly
+/// (resolved only at frame expansion), so neither register's setup
+/// may be collected.
+pub fn drop_dead_moves(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    use crate::machine::OpId;
+    // Inline asm and any leftover virtual register make the physical
+    // liveness below unsound; both are absent in the normal pipeline
+    // at this point, but bail rather than guess. (Branch arguments
+    // stay as vregs after RA, but they are inert there: the edge
+    // moves the allocator inserted carry the values, and successor
+    // blocks read physical registers directly.)
+    let bail = f.blocks.iter().any(|b| {
+        b.insts.iter().any(|i| {
+            i.asm.is_some()
+                || i.ops.iter().any(|op| matches!(op, Operand::Reg(Reg::V(_)) | Operand::FixedReg(Reg::V(_), _)))
+                || (i.op.is_pseudo()
+                    && !matches!(i.op, OpId::MOVE | OpId::SPILL | OpId::RELOAD | OpId::RET | OpId::JMP | OpId::NOP | OpId::UNREACHABLE))
+        })
+    });
+    if bail {
+        return;
+    }
+
+    let reginfo = isa.reginfo();
+    let nreg = reginfo.pregs.len();
+    let frame_ptr = reginfo.frame_ptr;
+    let stack_ptr = reginfo.stack_ptr;
+    let idx = |p: crate::machine::PReg| reginfo.preg_index(p);
+
+    // Per-block upward-exposed uses and all defs, for the liveness
+    // fixpoint. Register indices are dense positions in `pregs`.
+    let nb = f.blocks.len();
+    let mut up_use = vec![vec![false; nreg]; nb];
+    let mut all_def = vec![vec![false; nreg]; nb];
+    for (bi, block) in f.blocks.iter().enumerate() {
+        let mut defined = vec![false; nreg];
+        for inst in &block.insts {
+            let (defs, uses) = inst_regs(isa, inst, frame_ptr);
+            for u in uses {
+                let i = idx(u);
+                if !defined[i] {
+                    up_use[bi][i] = true;
+                }
+            }
+            for d in defs {
+                let i = idx(d);
+                defined[i] = true;
+                all_def[bi][i] = true;
+            }
+        }
+    }
+
+    let seed = |set: &mut [bool]| {
+        set[idx(frame_ptr)] = true;
+        set[idx(stack_ptr)] = true;
+    };
+    let mut live_in = vec![vec![false; nreg]; nb];
+    let mut live_out = vec![vec![false; nreg]; nb];
+    for set in &mut live_out {
+        seed(set);
+    }
+    loop {
+        let mut changed = false;
+        for bi in (0..nb).rev() {
+            let mut new_out = vec![false; nreg];
+            seed(&mut new_out);
+            for &succ in f.blocks[bi].succs.iter().chain(&f.blocks[bi].unwind_succs) {
+                let s = succ as usize;
+                if s < nb {
+                    for i in 0..nreg {
+                        new_out[i] |= live_in[s][i];
+                    }
+                }
+            }
+            let mut new_in = up_use[bi].clone();
+            for i in 0..nreg {
+                if new_out[i] && !all_def[bi][i] {
+                    new_in[i] = true;
+                }
+            }
+            if new_in != live_in[bi] || new_out != live_out[bi] {
+                live_in[bi] = new_in;
+                live_out[bi] = new_out;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    for (bi, block) in f.blocks.iter_mut().enumerate() {
+        let mut live = live_out[bi].clone();
+        let mut keep = vec![true; block.insts.len()];
+        for (ii, inst) in block.insts.iter().enumerate().rev() {
+            let candidate = (inst.op == OpId::MOVE || inst.op == OpId::RELOAD || isa.is_pure_materialize_op(inst.op))
+                && inst.branch.is_none()
+                && inst.call_args.is_none()
+                && inst.eh_unwind.is_none()
+                && inst.jump_table.is_none();
+            let dead = candidate
+                && matches!(&inst.ops[..], [Operand::Reg(Reg::P(p)), ..] if *p != frame_ptr && *p != stack_ptr && !live[idx(*p)]);
+            if dead {
+                keep[ii] = false;
+                continue;
+            }
+            let (defs, uses) = inst_regs(isa, inst, frame_ptr);
+            for d in defs {
+                live[idx(d)] = false;
+            }
+            for u in uses {
+                live[idx(u)] = true;
+            }
+        }
+        if keep.iter().any(|k| !k) {
+            block.insts = std::mem::take(&mut block.insts).into_iter().zip(keep).filter_map(|(inst, k)| k.then_some(inst)).collect();
+        }
+    }
+}
+
+/// Physical registers one instruction defines and reads. Definitions
+/// come from the opcode table's def slots (plus a call's clobber
+/// list); tied two-address slots appear as both (their use sits in
+/// its own operand slot). A frame-index memory base reads the frame
+/// pointer.
+pub(crate) fn inst_regs(isa: &'static dyn TargetIsa, inst: &MInst, frame_ptr: crate::machine::PReg) -> (Vec<crate::machine::PReg>, Vec<crate::machine::PReg>) {
+    let mut defs = Vec::new();
+    let mut uses = Vec::new();
+    for (k, op) in inst.ops.iter().enumerate() {
+        let is_def = operand_is_def(isa, inst, k);
+        match op {
+            Operand::Reg(Reg::P(p)) | Operand::FixedReg(Reg::P(p), _) => {
+                if is_def {
+                    defs.push(*p);
+                } else {
+                    uses.push(*p);
+                }
+            }
+            Operand::Mem(m) => {
+                for r in [m.base, m.index] {
+                    if let Some(Reg::P(p)) = r {
+                        uses.push(p);
+                    }
+                }
+                if matches!(m.base, Some(Reg::FI(_))) {
+                    uses.push(frame_ptr);
+                }
+            }
+            _ => {}
+        }
+    }
+    let spec = isa.opcodes().spec(inst.op);
+    if spec.flags.call {
+        defs.extend(spec.flags.clobbers.iter().copied());
+    }
+    (defs, uses)
+}
+
 /// `(dst, src)` when `inst` is a whole-register copy between two
 /// physical registers of the same class.
 fn copy_of(inst: &MInst) -> Option<(crate::machine::PReg, crate::machine::PReg)> {
@@ -479,7 +652,9 @@ pub fn bypass_forwarding_blocks(f: &mut MFunction) {
 /// load immediately followed by its single use is folded, so the access
 /// stays exactly where it was.
 pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
-    let Some(load) = isa.load_op() else { return };
+    if isa.load_op().is_none() {
+        return;
+    }
 
     let mut uses: HashMap<VReg, u32> = HashMap::new();
     for block in &f.blocks {
@@ -515,7 +690,7 @@ pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         let mut i = 0;
         while i + 1 < block.insts.len() {
             let (result, mem, width) = match (&block.insts[i].op, &block.insts[i].ops[..]) {
-                (op, [Operand::Reg(Reg::V(v)), Operand::Mem(m)]) if *op == load => (*v, m.clone(), block.insts[i].width),
+                (op, [Operand::Reg(Reg::V(v)), Operand::Mem(m)]) if isa.is_load_op(*op) => (*v, m.clone(), block.insts[i].width),
                 _ => {
                     i += 1;
                     continue;

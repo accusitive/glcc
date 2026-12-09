@@ -1412,7 +1412,7 @@ fn inline_asm_wrappers_become_assembler_text() {
 #[test]
 fn native_divide_sign_extends_narrow_operands() {
     let src = "int d10(int x) { return x / 10; }\nlong ds(short x) { return (long)x / 3; }\n";
-    let (mir, _) = lower_source_to_mir(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native).expect("lower");
+    let (mir, _) = lower_source_to_mir(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native, false).expect("lower");
     let out = glcc_codegen::emit_module(&mir, glcc_codegen::Arch::X86_64).expect("emit");
     // The divide always runs at 64 bits, so a narrow dividend must
     // be canonicalized first: without the movsxd, cqo consumes the

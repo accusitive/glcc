@@ -25,7 +25,7 @@ use crate::pass::FunctionPass;
 use super::DomInfo;
 use super::int_const;
 use super::licm;
-use super::loopvec::affine::{Affine, affine_of};
+use super::loopvec::affine::affine_of_with_inv;
 
 /// Replace affine loop addresses with bumped pointer phis.
 #[derive(Default)]
@@ -61,14 +61,23 @@ fn dominates(func: &Function, dom: &DomInfo, a: Block, b: Block) -> bool {
 }
 
 /// One address family: every load/store address in the loop with the
-/// same (base, constant offset, stride) affine form.
+/// same (base, invariant term, stride) affine form. Addresses that
+/// differ only by a constant offset share one pointer phi (the
+/// family's minimum offset); the constant difference becomes a
+/// small add at the address site, which machine address folding
+/// absorbs into the load's displacement. One phi per *stride*, not
+/// per field, keeps struct-field loops (`b[j].x`, `b[j].y`, ...)
+/// from paying a pointer bump per field.
 struct Family {
     root: Option<Value>,
     root_int: Option<Value>,
+    inv: Option<Value>,
+    /// Minimum `base_off` over the family's addresses.
     base_off: i64,
     coeff: i64,
     ty: Ty,
-    addrs: Vec<Value>,
+    /// `(address value, its own base_off)`.
+    addrs: Vec<(Value, i64)>,
 }
 
 fn reduce_one(func: &mut Function) -> bool {
@@ -90,9 +99,10 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
     if func.blocks[header].lpad.is_some() || func.blocks[header].params.is_empty() {
         return false;
     }
-    // Vector loops already address from a swept base the vectorizer
-    // chose; pointer phis there only add live ranges the allocator
-    // must carry across the vector body.
+    // Vector loops keep the indexed addressing the vectorizer
+    // chose: pointer phis there add bumps and live ranges across
+    // the vector body, and even two families measured slower
+    // (saxpy/copy) than the scaled-index form.
     let is_vector_loop = func.blocks[header].params.iter().any(|&p| matches!(func.values[p].ty, Ty::Vector { .. }))
         || set.iter().any(|&b| {
             func.blocks[b]
@@ -114,10 +124,23 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
         return false;
     }
     let latch = latches[0];
-    let Terminator::Br { dest, args: back_args } = func.blocks[latch].term.clone().unwrap_or(Terminator::Unreachable) else {
-        return false;
+    // The latch either branches straight back (`Br`), or is a rotated
+    // bottom-tested loop whose conditional exits on one arm and
+    // continues on the other. The header arm's arguments are the
+    // back-edge values either way.
+    #[derive(Clone, Copy, PartialEq)]
+    enum LatchArm {
+        Br,
+        CondBrThen,
+        CondBrElse,
+    }
+    let (back_args, latch_arm) = match &func.blocks[latch].term {
+        Some(Terminator::Br { dest, args }) if *dest == header => (args.clone(), LatchArm::Br),
+        Some(Terminator::CondBr { then_block, else_block, then_args, else_args, .. }) if *then_block == header && *else_block != header => (then_args.clone(), LatchArm::CondBrThen),
+        Some(Terminator::CondBr { then_block, else_block, then_args: _, else_args, .. }) if *else_block == header && *then_block != header => (else_args.clone(), LatchArm::CondBrElse),
+        _ => return false,
     };
-    if dest != header || back_args.len() != func.blocks[header].params.len() {
+    if back_args.len() != func.blocks[header].params.len() {
         return false;
     }
     // The induction variable: a header parameter stepped by a
@@ -178,7 +201,7 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
         }
     }
     for addr in addrs {
-        let Some(aff) = affine_of(func, addr, iv_value, &in_loop) else { continue };
+        let Some(aff) = affine_of_with_inv(func, addr, iv_value, in_loop) else { continue };
         if aff.iv_coeff == 0 || (aff.root.is_none() && aff.root_int.is_none()) {
             continue;
         }
@@ -189,15 +212,19 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
             continue;
         }
         let ty = func.values[addr].ty.clone();
-        match families.iter_mut().find(|f: &&mut Family| f.root == aff.root && f.root_int == aff.root_int && f.base_off == aff.base_off && f.coeff == aff.iv_coeff && f.ty == ty) {
-            Some(f) => f.addrs.push(addr),
+        match families.iter_mut().find(|f: &&mut Family| f.root == aff.root && f.root_int == aff.root_int && f.inv == aff.inv && f.coeff == aff.iv_coeff && f.ty == ty) {
+            Some(f) => {
+                f.base_off = f.base_off.min(aff.base_off);
+                f.addrs.push((addr, aff.base_off));
+            }
             None => families.push(Family {
                 root: aff.root,
                 root_int: aff.root_int,
+                inv: aff.inv,
                 base_off: aff.base_off,
                 coeff: aff.iv_coeff,
                 ty,
-                addrs: vec![addr],
+                addrs: vec![(addr, aff.base_off)],
             }),
         }
     }
@@ -242,6 +269,14 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
             if !base_ok {
                 return false;
             }
+            // Same for the invariant term (a row offset): the init
+            // computation in `pred` must be able to name it. A pure
+            // constant base needs none.
+            if let Some(v) = fam.inv
+                && !value_block(func, v).is_some_and(|b| dominates(func, dom, b, pred))
+            {
+                return false;
+            }
         }
     }
 
@@ -256,8 +291,19 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
         });
         func.blocks[header].params.push(q);
         new_params.push(q);
-        for &addr in &fam.addrs {
-            remap.insert(addr, q);
+        for &(addr, off) in &fam.addrs {
+            if off == fam.base_off {
+                remap.insert(addr, q);
+            } else {
+                // Differing constant offset: `q + delta` computed at
+                // the address's own site (right after its definition,
+                // so every use still sees it). Integer adds reassociate
+                // freely; the machine folder absorbs the constant
+                // into the access displacement.
+                let delta = push_const(func, 64, (off - fam.base_off) as i128);
+                let adj = offset_value(func, addr, q, delta, &fam.ty);
+                remap.insert(addr, adj);
+            }
         }
     }
     // Entry-edge initializers, appended to each entry terminator.
@@ -273,9 +319,15 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
         let bumped = push_inst(func, latch, InstKind::IntToPtr(stride), fam.ty.clone(), None);
         bumps.push(bumped);
     }
-    // Latch terminator: original back args plus the bumps.
-    if let Some(Terminator::Br { args, .. }) = &mut func.blocks[latch].term {
-        args.extend(bumps.iter().copied());
+    // Latch terminator: original back args plus the bumps, on
+    // whichever arm continues the loop. Bumps are pure arithmetic
+    // appended to the latch block, so a rotated loop also computes
+    // them on its final (exit) iteration -- dead there, harmless.
+    match (&mut func.blocks[latch].term, latch_arm) {
+        (Some(Terminator::Br { args, .. }), LatchArm::Br) => args.extend(bumps.iter().copied()),
+        (Some(Terminator::CondBr { then_args, .. }), LatchArm::CondBrThen) => then_args.extend(bumps.iter().copied()),
+        (Some(Terminator::CondBr { else_args, .. }), LatchArm::CondBrElse) => else_args.extend(bumps.iter().copied()),
+        _ => unreachable!("latch terminator shape checked above"),
     }
     // Point the family's in-loop uses at the phis.
     func.remap_operands(&remap);
@@ -325,6 +377,59 @@ fn push_inst(func: &mut Function, block: Block, kind: InstKind, ty: Ty, loc: Opt
     func.values[result].def = Def::Inst(inst);
     func.blocks[block].insts.push(inst);
     result
+}
+
+/// `ptrtoint(phi) + delta` as a pointer, inserted immediately after
+/// `addr`'s defining instruction so all of `addr`'s uses (which the
+/// definition dominates) see the adjusted value.
+fn offset_value(func: &mut Function, addr: Value, phi: Value, delta: Value, ty: &Ty) -> Value {
+    let Def::Inst(def_inst) = func.values[addr].def else {
+        unreachable!("family addresses are defined by instructions");
+    };
+    let block = func.insts[def_inst].block;
+    // Build the three instructions, then splice them in order.
+    let as_int = func.values.push(ValueData {
+        ty: Ty::int(64),
+        def: Def::Inst(Inst::from_usize(func.insts.len())),
+    });
+    let i1 = func.insts.push(InstData {
+        block,
+        kind: InstKind::PtrToInt(phi),
+        result: Some(as_int),
+        loc: None,
+    });
+    func.values[as_int].def = Def::Inst(i1);
+    let added = func.values.push(ValueData {
+        ty: Ty::int(64),
+        def: Def::Inst(Inst::from_usize(func.insts.len())),
+    });
+    let i2 = func.insts.push(InstData {
+        block,
+        kind: InstKind::Add(as_int, delta),
+        result: Some(added),
+        loc: None,
+    });
+    func.values[added].def = Def::Inst(i2);
+    let ptr = func.values.push(ValueData {
+        ty: ty.clone(),
+        def: Def::Inst(Inst::from_usize(func.insts.len())),
+    });
+    let i3 = func.insts.push(InstData {
+        block,
+        kind: InstKind::IntToPtr(added),
+        result: Some(ptr),
+        loc: None,
+    });
+    func.values[ptr].def = Def::Inst(i3);
+    let pos = func.blocks[block]
+        .insts
+        .iter()
+        .position(|&i| i == def_inst)
+        .expect("defining inst is in its block");
+    for (n, inst) in [i1, i2, i3].iter().enumerate() {
+        func.blocks[block].insts.insert(pos + 1 + n, *inst);
+    }
+    ptr
 }
 
 /// Append phi initializers to every edge of `pred`'s terminator that
@@ -382,12 +487,14 @@ fn init_value(func: &mut Function, pred: Block, fam: &Family, init_iv: Value) ->
     // Constant IV folds the whole offset.
     if let Some((_, c)) = int_const(func, init_iv) {
         let off = fam.base_off + (c * fam.coeff as i128) as i64;
-        let addr = if off == 0 {
-            base
-        } else {
+        let mut addr = base;
+        if let Some(inv) = fam.inv {
+            addr = push_inst(func, pred, InstKind::Add(addr, inv), Ty::int(64), None);
+        }
+        if off != 0 {
             let off_v = push_const(func, 64, off as i128);
-            push_inst(func, pred, InstKind::Add(base, off_v), Ty::int(64), None)
-        };
+            addr = push_inst(func, pred, InstKind::Add(addr, off_v), Ty::int(64), None);
+        }
         return push_inst(func, pred, InstKind::IntToPtr(addr), fam.ty.clone(), None);
     }
     // Widen the IV to 64 bits (`sext` for narrow signed types; the
@@ -405,6 +512,10 @@ fn init_value(func: &mut Function, pred: Block, fam: &Family, init_iv: Value) ->
     };
     let scaled = scale_value(func, pred, iv64, fam.coeff);
     let with_iv = push_inst(func, pred, InstKind::Add(scaled, base), Ty::int(64), None);
+    let with_iv = match fam.inv {
+        Some(inv) => push_inst(func, pred, InstKind::Add(with_iv, inv), Ty::int(64), None),
+        None => with_iv,
+    };
     let addr = if fam.base_off == 0 {
         with_iv
     } else {

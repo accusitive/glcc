@@ -58,6 +58,27 @@ struct TextBuilder {
     prologue_ends: Vec<u32>,
 }
 
+/// Pad `data` with NOPs to a 16-byte boundary. Hot loops are
+/// short; whether one straddles a fetch block decides how fast the
+/// front end feeds it, an effect worth tens of percent on
+/// loop-buffer-bound code. Fixed-width targets keep their
+/// instruction alignment (their lengths are multiples of the
+/// pattern size by construction).
+fn pad_nops(data: &mut Vec<u8>, isa: &'static dyn TargetIsa) {
+    let pat: &[u8] = match isa.name() {
+        "x86_64" => &[0x90],
+        "aarch64" => &[0x1f, 0x20, 0x03, 0xd5],
+        "ppc64" => &[0x60, 0, 0, 0],
+        other => panic!("pad_nops: no NOP pattern for target `{other}`; add one when adding the target"),
+    };
+    debug_assert_eq!(data.len() % pat.len(), 0, "fixed-width target lengths stay pattern-aligned");
+    let mut i = 0;
+    while data.len() % 16 != 0 {
+        data.push(pat[i % pat.len()]);
+        i += 1;
+    }
+}
+
 impl TextBuilder {
     fn new() -> Self {
         TextBuilder {
@@ -186,6 +207,10 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             printer.function(&mf, isa);
         }
         let sym = func_syms[fi.index()].expect("function symbol");
+        // Functions start 16-byte aligned so the per-loop padding in
+        // `encode_function` (offsets relative to the function) is
+        // also absolute alignment in the section.
+        pad_nops(&mut asm.sections[0].data, isa);
         let start = asm.sections[0].data.len() as u32;
         func_text_offset[fi.index()] = Some(start);
         let mut tb = TextBuilder::new();
@@ -333,6 +358,8 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
         crate::peephole::drop_self_moves(&mut mf, isa);
         crate::peephole::drop_redundant_vec_copies(&mut mf, isa);
         crate::peephole::drop_self_tests(&mut mf, isa);
+        crate::peephole::drop_dead_moves(&mut mf, isa);
+        crate::sched::schedule(&mut mf, isa);
         crate::peephole::bypass_forwarding_blocks(&mut mf);
         sel::set_fallthrough(&mut mf);
     }
@@ -357,7 +384,22 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
 
 fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuilder) {
     let prologue_len = f.frame.prologue_len as usize;
+    // A block with a successor edge from itself or a later block is
+    // a loop header in layout order; align those to 16 bytes (see
+    // `pad_nops`). The entry block is never padded (the function
+    // symbol must point at its first instruction).
+    let mut is_header = vec![false; f.blocks.len()];
+    for (j, b) in f.blocks.iter().enumerate() {
+        for &s in &b.succs {
+            if (s as usize) <= j {
+                is_header[s as usize] = true;
+            }
+        }
+    }
     for (block_index, block) in f.blocks.iter().enumerate() {
+        if block_index > 0 && is_header[block_index] {
+            pad_nops(&mut tb.text, isa);
+        }
         tb.block_offsets.push(tb.text.len() as u32);
         for (inst_index, inst) in block.insts.iter().enumerate() {
             let inst_start = tb.text.len() as u32;

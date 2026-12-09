@@ -214,6 +214,10 @@ impl TargetIsa for X64 {
         Some(op_id(Op::Load))
     }
 
+    fn is_load_op(&self, op: OpId) -> bool {
+        !op.is_pseudo() && matches!(op_of(op), Op::Load | Op::MovssL | Op::MovsdL | Op::MovupsL)
+    }
+
     fn wide_float_load_op(&self) -> Option<OpId> {
         Some(op_id(Op::MovupsL))
     }
@@ -226,8 +230,20 @@ impl TargetIsa for X64 {
             // `op r/m, imm` (CMP) reads the first operand from memory.
             Op::CmpI => Some(0),
             // `op r, r/m` forms write the register field and read the
-            // second operand from the r/m field.
+            // second operand from the r/m field. The scalar SSE binops
+            // share the encoding shape (`Sse reg_slot 0, rm_slot 2`),
+            // so a load feeding their right operand folds the same
+            // way: `mulsd (%rax), %xmm0` instead of a separate load.
+            // The packed (PS/PD, integer vector) forms are excluded:
+            // their memory operand must be 16-byte aligned (#GP
+            // otherwise), and a computed address cannot prove that
+            // here -- the unaligned `movups` load they replace could.
             Op::AddRR | Op::SubRR | Op::AndRR | Op::OrRR | Op::XorRR | Op::ImulRR => Some(2),
+            Op::AddSS | Op::AddSD | Op::SubSS | Op::SubSD | Op::MulSS | Op::MulSD | Op::DivSS | Op::DivSD => Some(2),
+            // Unary SSE forms read their only source from the r/m
+            // field (`sqrtss (%rax), %xmm0`, `ucomisd (%rax), %xmm0`).
+            Op::SqrtSS | Op::SqrtSD | Op::CvtSi2ss | Op::CvtSi2sd | Op::CvtSS2si | Op::CvtSD2si | Op::CvtSS2sd | Op::CvtSD2ss => Some(1),
+            Op::UcomisS | Op::UcomisD => Some(1),
             // The extending moves (`movsx`/`movzx`/`movsxd`) read their
             // source from the same r/m field, so a load can fold into
             // them: `movslq (%rax), %rcx`.
@@ -249,6 +265,98 @@ impl TargetIsa for X64 {
             };
         }
         inst.width
+    }
+
+    fn is_pure_materialize_op(&self, op: OpId) -> bool {
+        !op.is_pseudo() && matches!(op_of(op), Op::MovRI | Op::MovRI64 | Op::Lea)
+    }
+
+    /// Generic x86-64 latencies (Skylake/Zen-class): L1 loads ~4,
+    /// FP mul ~4, add ~3-4, div/sqrt in the teens, integer div in
+    /// the twenties. Only the scheduler's critical-path priorities
+    /// consume these; exactness does not matter.
+    fn op_latency(&self, op: OpId) -> u8 {
+        if op.is_pseudo() {
+            return 1;
+        }
+        match op_of(op) {
+            Op::Load | Op::MovssL | Op::MovsdL | Op::MovupsL => 4,
+            Op::Movzx8 | Op::Movzx16 | Op::Movsx8 | Op::Movsx16 | Op::Movsxd => 3,
+            Op::AddSS | Op::AddSD | Op::AddPS | Op::AddPD | Op::SubSS | Op::SubSD | Op::SubPS | Op::SubPD => 3,
+            Op::MulSS | Op::MulSD | Op::MulPS | Op::MulPD => 4,
+            Op::DivSS | Op::DivSD | Op::DivPS | Op::DivPD => 12,
+            Op::SqrtSS | Op::SqrtSD => 12,
+            Op::CvtSi2ss | Op::CvtSi2sd | Op::CvtSS2si | Op::CvtSD2si | Op::CvtSS2sd | Op::CvtSD2ss => 3,
+            Op::ImulRR | Op::ImulI | Op::MulQU | Op::MulQS => 3,
+            Op::DivQU | Op::DivQS | Op::RemQU | Op::RemQS => 24,
+            Op::Bsf | Op::Bsr => 3,
+            _ => 1,
+        }
+    }
+
+    /// GP arithmetic/logic/shift/compare ops write flags; conditional
+    /// branches, setcc and cmov read them; `ucomis` writes them.
+    /// Everything else (FP arithmetic, moves, loads/stores, packed
+    /// SIMD) leaves flags alone.
+    fn op_accesses_flags(&self, op: OpId) -> bool {
+        if op.is_pseudo() {
+            return false;
+        }
+        matches!(
+            op_of(op),
+            Op::AddRR
+                | Op::SubRR
+                | Op::AndRR
+                | Op::OrRR
+                | Op::XorRR
+                | Op::AddI
+                | Op::SubI
+                | Op::AndI
+                | Op::OrI
+                | Op::XorI
+                | Op::CmpRR
+                | Op::CmpI
+                | Op::TestRR
+                | Op::ImulRR
+                | Op::ImulI
+                | Op::Neg
+                | Op::Not
+                | Op::ShlI
+                | Op::ShrI
+                | Op::SarI
+                | Op::ShlCl
+                | Op::ShrCl
+                | Op::SarCl
+                | Op::MulQU
+                | Op::MulQS
+                | Op::DivQU
+                | Op::DivQS
+                | Op::RemQU
+                | Op::RemQS
+                | Op::XorSelf
+                | Op::Bsf
+                | Op::Bsr
+                | Op::Cmpxchg
+                | Op::UcomisS
+                | Op::UcomisD
+                | Op::Jcc
+                | Op::Setcc
+                | Op::Cmov
+                // Push/pop adjust rsp (implicit, not in their operand
+                // lists), so the scheduler keeps them fixed.
+                | Op::Push
+                | Op::Pop
+        )
+    }
+
+    fn is_memory_op(&self, op: OpId) -> bool {
+        if op.is_pseudo() {
+            return false;
+        }
+        matches!(
+            op_of(op),
+            Op::Load | Op::Store | Op::MovssL | Op::MovssS | Op::MovsdL | Op::MovsdS | Op::MovupsL | Op::MovupsS | Op::Cmpxchg | Op::Xchg | Op::Push | Op::Pop | Op::MovGs58 | Op::MovFs0
+        )
     }
 
     fn rematerialize(&self, inst: &MInst) -> Option<MInst> {

@@ -19,6 +19,15 @@ use super::regs;
 use super::tables::{Op, op_id};
 use super::vaarg::{va_arg, va_start};
 
+/// Whether a MIR value is produced directly by a load. Two-address
+/// FP binops tie their destination to the left operand, so for the
+/// commutative forms selection prefers the loaded operand on the
+/// left: it lands in the destination register with no copy of the
+/// other operand.
+pub(super) fn is_load_value(mir: &Function, v: Value) -> bool {
+    matches!(&mir.values[v].def, Def::Inst(i) if matches!(mir.insts[*i].kind, InstKind::Load { .. }))
+}
+
 pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     if super::vector::handles(mir, inst) {
         return super::vector::select(sel, mir, inst);
@@ -386,6 +395,13 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 InstKind::FDiv(a, b) => (Op::DivSS, *a, *b),
                 InstKind::FNeg(_) => return fneg(sel, mir, inst),
                 _ => unreachable!(),
+            };
+            // Commutative: prefer a loaded left operand (see
+            // `is_load_value`).
+            let (a, b) = if matches!(kind, InstKind::FAdd(..) | InstKind::FMul(..)) && !is_load_value(mir, a) && is_load_value(mir, b) {
+                (b, a)
+            } else {
+                (a, b)
             };
             let op = widen_sse(op, is_f64(mir, a));
             let dst = result_vreg(sel, mir, inst);

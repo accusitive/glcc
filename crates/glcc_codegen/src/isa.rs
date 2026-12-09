@@ -228,6 +228,14 @@ pub trait TargetIsa: Sync {
         None
     }
 
+    /// Whether `op` is a plain load of a value into a register, the
+    /// shape the load-fold peephole recognizes. Targets whose loads
+    /// split by class (x86-64 GP `load` vs SSE `movss`/`movsd`/
+    /// `movups`) override to name them all.
+    fn is_load_op(&self, op: OpId) -> bool {
+        self.load_op() == Some(op)
+    }
+
     /// Opcode that loads a 16-byte F80/F128 value from memory into a
     /// vector register (x86-64: `movups`). Wide-float constants have no
     /// immediate form, so the framework fills a frame image and reads it
@@ -260,6 +268,15 @@ pub trait TargetIsa: Sync {
     /// it at a spill reload instead of loading the value back.
     fn rematerialize(&self, _inst: &MInst) -> Option<MInst> {
         None
+    }
+
+    /// Whether `op` materializes a register from constants, symbols,
+    /// or the frame alone (mov-immediate, lea): pure and
+    /// flag-neutral, with a single register destination. The
+    /// post-RA dead-move pass removes these when their destination
+    /// is dead, alongside plain copies and spill reloads.
+    fn is_pure_materialize_op(&self, _op: OpId) -> bool {
+        false
     }
 
     /// The address expression an instruction computes, when it is a
@@ -387,11 +404,28 @@ pub trait TargetIsa: Sync {
         true
     }
 
-    /// Scheduling model: per-opcode latency/throughput, trivial
-    /// defaults allowed. The scheduler pass reads it; an empty model
-    /// keeps program order.
-    fn sched_model(&self) -> &'static crate::sched::SchedModel {
-        &crate::sched::SchedModel::TRIVIAL
+    /// Cycles until `op`'s result is usable by a dependent
+    /// instruction (the scheduler's latency model). Default 1.
+    fn op_latency(&self, _op: OpId) -> u8 {
+        1
+    }
+
+    /// Whether `op` reads or writes machine state beyond its listed
+    /// register operands that scheduling must not reorder across:
+    /// the flags register (a flag consumer must not drift from its
+    /// setter), implicit register writes (push/pop adjust rsp,
+    /// unlisted in their operands), and the like. The default is
+    /// conservative — everything barriers, nothing moves — for
+    /// targets that have not classified their opcodes.
+    fn op_accesses_flags(&self, _op: OpId) -> bool {
+        true
+    }
+
+    /// Whether `op` accesses memory (load or store). The scheduler
+    /// keeps memory operations in relative order. `lea`-shaped ops
+    /// with a memory *operand* do not count: they never touch memory.
+    fn is_memory_op(&self, _op: OpId) -> bool {
+        false
     }
 }
 

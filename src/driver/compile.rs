@@ -81,6 +81,7 @@ pub(crate) fn lower_source_to_mir(
     lang: LangOpts,
     error_format: ErrorFormat,
     backend: Backend,
+    memcpy_idiom: bool,
 ) -> std::result::Result<(glcc_mir::Module, String), ()> {
     let arena = glcc_frontend::bumpalo::Bump::new();
     let (sema, interner, tu) = parse_source(src, &arena, flavor, target, async_enabled, lang, error_format)?;
@@ -119,13 +120,14 @@ pub(crate) fn lower_source_to_mir(
     // (best debug fidelity). The native backend's x86-64 selection
     // lowers vectors; the other native targets still reject them, and
     // Cranelift carries vectors and `i128` natively.
-    let config = match backend {
+    let mut config = match backend {
         Backend::Native if target.arch == glcc_frontend::target::Arch::X86_64 => {
             glcc_mir::OptConfig::native_with_vectors()
         }
         Backend::Native => glcc_mir::OptConfig::native(),
         _ => glcc_mir::OptConfig::default(),
     };
+    config.memcpy_idiom = memcpy_idiom;
     glcc_mir::optimize_with(&mut mir_module, opt_level, config);
     let errors = glcc_mir::verify::verify_module(&mir_module);
     if !errors.is_empty() {
@@ -176,7 +178,11 @@ pub(crate) fn compile_source_with_model(
     backend: Backend,
 ) -> std::result::Result<(Vec<u8>, String), ()> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (mir_module, asm_text) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend)?;
+        // The copy-loop idiom introduces a libc memcpy call the
+        // source never had; freestanding/kernel builds (kernel code
+        // model, PS3) may have no memcpy to link against.
+        let memcpy_idiom = !kernel_code_model && target.os != glcc_frontend::target::Os::Ps3;
+        let (mir_module, asm_text) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend, memcpy_idiom)?;
         emit_object(mir_module, asm_text, target, debug, pic, kernel_code_model, opt_level, backend)
     }));
     match outcome {
@@ -202,7 +208,7 @@ pub(crate) fn dump_mir_source(
     full: bool,
 ) -> std::result::Result<String, ()> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (module, _) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend)?;
+        let (module, _) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend, true)?;
         Ok::<String, ()>(if full {
             glcc_mir::display::dump_module_full(&module)
         } else {
@@ -277,7 +283,11 @@ fn emit_shader_source(
         // types are the whole story, and targets want stable IR. Its
         // generated code carries native 128-bit scalars, so keep the
         // 128-bit legalization threshold.
-        glcc_mir::optimize_with(&mut mir_module, opt_level, glcc_mir::OptConfig { vectorize: false, ..Default::default() });
+        glcc_mir::optimize_with(
+            &mut mir_module,
+            opt_level,
+            glcc_mir::OptConfig { vectorize: false, memcpy_idiom: false, ..Default::default() },
+        );
         let errors = glcc_mir::verify::verify_module(&mir_module);
         if !errors.is_empty() {
             for e in &errors {

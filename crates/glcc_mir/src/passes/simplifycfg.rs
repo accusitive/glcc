@@ -766,22 +766,10 @@ fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::coll
     if header == func.entry || func.blocks[header].lpad.is_some() || set.len() != 2 {
         return false;
     }
-    // Vector loops (LoopVec's product) keep their top-tested shape:
-    // rotating them gains nothing (the test is one compare against a
-    // trip count) and the synthesized body parameters would disturb
-    // the vectorizer's block structure on pipeline reruns. A
-    // reduction-free vector loop has no vector parameters, so scan
-    // the loop's instructions for vector results too.
-    let is_vector_loop = func.blocks[header].params.iter().any(|&p| matches!(func.values[p].ty, Ty::Vector { .. }))
-        || set.iter().any(|&b| {
-            func.blocks[b]
-                .insts
-                .iter()
-                .any(|&i| func.insts[i].result.is_some_and(|r| matches!(func.values[r].ty, Ty::Vector { .. })))
-        });
-    if is_vector_loop {
-        return false;
-    }
+    // Vector loops rotate too: the top-tested shape pays a taken
+    // jump back to the header every iteration on top of the test.
+    // (Rotation runs after the vectorizer's reruns have settled, so
+    // the synthesized body parameters cannot disturb it.)
     let latch = *set.iter().find(|b| **b != header).unwrap();
     if func.blocks[latch].lpad.is_some() {
         return false;

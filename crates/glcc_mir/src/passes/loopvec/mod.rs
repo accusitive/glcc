@@ -751,6 +751,13 @@ fn apply(func: &mut Function, plan: Plan) {
     let log2 = lanes.trailing_zeros();
     let es64 = (lanes as u64) * elem.size_bytes();
     let vty = Ty::vector(elem.clone(), lanes);
+    // Unroll the vector body by two when it stays small: halves the
+    // loop overhead per element (compare, branch, index bump) for
+    // one extra copy of the body. The scalar clone absorbs the
+    // remainder below two vector steps, so correctness does not
+    // depend on the trip count.
+    let unroll2 = (trees.len() + loads.len() + stores.len()) * 2 <= 48;
+    let copies: u64 = if unroll2 { 2 } else { 1 };
 
     // Preheader math: normalized trip count, vector trip count, pointer
     // bases, and the runtime alias check when disjointness is not
@@ -780,7 +787,7 @@ fn apply(func: &mut Function, plan: Plan) {
             let diff = pre.push(InstKind::Sub(bound, start), iv_ty.clone());
             pre.push(InstKind::Select { cond: pos, then_val: diff, else_val: zero }, iv_ty.clone())
         };
-        let shift = pre.iconst(iv_bits, log2 as i128);
+        let shift = pre.iconst(iv_bits, (log2 + unroll2 as u32) as i128);
         let vec_trip = pre.push(InstKind::LShr(nn, shift), iv_ty.clone());
         let nn64 = if iv_bits < 64 {
             pre.push(InstKind::Zext(nn), Ty::int(64))
@@ -863,9 +870,11 @@ fn apply(func: &mut Function, plan: Plan) {
         });
     }
 
-    // Vector body: tree values (loads first, via memoized emission),
-    // then the stores in body order, then the induction bump.
-    let mut vectors: HashMap<Value, Value> = HashMap::new();
+    // Vector body: one or two copies of the tree values (loads
+    // first, via memoized emission), the stores in body order, then
+    // the induction bump. Copy k sweeps at `swept + k * es64` with a
+    // fresh tree cache; reduction accumulators chain across copies
+    // (exact for integer ops in modular arithmetic).
     {
         let mut vb = Emit { func, block: vec_body };
         let vec_i64 = if iv_bits < 64 {
@@ -873,21 +882,30 @@ fn apply(func: &mut Function, plan: Plan) {
         } else {
             vec_i
         };
-        let stride = vb.iconst(64, es64 as i128);
+        let stride = vb.iconst(64, (es64 * copies) as i128);
         let swept = vb.push(InstKind::Mul(vec_i64, stride), Ty::int(64));
         let swept = match start_bytes {
             Some(off) => vb.push(InstKind::Add(swept, off), Ty::int(64)),
             None => swept,
         };
-        for (access, val) in &stores {
-            let vector = emit_tree(&mut vb, *val, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept, &mut vectors);
-            let addr = sweep_addr(&mut vb, &root_ints, access, swept, elem.clone());
-            vb.push_unit(InstKind::Store { addr, val: vector, flags: MemFlags::plain() });
-        }
-        let mut raccs: Vec<Value> = Vec::new();
-        for (red, acc) in reductions.iter().zip(&acc_vecs) {
-            let varg = emit_tree(&mut vb, red.arg, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept, &mut vectors);
-            raccs.push(vb.push(red.op.kind(*acc, varg), vty.clone()));
+        let mut raccs: Vec<Value> = acc_vecs.clone();
+        for copy in 0..copies {
+            let swept_copy = if copy == 0 {
+                swept
+            } else {
+                let off = vb.iconst(64, (es64 * copy) as i128);
+                vb.push(InstKind::Add(swept, off), Ty::int(64))
+            };
+            let mut vectors: HashMap<Value, Value> = HashMap::new();
+            for (access, val) in &stores {
+                let vector = emit_tree(&mut vb, *val, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors);
+                let addr = sweep_addr(&mut vb, &root_ints, access, swept_copy, elem.clone());
+                vb.push_unit(InstKind::Store { addr, val: vector, flags: MemFlags::plain() });
+            }
+            for (i, red) in reductions.iter().enumerate() {
+                let varg = emit_tree(&mut vb, red.arg, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors);
+                raccs[i] = vb.push(red.op.kind(raccs[i], varg), vty.clone());
+            }
         }
         let one = vb.iconst(iv_bits, 1);
         let incr = vb.push(InstKind::Add(vec_i, one), iv_ty.clone());

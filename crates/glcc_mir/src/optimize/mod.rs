@@ -57,6 +57,11 @@ pub struct OptConfig {
     /// lower to `Ty::WideInt` limb operations. Backends whose widest
     /// integer register is 64 bits pass [`crate::ty::LIMB_BITS`].
     pub max_scalar_int_bits: u32,
+    /// Recognize copy loops and replace them with `memcpy` calls.
+    /// Off where a libc memcpy cannot be assumed to exist
+    /// (freestanding/kernel targets, shader backends): introducing
+    /// the call is a link-time dependency the source did not have.
+    pub memcpy_idiom: bool,
 }
 
 impl Default for OptConfig {
@@ -64,6 +69,7 @@ impl Default for OptConfig {
         OptConfig {
             vectorize: true,
             max_scalar_int_bits: crate::ty::MAX_SCALAR_INT_BITS,
+            memcpy_idiom: true,
         }
     }
 }
@@ -76,6 +82,7 @@ impl OptConfig {
         OptConfig {
             vectorize: false,
             max_scalar_int_bits: crate::ty::LIMB_BITS,
+            memcpy_idiom: true,
         }
     }
 
@@ -108,6 +115,10 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
     }
     let mut module_passes = PassManager::new()
         .add_module_pass(passes::Inline::small())
+        // Before LoopVec (in the function pipeline) claims copy
+        // loops for vectorization, and before LowerLibcMemory so
+        // constant-length results can still become `Memcpy` insts.
+        .add_module_pass(passes::LoopIdiom { enabled: cfg.memcpy_idiom })
         .add_module_pass(passes::LowerLibcMemory)
         .add_module_pass(passes::GlobalConstProp)
         .add_module_pass(passes::MergeReadOnlyGlobals)

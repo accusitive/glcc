@@ -262,6 +262,13 @@ fn float_op(op: Elem, elem: &Ty) -> Op {
 }
 
 fn float_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Value, b: Value) {
+    // Commutative: prefer a loaded left operand so the two-address
+    // destination needs no copy (see `is_load_value` in select.rs).
+    let (a, b) = if matches!(op, Elem::FAdd | Elem::FMul) && !super::select::is_load_value(mir, a) && super::select::is_load_value(mir, b) {
+        (b, a)
+    } else {
+        (a, b)
+    };
     let (elem, _) = vector_ty(&mir.values[a].ty).expect("float vector operand");
     let dst = result_vreg(sel, mir, inst);
     let av = vec_reg(sel, mir, a);
@@ -270,6 +277,12 @@ fn float_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Value
 }
 
 fn integer_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Value, b: Value) {
+    // Commutative add: prefer a loaded left operand (see `float_binop`).
+    let (a, b) = if matches!(op, Elem::Add) && !super::select::is_load_value(mir, a) && super::select::is_load_value(mir, b) {
+        (b, a)
+    } else {
+        (a, b)
+    };
     let (elem, _) = vector_ty(&mir.values[a].ty).expect("integer vector operand");
     let dst = result_vreg(sel, mir, inst);
     let av = vec_reg(sel, mir, a);
