@@ -29,7 +29,10 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
     for s in &module.sections {
         let kind = match s.flags {
             SectionFlags::Text | SectionFlags::Custom { exec: true, .. } => SectionKind::Text,
-            SectionFlags::Data | SectionFlags::Custom { nobits: false, .. } => SectionKind::Data,
+            SectionFlags::TlsData => SectionKind::Tls,
+            SectionFlags::TlsBss => SectionKind::UninitializedTls,
+            SectionFlags::Data => SectionKind::Data,
+            SectionFlags::Custom { nobits: false, .. } => SectionKind::Data,
             SectionFlags::Bss | SectionFlags::Custom { nobits: true, .. } => SectionKind::UninitializedData,
             SectionFlags::Rodata => SectionKind::ReadOnlyData,
             SectionFlags::Debug => SectionKind::Debug,
@@ -86,6 +89,8 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
             Some((csize, calign)) => (calign, csize),
             None => (sym.value as u64, 0),
         };
+        let is_tls = sym.tls
+            || matches!(sym.sect.map(|si| &module.sections[si].flags), Some(SectionFlags::TlsData | SectionFlags::TlsBss));
         let kind = match sym.sect.map(|si| &module.sections[si]) {
             Some(section) if section.name == ".opd" => {
                 // ELFv1 PowerPC function symbols live in `.opd` but are
@@ -94,8 +99,10 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
             }
             Some(section) => match section.flags {
                 SectionFlags::Text => SymbolKind::Text,
+                SectionFlags::TlsData | SectionFlags::TlsBss => SymbolKind::Tls,
                 _ => SymbolKind::Data,
             },
+            None if is_tls => SymbolKind::Tls,
             None => SymbolKind::Unknown,
         };
         // Explicit flags: the object crate maps Scope::Linkage to
@@ -118,7 +125,7 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
             weak: sym.weak,
             section,
             flags: SymbolFlags::Elf {
-                st_info: bind | object::elf::STT_NOTYPE,
+                st_info: bind | if is_tls { object::elf::STT_TLS } else { object::elf::STT_NOTYPE },
                 st_other: object::elf::SymbolVisibility(sym.vis).into(),
             },
         });
@@ -179,7 +186,7 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
 
     for (s, id) in module.sections.iter().zip(&section_ids) {
         let sid = obj.section_mut(*id);
-        if matches!(s.flags, SectionFlags::Bss | SectionFlags::Custom { nobits: true, .. }) {
+        if matches!(s.flags, SectionFlags::Bss | SectionFlags::TlsBss | SectionFlags::Custom { nobits: true, .. }) {
             sid.append_bss(s.data.len() as u64, s.align.max(1));
         } else {
             sid.set_data(s.data.clone(), s.align.max(1));

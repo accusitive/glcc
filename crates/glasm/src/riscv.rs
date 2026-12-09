@@ -445,6 +445,7 @@ impl Backend for RiscvBackend {
             weak: false,
             vis: 0,
             common: None,
+            tls: false,
             sect: None,
             value: 0,
         });
@@ -1980,6 +1981,7 @@ fn intern_at(symbols: &mut Vec<Symbol>, sect: usize, off: i64) -> usize {
         weak: false,
         vis: 0,
         common: None,
+        tls: false,
         sect: Some(sect),
         value: off,
     });

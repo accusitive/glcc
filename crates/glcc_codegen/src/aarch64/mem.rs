@@ -12,6 +12,29 @@ use super::tables::{Op, op_id};
 /// symbols.
 pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTarget) {
     let dst = result_vreg(sel, mir, inst);
+    // Thread-local globals: load the initial-exec GOT thread-pointer
+    // offset and add this thread's pointer (`mrs tpidr_el0`).
+    if let SymTarget::Global(g) = target {
+        if sel.module.globals[g.index()].tls {
+            let offset = sel.alloc_vreg();
+            let mem = crate::machine::MemOperand {
+                base: None,
+                index: None,
+                scale: 0,
+                disp: 0,
+                sym: Some(SymOperand { target, reloc: crate::machine::RelocKind::TlsIePage, addend: 0 }),
+            };
+            sel.emit(MInst::new(op_id(Op::LeaTlsIe), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(offset)), Operand::Mem(mem)]));
+            let tp = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::MrsTp), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tp))]));
+            sel.emit(MInst::new(
+                op_id(Op::AddRR),
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(offset)), Operand::Reg(Reg::V(tp))],
+            ));
+            return;
+        }
+    }
     let preemptible = match target {
         SymTarget::Global(g) => sel.module.globals[g.index()].external,
         SymTarget::Extern(_) => true,

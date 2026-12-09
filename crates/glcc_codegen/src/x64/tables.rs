@@ -153,9 +153,16 @@ pub enum Op {
     /// `xor r, r`: zero a register in two bytes instead of a five-byte
     /// `mov r, 0`.
     XorSelf,
+    /// `xchg r/m, r`: implicitly locked, returns the old memory value
+    /// in the register operand (the result vreg is tied to it).
+    Xchg,
+    /// `mov r, gs:0x58`: the Windows TEB `ThreadLocalStoragePointer`.
+    MovGs58,
+    /// `mov r, fs:0`: the ELF thread pointer.
+    MovFs0,
 }
 
-pub const OP_COUNT: u32 = Op::XorSelf as u32 + 1;
+pub const OP_COUNT: u32 = Op::MovFs0 as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -387,6 +394,11 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("cmpps", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // CmpPS
         plain("cmppd", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // CmpPD
         plain("xor.self", vec![reg(true, Constraint::Reg)]), // XorSelf
+        // XCHG with a memory operand is implicitly locked; the LOCK
+        // prefix stated explicitly is harmless and keeps one shape.
+        plain("xchg", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg), mem_slot()]), // Xchg
+        plain("mov.gs58", vec![reg(true, Constraint::Reg)]),   // MovGs58
+        plain("mov.fs0", vec![reg(true, Constraint::Reg)]),    // MovFs0
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -658,5 +670,8 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
         Enc::SseImm { prefix: 0x00, opc: 0xC2, reg_slot: 0, rm_slot: 2, imm_slot: 3 },       // CmpPS
         Enc::SseImm { prefix: 0x66, opc: 0xC2, reg_slot: 0, rm_slot: 2, imm_slot: 3 },       // CmpPD
         Enc::Rm { opc: 0x31, opc8: 0x30, dir: Dir::ToReg, reg_slot: 0, rm_slot: 0 },         // XorSelf
+        Enc::LockRmPlain { opc: 0x87, opc8: 0x86, dir: Dir::ToRm, reg_slot: 1, rm_slot: 2 }, // Xchg
+        Enc::SegSelf { seg: 0x65, disp: 0x58, reg_slot: 0 },                                // MovGs58
+        Enc::SegSelf { seg: 0x64, disp: 0, reg_slot: 0 },                                   // MovFs0
     ]
 });

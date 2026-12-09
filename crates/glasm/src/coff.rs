@@ -26,6 +26,11 @@ pub fn write_module_coff(module: &Module, arch: crate::arch::Arch) -> Result<Vec
 fn section_kind(flags: &SectionFlags) -> SectionKind {
     match flags {
         SectionFlags::Text | SectionFlags::Custom { exec: true, .. } => SectionKind::Text,
+        // COFF has no TLS section kind the linker needs here: the
+        // `.tls$` name plus initialized-data characteristics are what
+        // MinGW/MSVC linkers build the TLS directory from, and a
+        // zero-initialized template is just zero bytes.
+        SectionFlags::TlsData | SectionFlags::TlsBss => SectionKind::Data,
         SectionFlags::Data | SectionFlags::Custom { nobits: false, .. } => SectionKind::Data,
         SectionFlags::Bss | SectionFlags::Custom { nobits: true, .. } => SectionKind::UninitializedData,
         SectionFlags::Rodata => SectionKind::ReadOnlyData,
@@ -111,7 +116,9 @@ pub(crate) fn write_coff(module: &Module, backend: &dyn Backend) -> Result<Vec<u
         };
         let kind = match sym.sect.map(|si| &module.sections[si]) {
             Some(section) if matches!(section.flags, SectionFlags::Text) => SymbolKind::Text,
+            Some(section) if matches!(section.flags, SectionFlags::TlsData | SectionFlags::TlsBss) => SymbolKind::Tls,
             Some(_) => SymbolKind::Data,
+            None if sym.tls => SymbolKind::Tls,
             None => SymbolKind::Unknown,
         };
         let id = obj.add_symbol(Symbol {

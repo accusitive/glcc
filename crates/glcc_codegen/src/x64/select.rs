@@ -9,7 +9,7 @@ use crate::sel::{
 use super::arith::{divide, mulh};
 use super::asm::select_asm;
 use super::call::call;
-use super::cond::{emit_icmp, select_cc};
+use super::cond::{emit_icmp, icc, select_cc};
 use super::float::{
     fcmp, fneg, load_float, store_float, widen_sse, wide_float_binop, wide_float_conv,
     wide_float_fcmp, wide_float_unop,
@@ -259,8 +259,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ));
             true
         }
-        InstKind::AtomicRmw { .. } => {
-            panic!("glcc native backend: atomic read-modify-write is not yet supported")
+        InstKind::AtomicRmw { op, addr, val } => {
+            atomic_rmw(sel, mir, inst, *op, *addr, *val);
+            true
         }
         InstKind::InlineAsm { .. } => {
             select_asm(sel, mir, inst);
@@ -669,4 +670,100 @@ fn select_via_bitcasts(sel: &mut FuncSel, mir: &Function, inst: Inst, then_val: 
     let g_res = sel.alloc_vreg();
     sel.emit(MInst::new(op_id(Op::Cmov), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(g_res)), Operand::Reg(Reg::V(g_else)), Operand::Reg(Reg::V(g_then)), Operand::Imm(cc as i64)]));
     sel.emit(MInst::new(op_id(Op::MovqG2X), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(g_res))]));
+}
+
+/// Atomic read-modify-write returning the previous value. `xchg`
+/// against memory is implicitly atomic and hands the old value back
+/// in the operand register; every other operation is a compare-and-
+/// swap retry loop: compute `op(old, val)`, `cmpxchg`, and repeat
+/// with the value the failed `cmpxchg` left in the accumulator.
+fn atomic_rmw(sel: &mut FuncSel, mir: &Function, inst: Inst, op: glcc_mir::AtomicRmwOp, addr: Value, val: Value) {
+    use glcc_mir::AtomicRmwOp::*;
+    let result = mir.insts[inst].result.expect("atomic rmw has a result");
+    let ty = mir.values[result].ty.clone();
+    if matches!(ty, glcc_mir::Ty::Float(_)) {
+        panic!("glcc native backend: atomic float read-modify-write is not yet supported");
+    }
+    if ty.is_aggregate() {
+        panic!("glcc native backend: atomic read-modify-write of an aggregate is not yet supported");
+    }
+    let width = value_width(&ty);
+    let dst = result_vreg(sel, mir, inst);
+    let val_vr = sel.value_vreg(mir, val);
+    let mem = sel.mem_of(mir, addr);
+    if op == Xchg {
+        sel.emit(MInst::new(
+            op_id(Op::Xchg),
+            width,
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(val_vr)), Operand::Mem(mem)],
+        ));
+        return;
+    }
+    let loop_block = sel.new_block();
+    let old_param = sel.alloc_vreg();
+    sel.f.blocks[loop_block as usize].params.push(old_param);
+    let exit_block = sel.new_block();
+    let first_old = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::Load), width, smallvec::smallvec![Operand::Reg(Reg::V(first_old)), Operand::Mem(mem.clone())]));
+    sel.emit_branch(
+        MInst::new(crate::machine::OpId::JMP, Width::W64, smallvec::smallvec![]),
+        &[loop_block],
+        &[&[first_old]],
+    );
+    sel.set_cur(loop_block);
+    let mut new_vr = sel.alloc_vreg();
+    let alu = |sel: &mut FuncSel, op: Op| {
+        sel.emit(MInst::new(
+            op_id(op),
+            width,
+            smallvec::smallvec![Operand::Reg(Reg::V(new_vr)), Operand::Reg(Reg::V(old_param)), Operand::Reg(Reg::V(val_vr))],
+        ));
+    };
+    match op {
+        Add => alu(sel, Op::AddRR),
+        Sub => alu(sel, Op::SubRR),
+        And => alu(sel, Op::AndRR),
+        Or => alu(sel, Op::OrRR),
+        Xor => alu(sel, Op::XorRR),
+        Nand => {
+            alu(sel, Op::AndRR);
+            let not_vr = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::Not), width, smallvec::smallvec![Operand::Reg(Reg::V(not_vr)), Operand::Reg(Reg::V(new_vr))]));
+            new_vr = not_vr;
+        }
+        Umin | Umax | Smin | Smax => {
+            sel.emit(MInst::new(op_id(Op::CmpRR), width, smallvec::smallvec![Operand::Reg(Reg::V(old_param)), Operand::Reg(Reg::V(val_vr))]));
+            let cc = match op {
+                Umin => icc(glcc_mir::IcmpPred::Ult),
+                Umax => icc(glcc_mir::IcmpPred::Ugt),
+                Smin => icc(glcc_mir::IcmpPred::Slt),
+                _ => icc(glcc_mir::IcmpPred::Sgt),
+            };
+            // dst reuses the val register: the winner is `old` when
+            // the compare holds, `val` otherwise.
+            sel.emit(MInst::new(
+                op_id(Op::Cmov),
+                width,
+                smallvec::smallvec![Operand::Reg(Reg::V(new_vr)), Operand::Reg(Reg::V(val_vr)), Operand::Reg(Reg::V(old_param)), Operand::Imm(cc as i64)],
+            ));
+        }
+        Xchg => unreachable!(),
+    }
+    sel.emit(MInst::new(
+        op_id(Op::Cmpxchg),
+        width,
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(dst)),
+            Operand::Reg(Reg::V(old_param)),
+            Operand::Reg(Reg::V(new_vr)),
+            Operand::Mem(mem),
+        ],
+    ));
+    sel.emit(MInst::new(op_id(Op::CmpRR), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(old_param))]));
+    sel.emit_branch(
+        MInst::new(op_id(Op::Jcc), Width::W64, smallvec::smallvec![Operand::Imm(icc(glcc_mir::IcmpPred::Eq) as i64)]),
+        &[exit_block, loop_block],
+        &[&[], &[dst]],
+    );
+    sel.set_cur(exit_block);
 }

@@ -224,6 +224,7 @@ fn dwref_slot(
         weak: false,
         vis: 0,
         common: None,
+        tls: false,
         sect: Some(section),
         value: offset as i64,
     });
@@ -632,6 +633,7 @@ fn seh_personality_symbol(asm: &mut AsmModule) -> usize {
         weak: false,
         vis: 0,
         common: None,
+        tls: false,
         sect: None,
         value: 0,
     });

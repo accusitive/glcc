@@ -139,12 +139,15 @@ impl TargetIsa for A64 {
             K::Call26 => (object::elf::R_AARCH64_CALL26.0, true, 4),
             K::GotPage => (object::elf::R_AARCH64_ADR_GOT_PAGE.0, true, 4),
             K::GotLo12 => (object::elf::R_AARCH64_LD64_GOT_LO12_NC.0, false, 4),
+            K::TlsIePage => (object::elf::R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21.0, true, 4),
+            K::TlsIeLo12 => (object::elf::R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC.0, false, 4),
             K::PcRel32 => (object::elf::R_AARCH64_PREL32.0, true, 4),
             K::Plt32 => (object::elf::R_AARCH64_JUMP26.0, true, 4),
             K::Abs64 => (object::elf::R_AARCH64_ABS64.0, false, 8),
             K::Abs32 => (object::elf::R_AARCH64_ABS32.0, false, 4),
             K::PpcAddrHi | K::PpcAddrLo => unreachable!("PowerPC relocation on aarch64"),
             K::Abs32S | K::Abs32NB => panic!("glcc native backend: aarch64 has no sign-extended or image-relative 32-bit absolute relocation"),
+            K::GotTpOff | K::SecRel32 => panic!("glcc native backend: x86-64 TLS relocation on aarch64"),
         }
     }
 

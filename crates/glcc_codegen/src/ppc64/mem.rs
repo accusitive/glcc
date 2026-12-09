@@ -11,6 +11,11 @@ use super::tables::{Op, op_id};
 /// through `R_PPC64_ADDR16_HA`/`LO`.
 pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTarget) {
     let dst = result_vreg(sel, mir, inst);
+    if let SymTarget::Global(g) = target {
+        if sel.module.globals[g.index()].tls {
+            panic!("glcc native backend: thread-local storage is not yet supported on ppc64");
+        }
+    }
     let mem = crate::machine::MemOperand {
         base: None,
         index: None,

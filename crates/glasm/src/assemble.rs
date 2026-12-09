@@ -43,6 +43,8 @@ pub struct Symbol {
     pub vis: u8,
     /// SHN_COMMON storage (size, align) from `.comm`.
     pub common: Option<(u64, u64)>,
+    /// ELF `STT_TLS`: the symbol names thread-local storage.
+    pub tls: bool,
     pub sect: Option<usize>,
     pub value: i64,
 }
@@ -305,6 +307,7 @@ fn intern(symbols: &mut Vec<Symbol>, name: &str) -> usize {
         weak: false,
         vis: 0,
         common: None,
+        tls: false,
         sect: None,
         value: 0,
     });
@@ -649,7 +652,7 @@ fn run_pass(
                 let evaluated = eval_expr(symbols, undefined, cur_sect, cur_off, count);
                 match evaluated {
                     Ok(RValue::Const(n)) if n >= 0 => {
-                        let nobits = matches!(sections[cur_sect].flags, SectionFlags::Bss) || matches!(sections[cur_sect].flags, SectionFlags::Custom { nobits: true, .. });
+                        let nobits = matches!(sections[cur_sect].flags, SectionFlags::Bss | SectionFlags::TlsBss) || matches!(sections[cur_sect].flags, SectionFlags::Custom { nobits: true, .. });
                         if !nobits {
                             errors.push(AsmError {
                                 line: *line,

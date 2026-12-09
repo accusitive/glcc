@@ -397,13 +397,15 @@ fn parse_section(t: &mut GToks) -> Result<crate::insn::SectionSpec, String> {
     let mut write = false;
     let mut exec = false;
     let mut nobits = false;
+    let mut tls = name.starts_with(".tbss") || name.starts_with(".tdata");
     if t.eat_punct(",") {
         if let Some(GTok::Str(flags)) = t.bump() {
             for c in flags {
                 match c {
                     b'w' | b'a' => write = true,
                     b'x' => exec = true,
-                    b'M' | b'S' | b'G' | b'T' => {}
+                    b'T' => tls = true,
+                    b'M' | b'S' | b'G' => {}
                     _ => {}
                 }
             }
@@ -430,11 +432,16 @@ fn parse_section(t: &mut GToks) -> Result<crate::insn::SectionSpec, String> {
         write = true;
     }
     let align = None;
-    Ok(crate::insn::SectionSpec {
-        name: name.clone(),
-        flags: crate::insn::SectionFlags::Custom { write, exec, nobits, align },
-        align: None,
-    })
+    let flags = if tls {
+        if nobits || name.starts_with(".tbss") {
+            crate::insn::SectionFlags::TlsBss
+        } else {
+            crate::insn::SectionFlags::TlsData
+        }
+    } else {
+        crate::insn::SectionFlags::Custom { write, exec, nobits, align }
+    };
+    Ok(crate::insn::SectionSpec { name: name.clone(), flags, align: None })
 }
 
 // ---------------------------------------------------------------------

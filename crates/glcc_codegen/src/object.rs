@@ -116,16 +116,16 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     // SQLITE_TEST, say) declares plenty of them.
     let used_globals = referenced_globals(mir);
     for (fi, f) in mir.funcs.iter_enumerated() {
-        sym_index(&mut asm, &mut func_syms, fi.index(), true, &f.name, f.local, f.weak, false);
+        sym_index(&mut asm, &mut func_syms, fi.index(), true, &f.name, f.local, f.weak, false, false);
         if descriptors {
-            sym_index(&mut asm, &mut func_code_syms, fi.index(), false, &format!(".{}", f.name), f.local, f.weak, false);
+            sym_index(&mut asm, &mut func_code_syms, fi.index(), false, &format!(".{}", f.name), f.local, f.weak, false, false);
         }
     }
     for (gi, g) in mir.globals.iter_enumerated() {
         if g.external && !used_globals.contains(&gi) {
             continue;
         }
-        sym_index(&mut asm, &mut global_syms, gi.index(), !g.external, &g.name, g.local, g.weak, g.external);
+        sym_index(&mut asm, &mut global_syms, gi.index(), !g.external, &g.name, g.local, g.weak, g.external, g.tls);
     }
     // Global initializers can name externs without any function using
     // them; make those symbol rows now so emit_global can resolve them.
@@ -133,7 +133,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
         for (_, reloc) in g.relocs.iter().chain(&g.relocs32) {
             if let DataReloc::FuncExtern { target } = reloc {
                 let e = &mir.externs[target.index()];
-                sym_index(&mut asm, &mut extern_syms, target.index(), false, &e.name, false, e.weak, true);
+                sym_index(&mut asm, &mut extern_syms, target.index(), false, &e.name, false, e.weak, true, false);
             }
         }
     }
@@ -222,7 +222,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             .collect();
         let eh = mf.personality.map(|personality| {
             let ext = &mir.externs[personality.index()];
-            let symbol = sym_index(&mut asm, &mut extern_syms, personality.index(), false, &ext.name, false, ext.weak, true);
+            let symbol = sym_index(&mut asm, &mut extern_syms, personality.index(), false, &ext.name, false, ext.weak, true, false);
             crate::eh::FuncEh {
                 personality: symbol,
                 personality_name: ext.name.clone(),
@@ -246,11 +246,11 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             // Declarations only: no storage, an undefined symbol (when
             // something references it).
             if used_globals.contains(&gi) {
-                sym_index(&mut asm, &mut global_syms, gi.index(), false, &g.name, g.local, g.weak, true);
+                sym_index(&mut asm, &mut global_syms, gi.index(), false, &g.name, g.local, g.weak, true, g.tls);
             }
             continue;
         }
-        emit_global(&mut asm, &func_syms, &mut global_syms, &extern_syms, gi.index(), g, data_reloc64, data_reloc32, isa.big_endian())?;
+        emit_global(&mut asm, &func_syms, &mut global_syms, &extern_syms, gi.index(), g, data_reloc64, data_reloc32, isa.big_endian(), isa.coff())?;
     }
 
     emit_init_array(&mut asm, isa, mir, &func_syms, data_reloc64);
@@ -473,6 +473,7 @@ fn resolve_function_refs(
                 weak: sym.weak,
                 vis: 0,
                 common: None,
+                tls: false,
                 sect: Some(idx),
                 value: base + sym.value,
             });
@@ -516,7 +517,7 @@ fn resolve_function_refs(
     for (offset, sym) in &tb.text_symbols {
         if let Some(ei) = mir.externs.iter().position(|e| e.name == sym.name) {
             let ext = &mir.externs[ei];
-            let si = sym_index(asm, extern_syms, ei, false, &ext.name, false, ext.weak, true);
+            let si = sym_index(asm, extern_syms, ei, false, &ext.name, false, ext.weak, true, false);
             let s = &mut asm.symbols[si];
             s.defined = true;
             s.extern_ = false;
@@ -537,6 +538,7 @@ fn resolve_function_refs(
             weak: sym.weak,
             vis: 0,
             common: None,
+            tls: false,
             sect: Some(0),
             value: func_start as i64 + *offset as i64,
         });
@@ -590,6 +592,7 @@ fn resolve_function_refs(
                         weak: false,
                         vis: 0,
                         common: None,
+                        tls: false,
                         sect: None,
                         value: 0,
                     });
@@ -618,9 +621,9 @@ fn resolve_function_refs(
             SymTarget::Extern(e) => {
                 let ext = &mir.externs[e.index()];
                 if code_ref {
-                    sym_index(asm, extern_code_syms, e.index(), false, &format!(".{}", ext.name), false, ext.weak, true)
+                    sym_index(asm, extern_code_syms, e.index(), false, &format!(".{}", ext.name), false, ext.weak, true, false)
                 } else {
-                    sym_index(asm, extern_syms, e.index(), false, &ext.name, false, ext.weak, true)
+                    sym_index(asm, extern_syms, e.index(), false, &ext.name, false, ext.weak, true, false)
                 }
             }
         };
@@ -673,6 +676,7 @@ fn resolve_function_refs(
                             weak: false,
                             vis: 0,
                             common: None,
+                            tls: false,
                             sect: None,
                             value: 0,
                         });
@@ -682,7 +686,7 @@ fn resolve_function_refs(
                     SymTarget::Global(g) => global_syms[g.index()].expect("referenced global symbol"),
                     SymTarget::Extern(e) => {
                         let ext = &mir.externs[e.index()];
-                        sym_index(asm, extern_syms, e.index(), false, &ext.name, false, ext.weak, true)
+                        sym_index(asm, extern_syms, e.index(), false, &ext.name, false, ext.weak, true, false)
                     }
                 };
                 (RelocTarget::Symbol(sym), rel.addend)
@@ -788,6 +792,7 @@ fn toc_anchor_symbol(asm: &mut AsmModule) -> usize {
         weak: false,
         vis: 0,
         common: None,
+        tls: false,
         sect: Some(toc),
         value: 0,
     });
@@ -846,6 +851,7 @@ fn sym_index(
     local: bool,
     weak: bool,
     extern_: bool,
+    tls: bool,
 ) -> usize {
     if let Some(s) = table[index] {
         return s;
@@ -859,6 +865,7 @@ fn sym_index(
         weak,
         vis: 0,
         common: None,
+        tls,
         sect: None,
         value: 0,
     });
@@ -876,20 +883,42 @@ fn emit_global(
     r_type64: u32,
     r_type32: u32,
     big_endian: bool,
+    coff: bool,
 ) -> Result<(), String> {
     let size = g.ty.size_bytes() as usize;
-    let (section, data) = match &g.init {
-        None if g.section.is_none() => (ensure_section(asm, ".bss", SectionFlags::Bss), vec![0u8; size]),
-        None => (section_for_global(asm, g), vec![0u8; size]),
-        Some(Const::Zero) => (section_for_global(asm, g), vec![0u8; size]),
+    let data = match &g.init {
+        None | Some(Const::Zero) => vec![0u8; size],
         Some(Const::Bytes(b)) => {
             let mut image = b.clone();
             if big_endian {
                 crate::endian::image_to_big(&g.ty, &mut image);
             }
-            (section_for_global(asm, g), image)
+            image
         }
-        Some(c) => (section_for_global(asm, g), const_bytes(c, size, big_endian)),
+        Some(c) => const_bytes(c, size, big_endian),
+    };
+    let zero = data.iter().all(|&b| b == 0) && g.relocs.is_empty() && g.relocs32.is_empty();
+    let section = if let Some(name) = &g.section {
+        if g.tls {
+            ensure_section(asm, name, if zero { SectionFlags::TlsBss } else { SectionFlags::TlsData })
+        } else {
+            section_for_global(asm, g)
+        }
+    } else if g.tls {
+        // ELF splits the TLS template into `.tdata` (initialized)
+        // and `.tbss` (zero); COFF linkers build the TLS directory
+        // from `.tls$` sections, zero template bytes included.
+        if coff {
+            ensure_section(asm, ".tls$", SectionFlags::TlsData)
+        } else if zero {
+            ensure_section(asm, ".tbss", SectionFlags::TlsBss)
+        } else {
+            ensure_section(asm, ".tdata", SectionFlags::TlsData)
+        }
+    } else if g.init.is_none() {
+        ensure_section(asm, ".bss", SectionFlags::Bss)
+    } else {
+        section_for_global(asm, g)
     };
     let align = g.align.unwrap_or(1).max(1) as usize;
     let current = asm.sections[section].data.len();
@@ -901,7 +930,7 @@ fn emit_global(
     let start = start as u64;
     asm.sections[section].data.extend_from_slice(&data);
 
-    let sym = sym_index(asm, table, index, true, &g.name, g.local, g.weak, false);
+    let sym = sym_index(asm, table, index, true, &g.name, g.local, g.weak, false, g.tls);
     asm.symbols[sym].defined = true;
     asm.symbols[sym].sect = Some(section);
     asm.symbols[sym].value = start as i64;
@@ -994,6 +1023,7 @@ fn emit_refptrs(
             weak: false,
             vis: 0,
             common: None,
+            tls: false,
             sect: Some(section),
             value: off as i64,
         });

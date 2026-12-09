@@ -474,6 +474,8 @@ fn section_flags(name: &str) -> Option<SectionFlags> {
         ".data" => Some(SectionFlags::Data),
         ".bss" => Some(SectionFlags::Bss),
         ".rodata" => Some(SectionFlags::Rodata),
+        ".tdata" => Some(SectionFlags::TlsData),
+        ".tbss" => Some(SectionFlags::TlsBss),
         _ => None,
     }
 }

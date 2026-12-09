@@ -206,6 +206,11 @@ pub enum SectionFlags {
     /// Non-allocated metadata such as `.debug_info` (ELF `SHT_PROGBITS`
     /// with no `SHF_ALLOC`).
     Debug,
+    /// Initialized thread-local data (ELF `.tdata`, `SHF_TLS`).
+    TlsData,
+    /// Zero-initialized thread-local data (ELF `.tbss`, `SHT_NOBITS`
+    /// with `SHF_TLS`).
+    TlsBss,
     Custom { write: bool, exec: bool, nobits: bool, align: Option<u64> },
 }
 

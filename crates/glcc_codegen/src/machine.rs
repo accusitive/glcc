@@ -172,6 +172,14 @@ pub enum RelocKind {
     PcRel32,
     /// 32-bit RIP-relative call/branch to a possibly-interposed symbol.
     Plt32,
+    /// 32-bit RIP-relative field naming a TLS symbol's initial-exec
+    /// GOT slot (ELF `R_X86_64_GOTTPOFF`): loading it yields the
+    /// symbol's thread-pointer offset.
+    GotTpOff,
+    /// 32-bit section-relative field (COFF `IMAGE_REL_AMD64_SECREL`):
+    /// the offset of a symbol within its section, as Windows native
+    /// TLS addressing needs it.
+    SecRel32,
     /// AArch64 `adrp` field: page-of(S+A) minus page-of(field), written
     /// into the split immhi:immlo bits.
     PagePc,
@@ -193,6 +201,12 @@ pub enum RelocKind {
     /// PowerPC64 `addi sym@l`: the low half of a 32-bit absolute
     /// address, in the instruction's low halfword.
     PpcAddrLo,
+    /// AArch64 `adrp` page-of-GOT-TPOFF-entry field
+    /// (`R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21`).
+    TlsIePage,
+    /// AArch64 `ldr` low-12 of a GOT-TPOFF entry
+    /// (`R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC`).
+    TlsIeLo12,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

@@ -7,6 +7,17 @@ use super::tables::{Op, op_id};
 
 pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTarget) {
     let dst = result_vreg(sel, mir, inst);
+    // Thread-local globals have no link-time address: ELF uses the
+    // initial-exec model (the variable's GOT thread-pointer offset
+    // plus this thread's `fs:0`), Windows the native `_tls_index`
+    // block reached through the TEB. Both run before the
+    // plain-address paths below.
+    if let SymTarget::Global(g) = target {
+        if sel.module.globals[g].tls {
+            tls_addr(sel, g, dst);
+            return;
+        }
+    }
     // An address that becomes an integer is a link-time constant under
     // the kernel code model, so use a 32-bit sign-extended absolute.
     // Early boot runs relocated before the kernel virtual mapping
@@ -74,6 +85,85 @@ pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTar
         sym: Some(SymOperand { target, reloc, addend: 0 }),
     };
     sel.emit(MInst::new(op_id(Op::Lea), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+}
+
+/// Materialize the current thread's address of TLS global `g` into
+/// `dst`. The ELF initial-exec sequence loads the variable's
+/// thread-pointer offset from its GOT slot and adds this thread's
+/// `fs:0` (the global-dynamic call model would need the padded
+/// `lea`/`call` shape the linker's GD relaxation recognizes); the
+/// Windows sequence reads the linker-assigned `_tls_index`, loads
+/// this thread's TLS block pointer from `gs:0x58`, and adds the
+/// variable's offset within the block (the SECREL reloc).
+fn tls_addr(sel: &mut FuncSel, g: glcc_mir::Global, dst: crate::machine::VReg) {
+    if sel.kernel_code_model {
+        panic!("glcc native backend: thread-local storage is not supported in the kernel code model");
+    }
+    if sel.isa.coff() {
+        let index = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            Width::W32,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(index)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: None,
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: Some(SymOperand { target: SymTarget::Named("_tls_index"), reloc: crate::machine::RelocKind::PcRel32, addend: 0 }),
+                }),
+            ],
+        ));
+        let teb = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::MovGs58), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(teb))]));
+        let block = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(block)),
+                Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(teb)), index: Some(Reg::V(index)), scale: 3, disp: 0, sym: None }),
+            ],
+        ));
+        sel.emit(MInst::new(
+            op_id(Op::Lea),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::V(block)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: Some(SymOperand { target: SymTarget::Global(g), reloc: crate::machine::RelocKind::SecRel32, addend: 0 }),
+                }),
+            ],
+        ));
+        return;
+    }
+    let offset = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::Load),
+        Width::W64,
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(offset)),
+            Operand::Mem(crate::machine::MemOperand {
+                base: None,
+                index: None,
+                scale: 0,
+                disp: 0,
+                sym: Some(SymOperand { target: SymTarget::Global(g), reloc: crate::machine::RelocKind::GotTpOff, addend: 0 }),
+            }),
+        ],
+    ));
+    let tp = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::MovFs0), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tp))]));
+    sel.emit(MInst::new(
+        op_id(Op::AddRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(offset)), Operand::Reg(Reg::V(tp))],
+    ));
 }
 
 /// Address computation: constant steps fold into a displacement,

@@ -285,12 +285,14 @@ impl TargetIsa for X64 {
                 K::Abs64 => (object::pe::IMAGE_REL_AMD64_ADDR64.0.into(), false, 8),
                 K::Abs32 | K::Abs32S => (object::pe::IMAGE_REL_AMD64_ADDR32.0.into(), false, 4),
                 K::Abs32NB => (object::pe::IMAGE_REL_AMD64_ADDR32NB.0.into(), false, 4),
+                K::SecRel32 => (object::pe::IMAGE_REL_AMD64_SECREL.0.into(), false, 4),
                 _ => panic!("glcc native backend: x86-64 cannot emit {kind:?} relocation fields"),
             };
         }
         match kind {
             K::PcRel32 => (object::elf::R_X86_64_PC32.0, true, 4),
             K::Plt32 => (object::elf::R_X86_64_PLT32.0, true, 4),
+            K::GotTpOff => (object::elf::R_X86_64_GOTTPOFF.0, true, 4),
             K::Abs64 => (object::elf::R_X86_64_64.0, false, 8),
             K::Abs32 => (object::elf::R_X86_64_32.0, false, 4),
             K::Abs32S => (object::elf::R_X86_64_32S.0, false, 4),

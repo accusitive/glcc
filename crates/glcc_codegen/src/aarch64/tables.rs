@@ -144,9 +144,19 @@ pub enum Op {
     /// layer's 16-byte constant path. Slots: [def vec, mem]; the
     /// instruction width is ignored (always 128-bit).
     FLoadQ,
+    /// Initial-exec TLS offset load: `adrp dst, :gottprel:sym; ldr dst,
+    /// [dst, :gottprel_lo12:sym]`. Slots: [def, mem].
+    LeaTlsIe,
+    /// `mrs dst, tpidr_el0`: the thread pointer.
+    MrsTp,
+    /// Compare-and-swap expanded by the encoder into an
+    /// `ldaxr`/`stlxr` retry loop. Slots: [def old, expected,
+    /// replacement, mem]; the memory operand is a plain register
+    /// base (exclusives have no offset or index forms).
+    Cas,
 }
 
-pub const OP_COUNT: u32 = Op::FLoadQ as u32 + 1;
+pub const OP_COUNT: u32 = Op::Cas as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -295,6 +305,9 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("ldp.post", vec![reg(true, Constraint::Reg), reg(true, Constraint::Reg), mem_slot()]), // LdpPost
         branchy("jmp.table", vec![reg(false, Constraint::Reg)]),                       // JmpTable
         plain("fldq", vec![vreg(true, Constraint::Reg), mem_slot()]),                    // FLoadQ
+        plain("lea.tlsie", vec![reg(true, Constraint::Reg), mem_slot()]),                // LeaTlsIe
+        plain("mrs.tp", vec![reg(true, Constraint::Reg)]),                               // MrsTp
+        plain("cas", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), reg(false, Constraint::Reg), mem_slot()]), // Cas
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }

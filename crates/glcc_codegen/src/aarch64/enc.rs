@@ -129,6 +129,54 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             lo12.reloc = RelocKind::GotLo12;
             out.relocs.push(RelocReq { at: 4, size: 4, pcrel: false, addend: m.disp, local: None, sym: lo12 });
         }
+        Op::LeaTlsIe => {
+            let d = ops_reg(inst, 0);
+            let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: lea.tlsie without a memory operand") };
+            let Some(sym) = &m.sym else { panic!("glcc native backend: lea.tlsie without a symbol") };
+            word(out, 0x90000000 | d as u32);
+            let ldr = (3 << 30) | 0b111 << 27 | 0b01 << 24 | 0b01 << 22 | ((d as u32) << 5) | d as u32;
+            word(out, ldr);
+            let mut page = sym.clone();
+            page.reloc = RelocKind::TlsIePage;
+            out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: m.disp, local: None, sym: page });
+            let mut lo12 = sym.clone();
+            lo12.reloc = RelocKind::TlsIeLo12;
+            out.relocs.push(RelocReq { at: 4, size: 4, pcrel: false, addend: m.disp, local: None, sym: lo12 });
+        }
+        Op::MrsTp => {
+            word(out, 0xD53BD040 | ops_reg(inst, 0) as u32);
+        }
+        Op::Cas => {
+            // ldaxr ip1, [addr]; cmp ip1, expected; b.ne copy;
+            // stlxr ip0, replacement, [addr]; cbnz ip0, retry;
+            // copy: mov dst, ip1. The loaded value rides the scratch
+            // register and lands in dst last, so dst may share a
+            // register with any operand (the allocator's late-def
+            // assumption): nothing writes dst before the reads.
+            let d = ops_reg(inst, 0);
+            let expected = ops_reg(inst, 1);
+            let replacement = ops_reg(inst, 2);
+            let Operand::Mem(m) = &inst.ops[3] else { panic!("glcc native backend: cas without a memory operand") };
+            if m.index.is_some() || m.disp != 0 || m.sym.is_some() {
+                panic!("glcc native backend: cas memory operand must be a plain register base");
+            }
+            let rn = match m.base {
+                Some(Reg::P(p)) => p.hw as u32,
+                other => panic!("glcc native backend: unresolved cas base {other:?}"),
+            };
+            let (size, sf): (u32, u32) = match inst.width {
+                Width::W8 => (0, 0),
+                Width::W16 => (1, 0),
+                Width::W32 => (2, 0),
+                _ => (3, 1),
+            };
+            word(out, (size << 30) | 0x085FFC00 | (rn << 5) | regs::IP1 as u32);
+            word(out, (sf << 31) | 0x6B000000 | ((expected as u32) << 16) | ((regs::IP1 as u32) << 5) | 31);
+            word(out, 0x54000000 | (3 << 5) | cc::NE as u32);
+            word(out, (size << 30) | 0x0800FC00 | ((regs::IP0 as u32) << 16) | (rn << 5) | replacement as u32);
+            word(out, 0x35000000 | (((-4i32) & 0x7FFFF) as u32) << 5 | regs::IP0 as u32);
+            word(out, (sf << 31) | 0x2A000000 | ((regs::IP1 as u32) << 16) | (31 << 5) | d as u32);
+        }
         Op::Load | Op::FLoad => {
             let rt = ops_reg(inst, 0);
             let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: load without a memory operand") };
@@ -807,6 +855,21 @@ mod tests {
         expect(&enc1(m(Op::Rbit, Width::W64, vec![g(4), g(5)])), &[0xDAC0_00A4]);
         expect(&enc1(m(Op::Clz, Width::W32, vec![g(2), g(3)])), &[0x5AC0_1062]);
         expect(&enc1(m(Op::Clz, Width::W64, vec![g(6), g(7)])), &[0xDAC0_10E6]);
+    }
+
+    #[test]
+    fn cas_retry_loop() {
+        // Golden words from GNU as for the same sequence (dst x0,
+        // expected x1, replacement x2, address x3; the loaded value
+        // rides x17 and the store status x16).
+        expect(
+            &enc1(m(Op::Cas, Width::W64, vec![g(0), g(1), g(2), mem(3, 0)])),
+            &[0xC85F_FC71, 0xEB01_023F, 0x5400_0061, 0xC810_FC62, 0x35FF_FF90, 0xAA11_03E0],
+        );
+        expect(
+            &enc1(m(Op::Cas, Width::W8, vec![g(0), g(1), g(2), mem(3, 0)])),
+            &[0x085F_FC71, 0x6B01_023F, 0x5400_0061, 0x0810_FC62, 0x35FF_FF90, 0x2A11_03E0],
+        );
     }
 
     #[test]

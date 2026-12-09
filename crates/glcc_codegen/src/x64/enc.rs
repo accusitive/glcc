@@ -31,6 +31,12 @@ pub enum Enc {
     Rm2 { opc: u8, dir: Dir, reg_slot: u8, rm_slot: u8 },
     /// [`Enc::Rm`] with a LOCK prefix (atomic read-modify-write).
     LockRm { opc: u8, opc8: u8, dir: Dir, reg_slot: u8, rm_slot: u8 },
+    /// One-byte-opcode [`Enc::LockRm`] (`xchg`).
+    LockRmPlain { opc: u8, opc8: u8, dir: Dir, reg_slot: u8, rm_slot: u8 },
+    /// `mov reg, <seg>:disp` absolute (the thread-pointer loads:
+    /// ELF `fs:0`, Windows TEB `gs:0x58`); `reg_slot`'s register is
+    /// the destination.
+    SegSelf { seg: u8, disp: i32, reg_slot: u8 },
     /// `opcode /r` plus a 32-bit immediate (three-operand imul).
     RmI { opc: u8, opc8: u8, dir: Dir, reg_slot: u8, rm_slot: u8, imm_slot: u8 },
     /// Opcode group with register-or-memory in `rm_slot`, a constant
@@ -220,6 +226,22 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             };
             // CMPXCHG is 0F-prefixed (B0/B1 select the width).
             emit_rm_locked(f, inst, out, &[0x0F, pick(inst.width, opc, opc8)], reg_field, rm_slot, true);
+        }
+        Enc::LockRmPlain { opc, opc8, dir, reg_slot, rm_slot } => {
+            let reg_field = match dir {
+                Dir::Digit(d) => d,
+                _ => ops_reg(inst, reg_slot),
+            };
+            emit_rm_locked(f, inst, out, &[pick(inst.width, opc, opc8)], reg_field, rm_slot, true);
+        }
+        Enc::SegSelf { seg, disp, reg_slot } => {
+            let hw = ops_reg(inst, reg_slot);
+            out.bytes.push(seg);
+            emit_rex_f(out, true, rex_bit(hw), false, false, false);
+            out.bytes.push(0x8B);
+            out.bytes.push(modrm(hw & 7, 0b00, 0b100));
+            out.bytes.push(0x25); // SIB: no index, disp32 follows
+            out.bytes.extend_from_slice(&disp.to_le_bytes());
         }
         Enc::RmI { opc, dir, reg_slot, rm_slot, imm_slot, .. } => {
             // imul r, r/m, imm32 (0x69); the imm8 form is a size win we
@@ -577,7 +599,12 @@ fn emit_mem(f: &MFunction, inst: &MInst, out: &mut EncOut, opcode: &[u8], reg: u
     match (base_hw, index_hw) {
         (Some(base), index) => {
             let disp = m.disp;
-            let (mode, disp_bytes) = if (base & 7) == 5 {
+            // A symbol displacement (the COFF SECREL of a Windows TLS
+            // `lea`) always takes the disp32 form so the relocation
+            // has a field to patch.
+            let (mode, disp_bytes) = if m.sym.is_some() {
+                (0b10, 4)
+            } else if (base & 7) == 5 {
                 // RBP/R13 require an explicit displacement.
                 if (-128..=127).contains(&disp) { (0b01, 1) } else { (0b10, 4) }
             } else if disp == 0 {
@@ -607,7 +634,18 @@ fn emit_mem(f: &MFunction, inst: &MInst, out: &mut EncOut, opcode: &[u8], reg: u
             match disp_bytes {
                 0 => {}
                 1 => out.bytes.push(disp as i8 as u8),
-                _ => out.bytes.extend_from_slice(&disp.to_le_bytes()[..4]),
+                _ => {
+                    let at = out.bytes.len() as u32;
+                    out.bytes.extend_from_slice(&disp.to_le_bytes()[..4]);
+                    if let Some(sym) = &m.sym {
+                        let (pcrel, addend) = match sym.reloc {
+                            crate::machine::RelocKind::SecRel32 => (false, sym.addend),
+                            crate::machine::RelocKind::PcRel32 | crate::machine::RelocKind::Plt32 | crate::machine::RelocKind::GotTpOff => (true, sym.addend - 4),
+                            kind => panic!("glcc native backend: {kind:?} field with a base on x86-64"),
+                        };
+                        out.relocs.push(RelocReq { at, size: 4, pcrel, addend, local: None, sym: sym.clone() });
+                    }
+                }
             }
         }
         (None, Some(index)) => {
@@ -626,13 +664,16 @@ fn emit_sym_disp(out: &mut EncOut, m: &crate::machine::MemOperand) {
     let at = out.bytes.len() as u32;
     out.bytes.extend_from_slice(&[0, 0, 0, 0]);
     if let Some(sym) = &m.sym {
-        let pcrel = match sym.reloc {
-            crate::machine::RelocKind::PcRel32 | crate::machine::RelocKind::Plt32 => true,
+        // `R_X86_64_GOTTPOFF` is PC-relative with the usual -4 addend;
+        // the COFF SECREL field is section-relative, no adjustment.
+        let (pcrel, addend) = match sym.reloc {
+            crate::machine::RelocKind::PcRel32 | crate::machine::RelocKind::Plt32 | crate::machine::RelocKind::GotTpOff => (true, -4),
+            crate::machine::RelocKind::SecRel32 => (false, 0),
             crate::machine::RelocKind::Abs64 => panic!("glcc native backend: 64-bit absolute in a disp32 field"),
             // AArch64-only field shapes never reach the x86-64 encoder.
             _ => panic!("glcc native backend: {kind:?} field on x86-64", kind = sym.reloc),
         };
-        out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel, addend: -4, local: None, sym: sym.clone() });
+        out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel, addend, local: None, sym: sym.clone() });
     }
 }
 
