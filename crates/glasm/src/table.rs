@@ -334,6 +334,10 @@ struct InsState {
     /// Explicit user operand-size prefix (P_O16/P_O32/P_O64), which
     /// template size bytecodes must not overwrite.
     user_osize: i32,
+    /// APX `{nf}`: set the NF bit in a promoted EVEX prefix.
+    apx_nf: bool,
+    /// `{noimm8s}`: demote imm8-sign-extended templates.
+    noimm8s: bool,
 }
 
 // Prefix slots, in emit order.
@@ -1076,6 +1080,11 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                     tuple,
                     ww: itemp_has(temp, if_::WW),
                 });
+                if ins.apx_nf
+                    && let Some(v) = &mut ins.vex
+                {
+                    v.p[2] |= 0x04;
+                }
             }
             // \254..\257: id,s; \264..\267: id,u.
             0xac..=0xaf | 0xb4..=0xb7 => {
@@ -1363,10 +1372,12 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
     }
 
     if ins.rex & REX_NH != 0 {
-        if ins.rex & REX_H != 0 {
+        if ins.rex & REX_H != 0 && ins.prefixes[PPS_REX] != P_REX {
             return Err("instruction cannot use high registers".into());
         }
-        ins.rex &= !REX_P; // Don't force REX due to the high-reg flag
+        if ins.prefixes[PPS_REX] != P_REX {
+            ins.rex &= !REX_P; // Don't force REX due to the high-reg flag
+        }
     }
 
     if ins.prefixes[PPS_OSIZE] == P_O64 && ins.rex & REX_NW == 0 {
@@ -1391,13 +1402,19 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
             }
         }
     } else if ins.rex & REX_MASK != 0 {
-        // A REX prefix is required whenever any REX bit is set.
-        if ins.rex & REX_H != 0 {
-            return Err("cannot use high byte register in this instruction".into());
+        // A REX prefix is required whenever any REX bit is set. A
+        // lone forced REX with a high register is simply dropped
+        // (GAS `{rex} mov %al,%ah` encodes without the prefix).
+        if ins.rex & REX_H != 0 && ins.rex & (REX_W | REX_R | REX_X | REX_B) == 0 {
+            ins.rex &= !REX_P;
+        } else {
+            if ins.rex & REX_H != 0 {
+                return Err("cannot use high byte register in this instruction".into());
+            }
+            ins.rex &= !REX_L;
+            ins.rex |= REX_P;
+            length += 1;
         }
-        ins.rex &= !REX_L;
-        ins.rex |= REX_P;
-        length += 1;
     }
 
     Ok(length)
@@ -1452,6 +1469,8 @@ impl InsState {
             gnu_pref: self.gnu_pref,
             force_dir: self.force_dir,
             user_osize: self.user_osize,
+            apx_nf: self.apx_nf,
+            noimm8s: self.noimm8s,
         }
     }
 }
@@ -1801,6 +1820,20 @@ fn matches(temp: &Template, ins: &InsState) -> i32 {
     } else {
         result
     };
+    // `{noimm8s}`: demote imm8-sign-extended imm templates (83
+    // forms) below their imm32 (81) counterparts.
+    let result = if ins.noimm8s
+        && result >= MOK_FIRST
+        && temp.opd[..oprs].iter().any(|t| {
+            let byteext = t & (op::SBYTEWORD | op::SBYTEDWORD) & !op::IMMEDIATE;
+            let dwoext = t & (op::SDWORD | op::UDWORD) & !op::IMMEDIATE;
+            byteext != 0 && dwoext == 0
+        })
+    {
+        result - 1
+    } else {
+        result
+    };
     // `{load}`/`{store}` (and the `.s` suffix) prefer the ModRM
     // direction of bidirectional forms without forbidding the other.
     let result = if ins.force_dir.abs() == 1 && result >= MOK_FIRST {
@@ -2104,12 +2137,17 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
     let mut force_rex: u32 = 0;
     let mut gnu_pref = false;
     let mut force_dir: i8 = 0;
+    let mut apx_nf = false;
+    let mut noimm8s = false;
     for p in &insn.prefixes {
         match p.as_str() {
             "gnu_pref" => gnu_pref = true,
             "force_load" => force_dir = 1,
             "force_store" => force_dir = -1,
             "force_swap" => force_dir = 2,
+            "force_nf" => apx_nf = true,
+            "force_noimm8s" => noimm8s = true,
+            "force_nooptimize" => {}
             "force_disp8" => prefixes[PPS_NF] = P_NF,
             "force_disp32" => prefixes[PPS_ZU] = P_ZU,
             "lock" => prefixes[PPS_LOCK] = P_LOCK,
@@ -2185,6 +2223,8 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
         gnu_pref,
         force_dir,
         user_osize: prefixes[PPS_OSIZE],
+        apx_nf,
+        noimm8s,
     };
 
     let mut promoted_evex = false;
@@ -2239,12 +2279,17 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
             vvvv_op: if dest_reg { Some(0) } else { None },
             cm: 0,
             wlp: 0,
-            p: [0xf0 | promoted_map(temp), if dest_reg { 0x7c } else { 0x04 }, 0x08],
+            p: [0xf0 | promoted_map(temp), if dest_reg { 0x7c } else { 0x04 }, if apx_nf { 0x0c } else { 0x08 }],
             tuple: 0,
             ww: true,
         });
     }
     let inslen = walk(&mut sized, temp, None)?;
+    if apx_nf
+        && let Some(v) = &mut sized.vex
+    {
+        v.p[2] |= 0x04;
+    }
     if promoted_evex {
         let pp = if sized.need_pfx[PPS_OSIZE] == 0x66 {
             1

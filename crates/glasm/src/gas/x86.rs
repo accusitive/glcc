@@ -135,6 +135,17 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
     // two size letters. Single suffixes (movsb/movsw/movsl/movsq
     // string ops) and table mnemonics sharing the prefix
     // (movsldup, movzxb) fall through.
+    // GAS `clr` pseudo-instruction: xor the register with itself.
+    if matches!(mn, "clr" | "clrb" | "clrw" | "clrl" | "clrq") {
+        let mem_size = match mn {
+            "clrb" => Some(op::BITS8),
+            "clrw" => Some(op::BITS16),
+            "clrl" => Some(op::BITS32),
+            "clrq" => Some(op::BITS64),
+            _ => None,
+        };
+        return insn("xor", mem_size, None, false);
+    }
     // Single-suffix movz forms (movzb, movzw, movzl, movzq): the
     // suffix sizes the source; the destination register carries its
     // own size. (No string-op meaning, unlike movsb.)
@@ -223,13 +234,14 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
     // stripped base when the full form's templates don't match
     // (addq, integer movq).
     if crate::parse::opcode_index(mn).is_some() {
-        // Integer mov sized forms keep their suffix as the memory
-        // operand size (`movq $1,mem` is the imm32 form, not imm8).
+        // Integer sized forms keep their suffix as the memory
+        // operand size (`movq $1,mem` is the imm32 form, not imm8;
+        // `addq $0,mem` is the 64-bit form, not the 8-bit one).
         let mem_size = match mn {
-            "movb" => Some(op::BITS8),
-            "movw" => Some(op::BITS16),
-            "movl" => Some(op::BITS32),
-            "movq" => Some(op::BITS64),
+            "movb" | "addb" | "adcb" | "andb" | "cmpb" | "orb" | "sbbb" | "subb" | "xorb" | "testb" | "incb" | "decb" | "negb" | "notb" => Some(op::BITS8),
+            "movw" | "addw" | "adcw" | "andw" | "cmpw" | "orw" | "sbbw" | "subw" | "xorw" | "testw" | "incw" | "decw" | "negw" | "notw" => Some(op::BITS16),
+            "movl" | "addl" | "adcl" | "andl" | "cmpl" | "orl" | "sbbl" | "subl" | "xorl" | "testl" | "incl" | "decl" | "negl" | "notl" => Some(op::BITS32),
+            "movq" | "addq" | "adcq" | "andq" | "cmpq" | "orq" | "sbbq" | "subq" | "xorq" | "testq" | "incq" | "decq" | "negq" | "notq" => Some(op::BITS64),
             _ => None,
         };
         return insn(leak(mn), mem_size, None, false);
@@ -388,9 +400,16 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     while matches!(g.get(idx), Some(GTok::Punct("{"))) {
         match (g.get(idx + 1), g.get(idx + 2)) {
             (Some(GTok::Ident(name)), Some(GTok::Punct("}")))
-                if matches!(name.as_str(), "vex" | "vex2" | "vex3" | "evex" | "rex" | "rex2" | "load" | "store" | "disp8" | "disp32") =>
+                if matches!(name.as_str(), "vex" | "vex2" | "vex3" | "evex" | "rex" | "rex2" | "load" | "store" | "disp8" | "disp32" | "nf" | "nooptimize" | "noimm8s") =>
             {
-                prefixes.push(format!("force_{name}"));
+                match name.as_str() {
+                    // {nf} is a promoted-EVEX encoding with the NF bit.
+                    "nf" => {
+                        prefixes.push("force_evex".to_string());
+                        prefixes.push("force_nf".to_string());
+                    }
+                    other => prefixes.push(format!("force_{other}")),
+                }
                 idx += 3;
             }
             _ => break,
@@ -737,6 +756,11 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     if SHIFT_MNEMONICS.contains(&intel) && gas_operands.len() == 1 {
         gas_operands.insert(0, Operand::imm(Expr::Int(1)));
     }
+    // `clr %reg`: xor the register with itself.
+    if matches!(mn.as_str(), "clr" | "clrb" | "clrw" | "clrl" | "clrq") && gas_operands.len() == 1 {
+        let op = gas_operands[0].clone();
+        gas_operands.push(op);
+    }
 
     if seg_prefix >= 0 {
         if let Some(o) = gas_operands.iter_mut().find(|o| o.disp.is_some()) {
@@ -838,6 +862,16 @@ const INTEL_SIZES: &[(&str, u64)] = &[
 ];
 
 fn intel_opcode(mn: &str) -> Option<(usize, Option<u64>)> {
+    if matches!(mn, "clr" | "clrb" | "clrw" | "clrl" | "clrq") {
+        let size = match mn {
+            "clrb" => Some(op::BITS8),
+            "clrw" => Some(op::BITS16),
+            "clrl" => Some(op::BITS32),
+            "clrq" => Some(op::BITS64),
+            _ => None,
+        };
+        return crate::parse::opcode_index("xor").map(|i| (i, size));
+    }
     if let Some((base, size)) = strip_size_suffix(mn)
         && SHIFT_MNEMONICS.contains(&base)
         && let Some(i) = crate::parse::opcode_index(base)
@@ -899,9 +933,16 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
     while matches!(g.get(idx), Some(GTok::Punct("{"))) {
         match (g.get(idx + 1), g.get(idx + 2)) {
             (Some(GTok::Ident(name)), Some(GTok::Punct("}")))
-                if matches!(name.as_str(), "vex" | "vex2" | "vex3" | "evex" | "rex" | "rex2" | "load" | "store" | "disp8" | "disp32") =>
+                if matches!(name.as_str(), "vex" | "vex2" | "vex3" | "evex" | "rex" | "rex2" | "load" | "store" | "disp8" | "disp32" | "nf" | "nooptimize" | "noimm8s") =>
             {
-                prefixes.push(format!("force_{name}"));
+                match name.as_str() {
+                    // {nf} is a promoted-EVEX encoding with the NF bit.
+                    "nf" => {
+                        prefixes.push("force_evex".to_string());
+                        prefixes.push("force_nf".to_string());
+                    }
+                    other => prefixes.push(format!("force_{other}")),
+                }
                 idx += 3;
             }
             _ => break,
@@ -1020,6 +1061,10 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
     // One-operand shifts shift by one in Intel syntax too.
     if SHIFT_MNEMONICS.contains(&intel_name) && operands.len() == 1 {
         operands.push(Operand::imm(Expr::Int(1)));
+    }
+    if matches!(mn_name.as_str(), "clr" | "clrb" | "clrw" | "clrl" | "clrq") && operands.len() == 1 {
+        let op = operands[0].clone();
+        operands.push(op);
     }
     if intel_name == "vmovw" {
         for o in operands.iter_mut() {

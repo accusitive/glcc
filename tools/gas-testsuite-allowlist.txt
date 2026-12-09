@@ -248,7 +248,6 @@ i386/x86-64-optimize-1.s
 i386/x86-64-optimize-2b.s
 i386/x86-64-optimize-2.s
 i386/x86-64-optimize-3.s
-i386/x86-64-optimize-4.s
 i386/x86-64-optimize-5.s
 i386/x86-64-optimize-6.s
 i386/x86-64-optimize-extractps.s
