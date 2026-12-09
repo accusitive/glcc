@@ -57,14 +57,14 @@ pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &Nu
 
     match &g[i] {
         GTok::Ident(word) if word.starts_with('.') => {
-            out.push(parse_directive(&g[i..], line_no, lineno, numlabels, arch, intel)?);
+            out.push(parse_directive(&g[i..], line_no, lineno, numlabels, arch, intel, bits)?);
         }
         GTok::Ident(word) if !intel && is_far_mnemonic(word) => {
             out.extend(parse_ljmp(&g[i..], line_no, lineno, numlabels, bits, gcc16, noprefix, arch_name, equ_defs)?);
         }
         _ => {
             if intel && arch == Arch::X86_64 {
-                out.push(super::parse_intel_insn(&g[i..], line_no, lineno, numlabels, aliases, equ_defs, bits, gcc16)?);
+                out.push(super::parse_intel_insn(&g[i..], line_no, lineno, numlabels, aliases, equ_defs, bits, gcc16, arch_name)?);
             } else {
                 out.push(crate::arch::parse_gas_insn(arch, &g[i..], line_no, lineno, numlabels, aliases, noprefix, arch_name, bits, equ_defs)?);
             }

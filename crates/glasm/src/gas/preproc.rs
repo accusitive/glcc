@@ -534,7 +534,7 @@ impl Preproc {
         if sym.is_empty() {
             return Err(fatal(line, "`.irp' needs a symbol name"));
         }
-        Ok((sym, parts.collect()))
+        Ok((sym, parts.map(|p| unquote(&p)).collect()))
     }
 
     /// Evaluate a `.if`-family condition. `.ifc`/`.ifnc` compare two
