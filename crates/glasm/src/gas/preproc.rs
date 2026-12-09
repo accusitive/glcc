@@ -52,6 +52,11 @@ pub(crate) struct Preproc {
 }
 
 impl Preproc {
+    /// Seeds a `--defsym` definition (visible to `.ifdef`/`.if`).
+    pub(crate) fn define(&mut self, name: &str, value: i64) {
+        self.syms.insert(name.to_string(), value);
+    }
+
     pub(crate) fn new(mode: LexMode) -> Preproc {
         Preproc {
             mode,
@@ -433,25 +438,41 @@ impl Preproc {
         }
         let nparams = values.len();
         let fixed = if def.vararg && nparams > 0 { nparams - 1 } else { nparams };
-        let mut pos = positional.into_iter();
-        for slot in 0..fixed {
-            if let Some(arg) = pos.next() {
-                values[slot] = Some(arg);
-            }
-        }
-        let rest: Vec<String> = pos.collect();
-        if def.vararg && nparams > 0 {
-            if !rest.is_empty() {
-                if values[nparams - 1].is_none() {
-                    // The vararg tail is the raw remaining text (its
-                    // internal spacing and commas are preserved).
-                    values[nparams - 1] = Some(vararg_remainder(arg_text, fixed));
-                } else {
-                    return Err(fatal(line, format!("too many macro arguments ({} given, {} expected)", args.len(), def.params.len())));
+        // Vararg macros without keyword arguments: split the first
+        // fields on whitespace or commas (GAS separates the first
+        // arguments either way), and take the raw remainder as the
+        // tail. split_args' operator-aware whitespace rule would
+        // merge `lea -1` into one field.
+        let use_splitter = def.vararg && nparams > 0 && positional.len() == args.len();
+        if use_splitter {
+            let (fields, tail) = split_first_args(arg_text, fixed);
+            for (slot, f) in fields.iter().take(fixed).enumerate() {
+                if values[slot].is_none() {
+                    values[slot] = Some(unquote(f));
                 }
             }
-        } else if !rest.is_empty() {
-            return Err(fatal(line, format!("too many macro arguments ({} given, {} expected)", args.len(), def.params.len())));
+            values[nparams - 1] = Some(tail);
+        } else {
+            let mut pos = positional.into_iter();
+            for slot in 0..fixed {
+                if let Some(arg) = pos.next() {
+                    values[slot] = Some(arg);
+                }
+            }
+            let rest: Vec<String> = pos.collect();
+            if def.vararg && nparams > 0 {
+                if !rest.is_empty() {
+                    if values[nparams - 1].is_none() {
+                        // The vararg tail is the raw remaining text (its
+                        // internal spacing and commas are preserved).
+                        values[nparams - 1] = Some(vararg_remainder(arg_text, fixed));
+                    } else {
+                        return Err(fatal(line, format!("too many macro arguments ({} given, {} expected)", args.len(), def.params.len())));
+                    }
+                }
+            } else if !rest.is_empty() {
+                return Err(fatal(line, format!("too many macro arguments ({} given, {} expected)", args.len(), def.params.len())));
+            }
         }
         // An unbound parameter without a default is empty (GAS);
         // leaving it raw would leak `\param` into the output.
@@ -698,40 +719,161 @@ fn first_word(code: &str) -> Option<String> {
     Some(trimmed[1..end].trim_end().to_string())
 }
 
-/// The raw text after the first `fixed` top-level comma-separated
-/// fields of a macro invocation (the `:vararg` tail).
-fn vararg_remainder(text: &str, fixed: usize) -> String {
+/// Splits the first `fixed` macro invocation fields on top-level
+/// commas OR whitespace (GAS separates the first arguments either
+/// way: `addr16 lea -1, %eax` has fields `lea`, `-1`), returning
+/// the fields and the raw remaining tail.
+fn split_first_args(text: &str, fixed: usize) -> (Vec<String>, String) {
     if fixed == 0 {
-        return text.trim().to_string();
+        return (Vec::new(), text.trim().to_string());
     }
+    let mut fields = Vec::new();
     let mut depth = 0i32;
-    let mut commas = 0usize;
     let mut in_q: Option<char> = None;
     let mut esc = false;
-    for (i, c) in text.char_indices() {
+    let mut cur_start = 0usize;
+    let mut i = 0usize;
+    let bytes = text.as_bytes();
+    while i < bytes.len() {
+        let c = bytes[i] as char;
         if esc {
             esc = false;
+            i += 1;
             continue;
         }
         if c == '\\' {
             esc = true;
+            i += 1;
             continue;
         }
         if let Some(q) = in_q {
             if c == q {
                 in_q = None;
             }
+            i += 1;
             continue;
         }
         match c {
             '"' | '\'' => in_q = Some(c),
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
-            ',' if depth == 0 => {
-                commas += 1;
-                if commas == fixed {
-                    return text[i + 1..].trim().to_string();
+            ',' | ' ' | '\t' if depth == 0 => {
+                let field = text[cur_start..i].trim().to_string();
+                if !field.is_empty() || c == ',' {
+                    fields.push(field);
                 }
+                if fields.len() == fixed {
+                    let mut rest = text[i..].trim_start();
+                    if let Some(stripped) = rest.strip_prefix(',') {
+                        rest = stripped.trim_start();
+                    }
+                    return (fields, rest.to_string());
+                }
+                // Skip the separator itself, then any whitespace run.
+                if (bytes[i] as char) == ',' {
+                    i += 1;
+                }
+                while i < bytes.len() && matches!(bytes[i] as char, ' ' | '\t') {
+                    i += 1;
+                }
+                cur_start = i;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let field = text[cur_start..].trim().to_string();
+    if !field.is_empty() {
+        fields.push(field);
+    }
+    (fields, String::new())
+}
+
+/// The raw text after the first `fixed` top-level comma-separated
+/// fields of a macro invocation (the `:vararg` tail).
+fn vararg_remainder(text: &str, fixed: usize) -> String {
+    if fixed == 0 {
+        return text.trim().to_string();
+    }
+    // Locate the end of the `fixed`-th argument using the same
+    // separator rules as split_args (commas and separating
+    // whitespace at depth 0), then take the raw remainder.
+    let chars: Vec<char> = text.chars().collect();
+    let is_op = |c: char| matches!(c, '|' | '&' | '^' | '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!' | '=' | '?' | ':' | '~');
+    let mut sep = vec![false; chars.len()];
+    let mut depth = 0u32;
+    let mut in_str = false;
+    let mut quote = ' ';
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if in_str {
+            if c == quote {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                in_str = true;
+                quote = c;
+            }
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth = depth.saturating_sub(1),
+            c if depth == 0 && (c == ' ' || c == '\t') => {
+                let prev = chars[..i].iter().rposition(|c| *c != ' ' && *c != '\t').map(|j| chars[j]);
+                let next = chars[i + 1..].iter().find(|c| **c != ' ' && **c != '\t').copied();
+                sep[i] = !prev.is_some_and(is_op) && !next.is_some_and(is_op);
+            }
+            _ => {}
+        }
+    }
+    let byte_at = |ci: usize| -> usize { text.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(text.len()) };
+    let mut depth = 0u32;
+    let mut in_str = false;
+    let mut quote = ' ';
+    let mut cur_nonempty = false;
+    let mut completed = 0usize;
+    for (i, c) in chars.iter().enumerate() {
+        if in_str {
+            if *c == quote {
+                in_str = false;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => {
+                in_str = true;
+                quote = *c;
+                cur_nonempty = true;
+            }
+            '(' | '[' => {
+                depth += 1;
+                cur_nonempty = true;
+            }
+            ')' | ']' => {
+                depth = depth.saturating_sub(1);
+                cur_nonempty = true;
+            }
+            ',' if depth == 0 => {
+                completed += 1;
+                cur_nonempty = false;
+                if completed == fixed {
+                    let rest = text[byte_at(i)..].trim_start();
+                    return rest.strip_prefix(',').unwrap_or(rest).trim_start().to_string();
+                }
+            }
+            c if depth == 0 && sep[i] => {
+                if cur_nonempty {
+                    completed += 1;
+                    cur_nonempty = false;
+                    if completed == fixed {
+                        return text[byte_at(i)..].trim_start().to_string();
+                    }
+                }
+            }
+            c if !c.is_whitespace() => {
+                cur_nonempty = true;
             }
             _ => {}
         }

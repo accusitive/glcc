@@ -97,7 +97,8 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
         "intel_syntax" => Ok(Stmt::IntelSyntax(true, line_no)),
         "att_syntax" => Ok(Stmt::IntelSyntax(false, line_no)),
         // Instruction width selectors; only 64-bit encodings exist here.
-        "code16" | "code16gcc" => Ok(Stmt::Bits(16, line_no)),
+        "code16" => Ok(Stmt::Bits(16, line_no)),
+        "code16gcc" => Ok(Stmt::BitsGcc16(16, line_no)),
         "code32" => Ok(Stmt::Bits(32, line_no)),
         "code64" => Ok(Stmt::Bits(64, line_no)),
         // GAS fails the assembly when a reached `.error` reports it.
@@ -357,9 +358,9 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
                 line: line_no,
             })
         }
-        d if IGNORED_DIRECTIVES.contains(&d) => Ok(Stmt::Bits(64, line_no)),
-        d if d.starts_with("cfi_") => Ok(Stmt::Bits(64, line_no)),
-        d if d.starts_with("stab") => Ok(Stmt::Bits(64, line_no)),
+        d if IGNORED_DIRECTIVES.contains(&d) => Ok(Stmt::Ignored(line_no)),
+        d if d.starts_with("cfi_") => Ok(Stmt::Ignored(line_no)),
+        d if d.starts_with("stab") => Ok(Stmt::Ignored(line_no)),
         _ => Err(format!("unsupported assembler directive `.{name}'")),
     }
 }

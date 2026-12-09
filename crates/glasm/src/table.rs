@@ -104,7 +104,7 @@ const PFE_ERR: i32 = -2;
 const PFE_WHAT: i32 = -3;
 const PFE_MULTI: i32 = -4;
 
-fn prefix_byte(pfx: i32, bits: u8) -> i32 {
+fn prefix_byte(pfx: i32, bits: u8, _gcc16: bool) -> i32 {
     match pfx {
         P_WAIT => 0x9b,
         P_LOCK => 0xf0,
@@ -338,6 +338,8 @@ struct InsState {
     apx_nf: bool,
     /// `{noimm8s}`: demote imm8-sign-extended templates.
     noimm8s: bool,
+    /// `.code16gcc` mode (32-bit operand/address defaults).
+    gcc16: bool,
 }
 
 // Prefix slots, in emit order.
@@ -556,7 +558,9 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
         if ins.bits == 64 && input.ty & op::IMMEDIATE != 0 && input.eaflags & eaf::ABS == 0 && input.eaflags & eaf::REL != 0 {
             input.ty |= op::IP_REL;
         }
-        if input.eaflags & eaf::SIB != 0 || (ins.bits == 64 && ins.addr_size == 64 && input.ty & op::IP_REL == 0) {
+        // SIB-form absolute in 64-bit mode (even under addr32);
+        // plain disp32 (mod00 rm101) in 32-bit addressing.
+        if input.eaflags & eaf::SIB != 0 || (ins.bits == 64 && input.eaflags & eaf::REL == 0 && input.ty & (op::IP_REL & !op::MEMORY) == 0) {
             // SIB-form absolute address (modrm rm=4, sib base=101).
             ea.sib_present = true;
             // Keep an explicit scale (`-30(,%riz,2)`): the SIB byte
@@ -604,7 +608,8 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
         (-1, 0u64)
     };
 
-    if ins.addr_size == 16 {
+    let reg16 = |flags: u64| flags & op::BITS16 != 0 && flags & op::BITS32 == 0;
+    if ins.addr_size == 16 && (bt == -1 || reg16(bx)) && (it == -1 || reg16(ix)) {
         // 16-bit addressing: bx/bp with si/di, or a single
         // bx/bp/si/di register; no scale, no SIB.
         if ix & op::REG_CLASS_VECTOR != 0 || bx & op::REG_CLASS_VECTOR != 0 {
@@ -612,6 +617,12 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
         }
         if it != -1 && s != 1 {
             return Err("invalid effective address: 16-bit addressing has no scale".into());
+        }
+        // Intel syntax writes the pair in either order (`[si+bx]`);
+        // canonicalize to bx/bp base + si/di index.
+        if matches!(bt, 6 | 7) && matches!(it, 3 | 5) {
+            std::mem::swap(&mut bt, &mut it);
+            std::mem::swap(&mut bx, &mut ix);
         }
         let rm: u8 = match (bt, it) {
             (3, 6) => 0,
@@ -625,7 +636,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
             _ => return Err("invalid effective address: bad 16-bit register combination".into()),
         };
         let bp_alone = rm == 6;
-        let mod_ = memory_mod(input.eaflags, o, known, !bp_alone, ea, shift);
+        let mod_ = memory_mod(input.eaflags, o, known, !bp_alone, ea, shift, true);
         ea.sib_present = false;
         ea.bytes = match mod_ {
             0 => 0,
@@ -640,8 +651,10 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
     // Long mode: only 64-bit registers may take part (32-bit ones
     // under a 32-bit address-size prefix).
     let bad_reg = |flags: u64| {
-        if ins.addr_size == 32 {
+        if ins.addr_size == 32 || (ins.addr_size == 16 && flags & op::BITS32 != 0) {
             flags & (op::BITS32 | op::BITS64 | op::REG_CLASS_VECTOR) == 0
+        } else if ins.addr_size == 16 {
+            flags & (op::BITS16 | op::REG_CLASS_VECTOR) == 0
         } else {
             flags & (op::BITS64 | op::REG_CLASS_VECTOR) == 0
         }
@@ -677,7 +690,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
     if it == -1 && bt != -1 && (bt & 7) != 4 && input.eaflags & eaf::SIB == 0 {
         // No SIB needed.
         let rm = bt & 7;
-        let mod_ = memory_mod(input.eaflags, o, known, rm != 5, ea, shift);
+        let mod_ = memory_mod(input.eaflags, o, known, rm != 5, ea, shift, ins.addr_size == 16);
         ea.sib_present = false;
         ea.bytes = if mod_ == 2 { 4 } else { mod_ as u32 };
         ea.modrm = (mod_ << 6) | ((rfield as u8 & 7) << 3) | rm as u8;
@@ -707,7 +720,7 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
             (5u8, 0u8)
         } else {
             let base = (bt & 7) as u8;
-            let mod_ = memory_mod(input.eaflags, o, known, base != 5, ea, shift);
+            let mod_ = memory_mod(input.eaflags, o, known, base != 5, ea, shift, ins.addr_size == 16);
             (base, mod_)
         };
         ea.sib_present = true;
@@ -722,14 +735,19 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
 
 /// Selects the ModRM mod for a memory operand with displacement and
 /// records the disp8 bookkeeping (nasm's `memory_mod`).
-fn memory_mod(eaflags: u32, o: i64, known: bool, zerook: bool, ea: &mut Ea, shift: u32) -> u8 {
+fn memory_mod(eaflags: u32, o: i64, known: bool, zerook: bool, ea: &mut Ea, shift: u32, addr16: bool) -> u8 {
     ea.disp8 = (o >> shift) as i8;
     // A displacement like 0xffffffff truncates to -1 for disp8
     // purposes when the original value is the sign/zero extension
-    // of its low 32 bits (`-0xffffffff` does not qualify).
-    let v32 = o as i32 as i64;
+    // of its low bits (`-0xffffffff` does not qualify); the
+    // truncation width follows the addressing size (16 in addr16).
+    let (trunc, zero_ext) = if addr16 {
+        (o as i16 as i64, o == (o as i16 as u16) as i64)
+    } else {
+        (o as i32 as i64, o == (o as i32) as u32 as i64)
+    };
     ea.disp8_ok = known && (((ea.disp8 as i64) << shift) == o
-        || (shift == 0 && v32 == ea.disp8 as i64 && (o == v32 || o == v32 as u32 as i64)));
+        || (shift == 0 && trunc == ea.disp8 as i64 && (o == trunc || zero_ext)));
     if eaflags & eaf::WORDOFFS != 0 {
         return 2;
     }
@@ -1194,9 +1212,12 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                     }
                 }
             }
-            // \310: a16 — invalid in 64-bit mode.
+            // \310: a16.
             0xc8 => {
-                return Err("16-bit addressing is not supported".into());
+                ins.addr_size = 16;
+                if ins.prefixes[PPS_ASIZE] == P_NONE {
+                    ins.prefixes[PPS_ASIZE] = P_A16;
+                }
             }
             // \311: a32.
             0xc9 => {
@@ -1473,7 +1494,7 @@ fn emit_prefixes(bytes: &mut Vec<u8>, ins: &InsState) {
         }
         let pfx = ins.prefixes[j];
         let r = ins.need_pfx[j];
-        let mut c = prefix_byte(pfx, ins.bits);
+        let mut c = prefix_byte(pfx, ins.bits, ins.gcc16);
         // A template `np`/`!asp` requirement must not cancel an
         // explicit user prefix byte (GAS `data16 ldmxcsr` keeps 66).
         if r != 0 && r != c && !(r == PFE_NULL && c > 0) && !((r <= 0 || r == PFE_NULL) && c <= 0) {
@@ -1514,6 +1535,7 @@ impl InsState {
             user_osize: self.user_osize,
             apx_nf: self.apx_nf,
             noimm8s: self.noimm8s,
+            gcc16: self.gcc16,
         }
     }
 }
@@ -1545,7 +1567,7 @@ fn calcsize_speculative(ins: &InsState, temp: &Template) -> Option<i64> {
     walk(&mut tmp, temp, None).ok()
 }
 
-fn jmp_match(ins: &InsState, temp: &Template) -> i32 {
+fn jmp_match(ins: &InsState, temp: &Template, mnemonic: &str) -> i32 {
     let op0 = &ins.ops[0];
     if op0.ty & op::STRICT != 0 {
         return MERR_INVALOP;
@@ -1558,6 +1580,18 @@ fn jmp_match(ins: &InsState, temp: &Template) -> i32 {
     }
     if ins.prefixes[PPS_NF] == P_NF && !is_short {
         return MERR_INVALOP;
+    }
+    // Extern / cross-section targets need a 32-bit displacement
+    // (rel8/rel16 cannot take a PC32 relocation).
+    let cross = (ins.bits != 16 || mnemonic == "call")
+        && (op0.off.extern_sym.is_some()
+            || (op0.off.segment.is_some() && op0.off.segment != Some(ins.loc_sect)));
+    if cross {
+        let tsize = temp.opd[0] & op::SIZE_MASK & !(op::NEAR | op::FAR | op::SHORT | op::ABS);
+        if is_short || (tsize != op::BITS32 && tsize != op::BITS64) {
+            return MERR_INVALOP;
+        }
+        return MOK_GOOD;
     }
     if op0.off.unknown {
         // Be optimistic in pass 1.
@@ -1623,10 +1657,26 @@ fn template_uses_rm(temp: &Template, idx: usize) -> bool {
     false
 }
 
-fn matches(temp: &Template, ins: &InsState) -> i32 {
+fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     let oprs = ins.ops.len();
     if temp.operands as usize != oprs {
         return MERR_INVALOP;
+    }
+    // Extern / cross-section branch targets need a 32-bit
+    // displacement form (rel8/rel16 cannot take a PC32 relocation).
+    let cross_branch = (ins.bits != 16 || mnemonic == "call")
+        && oprs >= 1
+        && ins.ops[0].ty & op::IMMEDIATE != 0
+        && (ins.ops[0].off.extern_sym.is_some()
+            || (ins.ops[0].off.segment.is_some() && ins.ops[0].off.segment != Some(ins.loc_sect)));
+    if cross_branch {
+        let t0 = temp.opd[0];
+        if t0 & (op::NEAR | op::SHORT) != 0 {
+            let tsize = t0 & op::SIZE_MASK & !(op::NEAR | op::FAR | op::SHORT | op::ABS);
+            if tsize != op::BITS32 && tsize != op::BITS64 {
+                return MERR_INVALOP;
+            }
+        }
     }
     // Decorators ({k}, {z}, broadcast, rounding) are only permitted
     // on templates the table marks decorated (deco[0]=1, collapsed
@@ -1669,8 +1719,23 @@ fn matches(temp: &Template, ins: &InsState) -> i32 {
         }
     }
 
+    // Long-mode flags: NOLONG templates are invalid in 64-bit
+    // mode; LONG templates are only valid there. Relaxable branch
+    // templates are decided by jmp_match alone (their displacement
+    // size is not operand-size matching).
+    if ins.bits == 64 {
+        if itemp_has(temp, if_::NOLONG) {
+            return MERR_BADMODE;
+        }
+    } else if itemp_has(temp, if_::LONG) {
+        return MERR_BADMODE;
+    }
+    if itemp_has(temp, if_::JMP_RELAX) {
+        return jmp_match(ins, temp, mnemonic);
+    }
+
     let mut op_size = ins.op_size;
-    if itemp_has(temp, if_::NWSIZE) && op_size == 32 {
+    if ins.bits == 64 && itemp_has(temp, if_::NWSIZE) && op_size == 32 {
         op_size = 64;
     }
     let opsize = mode_to_op(op_size);
@@ -1787,9 +1852,16 @@ fn matches(temp: &Template, ins: &InsState) -> i32 {
                     }
                 }
                 if isize_[i] != 0 {
+                    // Cross-section/extern branch targets accept the
+                    // 32-bit displacement template regardless of the
+                    // addressing-mode size fill above.
+                    let cross_branch_ok = cross_branch
+                        && i == 0
+                        && temp.opd[i] & (op::NEAR | op::SHORT) != 0
+                        && matches!(tsize, x if x == op::BITS32 || x == op::BITS64);
                     // A GPR register operand may fill a vector-sized
                     // r/m slot (vmovw/movd family).
-                    let gpr_vec_ok = is_reg
+                    let gpr_vec_ok = cross_branch_ok || is_reg
                         && type_ & op::REG_CLASS_GPR != 0
                         && matches!(tsize, x if x == op::BITS128 || x == op::BITS256 || x == op::BITS512);
                     if !gpr_vec_ok {
@@ -1818,15 +1890,6 @@ fn matches(temp: &Template, ins: &InsState) -> i32 {
     // nasm gates templates on the selected CPU generation; the
     // integrated assembler has no `-cpu` option, so assemble any
     // encoding the table knows (GNU as does the same by default).
-
-    // Long-mode flags.
-    if itemp_has(temp, if_::NOLONG) {
-        return MERR_BADMODE;
-    }
-
-    if itemp_has(temp, if_::JMP_RELAX) {
-        return jmp_match(ins, temp);
-    }
 
     // EVEX decorators ({k}, {z}, broadcast, rounding) require an EVEX
     // template; without them VEX/legacy forms win over EVEX ones. An
@@ -2069,7 +2132,10 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
     let mut swap_vec_best: Option<(usize, i32, u32)> = None;
     let mut swap_best: Option<(usize, i32)> = None;
     for (i, temp) in list.iter().enumerate() {
-        let m = matches(temp, ins);
+        let m = matches(temp, ins, insns_gen::MNEMONICS[opcode]);
+        if std::env::var_os("GLASM_DEBUG_MATCH").is_some() {
+            eprintln!("tpl{i} m={m} opd={:?} f01={:?}", &temp.opd[..2], &temp.f[..2]);
+        }
         if m == MRELAXED && relaxed_best.is_none() {
             relaxed_best = Some(i);
         }
@@ -2268,6 +2334,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
         user_osize: prefixes[PPS_OSIZE],
         apx_nf,
         noimm8s,
+        gcc16: insn.gcc16,
     };
 
     let mut promoted_evex = false;
@@ -2278,7 +2345,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
             // mnemonic (addq, integer movq): retry the stripped base.
             let name = insns_gen::MNEMONICS[insn.opcode];
             let retry = name
-                .strip_suffix(['b', 'w', 'l', 'q'])
+                .strip_suffix(['b', 'w', 'l', 'q', 'd'])
                 .filter(|b| !b.is_empty())
                 .and_then(crate::parse::opcode_index)
                 .filter(|&i| i != insn.opcode);

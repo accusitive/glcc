@@ -138,13 +138,17 @@ impl X86Backend {
     /// for branches to symbols, PC32 for other PC-relative fields,
     /// 32S only for instruction fields against undefined symbols
     /// (data fields and defined symbols take plain 32).
-    fn reloc_type(&self, f: &Fixup, symbol_target: bool, undefined_target: bool) -> u32 {
+    fn reloc_type(&self, f: &Fixup, symbol_target: bool, undefined_target: bool, force_pcrel: bool) -> u32 {
         use object::elf::*;
-        if f.pcrel {
+        if f.pcrel || force_pcrel {
             return match f.size {
                 4 if f.layout == crate::encoding::FieldLayout::X86Branch && symbol_target => R_X86_64_PLT32.0,
                 4 => R_X86_64_PC32.0,
                 8 => R_X86_64_PC64.0,
+                // 16-bit-mode rel8/rel16 branches to externs keep
+                // their narrow PC8/PC16 relocations, like GNU as.
+                2 => R_X86_64_PC16.0,
+                1 => R_X86_64_PC8.0,
                 _ => R_X86_64_PC32.0,
             };
         }
@@ -205,15 +209,12 @@ impl X86Backend {
                         addend,
                         target,
                         r_type: 0,
-                        elf_type: self.reloc_type(f, named.is_some(), false),
+                        elf_type: self.reloc_type(f, named.is_some(), false, false),
                     });
                     Ok(())
                 }
             }
             RValue::ExternRef { sym, off } => {
-                if f.size < 4 && f.pcrel {
-                    return Err(vec![format!("extern reference needs a 4+ byte field (size {}, offset {:#x})", f.size, f.offset)]);
-                }
                 let data_field = f.insn.is_none();
                 relocs.push(Reloc {
                     section: f.section,
@@ -225,23 +226,28 @@ impl X86Backend {
                     // Data fields against externs take plain 32;
                     // instruction immediates take 32S.
                     r_type: 0,
-                        elf_type: self.reloc_type(f, true, !data_field),
+                        elf_type: self.reloc_type(f, true, !data_field, false),
                 });
                 Ok(())
             }
-            // Cross-section `sym - .`: PC-relative against the target's
-            // section, with the target offset in the addend, like GNU as.
-            // Naming the symbol here would count its value twice.
-            RValue::RelDiff { sect, off, .. } => {
+            // Cross-section `sym - .`: a PC-relative relocation
+            // (R_X86_64_PC32/PC64 by field size) against the named
+            // global symbol or the target section, like GNU as.
+            RValue::RelDiff { sect, off, sym } => {
+                let named = sym.filter(|&i| symbols[i].global || symbols[i].extern_);
+                let (target, addend) = match named {
+                    Some(i) => (Target::Symbol(i), off - symbols[i].value),
+                    None => (Target::Section(*sect), *off),
+                };
                 relocs.push(Reloc {
                     section: f.section,
                     offset: f.offset,
                     size: f.size,
                     pcrel: true,
-                    addend: *off,
-                    target: Target::Section(*sect),
+                    addend,
+                    target,
                     r_type: 0,
-                        elf_type: self.reloc_type(f, false, false),
+                        elf_type: self.reloc_type(f, named.is_some(), false, true),
                 });
                 Ok(())
             }
@@ -254,7 +260,7 @@ impl X86Backend {
                     addend: *off,
                     target: Target::Symbol(*sym),
                     r_type: 0,
-                        elf_type: self.reloc_type(f, true, false),
+                        elf_type: self.reloc_type(f, true, false, true),
                 });
                 Ok(())
             }

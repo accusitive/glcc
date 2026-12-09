@@ -60,7 +60,13 @@ impl LexMode {
 
 /// Assembles GAS-syntax source (any arch) into an ELF64 object.
 pub fn assemble_to_elf(src: &str, arch: Arch) -> Result<Vec<u8>, Vec<AsmError>> {
-    let module = assemble_module(src, arch)?;
+    assemble_to_elf_with_defs(src, arch, &[])
+}
+
+/// Like `assemble_to_elf`, with `--defsym name=value` definitions
+/// visible to the preprocessor conditionals.
+pub fn assemble_to_elf_with_defs(src: &str, arch: Arch, defs: &[(String, i64)]) -> Result<Vec<u8>, Vec<AsmError>> {
+    let module = assemble_module_with_defs(src, arch, defs)?;
     crate::elf::write_module_elf(&module, arch).map_err(|e| vec![AsmError { line: 0, msg: e }])
 }
 
@@ -69,16 +75,20 @@ pub fn assemble_to_elf(src: &str, arch: Arch) -> Result<Vec<u8>, Vec<AsmError>> 
 /// sections, `.globl`, alignment and data directives (COFF has no
 /// `.type`/`.size`, and GAS's COFF dialect omits them too).
 pub fn assemble_to_coff(src: &str, arch: Arch) -> Result<Vec<u8>, Vec<AsmError>> {
-    let module = assemble_module(src, arch)?;
+    let module = assemble_module_with_defs(src, arch, &[])?;
     crate::coff::write_module_coff(&module, arch).map_err(|e| vec![AsmError { line: 0, msg: e }])
 }
 
-fn assemble_module(src: &str, arch: Arch) -> Result<assemble::Module, Vec<AsmError>> {
-    let stmts = parse_module(src, arch).map_err(|errs| errs.into_iter().map(|e| AsmError { line: e.line, msg: e.msg }).collect::<Vec<_>>())?;
+fn assemble_module_with_defs(src: &str, arch: Arch, defs: &[(String, i64)]) -> Result<assemble::Module, Vec<AsmError>> {
+    let stmts = parse_module_with_defs(src, arch, defs).map_err(|errs| errs.into_iter().map(|e| AsmError { line: e.line, msg: e.msg }).collect::<Vec<_>>())?;
     assemble::assemble(&stmts, arch)
 }
 
 pub fn parse_module(src: &str, arch: Arch) -> Result<Vec<Stmt>, Vec<ParseError>> {
+    parse_module_with_defs(src, arch, &[])
+}
+
+pub fn parse_module_with_defs(src: &str, arch: Arch, defs: &[(String, i64)]) -> Result<Vec<Stmt>, Vec<ParseError>> {
     let src = lexer::strip_block_comments(src);
     let raw: Vec<&str> = src.lines().collect();
     let mode = LexMode::for_arch(arch);
@@ -86,6 +96,9 @@ pub fn parse_module(src: &str, arch: Arch) -> Result<Vec<Stmt>, Vec<ParseError>>
     // any statement parsing: bodies repeat per invocation and `.if`
     // sees the substituted arguments (GAS expands before assembling).
     let mut pp = Preproc::new(mode);
+    for (name, value) in defs {
+        pp.define(name, *value);
+    }
     let expanded = match pp.run(&raw) {
         Ok(lines) => lines,
         Err(errors) => return Err(errors),
@@ -102,6 +115,7 @@ pub fn parse_module(src: &str, arch: Arch) -> Result<Vec<Stmt>, Vec<ParseError>>
     let mut errors = Vec::new();
     let mut intel = false;
     let mut cur_bits: u8 = 64;
+    let mut gcc16 = false;
     for (lineno, (text, src_line)) in expanded.iter().enumerate() {
         // GAS `;` separates statements on a line.
         for part in split_statements(text, mode) {
@@ -112,13 +126,23 @@ pub fn parse_module(src: &str, arch: Arch) -> Result<Vec<Stmt>, Vec<ParseError>>
             if trimmed.starts_with("/ ") || trimmed.starts_with("//") {
                 continue;
             }
-            match parse_line(part, *src_line, lineno, &numlabels, arch, &aliases, intel) {
+            match parse_line(part, *src_line, lineno, &numlabels, arch, &aliases, intel, cur_bits, gcc16) {
                 Ok(mut ss) => {
                     for s in &mut ss {
                         match s {
                             Stmt::IntelSyntax(on, _) => intel = *on,
-                            Stmt::Bits(b, _) => cur_bits = *b,
-                            Stmt::Insn(crate::arch::Insn::X86(ins)) => ins.bits = cur_bits,
+                            Stmt::Bits(b, _) => {
+                                cur_bits = *b;
+                                gcc16 = false;
+                            }
+                            Stmt::BitsGcc16(b, _) => {
+                                cur_bits = *b;
+                                gcc16 = true;
+                            }
+                            Stmt::Insn(crate::arch::Insn::X86(ins)) => {
+                                ins.bits = cur_bits;
+                                ins.gcc16 = gcc16;
+                            }
                             _ => {}
                         }
                     }

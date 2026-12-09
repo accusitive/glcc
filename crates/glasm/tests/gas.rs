@@ -141,6 +141,32 @@ defsym: .quad 0
     assert_eq!(types, [11, 11, 10, 10, 11, 11, 11]);
 }
 
+#[test]
+fn reldiff_data_relocs() {
+    // `.long tgt - .` is a PC-relative relocation (R_X86_64_PC32),
+    // not an absolute R_X86_64_32: the latter truncates at a high
+    // link base (.altinstructions / prel32 initcall entries).
+    let src = r#"
+        .text
+        .globl tgt
+tgt:    nop
+        .section .altinstructions,"a"
+        .long tgt - .
+        .long extsym - .
+        .quad tgt - .
+    "#;
+    let bytes = glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let rela = obj.section_by_name(".rela.altinstructions").expect(".rela.altinstructions");
+    let data = rela.data().expect("rela data");
+    let types: Vec<u32> = data
+        .chunks_exact(24)
+        .map(|e| u32::from_le_bytes(e[8..12].try_into().unwrap()))
+        .collect();
+    // PC32, PC32, PC64.
+    assert_eq!(types, [2, 2, 24]);
+}
+
 // Links and runs a Linux ELF program; other hosts cannot.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]

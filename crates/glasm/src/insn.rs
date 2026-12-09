@@ -185,6 +185,8 @@ pub struct X86Insn {
     pub operands: Vec<Operand>,
     /// Assembly mode width (16/32/64) from `.code16/32/64` / `bits`.
     pub bits: u8,
+    /// `.code16gcc` mode (16-bit code with 32-bit defaults).
+    pub gcc16: bool,
     pub line: u32,
 }
 
@@ -268,6 +270,11 @@ pub enum Stmt {
     },
     /// Default operand size (`bits 16/32/64`); only 64 is supported.
     Bits(u8, u32),
+    /// `.code16gcc`: 16-bit code with 32-bit defaults (affects
+    /// far-direct offset sizes and operand-size defaults).
+    BitsGcc16(u8, u32),
+    /// A directive with no encoding effect (`.cfi_*`, `.ident`, ...).
+    Ignored(u32),
     /// `.incbin "file"[, skip[, count]]`: raw bytes from a file.
     IncBin {
         path: String,
@@ -356,6 +363,8 @@ impl Stmt {
             | Stmt::Weak(_, l)
             | Stmt::Extern(_, l)
             | Stmt::Bits(_, l)
+            | Stmt::BitsGcc16(_, l)
+            | Stmt::Ignored(l)
             | Stmt::Times { line: l, .. }
             | Stmt::Comm { line: l, .. }
             | Stmt::Lleb { line: l, .. }

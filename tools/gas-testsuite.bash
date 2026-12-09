@@ -616,19 +616,27 @@ run_one() {
 
   # Flags for GNU as from the sibling .d file's `#as:` line, if any.
   # Tokens that would defeat the harness (-o/-I) are dropped.
-  local flags=() extra=()
+  local flags=() extra=() defsyms=()
   local dfile="${src%.s}.d"
   if [[ -f "$dfile" ]]; then
     line="$(grep -m1 '^#as:' "$dfile" 2>/dev/null || true)"
     if [[ -n "$line" ]]; then
-      local tok skip_next=0
+      local tok skip_next=0 want_defsym=0
       read -ra extra <<< "${line#\#as:}"
       for tok in "${extra[@]}"; do
+        if ((want_defsym)); then
+          want_defsym=0
+          defsyms+=("--defsym" "$tok")
+          flags+=("$tok")
+          continue
+        fi
         if ((skip_next)); then skip_next=0; continue; fi
         case "$tok" in
           -o|-I|--output) skip_next=1;;      # harness supplies these
           -o*) ;;
           -I*) ;;
+          --defsym=*) defsyms+=("$tok"); flags+=("$tok");;
+          --defsym) want_defsym=1; flags+=("$tok");;
           *) flags+=("$tok");;
         esac
       done
@@ -652,7 +660,7 @@ run_one() {
     return
   fi
 
-  (cd "$srcdir" && timeout "$TIMEOUT_S" "$GLASM" --gas -a "$GLASM_ARCH" \
+  (cd "$srcdir" && timeout "$TIMEOUT_S" "$GLASM" --gas -a "$GLASM_ARCH" "${defsyms[@]}" \
       -o "$ours" "$src") >"$log_our" 2>&1
   st=$?
   if ((st == 124)); then
