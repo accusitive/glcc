@@ -19,6 +19,24 @@ all system interaction from Xenon C is through self-declared
 prototypes (the D3D9 internal `D3DDevice_*` C entry points, kernel
 imports), never by including XDK headers.
 
+There are no usable pure-C D3D headers for Xenon, including under
+Microsoft's own compiler: `cl.exe` in C mode rejects `xtl.h` /
+`d3d9.h` (the `__vector4`/`XMVECTOR` types and parts of the
+`xbox.h` chain are C++-only), despite the `#ifndef __cplusplus`
+struct sections in `d3d9.h`. The types/constants header
+(`d3d9types.h` + `d3d9gpu.h`) *can* be used from glcc C with a
+small shim — UTF-8-transcoded copies (the native preprocessor
+rejects the originals' Latin-1 comment bytes), a short prelude of
+basic Win32 typedefs plus a struct-image `D3DVECTOR4`, and
+`-U_MSC_EXTENSIONS` to skip sal.h's backslash include — verified
+compiling against the XDK 21256 headers. `d3d9.h` itself still
+resists: `#endif` trailing junk the preprocessor rejects,
+`__IsIntConst`, and the `xbox.h` chain's encoding. Hand-declaring
+the ~15 used entry points (as the green triangle does) remains
+the pragmatic path; beware that glcc ignores MSVC's
+`#pragma bitfield_order`, so bitfield-heavy `d3d9gpu.h` structs
+need layout verification before trusting them across the ABI.
+
 ## Data model: ILP32 on 64-bit registers, COFF objects
 
 | type | size/align |
