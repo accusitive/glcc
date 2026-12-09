@@ -3220,6 +3220,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                     }
                     self.is_typedef_name(*sym)
                         || self.is_gnu_type_keyword(*sym)
+                        || self.peek_ext("__vector")
+                        || self.peek_ext("__pixel")
                         || self.peek_c23_keyword("typeof_unqual")
                         || self.peek_c23_keyword("bool")
                         || self.peek_c23_keyword("constexpr")
@@ -7200,6 +7202,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 self.is_typedef_name(*sym)
                     || self.is_gnu_type_keyword(*sym)
                     || self.is_future_specifier(*sym)
+                    // AltiVec `__vector`/`__pixel` prefixes open a type
+                    // (`__vector signed int f(...)` parameters included).
+                    || self.intern.resolve(*sym).is_some_and(|w| (w == "__vector" || w == "__pixel") && crate::ext::spelling_family(w).allowed(self.sema.lang))
                 // `(__unaligned Big *)&b`: the cast type-name opens
                 // with the qualifier.
                 || self.is_ms_unaligned_sym(*sym)

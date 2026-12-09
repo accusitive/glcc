@@ -587,6 +587,30 @@ impl<'a> Sema<'a> {
                 },
             });
         }
+        // Scalar-to-vector cast splats the scalar across the lanes
+        // (`(__vector signed int)(-1)` in Sony's vector headers),
+        // converting to the element type first when they differ.
+        if is_vector(ty) && is_arithmetic(&operand.ty) && !is_vector(&operand.ty) && !is_complex(&operand.ty) && !is_complex(ty) {
+            let Ty::Vector { elem, .. } = ty.unqualified() else { unreachable!() };
+            let elem = (**elem).clone();
+            let operand = if types_compatible(operand.ty.unqualified(), elem.unqualified()) {
+                operand
+            } else {
+                CheckedExpr {
+                    ty: elem.clone(),
+                    span,
+                    kind: CheckedExprKind::Cast {
+                        ty: elem.clone(),
+                        expr: self.alloc(operand),
+                    },
+                }
+            };
+            return Ok(CheckedExpr {
+                ty: ty.clone(),
+                span,
+                kind: CheckedExprKind::Splat { expr: self.alloc(operand) },
+            });
+        }
         if is_scalar(&operand.ty) && is_scalar(ty) {
             // Complex converts only with arithmetic: neither side of a
             // complex/pointer cast is meaningful.

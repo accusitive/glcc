@@ -495,6 +495,7 @@ fn os(d: &mut Vec<(String, String)>, t: &Target) {
         }
         Os::Ps3 => {
             def(d, "__CELLOS_LV2__", "1");
+            def(d, "__PPU__", "1");
             def(d, "__PS3__", "1");
             def(d, "__LP32__", "1");
             def(d, "_LP32", "1");
