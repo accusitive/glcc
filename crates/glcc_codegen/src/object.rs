@@ -522,6 +522,7 @@ fn resolve_function_refs(
                 tls: false,
                 sect: Some(idx),
                 value: base + sym.value,
+                alias_of: None,
             });
             named_syms.insert(name, index);
         }
@@ -587,6 +588,7 @@ fn resolve_function_refs(
             tls: false,
             sect: Some(0),
             value: func_start as i64 + *offset as i64,
+            alias_of: None,
         });
     }
     for (field_off, req, side_ref) in &tb.relocs {
@@ -641,6 +643,7 @@ fn resolve_function_refs(
                         tls: false,
                         sect: None,
                         value: 0,
+                        alias_of: None,
                     });
                     asm.symbols.len() - 1
                 })
@@ -725,6 +728,7 @@ fn resolve_function_refs(
                             tls: false,
                             sect: None,
                             value: 0,
+                            alias_of: None,
                         });
                         asm.symbols.len() - 1
                     }),
@@ -841,6 +845,7 @@ fn toc_anchor_symbol(asm: &mut AsmModule) -> usize {
         tls: false,
         sect: Some(toc),
         value: 0,
+        alias_of: None,
     });
     idx
 }
@@ -928,6 +933,9 @@ fn merge_file_scope_asm(asm: &mut AsmModule, text: &str, garch: glasm::Arch) -> 
     // TU-local static the asm names), else become extern rows.
     let find_named = |asm: &AsmModule, name: &str, defined_only: bool| asm.symbols.iter().position(|s| s.name == name && (!defined_only || s.defined));
     let mut sym_map: Vec<usize> = Vec::with_capacity(extra.symbols.len());
+    // `.equ` aliases keep fragment-local target indices until the
+    // map is complete; patched up after the loop.
+    let mut alias_fixups: Vec<(usize, usize)> = Vec::new();
     for sym in &extra.symbols {
         if sym.defined && sym.common.is_none() {
             // An assembler-local definition still satisfies a global
@@ -942,6 +950,9 @@ fn merge_file_scope_asm(asm: &mut AsmModule, text: &str, garch: glasm::Arch) -> 
                 t.weak |= sym.weak;
                 t.sect = sym.sect.map(|s| sect_map[s].0);
                 t.value = sym.value + sect_base(sym.sect);
+                if let Some(a) = sym.alias_of {
+                    alias_fixups.push((ti, a));
+                }
                 sym_map.push(ti);
                 continue;
             }
@@ -969,9 +980,16 @@ fn merge_file_scope_asm(asm: &mut AsmModule, text: &str, garch: glasm::Arch) -> 
             tls: sym.tls,
             sect: sym.sect.map(|s| sect_map[s].0),
             value: sym.value + sect_base(sym.sect),
+            alias_of: None,
         };
         asm.symbols.push(row);
+        if let Some(a) = sym.alias_of {
+            alias_fixups.push((asm.symbols.len() - 1, a));
+        }
         sym_map.push(asm.symbols.len() - 1);
+    }
+    for (row, a) in alias_fixups {
+        asm.symbols[row].alias_of = sym_map.get(a).copied();
     }
 
     for r in &extra.relocs {
@@ -1020,6 +1038,7 @@ fn sym_index(
         tls,
         sect: None,
         value: 0,
+        alias_of: None,
     });
     table[index] = Some(asm.symbols.len() - 1);
     asm.symbols.len() - 1
@@ -1178,6 +1197,7 @@ fn emit_refptrs(
             tls: false,
             sect: Some(section),
             value: off as i64,
+            alias_of: None,
         });
         named_syms.insert(name.clone(), asm.symbols.len() - 1);
         asm.relocs.push(Reloc {

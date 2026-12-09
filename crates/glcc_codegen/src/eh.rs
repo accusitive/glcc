@@ -227,6 +227,7 @@ fn dwref_slot(
         tls: false,
         sect: Some(section),
         value: offset as i64,
+        alias_of: None,
     });
     let (r_type, pcrel, size) = isa.reloc(RelocKind::Abs64);
     asm.relocs.push(Reloc {
@@ -636,6 +637,7 @@ fn seh_personality_symbol(asm: &mut AsmModule) -> usize {
         tls: false,
         sect: None,
         value: 0,
+        alias_of: None,
     });
     asm.symbols.len() - 1
 }
