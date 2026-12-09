@@ -30,6 +30,7 @@ mod mem;
 mod select;
 mod term;
 mod vaarg;
+mod vmx;
 
 use glcc_mir::Function;
 
@@ -39,9 +40,12 @@ use crate::sel::FuncSel;
 
 use tables::{Op, op_id};
 
-pub struct Ppc64;
+pub struct Ppc64 {
+    pub(crate) ps3: bool,
+}
 
-pub static PPC64_ISA: Ppc64 = Ppc64;
+pub static PPC64_ISA: Ppc64 = Ppc64 { ps3: false };
+pub static PPC64_PS3_ISA: Ppc64 = Ppc64 { ps3: true };
 
 impl TargetIsa for Ppc64 {
     fn name(&self) -> &'static str {
@@ -89,7 +93,7 @@ impl TargetIsa for Ppc64 {
     }
 
     fn encode_inst(&self, f: &MFunction, inst: &crate::machine::MInst, out: &mut EncOut) {
-        enc::encode(f, inst, out);
+        enc::encode(f, inst, out, self.ps3);
     }
 
     /// Branch fields are byte displacements in bits 2..25 of the
@@ -121,7 +125,31 @@ impl TargetIsa for Ppc64 {
     }
 
     fn asm_arch(&self) -> glasm::Arch {
-        glasm::Arch::Ppc64
+        if self.ps3 {
+            glasm::Arch::Ppc64Ps3
+        } else {
+            glasm::Arch::Ppc64
+        }
+    }
+
+    fn descriptor_bytes(&self) -> u32 {
+        if self.ps3 {
+            8
+        } else {
+            24
+        }
+    }
+
+    fn ps3(&self) -> bool {
+        self.ps3
+    }
+
+    fn vector_class(&self) -> crate::machine::RegClass {
+        crate::machine::RegClass::Vmx
+    }
+
+    fn save_area_bytes(&self, f: &MFunction, _saved_callee: u32) -> u32 {
+        abi::save_layout(&abi::used_callee_saved(f)).0
     }
 
     fn big_endian(&self) -> bool {

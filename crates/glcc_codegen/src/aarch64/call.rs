@@ -98,7 +98,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             ParamLoc::Reg(preg) => {
                 match preg.class {
                     crate::machine::RegClass::Gpr => gp += 1,
-                    crate::machine::RegClass::Vec => fp += 1,
+                    crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp += 1,
                 }
                 reg_args.push(preg);
                 if abi::by_reference(&ty) {
@@ -136,7 +136,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     }
                     match preg.class {
                         crate::machine::RegClass::Gpr => gp = preg.hw as usize + 1,
-                        crate::machine::RegClass::Vec => fp = preg.hw as usize + 1,
+                        crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp = preg.hw as usize + 1,
                     }
                     ops.push(Operand::FixedReg(Reg::V(tmp), *preg));
                 }

@@ -117,6 +117,10 @@ pub enum Os {
     Linux,
     /// Windows x86-64 (LLP64, Microsoft ABI).
     Windows,
+    /// PlayStation 3 Cell OS Lv-2 (PPE, ELF64 container with an ILP32
+    /// data model on 64-bit registers and ELFv1-style descriptors
+    /// truncated to 32-bit words).
+    Ps3,
 }
 
 /// Windows toolchain flavor: Microsoft's CRT (`link.exe`, `_MSC_VER`
@@ -344,6 +348,54 @@ impl Target {
         little_endian: false,
     };
 
+    /// PlayStation 3 PPU (Cell Broadband Engine PPE, PowerPC 2.02 +
+    /// AltiVec/VMX, big-endian). Verified against Sony's `ppu-lv2-gcc`
+    /// (GCC 4.1.1, SDK 470) in the cross-reference VM: ELF64 with
+    /// `__POINTER_32BIT__`/`__LP32__` — `long`, pointers and `size_t`
+    /// are 4 bytes while the registers and the ELF container are
+    /// 64-bit, `long double` is `double` (8 bytes, 8-aligned), plain
+    /// `char` is signed, `wchar_t` is unsigned short, and `va_list`
+    /// is a single 32-bit `char *`. Calling-convention details live
+    /// with the native backend's PS3 flavor; this target only pins
+    /// the data model.
+    pub const PS3: Target = Target {
+        arch: Arch::Ppc64,
+        os: Os::Ps3,
+        env: Env::Gnu,
+        long_double: LongDoubleKind::F64,
+        va_list_size: 4,
+        va_list_align: 4,
+        bool_size: 1,
+        bool_align: 1,
+        char_size: 1,
+        char_align: 1,
+        char_signed: true,
+        wchar_signed: false,
+        wchar_size: 2,
+        short_size: 2,
+        short_align: 2,
+        int_size: 4,
+        int_align: 4,
+        long_size: 4,
+        long_align: 4,
+        long_long_size: 8,
+        long_long_align: 8,
+        int128_size: 16,
+        int128_align: 16,
+        float_size: 4,
+        float_align: 4,
+        double_size: 8,
+        double_align: 8,
+        long_double_size: 8,
+        long_double_align: 8,
+        pointer_size: 4,
+        pointer_align: 4,
+        enum_size: 4,
+        enum_align: 4,
+        max_useful_align: 16,
+        little_endian: false,
+    };
+
     /// x86-64 Windows (LLP64, Microsoft x64 ABI): signed plain
     /// `char`, 32-bit `long`, `long double` == `double`, 16-bit
     /// unsigned `wchar_t`, `size_t` == `unsigned long long`, and a
@@ -418,7 +470,7 @@ impl Target {
 
     /// Every target `--target` accepts, in the order error messages
     /// list them.
-    pub const SUPPORTED: &[Target] = &[Target::X86_64, Target::AARCH64, Target::RISCV64, Target::PPC64, Target::WINDOWS_X86_64, Target::WINDOWS_X86_64_GNU];
+    pub const SUPPORTED: &[Target] = &[Target::X86_64, Target::AARCH64, Target::RISCV64, Target::PPC64, Target::PS3, Target::WINDOWS_X86_64, Target::WINDOWS_X86_64_GNU];
 
     /// Rust triple (`rustc --target` spelling) naming this target: the
     /// only spelling `--target` accepts, e.g. `x86_64-unknown-linux-gnu`
@@ -429,8 +481,10 @@ impl Target {
             (Arch::X86_64, Os::Windows, Env::Gnu) => "x86_64-pc-windows-gnu",
             (Arch::X86_64, Os::Windows, Env::Msvc) => "x86_64-pc-windows-msvc",
             (Arch::X86_64, Os::Linux, _) => "x86_64-unknown-linux-gnu",
+            (Arch::X86_64, Os::Ps3, _) => "x86_64-unknown-linux-gnu",
             (Arch::Aarch64, _, _) => "aarch64-unknown-linux-gnu",
             (Arch::Riscv64, _, _) => "riscv64gc-unknown-linux-gnu",
+            (Arch::Ppc64, Os::Ps3, _) => "powerpc64-unknown-ps3",
             (Arch::Ppc64, _, _) => "powerpc64-unknown-linux-gnu",
         }
     }
@@ -446,8 +500,10 @@ impl Target {
             (Arch::X86_64, Os::Windows, Env::Gnu) => "x86_64-w64-mingw32",
             (Arch::X86_64, Os::Windows, Env::Msvc) => "x86_64-pc-windows-msvc",
             (Arch::X86_64, Os::Linux, _) => "x86_64-linux-gnu",
+            (Arch::X86_64, Os::Ps3, _) => "x86_64-linux-gnu",
             (Arch::Aarch64, _, _) => "aarch64-linux-gnu",
             (Arch::Riscv64, _, _) => "riscv64-linux-gnu",
+            (Arch::Ppc64, Os::Ps3, _) => "powerpc64-ps3-elf",
             (Arch::Ppc64, _, _) => "powerpc64-linux-gnu",
         }
     }
@@ -476,6 +532,7 @@ impl Target {
             "aarch64-unknown-linux-gnu" => Target::AARCH64,
             "riscv64gc-unknown-linux-gnu" => Target::RISCV64,
             "powerpc64-unknown-linux-gnu" => Target::PPC64,
+            "powerpc64-unknown-ps3" => Target::PS3,
             "x86_64-pc-windows-msvc" => Target::WINDOWS_X86_64,
             "x86_64-pc-windows-gnu" => Target::WINDOWS_X86_64_GNU,
             _ => return None,
@@ -488,7 +545,7 @@ impl Target {
     pub fn size_type(&self) -> crate::parse::Ty {
         match self.os {
             Os::Windows => crate::parse::Ty::UnsignedLongLong,
-            Os::Linux => crate::parse::Ty::UnsignedLong,
+            Os::Linux | Os::Ps3 => crate::parse::Ty::UnsignedLong,
         }
     }
 
@@ -497,7 +554,7 @@ impl Target {
     pub fn ptrdiff_type(&self) -> crate::parse::Ty {
         match self.os {
             Os::Windows => crate::parse::Ty::LongLong,
-            Os::Linux => crate::parse::Ty::Long,
+            Os::Linux | Os::Ps3 => crate::parse::Ty::Long,
         }
     }
 

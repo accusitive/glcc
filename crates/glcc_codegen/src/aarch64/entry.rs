@@ -51,13 +51,13 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             }
             ParamLoc::Reg(preg) => match preg.class {
                 crate::machine::RegClass::Gpr => gp += 1,
-                crate::machine::RegClass::Vec => fp += 1,
+                crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp += 1,
             },
             ParamLoc::Regs(pregs, n) => {
                 for preg in pregs.iter().take(n as usize) {
                     match preg.class {
                         crate::machine::RegClass::Gpr => gp = preg.hw as usize + 1,
-                        crate::machine::RegClass::Vec => fp = preg.hw as usize + 1,
+                        crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp = preg.hw as usize + 1,
                     }
                 }
             }
@@ -92,7 +92,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                         gp_off += 8;
                         gp += 1;
                     }
-                    crate::machine::RegClass::Vec => {
+                    crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => {
                         if mir.sig.variadic {
                             fp_save.push((fp_off, vr));
                         }
@@ -121,7 +121,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                             gp = preg.hw as usize + 1;
                             gp_off += 8;
                         }
-                        crate::machine::RegClass::Vec => {
+                        crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => {
                             fp = preg.hw as usize + 1;
                             fp_off += 16;
                         }
@@ -170,7 +170,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         let (op, width) = match class {
             crate::machine::RegClass::Vec if stride == 4 => (Op::FStore, Width::W32),
             crate::machine::RegClass::Vec if stride == 16 => (Op::FStore, Width::W128),
-            crate::machine::RegClass::Vec => (Op::FStore, Width::W64),
+            crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => (Op::FStore, Width::W64),
             _ => (Op::Store, Width::W64),
         };
         sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Mem(dst)]));

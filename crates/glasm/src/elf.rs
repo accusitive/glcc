@@ -17,11 +17,11 @@ pub fn write_module_elf(module: &Module, arch: crate::arch::Arch) -> Result<Vec<
 
 pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8>, String> {
     let mut obj = Object::new(BinaryFormat::Elf, backend.object_arch(), backend.endianness());
-    if let Some(e_flags) = backend.e_flags() {
+    if backend.e_flags().is_some() || backend.osabi() != object::elf::ELFOSABI_NONE {
         obj.flags = object::FileFlags::Elf {
-            os_abi: object::elf::ELFOSABI_NONE,
+            os_abi: backend.osabi(),
             abi_version: 0,
-            e_flags: object::elf::FileFlags(e_flags),
+            e_flags: object::elf::FileFlags(backend.e_flags().unwrap_or(0)),
         };
     }
 

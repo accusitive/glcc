@@ -41,9 +41,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         };
         let mask_val = self.expr_value(module, func, frame, funcs, externs, globals, mask);
         let lane_ty = shape.elem_mir.clone();
+        let mask_elem = match lower_ty(&mask.ty, self.sema, self.interner) {
+            mir::Ty::Vector { elem, .. } => *elem,
+            _ => lane_ty.clone(),
+        };
         let out_slot = self.alloca(func, frame, lower_ty(&expr.ty, self.sema, self.interner));
         for lane in 0..shape.lanes {
-            let sel = self.emit(func, frame, mir::InstKind::ExtractLane { vec: mask_val, lane: lane as u8 }, lane_ty.clone());
+            let sel = self.emit(func, frame, mir::InstKind::ExtractLane { vec: mask_val, lane: lane as u8 }, mask_elem.clone());
             let lanes_i64 = self.emit(func, frame, mir::InstKind::Zext(sel), mir::Ty::int(64));
             let lane_count = self.iconst(func, 64, i128::from(shape.lanes));
             let in_v0 = self.emit(

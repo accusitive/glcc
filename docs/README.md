@@ -60,6 +60,7 @@ the inline-asm notes as appropriate.
 | Document | What it is |
 |---|---|
 | [kernel-bringup.md](kernel-bringup.md) | Status of building linux-6.12.30 with the native backend and integrated assembler: what works, what the shim works around, and which gaps are real. |
+| [ps3.md](ps3.md) | The PlayStation 3 (CellOS Lv-2) target: ILP32-on-ELF64 data model, unified parameter slots, descriptor and linking rules, how to build/package/run under RPCS3, and known limitations. |
 | [kernel-blockers.md](kernel-blockers.md) | Per-blocker writeups from the kernel build (symptom, root cause, fix sketch, verification). |
 | [../vector-size-plan.md](../vector-size-plan.md) | Plan for GNU `vector_size` types, aimed at unblocking SSE headers on mingw. |
 | [../xmm-native-asm-plan.md](../xmm-native-asm-plan.md) | Plan for xmm-class operands in the native inline-asm path. |

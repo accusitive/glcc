@@ -217,6 +217,7 @@ fn dump_ex(e: &CheckedExpr, sema: &Sema, interner: &Interner) -> String {
         CheckedExprKind::Int(lit) => format!("(int {} :{})", interner.resolve(lit.spelling).unwrap_or("?"), t),
         CheckedExprKind::Float(lit) => format!("(float {} :{})", interner.resolve(lit.spelling).unwrap_or("?"), t),
         CheckedExprKind::Char(lit) => format!("(char {} :{})", interner.resolve(lit.spelling).unwrap_or("?"), t),
+        CheckedExprKind::Altivec { op, args, .. } => format!("(altivec {:?} {} :{})", op, args.iter().map(|a| dump_ex(a, sema, interner)).collect::<Vec<_>>().join(" "), t),
         CheckedExprKind::Str(parts) => {
             let mut literals = Vec::new();
             for part in *parts {

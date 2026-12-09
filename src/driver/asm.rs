@@ -48,7 +48,7 @@ pub(crate) fn integrated_as_arch(target: Target) -> Option<glasm::Arch> {
 /// Linux targets and x86-64 COFF for Windows targets.
 pub(crate) fn integrated_as_ok(job: &Job) -> bool {
     let format_ok = match job.target.os {
-        Os::Linux => true,
+        Os::Linux | Os::Ps3 => true,
         Os::Windows => job.target.arch == Arch::X86_64,
     };
     job.integrated_as && format_ok && integrated_as_arch(job.target).is_some()

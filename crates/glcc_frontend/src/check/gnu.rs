@@ -7,6 +7,7 @@
 //! addresses, the async `await`).
 
 use super::*;
+use crate::check::builtins::AltivecOp;
 
 impl<'a> Sema<'a> {
     /// `__builtin_bswap16/32/64(x)`: byte-order reversal at the
@@ -385,6 +386,265 @@ impl<'a> Sema<'a> {
             kind: CheckedExprKind::ShuffleVector {
                 args: self.alloc_slice(checked[..operand_count].iter().cloned()),
                 indices: self.alloc_slice(indices),
+            },
+        })
+    }
+
+    /// Constant integer lanes of a vector literal expression
+    /// (casts and conversions transparent), for AltiVec selectors.
+    fn altivec_const_lanes(&self, expr: &CheckedExpr<'a>, interner: &Interner) -> Option<Vec<i128>> {
+        match &expr.kind {
+            CheckedExprKind::Cast { expr, .. } | CheckedExprKind::Convert { expr, .. } => self.altivec_const_lanes(expr, interner),
+            CheckedExprKind::CompoundLiteral { init, .. } => match init {
+                Initializer::List { items, .. } => {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items.iter() {
+                        match item.init {
+                            Initializer::Expr(e) => match crate::eval::eval_const(e, self, interner) {
+                                Some(crate::eval::Value::Int(n)) => out.push(n),
+                                _ => return None,
+                            },
+                            Initializer::List { .. } => return None,
+                        }
+                    }
+                    Some(out)
+                }
+                Initializer::Expr(e) => self.altivec_const_lanes(e, interner),
+            },
+            _ => match crate::eval::eval_const(expr, self, interner) {
+                Some(crate::eval::Value::Int(n)) => Some(vec![n]),
+                _ => None,
+            },
+        }
+    }
+
+    fn altivec_const_int(&self, expr: &CheckedExpr<'a>, interner: &Interner) -> Option<i128> {
+        match crate::eval::eval_const(expr, self, interner) {
+            Some(crate::eval::Value::Int(n)) => Some(n),
+            _ => None,
+        }
+    }
+
+    /// PowerPC AltiVec intrinsics (`__builtin_vec_*`): shape-checked
+    /// here, lowered from the `Altivec` node. Constant lane indices
+    /// and perm selectors fold into `aux` at check time.
+    pub(super) fn check_altivec_builtin(
+        &self,
+        op: AltivecOp,
+        name: &str,
+        args: &[Expr<'a>],
+        interner: &Interner,
+        span: Span,
+    ) -> Result<CheckedExpr<'a>, CompileError> {
+        use crate::check::builtins::AltivecOp::*;
+        if self.target.arch != crate::target::Arch::Ppc64 {
+            return Err(CompileError::new(format!("`{name}` requires a PowerPC64 target"), span));
+        }
+        let checked: Vec<CheckedExpr<'a>> = args.iter().map(|a| self.check_expr(a, interner)).collect::<Result<_, _>>()?;
+        let err = |msg: &str| CompileError::new(format!("`{name}` {msg}"), span);
+        let vec_shape = |idx: usize| -> Result<(Ty, u32), CompileError> {
+            match checked[idx].ty.unqualified() {
+                Ty::Vector { elem, len } => Ok(((**elem).clone(), *len)),
+                _ => Err(CompileError::new(format!("`{name}` needs vector operands"), checked[idx].span)),
+            }
+        };
+        let same_shape = |a: usize, b: usize| -> Result<(), CompileError> {
+            let (ea, la) = vec_shape(a)?;
+            let (eb, lb) = vec_shape(b)?;
+            if ea != eb || la != lb {
+                return Err(err("operands must have the same vector shape"));
+            }
+            Ok(())
+        };
+        let arity = |n: usize| -> Result<(), CompileError> {
+            if checked.len() != n {
+                return Err(err(&format!("takes {n} arguments")));
+            }
+            Ok(())
+        };
+        let const_lane = |idx: usize, max: u32| -> Result<u32, CompileError> {
+            let n = self
+                .altivec_const_int(&checked[idx], interner)
+                .ok_or_else(|| CompileError::new(format!("`{name}` lane index must be a constant"), checked[idx].span))?;
+            if n < 0 || n as u32 >= max {
+                return Err(CompileError::new(format!("`{name}` lane index out of range"), checked[idx].span));
+            }
+            Ok(n as u32)
+        };
+        let (ty, aux): (Ty, Option<Vec<u32>>) = match op {
+            Add | Sub | And | Andc | Or | Xor | Nor | MergeH | MergeL => {
+                arity(2)?;
+                same_shape(0, 1)?;
+                (checked[0].ty.clone(), None)
+            }
+            Madd | Nmsub => {
+                arity(3)?;
+                same_shape(0, 1)?;
+                same_shape(0, 2)?;
+                (checked[0].ty.clone(), None)
+            }
+            Abs | Ceil | Floor | Round | Trunc => {
+                arity(1)?;
+                vec_shape(0)?;
+                (checked[0].ty.clone(), None)
+            }
+            Min | Max => {
+                arity(2)?;
+                same_shape(0, 1)?;
+                (checked[0].ty.clone(), None)
+            }
+            Sel | Perm => {
+                arity(3)?;
+                same_shape(0, 1)?;
+                if matches!(op, Sel) {
+                    let (_, mlanes) = vec_shape(2)?;
+                    let (_, lanes) = vec_shape(0)?;
+                    if mlanes != lanes {
+                        return Err(err("mask must have the same lane count"));
+                    }
+                }
+                if matches!(op, Perm) {
+                    let lanes = self
+                        .altivec_const_lanes(&checked[2], interner)
+                        .ok_or_else(|| CompileError::new(format!("`{name}` selector must be a constant vector"), checked[2].span))?;
+                    if lanes.len() != 16 || lanes.iter().any(|v| *v < 0 || *v > 31) {
+                        return Err(err("selector must be 16 bytes in range 0..32"));
+                    }
+                    (checked[0].ty.clone(), Some(lanes.iter().map(|v| *v as u32).collect()))
+                } else {
+                    (checked[0].ty.clone(), None)
+                }
+            }
+            Splat => {
+                arity(1)?;
+                let scalar = checked[0].ty.unqualified().clone();
+                let size = self.type_size(&scalar, interner).ok_or_else(|| err("scalar must have a known size"))?;
+                if size == 0 || 16 % size != 0 {
+                    return Err(err("scalar must fill a 16-byte vector"));
+                }
+                (Ty::Vector { elem: Box::new(scalar), len: (16 / size) as u32 }, None)
+            }
+            SplatVec => {
+                arity(2)?;
+                let (_, lanes) = vec_shape(0)?;
+                let lane = const_lane(1, lanes)?;
+                (checked[0].ty.clone(), Some(vec![lane]))
+            }
+            Promote => {
+                arity(2)?;
+                let scalar = checked[0].ty.unqualified().clone();
+                let size = self.type_size(&scalar, interner).ok_or_else(|| err("scalar must have a known size"))?;
+                if size == 0 || 16 % size != 0 {
+                    return Err(err("scalar must fill a 16-byte vector"));
+                }
+                let lanes = (16 / size) as u32;
+                let lane = const_lane(1, lanes)?;
+                (Ty::Vector { elem: Box::new(scalar), len: lanes }, Some(vec![lane]))
+            }
+            Extract => {
+                arity(2)?;
+                let (elem, lanes) = vec_shape(0)?;
+                let lane = const_lane(1, lanes)?;
+                (elem, Some(vec![lane]))
+            }
+            Insert => {
+                arity(3)?;
+                let (_, lanes) = vec_shape(1)?;
+                let lane = const_lane(2, lanes)?;
+                (checked[1].ty.clone(), Some(vec![lane]))
+            }
+            Sld => {
+                arity(3)?;
+                same_shape(0, 1)?;
+                let n = self
+                    .altivec_const_int(&checked[2], interner)
+                    .ok_or_else(|| CompileError::new(format!("`{name}` shift count must be a constant"), checked[2].span))?;
+                if !(0..=16).contains(&n) {
+                    return Err(err("shift count must be in range 0..16"));
+                }
+                let mut bytes = Vec::with_capacity(16);
+                for i in 0..16u32 {
+                    bytes.push(if i + (n as u32) < 16 { i + (n as u32) } else { 16 + i + (n as u32) - 16 });
+                }
+                (checked[0].ty.clone(), Some(bytes))
+            }
+            CmpGt | CmpGe | CmpEq => {
+                arity(2)?;
+                same_shape(0, 1)?;
+                let (elem, lanes) = vec_shape(0)?;
+                let unsigned = match elem.unqualified() {
+                    Ty::Float => Ty::UnsignedInt,
+                    Ty::Char | Ty::SignedChar => Ty::UnsignedChar,
+                    Ty::Short => Ty::UnsignedShort,
+                    Ty::Int => Ty::UnsignedInt,
+                    Ty::Long => Ty::UnsignedLong,
+                    Ty::LongLong => Ty::UnsignedLongLong,
+                    other => other.clone(),
+                };
+                (Ty::Vector { elem: Box::new(unsigned), len: lanes }, None)
+            }
+            CtF => {
+                arity(1)?;
+                let (_, lanes) = vec_shape(0)?;
+                (Ty::Vector { elem: Box::new(Ty::Float), len: lanes }, None)
+            }
+            CtS | CtU => {
+                arity(1)?;
+                let (_, lanes) = vec_shape(0)?;
+                let elem = if matches!(op, CtS) { Ty::Int } else { Ty::UnsignedInt };
+                (Ty::Vector { elem: Box::new(elem), len: lanes }, None)
+            }
+            Sl | Sr => {
+                arity(2)?;
+                vec_shape(0)?;
+                (checked[0].ty.clone(), None)
+            }
+            Sll | Srl | Sra => {
+                arity(3)?;
+                (checked[0].ty.clone(), None)
+            }
+            Lvsl | Lvsr => {
+                arity(1)?;
+                (Ty::Vector { elem: Box::new(Ty::UnsignedChar), len: 16 }, None)
+            }
+            Ld => {
+                arity(2)?;
+                let Ty::Pointer { pointee, .. } = checked[1].ty.unqualified() else {
+                    return Err(err("needs a pointer to a vector"));
+                };
+                (pointee.as_ref().clone(), None)
+            }
+            St => {
+                arity(3)?;
+                vec_shape(0)?;
+                (Ty::Void, None)
+            }
+            SplatI => {
+                arity(1)?;
+                let n = self
+                    .altivec_const_int(&checked[0], interner)
+                    .ok_or_else(|| CompileError::new(format!("`{name}` immediate must be a constant"), checked[0].span))?;
+                if !(-16..=15).contains(&n) {
+                    return Err(err("immediate must be in range -16..16"));
+                }
+                let elem = if name.ends_with("b") {
+                    Ty::SignedChar
+                } else if name.ends_with("h") {
+                    Ty::Short
+                } else {
+                    Ty::Int
+                };
+                let size = self.type_size(&elem, interner).unwrap_or(4);
+                (Ty::Vector { elem: Box::new(elem), len: (16 / size) as u32 }, Some(vec![n as u32]))
+            }
+        };
+        Ok(CheckedExpr {
+            ty,
+            span,
+            kind: CheckedExprKind::Altivec {
+                op,
+                args: self.alloc_slice(checked),
+                aux: aux.as_deref().map(|v| self.alloc_slice(v.iter().copied())),
             },
         })
     }

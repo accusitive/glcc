@@ -33,6 +33,25 @@ pub const ARG_REGS: &[PReg] = &[
     PReg::gpr(10),
 ];
 
+/// VMX argument registers, in order (v2-v13; return in v2).
+pub const VMX_ARG_REGS: &[PReg] = &[
+    PReg::vmx(2),
+    PReg::vmx(3),
+    PReg::vmx(4),
+    PReg::vmx(5),
+    PReg::vmx(6),
+    PReg::vmx(7),
+    PReg::vmx(8),
+    PReg::vmx(9),
+    PReg::vmx(10),
+    PReg::vmx(11),
+    PReg::vmx(12),
+    PReg::vmx(13),
+];
+
+/// VMX return register.
+pub const VMX_RET: PReg = PReg::vmx(2);
+
 /// Floating-point argument registers, in order.
 pub const VEC_ARG_REGS: &[PReg] = &[
     PReg::vec(1),
@@ -108,9 +127,52 @@ pub const ALL_CALLER_SAVED: &[PReg] = &[
     PReg::vec(11),
     PReg::vec(12),
     PReg::vec(13),
+    PReg::vmx(0),
+    PReg::vmx(1),
+    PReg::vmx(2),
+    PReg::vmx(3),
+    PReg::vmx(4),
+    PReg::vmx(5),
+    PReg::vmx(6),
+    PReg::vmx(7),
+    PReg::vmx(8),
+    PReg::vmx(9),
+    PReg::vmx(10),
+    PReg::vmx(11),
+    PReg::vmx(12),
+    PReg::vmx(13),
+    PReg::vmx(14),
+    PReg::vmx(15),
+    PReg::vmx(16),
+    PReg::vmx(17),
+    PReg::vmx(18),
+    PReg::vmx(19),
 ];
 
-/// Callee-saved registers in save order: r14-r30 then f14-f31.
+/// Caller-clobbered VMX registers (v0 is encoder scratch).
+pub const CALLER_SAVED_VMX: &[PReg] = &[
+    PReg::vmx(1),
+    PReg::vmx(2),
+    PReg::vmx(3),
+    PReg::vmx(4),
+    PReg::vmx(5),
+    PReg::vmx(6),
+    PReg::vmx(7),
+    PReg::vmx(8),
+    PReg::vmx(9),
+    PReg::vmx(10),
+    PReg::vmx(11),
+    PReg::vmx(12),
+    PReg::vmx(13),
+    PReg::vmx(14),
+    PReg::vmx(15),
+    PReg::vmx(16),
+    PReg::vmx(17),
+    PReg::vmx(18),
+    PReg::vmx(19),
+];
+
+/// Callee-saved registers in save order: r14-r30, f14-f31, then v20-v31.
 pub const CALLEE_SAVED: &[PReg] = &[
     PReg::gpr(14),
     PReg::gpr(15),
@@ -147,4 +209,16 @@ pub const CALLEE_SAVED: &[PReg] = &[
     PReg::vec(29),
     PReg::vec(30),
     PReg::vec(31),
+    PReg::vmx(20),
+    PReg::vmx(21),
+    PReg::vmx(22),
+    PReg::vmx(23),
+    PReg::vmx(24),
+    PReg::vmx(25),
+    PReg::vmx(26),
+    PReg::vmx(27),
+    PReg::vmx(28),
+    PReg::vmx(29),
+    PReg::vmx(30),
+    PReg::vmx(31),
 ];

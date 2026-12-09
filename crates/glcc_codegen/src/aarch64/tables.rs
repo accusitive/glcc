@@ -328,8 +328,8 @@ pub static REGINFO: LazyLock<RegInfo> = LazyLock::new(|| {
     let vec_allocatable: Vec<PReg> = (0..32u8).filter(|&hw| hw != 17).map(PReg::vec).collect();
     RegInfo {
         pregs,
-        preferred: [allocatable, vec_allocatable],
-        non_preferred: [Vec::new(), Vec::new()],
+        preferred: [allocatable, vec_allocatable, Vec::new()],
+        non_preferred: [Vec::new(), Vec::new(), Vec::new()],
         scratch: [Some(PReg::gpr(regs::IP1)), Some(PReg::vec(17)), None],
         stack_ptr: PReg::gpr(regs::SP),
         frame_ptr: PReg::gpr(regs::X29),

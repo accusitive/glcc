@@ -95,9 +95,59 @@ pub enum Op {
     MfLr,
     MtLr,
     Bswap,
+    // -- VMX (AltiVec) -------------------------------------------------------
+    /// `lvx vd, 0, addr` (address in the memory operand's base).
+    VLoad,
+    /// `stvx vs, 0, addr`.
+    VStore,
+    /// `vor vd, vs, vs`.
+    VMovRR,
+    /// Integer vector add (width = element size; wrapping).
+    VAddI,
+    /// Integer vector subtract.
+    VSubI,
+    /// `vaddfp` (F32 lanes only).
+    VFAdd,
+    /// `vsubfp`.
+    VFSub,
+    /// Float vector multiply via `vmaddfp` with a zero addend
+    /// (Cell VMX has no `vmulfp`).
+    VFMul,
+    VAnd,
+    VAndc,
+    VXor,
+    VNor,
+    /// `vcmpgtu{b,h,w}` (width = element size).
+    VCmpGtU,
+    /// `vcmpgts{b,h,w}`.
+    VCmpGtS,
+    /// `vcmpequ{b,h,w}`.
+    VCmpEq,
+    /// `vcmpgtfp`.
+    VCmpGtF,
+    /// `vcmpeqfp`.
+    VCmpEqF,
+    /// `vsplt{b,h,w} vd, rs, 0` from a GPR (width = element size).
+    VSplat,
+    /// `vspltis{b,h,w} vd, imm` (width = element size).
+    VSplatI,
+    /// `vsel vd, va, vb, vmask`.
+    VSel,
+    /// `vperm vd, va, vb, vsel`.
+    VPerm,
+    /// `vsl{b,h,w} vd, va, vcount` (width = element size).
+    VShl,
+    /// `vsr{b,h,w}` logical.
+    VSrl,
+    /// `vsra{b,h,w}` arithmetic.
+    VSra,
+    /// `lvsl vd, 0, addr`.
+    VLvsl,
+    /// `lvsr vd, 0, addr`.
+    VLvsr,
 }
 
-pub const OP_COUNT: u32 = Op::Bswap as u32 + 1;
+pub const OP_COUNT: u32 = Op::VLvsr as u32 + 1;
 
 pub fn op_of(id: OpId) -> Op {
     debug_assert!((16..16 + OP_COUNT).contains(&id.0), "not a ppc64 opcode: {:?}", id);
@@ -110,6 +160,7 @@ pub fn op_id(op: Op) -> OpId {
 
 const G: RegClass = RegClass::Gpr;
 const V: RegClass = RegClass::Vec;
+const X: RegClass = RegClass::Vmx;
 
 const fn reg(def: bool, constraint: Constraint) -> SlotSpec {
     SlotSpec {
@@ -121,6 +172,13 @@ const fn reg(def: bool, constraint: Constraint) -> SlotSpec {
 const fn vreg(def: bool, constraint: Constraint) -> SlotSpec {
     SlotSpec {
         kind: SlotKind::Reg(V),
+        def,
+        constraint,
+    }
+}
+const fn xreg(def: bool, constraint: Constraint) -> SlotSpec {
+    SlotSpec {
+        kind: SlotKind::Reg(X),
         def,
         constraint,
     }
@@ -158,6 +216,12 @@ fn vd() -> SlotSpec {
 }
 fn vs() -> SlotSpec {
     vreg(false, Constraint::Reg)
+}
+fn xd() -> SlotSpec {
+    xreg(true, Constraint::Reg)
+}
+fn xs() -> SlotSpec {
+    xreg(false, Constraint::Reg)
 }
 fn alu3_g() -> Vec<SlotSpec> {
     vec![rd(), rg(Constraint::Reg), rg(Constraint::Reg)]
@@ -281,6 +345,32 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("mflr", vec![rd()]),                                                                           // MfLr
         plain("mtlr", vec![rg(Constraint::Reg)]),                                                            // MtLr
         plain("bswap", un_g()),                                                                              // Bswap
+        plain("lvx", vec![xd(), mem()]),                                                                     // VLoad
+        plain("stvx", vec![xs(), mem()]),                                                                    // VStore
+        plain("vor", vec![xd(), xs(), xs()]),                                                                // VMovRR
+        plain("vaddi", vec![xd(), xs(), xs()]),                                                              // VAddI
+        plain("vsubi", vec![xd(), xs(), xs()]),                                                              // VSubI
+        plain("vaddfp", vec![xd(), xs(), xs()]),                                                             // VFAdd
+        plain("vsubfp", vec![xd(), xs(), xs()]),                                                             // VFSub
+        plain("vmulfp", vec![xd(), xs(), xs()]),                                                             // VFMul
+        plain("vand", vec![xd(), xs(), xs()]),                                                               // VAnd
+        plain("vandc", vec![xd(), xs(), xs()]),                                                              // VAndc
+        plain("vxor", vec![xd(), xs(), xs()]),                                                               // VXor
+        plain("vnor", vec![xd(), xs(), xs()]),                                                               // VNor
+        plain("vcmpgtu", vec![xd(), xs(), xs()]),                                                            // VCmpGtU
+        plain("vcmpgts", vec![xd(), xs(), xs()]),                                                            // VCmpGtS
+        plain("vcmpeq", vec![xd(), xs(), xs()]),                                                             // VCmpEq
+        plain("vcmpgtfp", vec![xd(), xs(), xs()]),                                                           // VCmpGtF
+        plain("vcmpeqfp", vec![xd(), xs(), xs()]),                                                           // VCmpEqF
+        plain("vsplt", vec![xd(), rg(Constraint::Reg)]),                                                     // VSplat
+        plain("vspltis", vec![xd(), imm(Constraint::Any)]),                                                  // VSplatI
+        plain("vsel", vec![xd(), xs(), xs(), xs()]),                                                         // VSel
+        plain("vperm", vec![xd(), xs(), xs(), xs()]),                                                        // VPerm
+        plain("vshl", vec![xd(), xs(), xs()]),                                                               // VShl
+        plain("vsrl", vec![xd(), xs(), xs()]),                                                               // VSrl
+        plain("vsra", vec![xd(), xs(), xs()]),                                                               // VSra
+        plain("lvsl", vec![xd(), rg(Constraint::Reg)]),                                                      // VLvsl
+        plain("lvsr", vec![xd(), rg(Constraint::Reg)]),                                                      // VLvsr
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -304,13 +394,22 @@ pub static REGINFO: LazyLock<RegInfo> = LazyLock::new(|| {
         allocatable: hw != 0,
         callee_saved: (14..=31).contains(&hw),
     }));
+    pregs.extend((0..32u8).map(|hw| PRegInfo {
+        preg: PReg::vmx(hw),
+        name: VMR_NAMES[hw as usize],
+        // v0 is the encoder's VMX scratch; v1-v19 caller-saved,
+        // v20-v31 callee-saved (ELFv1 VMX ABI).
+        allocatable: hw != 0,
+        callee_saved: (20..=31).contains(&hw),
+    }));
     let gpr: Vec<PReg> = pregs.iter().filter(|p| p.allocatable && p.preg.class == RegClass::Gpr).map(|p| p.preg).collect();
     let fpr: Vec<PReg> = pregs.iter().filter(|p| p.allocatable && p.preg.class == RegClass::Vec).map(|p| p.preg).collect();
+    let vmx: Vec<PReg> = pregs.iter().filter(|p| p.allocatable && p.preg.class == RegClass::Vmx).map(|p| p.preg).collect();
     RegInfo {
         pregs,
-        preferred: [gpr, fpr],
-        non_preferred: [Vec::new(), Vec::new()],
-        scratch: [Some(PReg::gpr(regs::SCRATCH)), Some(PReg::vec(0)), None],
+        preferred: [gpr, fpr, vmx],
+        non_preferred: [Vec::new(), Vec::new(), Vec::new()],
+        scratch: [Some(PReg::gpr(regs::SCRATCH)), Some(PReg::vec(0)), Some(PReg::vmx(0))],
         stack_ptr: PReg::gpr(regs::SP),
         frame_ptr: PReg::gpr(regs::R31),
     }
@@ -319,6 +418,11 @@ pub static REGINFO: LazyLock<RegInfo> = LazyLock::new(|| {
 const GPR_NAMES: [&str; 32] = [
     "r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15", "r16", "r17", "r18", "r19", "r20", "r21", "r22", "r23", "r24", "r25",
     "r26", "r27", "r28", "r29", "r30", "r31",
+];
+
+const VMR_NAMES: [&str; 32] = [
+    "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11", "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+    "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31",
 ];
 
 const FPR_NAMES: [&str; 32] = [

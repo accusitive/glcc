@@ -15,7 +15,8 @@ use crate::machine::{MFunction, Reg};
 pub fn layout(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     // Slots start below the callee-saved registers the prologue pushes
     // directly under the frame pointer.
-    let mut cursor: u32 = 8 + 8 * f.frame.saved_callee + isa.extra_frame_bytes();
+    f.frame.saved_callee_bytes = isa.save_area_bytes(f, f.frame.saved_callee);
+    let mut cursor: u32 = 8 + f.frame.saved_callee_bytes + isa.extra_frame_bytes();
     for slot in &mut f.frame.slots {
         let base = align_up(cursor, slot.align.max(1));
         slot.offset = base + slot.size;

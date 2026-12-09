@@ -7,6 +7,10 @@ use super::helpers::{adjust_sp, canonicalize};
 use super::tables::{Op, op_id};
 
 pub(super) fn alu(sel: &mut FuncSel, mir: &Function, inst: Inst) {
+    if super::vmx::is_vector(&mir.values[mir.insts[inst].result.expect("alu result")].ty) {
+        super::vmx::int_binop(sel, mir, inst);
+        return;
+    }
     let kind = mir.insts[inst].kind.clone();
     let dst = result_vreg(sel, mir, inst);
     let width = result_width(mir, inst);
@@ -68,6 +72,10 @@ fn const_of(mir: &Function, v: Value) -> Option<i64> {
 }
 
 pub(super) fn shift(sel: &mut FuncSel, mir: &Function, inst: Inst) {
+    if super::vmx::is_vector(&mir.values[mir.insts[inst].result.expect("shift result")].ty) {
+        super::vmx::shift_op(sel, mir, inst);
+        return;
+    }
     let kind = mir.insts[inst].kind.clone();
     let dst = result_vreg(sel, mir, inst);
     let width = result_width(mir, inst);

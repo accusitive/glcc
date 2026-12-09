@@ -12,8 +12,8 @@ pub struct RegInfo {
     pub pregs: Vec<PRegInfo>,
     /// Allocatable registers by class, most-preferred first. Feeds the
     /// allocator's `MachineEnv`.
-    pub preferred: [Vec<PReg>; 2],
-    pub non_preferred: [Vec<PReg>; 2],
+    pub preferred: [Vec<PReg>; 3],
+    pub non_preferred: [Vec<PReg>; 3],
     /// Dedicated scratch per class, excluded from the allocatable sets
     /// (regalloc2 uses it to resolve cyclic moves).
     pub scratch: [Option<PReg>; 3],
@@ -349,10 +349,36 @@ pub trait TargetIsa: Sync {
         false
     }
 
+    /// Descriptor entry size in bytes when `function_descriptors`
+    /// holds (24 for Linux ELFv1, 8 for PS3's two-word descriptor).
+    fn descriptor_bytes(&self) -> u32 {
+        24
+    }
+
+    /// PlayStation 3 (CellOS Lv-2) flavor of this ISA. Only the
+    /// PowerPC64 backend has one today; ppc64 selection code branches
+    /// on it for ILP32 slot placement and descriptor handling.
+    fn ps3(&self) -> bool {
+        false
+    }
+
     /// Extra bytes the frame layout must reserve above the ordinary
     /// slots, for target-private scratch storage (not callee saves).
     fn extra_frame_bytes(&self) -> u32 {
         0
+    }
+
+    /// Register class holding `Ty::Vector` values (the `Vec` class
+    /// almost everywhere; PPC64 splits its VMX file out as `Vmx`).
+    fn vector_class(&self) -> RegClass {
+        RegClass::Vec
+    }
+
+    /// Bytes of callee-saved storage the prologue lays out below the
+    /// frame pointer, beyond the saved frame-pointer slot itself.
+    /// The default is 8 bytes per saved register.
+    fn save_area_bytes(&self, _f: &MFunction, saved_callee: u32) -> u32 {
+        8 * saved_callee
     }
 
     /// Whether this ISA runs register allocation. Stack machines and
@@ -386,6 +412,12 @@ pub trait AbiImpl: Sync {
     /// Floating-point argument registers, in argument order.
     fn vec_arg_regs(&self) -> &'static [PReg];
     fn ret_reg(&self) -> PReg;
+    /// Return register for a `Vmx`-class (128-bit vector) result.
+    /// Defaults to the float/vector return register; PPC64 overrides
+    /// it (v2, while scalar floats return in f1).
+    fn vmx_ret_reg(&self) -> PReg {
+        self.vec_ret_reg()
+    }
     /// Floating-point return register.
     fn vec_ret_reg(&self) -> PReg;
     /// Registers a call may destroy (caller-saved, all classes).
@@ -444,7 +476,7 @@ pub enum RetLoc {
     Reg(PReg),
     /// Small by-value aggregate returned in up to four piece registers
     /// (x86-64 rax/rdx or xmm0/xmm1; AAPCS64 HFAs up to four V regs).
-    Regs([PReg; 4], u8),
+    Regs([PReg; 8], u8),
     /// Returned through a hidden pointer; the pointer comes back in the
     /// first argument register.
     Memory,
@@ -455,6 +487,6 @@ pub enum ParamLoc {
     Reg(PReg),
     /// By-value aggregate pieces in argument order (class per piece
     /// from the classification; up to four — AAPCS64 HFA upper bound).
-    Regs([PReg; 4], u8),
+    Regs([PReg; 8], u8),
     Stack,
 }

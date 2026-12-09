@@ -72,7 +72,7 @@ pub(crate) fn frame_base_register(isa: &dyn TargetIsa) -> u16 {
     match isa.asm_arch() {
         glasm::Arch::X86_64 => 6,   // DWARF %rbp
         glasm::Arch::Aarch64 => 29, // DWARF x29
-        glasm::Arch::Ppc64 => 31,   // DWARF r31
+        glasm::Arch::Ppc64 | glasm::Arch::Ppc64Ps3 => 31, // DWARF r31
         other => panic!("glcc native backend: no DWARF frame base for {}", other.name()),
     }
 }
@@ -131,10 +131,10 @@ pub(crate) fn attach(asm: &mut AsmModule, debug: &LoweredDebug, module: &mir::Mo
 
     let (r_type64, r_type32) = isa.data_relocs();
     // ELFv1 function symbols name their `.opd` descriptor; DWARF wants
-    // the code address, which is the local `.L<name>` symbol.
+    // the code address, which is the local-entry `.<name>` symbol.
     let function_name = |name: &str| -> String {
         if isa.function_descriptors() && module.funcs.iter().any(|f| f.name == name) {
-            format!(".L{name}")
+            format!(".{name}")
         } else {
             name.to_string()
         }

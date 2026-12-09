@@ -1196,6 +1196,7 @@ fn eval_const_in(expr: &CheckedExpr, sema: &Sema, interner: &Interner, addr_cond
         | CheckedExprKind::SwizzleStore { .. }
         | CheckedExprKind::PrismSample { .. }
         | CheckedExprKind::Splat { .. }
+        | CheckedExprKind::Altivec { .. }
         // A static assertion has type void and no value.
         | CheckedExprKind::StaticAssert => None,
         // `sizeof` folds when layout knows the size (complete types,

@@ -25,7 +25,7 @@ impl AbiImpl for Aapcs64 {
             Ty::Float(_) => RetLoc::Reg(PReg::vec(0)),
             Ty::Struct { .. } if hfa_pieces(ty).is_some() => {
                 let pieces = hfa_pieces(ty).expect("checked above");
-                let mut pregs = [PReg::vec(0); 4];
+                let mut pregs = [PReg::vec(0); 8];
                 for (i, _) in pieces.iter().enumerate() {
                     pregs[i] = PReg::vec(i as u8);
                 }
@@ -33,7 +33,7 @@ impl AbiImpl for Aapcs64 {
             }
             Ty::Struct { .. } if ty.size_bytes() <= 16 => {
                 let n = ty.size_bytes().div_ceil(8) as usize;
-                let mut pregs = [PReg::gpr(0); 4];
+                let mut pregs = [PReg::gpr(0); 8];
                 for i in 0..n {
                     pregs[i] = PReg::gpr(i as u8);
                 }
@@ -77,7 +77,7 @@ impl AbiImpl for Aapcs64 {
                 if fp_used + pieces.len() > regs::VEC_ARG_REGS.len() {
                     return ParamLoc::Stack;
                 }
-                let mut pregs = [regs::VEC_ARG_REGS[0]; 4];
+                let mut pregs = [regs::VEC_ARG_REGS[0]; 8];
                 for i in 0..pieces.len() {
                     pregs[i] = regs::VEC_ARG_REGS[fp_used + i];
                 }
@@ -97,7 +97,7 @@ impl AbiImpl for Aapcs64 {
                 if start + chunks > regs::ARG_REGS.len() {
                     return ParamLoc::Stack;
                 }
-                let mut pregs = [regs::ARG_REGS[0]; 4];
+                let mut pregs = [regs::ARG_REGS[0]; 8];
                 for i in 0..chunks {
                     pregs[i] = regs::ARG_REGS[start + i];
                 }
@@ -367,8 +367,8 @@ mod tests {
         // leaf) crosses in one q register, like Clang.
         let one = strukt(vec![quad()], vec![0], 16);
         assert_eq!(hfa_pieces(&one), Some(vec![16]));
-        assert_eq!(Aapcs64.param_loc(0, 0, &one), ParamLoc::Regs([PReg::vec(0); 4], 1));
-        assert_eq!(Aapcs64.ret_loc(&one), RetLoc::Regs([PReg::vec(0); 4], 1));
+        assert_eq!(Aapcs64.param_loc(0, 0, &one), ParamLoc::Regs([PReg::vec(0); 8], 1));
+        assert_eq!(Aapcs64.ret_loc(&one), RetLoc::Regs([PReg::vec(0); 8], 1));
 
         let nested = strukt(vec![strukt(vec![quad()], vec![0], 16)], vec![0], 16);
         assert_eq!(hfa_pieces(&nested), Some(vec![16]));
@@ -379,11 +379,11 @@ mod tests {
         assert_eq!(hfa_pieces(&two), Some(vec![16, 16]));
         assert_eq!(
             Aapcs64.param_loc(1, 0, &two),
-            ParamLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::vec(0), PReg::vec(0)], 2)
+            ParamLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0)], 2)
         );
         assert_eq!(
             Aapcs64.ret_loc(&two),
-            RetLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::vec(0), PReg::vec(0)], 2)
+            RetLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0)], 2)
         );
         let five = strukt(vec![quad(), quad(), quad(), quad(), quad()], vec![0, 16, 32, 48, 64], 80);
         assert_eq!(hfa_pieces(&five), None);

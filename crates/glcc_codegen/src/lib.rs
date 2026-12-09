@@ -36,6 +36,10 @@ pub enum Arch {
     Aarch64,
     /// 64-bit big-endian PowerPC (ELFv1, PS3-era PowerPC 2.02).
     Ppc64,
+    /// PlayStation 3 PPE: the PS3 flavor of the PowerPC64 backend —
+    /// same ELFv1-style calling convention, but ILP32 slot placement,
+    /// 8-byte function descriptors and CellOS Lv-2 ELF identity.
+    Ppc64Ps3,
 }
 
 impl Arch {
@@ -45,6 +49,7 @@ impl Arch {
             Arch::X86_64Win => &x64::X64_WIN64_ISA,
             Arch::Aarch64 => &aarch64::A64_ISA,
             Arch::Ppc64 => &ppc64::PPC64_ISA,
+            Arch::Ppc64Ps3 => &ppc64::PPC64_PS3_ISA,
         }
     }
 }

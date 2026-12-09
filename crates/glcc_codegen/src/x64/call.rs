@@ -104,7 +104,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                         match sel.value_loc(mir, res) {
                             ValLoc::Reg(vr) => vr,
                             ValLoc::Slot(_) => sel.alloc_vreg_class(match preg.class {
-                                crate::machine::RegClass::Vec => crate::machine::RegClass::Vec,
+                                crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => crate::machine::RegClass::Vec,
                                 _ => crate::machine::RegClass::Gpr,
                             }),
                         }
@@ -188,7 +188,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 let addr = by_ref_temp(sel, mir, *arg, &ty);
                 match preg.class {
                     crate::machine::RegClass::Gpr => gp += 1,
-                    crate::machine::RegClass::Vec => fp += 1,
+                    crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp += 1,
                 }
                 // A pinned operand: no post-RA argument move is needed,
                 // so it does not join `call_args`.
@@ -198,7 +198,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 let position = gp + fp;
                 match preg.class {
                     crate::machine::RegClass::Gpr => gp += 1,
-                    crate::machine::RegClass::Vec => fp += 1,
+                    crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp += 1,
                 }
                 if ty.is_aggregate() {
                     // A struct that is one vector rides whole in one
@@ -245,7 +245,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                         crate::machine::RegClass::Gpr
                     });
                     match preg.class {
-                        crate::machine::RegClass::Vec => {
+                        crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => {
                             let op = if piece_bytes >= 8 { Op::MovsdL } else { Op::MovssL };
                             sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: addr.disp + (i as i64) * 8, ..addr.clone() })]));
                         }
@@ -258,7 +258,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     }
                     match preg.class {
                         crate::machine::RegClass::Gpr => gp += 1,
-                        crate::machine::RegClass::Vec => fp += 1,
+                        crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp += 1,
                     }
                     ops.push(Operand::FixedReg(Reg::V(tmp), *preg));
                 }
@@ -412,7 +412,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             let bytes = (ty.size_bytes() - (i as u64) * 8).min(8);
             let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: (i as i64) * 8, sym: None };
             match pregs[i].class {
-                crate::machine::RegClass::Vec => {
+                crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => {
                     let op = if bytes >= 8 { Op::MovsdS } else { Op::MovssS };
                     sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(*tmp)), Operand::Mem(dst)]));
                 }

@@ -225,6 +225,7 @@ mod native_adapter {
         assert!(backend.supports(&Target::X86_64));
         assert!(backend.supports(&Target::AARCH64));
         assert!(backend.supports(&Target::PPC64));
+        assert!(backend.supports(&Target::PS3));
         assert!(backend.supports(&Target::WINDOWS_X86_64_GNU));
         // Both Win64 toolchain flavors share the codegen; only the C++
         // EH personality differs (see `rejects_msvc_cxx_eh`).
@@ -345,6 +346,7 @@ mod cranelift_adapter {
             assert!(backend.supports(&target), "{target:?} should be supported");
         }
         assert!(!backend.supports(&Target::PPC64));
+        assert!(!backend.supports(&Target::PS3));
     }
 
     #[test]

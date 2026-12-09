@@ -52,7 +52,7 @@ impl LexMode {
             Arch::Aarch64 => LexMode::A64,
             // Unsupported for input, but the lexer mode still has to be
             // a valid value; `#` immediates are the least surprising.
-            Arch::Ppc64 => LexMode::A64,
+            Arch::Ppc64 | Arch::Ppc64Ps3 => LexMode::A64,
         }
     }
 }

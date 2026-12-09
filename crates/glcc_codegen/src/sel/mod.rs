@@ -261,9 +261,10 @@ impl<'a> FuncSel<'a> {
         v
     }
 
-    fn value_class(ty: &glcc_mir::Ty) -> crate::machine::RegClass {
+    fn value_class(isa: &'static dyn crate::isa::TargetIsa, ty: &glcc_mir::Ty) -> crate::machine::RegClass {
         match ty {
-            glcc_mir::Ty::Float(_) | glcc_mir::Ty::Vector { .. } => crate::machine::RegClass::Vec,
+            glcc_mir::Ty::Float(_) => crate::machine::RegClass::Vec,
+            glcc_mir::Ty::Vector { .. } => isa.vector_class(),
             _ => crate::machine::RegClass::Gpr,
         }
     }
@@ -314,7 +315,7 @@ impl<'a> FuncSel<'a> {
                 if let Some(vr) = self.block_consts.get(&v) {
                     return ValLoc::Reg(*vr);
                 }
-                let vr = self.alloc_vreg_class(Self::value_class(&mir.values[v].ty));
+                let vr = self.alloc_vreg_class(Self::value_class(self.isa, &mir.values[v].ty));
                 if vr.0 == 9 && std::env::var_os("GLCC_RA_DEBUG").is_some() {
                     eprintln!("SEL DEBUG: MIR const {:?} (def {:?}) -> vreg 9 (materialize)", v, mir.values[v].def);
                 }
@@ -329,7 +330,7 @@ impl<'a> FuncSel<'a> {
                 ValLoc::Reg(vr)
             }
             Def::Inst(_) | Def::Param(..) => {
-                let vr = self.alloc_vreg_class(Self::value_class(&mir.values[v].ty));
+                let vr = self.alloc_vreg_class(Self::value_class(self.isa, &mir.values[v].ty));
                 if vr.0 == 9 && std::env::var_os("GLCC_RA_DEBUG").is_some() {
                     eprintln!("SEL DEBUG: MIR value {:?} (def {:?}) -> vreg 9", v, mir.values[v].def);
                 }
@@ -738,7 +739,7 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
             continue;
         }
         for &p in &data.params {
-            let vr = sel.alloc_vreg_class(FuncSel::value_class(&mir.values[p].ty));
+            let vr = sel.alloc_vreg_class(FuncSel::value_class(sel.isa, &mir.values[p].ty));
             if vr.0 == 9 && std::env::var_os("GLCC_RA_DEBUG").is_some() {
                 eprintln!("SEL DEBUG: block param {p:?} of block {b:?} -> vreg 9");
             }
@@ -796,7 +797,7 @@ pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Mo
                 let slot = sel.slot(size, align);
                 sel.set_slot(v, slot);
             } else {
-                let vr = sel.alloc_vreg_class(FuncSel::value_class(&data.ty));
+                let vr = sel.alloc_vreg_class(FuncSel::value_class(sel.isa, &data.ty));
                 sel.locs.insert(v, ValLoc::Reg(vr));
             }
         }

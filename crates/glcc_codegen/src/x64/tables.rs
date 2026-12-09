@@ -435,8 +435,8 @@ fn build_reginfo(gpr_callee_saved: fn(u8) -> bool, vec_scratch: u8) -> RegInfo {
         .partition(|p| !pregs[p.hw as usize].callee_saved);
     RegInfo {
         pregs,
-        preferred: [caller_saved, vec_allocatable],
-        non_preferred: [callee_saved, Vec::new()],
+        preferred: [caller_saved, vec_allocatable, Vec::new()],
+        non_preferred: [callee_saved, Vec::new(), Vec::new()],
         scratch: [Some(PReg::gpr(regs::R11)), Some(PReg::vec(vec_scratch)), None],
         stack_ptr: PReg::gpr(regs::RSP),
         frame_ptr: PReg::gpr(regs::RBP),

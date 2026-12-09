@@ -49,11 +49,15 @@ impl OpId {
 
 /// Register class of a value. Targets with more classes extend the
 /// per-target register tables, not this enum: it names only what the
-/// framework itself must distinguish.
+/// framework itself must distinguish (the allocator's class sets and
+/// spill sizes). `Vmx` is PowerPC AltiveVec/VMX on PPC64, whose
+/// 128-bit vector registers are a separate file from the FP registers
+/// that otherwise share the `Vec` class.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RegClass {
     Gpr,
     Vec,
+    Vmx,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -73,6 +77,9 @@ impl PReg {
     }
     pub const fn vec(hw: u8) -> Self {
         PReg { hw, class: RegClass::Vec }
+    }
+    pub const fn vmx(hw: u8) -> Self {
+        PReg { hw, class: RegClass::Vmx }
     }
 }
 
@@ -506,6 +513,11 @@ pub struct FrameInfo {
     pub spill_start: u32,
     /// Callee-saved registers the prologue pushes (set by the ABI).
     pub saved_callee: u32,
+    /// Bytes the callee-saved area occupies below the frame pointer
+    /// (including the saved frame-pointer slot), as laid out by the
+    /// target's `save_area_bytes`. The encoder's scratch slot sits
+    /// directly below it.
+    pub saved_callee_bytes: u32,
     /// The same registers in push order, for the unwind CFI. Set by the
     /// target's prologue emission.
     pub saved_regs: Vec<PReg>,
