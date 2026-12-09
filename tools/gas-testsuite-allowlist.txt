@@ -67,7 +67,6 @@ i386/pcrel.s
 i386/pr12589-1.s
 i386/prefetch.s
 i386/property-vfmaddps.s
-i386/raoint.s
 i386/rela.s
 i386/relax-3.s
 i386/size-1.s
@@ -170,7 +169,6 @@ i386/x86-64-optimize-extractps.s
 i386/x86-64-optimize-insertps.s
 i386/x86-64-optimize-pextr.s
 i386/x86-64-optimize-vextractNN.s
-i386/x86-64-pseudos-apx.s
 i386/x86-64-pseudos.s
 i386/x86_64.s
 i386/x86-64-segment.s

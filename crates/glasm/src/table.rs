@@ -2092,6 +2092,35 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         sm_missing = smmask & !nosizemask == 0;
     }
 
+    // GAS unsized memory operands take the operand size of a sized
+    // GPR operand, else the mode's (`add $1, (%bx)` in .code16 is
+    // the 83 /0 imm8s form, not 80; crc32 to %eax takes the F1 form).
+    let expected_size = ins.ops[..oprs]
+        .iter()
+        .find_map(|o| {
+            // A shift-count %cl (always 8-bit) does not size the
+            // memory operand; the mode size does.
+            let is_cl = o.basereg >= 0
+                && o.ty & op::REGISTER != 0
+                && o.ty & msize_mask == op::BITS8
+                && crate::insns_gen::REGS[o.basereg as usize].val == 1;
+            (!is_cl
+                && o.ty & op::REG_CLASS_GPR != 0
+                && o.ty & op::REG_CLASS_VECTOR == 0
+                && o.ty & op::REGISTER != 0
+                && o.ty & msize_mask != 0)
+            .then(|| o.ty & msize_mask)
+        })
+        .filter(|s| s.is_power_of_two())
+        .unwrap_or(if matches!(mnemonic, "fiadd" | "fisub" | "fisubr" | "fimul" | "ficom" | "ficomp" | "fidiv" | "fidivr" | "fild" | "fist" | "fistp" | "fisttp") {
+            // GAS defaults unsuffixed x87 integer memory operands
+            // to word size.
+            op::BITS16
+        } else {
+            opsize
+        });
+    let _ = any_sized;
+
     for i in 0..oprs {
         let tsize = temp.opd[i] & msize_mask;
         let type_ = itype[i];
@@ -2126,7 +2155,13 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
                     let gpr_vec_ok = cross_branch_ok || gcc16_branch_ok || is_reg
                         && type_ & op::REG_CLASS_GPR != 0
                         && matches!(tsize, x if x == op::BITS128 || x == op::BITS256 || x == op::BITS512);
-                    if !gpr_vec_ok {
+                    // An unsized memory operand whose template size
+                    // matches the expected size is accepted here
+                    // despite an arsize-mask mismatch (RAO-INT).
+                    // An unsized memory operand whose template size
+                    // matches the expected size is accepted here
+                    // despite an arsize-mask mismatch (RAO-INT).
+                    if !gpr_vec_ok && !(unsized_mem[i] && tsize == expected_size) {
                         return if is_reg { MERR_INVALOP } else { MERR_OPSIZEINVAL };
                     }
                 }
@@ -2202,34 +2237,6 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     } else {
         result
     };
-    // GAS unsized memory operands take the operand size of a sized
-    // GPR operand, else the mode's (`add $1, (%bx)` in .code16 is
-    // the 83 /0 imm8s form, not 80; crc32 to %eax takes the F1 form).
-    let expected_size = ins.ops[..oprs]
-        .iter()
-        .find_map(|o| {
-            // A shift-count %cl (always 8-bit) does not size the
-            // memory operand; the mode size does.
-            let is_cl = o.basereg >= 0
-                && o.ty & op::REGISTER != 0
-                && o.ty & msize_mask == op::BITS8
-                && crate::insns_gen::REGS[o.basereg as usize].val == 1;
-            (!is_cl
-                && o.ty & op::REG_CLASS_GPR != 0
-                && o.ty & op::REG_CLASS_VECTOR == 0
-                && o.ty & op::REGISTER != 0
-                && o.ty & msize_mask != 0)
-            .then(|| o.ty & msize_mask)
-        })
-        .filter(|s| s.is_power_of_two())
-        .unwrap_or(if matches!(mnemonic, "fiadd" | "fisub" | "fisubr" | "fimul" | "ficom" | "ficomp" | "fidiv" | "fidivr" | "fild" | "fist" | "fistp" | "fisttp") {
-            // GAS defaults unsuffixed x87 integer memory operands
-            // to word size.
-            op::BITS16
-        } else {
-            opsize
-        });
-    let _ = any_sized;
     let result = if ins.gnu_pref
         && result >= MOK_FIRST
         && (0..oprs).any(|i| {
@@ -2283,6 +2290,18 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     // GAS plain xchg takes the store-direction template even
     // though the table lists the load direction first.
     let result = if ins.gnu_pref && mnemonic == "xchg" && result >= MOK_FIRST && template_dir(temp) == 1 {
+        result - 1
+    } else {
+        result
+    };
+    // GAS plain EVEX ALU forms take the store-direction template
+    // (Ev,Gv) over the load direction the table lists first.
+    let result = if ins.gnu_pref
+        && result >= MOK_FIRST
+        && template_enc(temp) == 2
+        && template_dir(temp) == 1
+        && matches!(mnemonic, "adc" | "add" | "and" | "cmp" | "or" | "sbb" | "sub" | "test" | "xor")
+    {
         result - 1
     } else {
         result
@@ -2493,7 +2512,6 @@ fn feature_level(temp: &Template) -> u32 {
 fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'static Template> {
     let list: &'static [Template] = insns_gen::INSTRUCTIONS[opcode];
     let mut best: Option<(usize, i32)> = None;
-    let mut best_dir: i8 = 0;
     // GAS dialect: among VEX/EVEX candidates the encoding requiring
     // the oldest ISA extension wins (vpaddd=VEX/AVX2 over EVEX/
     // AVX512VL, vpdpbusd=EVEX/AVX512VNNI over VEX/AVX-VNNI).
@@ -2507,7 +2525,7 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
     for (i, temp) in list.iter().enumerate() {
         let m = matches(temp, ins, insns_gen::MNEMONICS[opcode]);
         if std::env::var_os("GLASM_DEBUG_MATCH").is_some() {
-            eprintln!("tpl{i} m={m} opd={:?} f01={:?}", &temp.opd[..2], &temp.f[..2]);
+            eprintln!("tpl{i} m={m} nops={} opd={:?} codes={:?}", temp.operands, &temp.opd[..3], &insns_gen::BYTECODES[temp.code_off as usize..(temp.code_off as usize)+12]);
         }
         if m == MRELAXED && relaxed_best.is_none() {
             relaxed_best = Some(i);
@@ -2546,20 +2564,9 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
         }
         if m > best.map_or(-1, |(_, b)| b) {
             best = Some((i, m));
-            best_dir = template_dir(temp);
             if m == MOK_GOOD && !ins.gnu_pref {
                 break;
             }
-        } else if ins.gnu_pref
-            && m == best.map_or(-2, |(_, b)| b)
-            && best_dir == 1
-            && template_dir(temp) == -1
-            && template_evex_p2_bit(temp, 0x10)
-        {
-            // GAS plain NDD forms take the store direction on ties
-            // (the table lists the load direction first).
-            best = Some((i, m));
-            best_dir = -1;
         }
     }
     if ins.force_dir == 2 {
