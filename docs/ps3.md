@@ -103,16 +103,48 @@ ABI glcc-to-glcc; `tests/ppc64/run.sh` covers the shared Linux
 flavor. The Sony/RPCS3 interop checks above were run ad hoc
 during bring-up; see the VM `~/out/ps3probe` interop/rev sources.
 
+## GCM triangle (verified in RPCS3)
+
+`tests/ps3/triangle.c` renders a GCM triangle (passthrough vertex
+shader, constant-orange fragment shader; ucode in
+`tests/ps3/tri_shaders.h`, produced by `sce-cgc -profile
+sce_vp_rsx`/`sce_fp_rsx`) with **no Sony-compiled code**: glcc
+compiles the TU, Sony's linker driver only links
+`libgcm_cmd.a`/`libgcm_sys_stub.a`/`libsysutil_stub.a`, and
+`make_fself` packages the SELF. Verified under RPCS3/Xvfb by
+framebuffer capture (orange `(255,64,0)` triangle on the
+`(16,32,64)` clear color).
+
+Two ABI facts this surfaced:
+
+- The `libgcm_cmd.a` command symbols are the SDK's *internal*
+  context-taking forms (`cellGcmSetSurface(ctx, ...)`); the public
+  no-context API is header-inline wrappers passing
+  `*gCellGcmCurrentContext`. `triangle.c` mirrors those wrappers
+  with `__asm__`-labelled declarations because the real headers'
+  inline `cntlzw` asm does not compile on PPC64 yet.
+- PPC64 calls must save/restore `r2` around the branch: a PRX stub
+  tail-jumps to the module function with the module's TOC and does
+  not restore the caller's (Sony callers reload `r2` from
+  `40(r1)` after every stub call). The encoder now welds
+  `std r2,40(r1)` / `ld r2,40(r1)` around every `bl`/`blr`.
+
 ## Known limitations
 
-- **No AltiVec/vector types yet**: the Cell PPE's VMX registers
-  are not modeled (the `Vec` register class is the 64-bit FPRs),
-  so GNU `vector_size` types and `<cell/*>` headers that need
-  them will fail at selection. Scalar code is unaffected.
+- **VMX coverage is partial**: 128-bit vector arguments/returns
+  (v2-v13, return v2, callee-saved v20-v31), `__vector` types and
+  the core `__builtin_vec_*` set work (native `vaddfp`/`vmaddfp`-as-
+  multiply, compares, `vsel`/`vperm` encodings, slot scalarization
+  for the rest), but `madd` is unfused, `<altivec.h>`'s exotic
+  builtins (pack/unpack, `vec_msum`, DST stream hints, ...) are not
+  catalogued, and the SDK's inline command headers still cannot be
+  included (their `cntlzw` inline asm). See the triangle note below.
 - **No inline asm** on PPC64 (selection panics loudly), no
   exception handling, no `long double` beyond `double`.
 - **No TLS**: `_Thread_local` gets absolute addressing, which is
   wrong on PS3 (TLS is `r13`-relative there).
-- **Static executables only**: no PRX/shared-module linking;
-  `r2` handling assumes the single TOC established by crt0.
+- **Static executables only**: no PRX/shared-module linking.
+  Calls save/restore the TOC around `bl`/`blr` (`std`/`ld r2,40(r1)`
+  at encode time), which is what PRX stub calls require; a shared
+  module's own TOC setup is still unsupported.
 - SPU code is out of scope (separate 32-bit in-order arch).

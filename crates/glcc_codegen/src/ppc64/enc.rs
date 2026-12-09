@@ -265,17 +265,29 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
                 Some(s) => s,
                 None => panic!("glcc native backend: bl without a symbol"),
             };
+            // ELFv1 TOC discipline: save our TOC in the outgoing
+            // header's TOC slot (callerSP+40) and restore it after
+            // the call. A PRX stub tail-jumps to the module function
+            // with the module's TOC in r2 and does not restore ours;
+            // Sony-compiled callers reload r2 from 40(r1) after every
+            // such call. Doing this at encode time keeps the pair
+            // welded to the branch (the scheduler must not move
+            // physical-register memory ops across calls). Every
+            // call site adjusts SP by an outgoing area first, so
+            // the header slot at SP+40 is free scratch.
+            word(out, 0xF841_0028); // std r2, 40(r1)
             word(out, 0x4800_0001);
             let mut s = sym;
             s.reloc = RelocKind::Plt32;
             out.relocs.push(RelocReq {
-                at: 0,
+                at: 4,
                 size: 4,
                 pcrel: true,
                 addend: 0,
                 local: None,
                 sym: s,
             });
+            word(out, 0xE841_0028); // ld r2, 40(r1)
         }
         Op::Blr => {
             // ELFv1 descriptor: [code, TOC, environment]. r11 is the
@@ -288,6 +300,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
                     _ => None,
                 })
                 .expect("blr without a register callee");
+            word(out, 0xF841_0028); // std r2, 40(r1) (TOC save, see Bl)
             mr(out, regs::SCRATCH, callee);
             if ps3 {
                 // Two-word descriptor {code, toc}: load the 32-bit
@@ -303,6 +316,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, ps3: bool) {
                 word(out, 0x7C09_03A6 | (callee as u32) << 21); // mtctr
             }
             word(out, 0x4E80_0421); // bctrl
+            word(out, 0xE841_0028); // ld r2, 40(r1)
         }
         Op::Sync => word(out, 0x7C00_04AC),
         Op::FMovRR => {
@@ -1030,13 +1044,14 @@ mod tests {
 
     #[test]
     fn ps3_indirect_call_words() {
-        // mr r11,r9; lwz r12,0(r11); mtctr r12; bctrl
-        expect(&enc1_ps3(m(Op::Blr, Width::W64, vec![g(9)])), &[0x7D2B_4B78, 0x818B_0000, 0x7D89_03A6, 0x4E80_0421]);
-        // Linux ELFv1: mr r11,r9; ld r12,0(r11); ld r2,8(r11);
-        // ld r11,16(r11); mtctr r12; bctrl
+        // std r2,40(r1); mr r11,r9; lwz r12,0(r11); mtctr r12; bctrl;
+        // ld r2,40(r1)
+        expect(&enc1_ps3(m(Op::Blr, Width::W64, vec![g(9)])), &[0xF841_0028, 0x7D2B_4B78, 0x818B_0000, 0x7D89_03A6, 0x4E80_0421, 0xE841_0028]);
+        // Linux ELFv1: std r2,40(r1); mr r11,r9; ld r12,0(r11);
+        // ld r2,8(r11); ld r11,16(r11); mtctr r12; bctrl; ld r2,40(r1)
         expect(
             &enc1(m(Op::Blr, Width::W64, vec![g(9)])),
-            &[0x7D2B_4B78, 0xE92B_0000, 0xE84B_0008, 0xE96B_0010, 0x7D29_03A6, 0x4E80_0421],
+            &[0xF841_0028, 0x7D2B_4B78, 0xE92B_0000, 0xE84B_0008, 0xE96B_0010, 0x7D29_03A6, 0x4E80_0421, 0xE841_0028],
         );
     }
 
