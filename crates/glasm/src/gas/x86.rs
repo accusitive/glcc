@@ -198,6 +198,12 @@ pub(crate) fn parse_ljmp(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Nu
         if let Stmt::Insn(crate::arch::Insn::X86(insn)) = &mut stmt {
             for operand in &mut insn.operands {
                 operand.ty |= op::FAR;
+                // The far pointer form follows the mnemonic suffix
+                // (`ljmpl` is ptr32:16 even in .code16gcc).
+                if bits == 16 {
+                    operand.ty = operand.ty & !op::SIZE_MASK
+                        | if off_size == 4 { op::BITS32 } else { op::BITS16 };
+                }
             }
         }
         return Ok(vec![stmt]);
@@ -904,6 +910,29 @@ fn manual_noop_bytes(mn: &str, prefixes: &[String], seg_prefix: i32) -> Option<V
     Some(out)
 }
 
+/// `jmpabs $imm64`: the APX absolute jump (REX2 00 A1 imm64).
+fn parse_jmpabs(g: &[GTok], idx: usize, line_no: u32, lineno: usize, numlabels: &NumLabels) -> Result<Stmt, String> {
+    let mut t = GToks { g: &g[idx + 1..], pos: 0 };
+    if matches!(t.peek(), Some(GTok::Imm)) {
+        t.bump();
+    }
+    let e = t.expr(lineno, numlabels)?;
+    if t.pos < t.g.len() {
+        return Err("unexpected token after jmpabs operand".into());
+    }
+    Ok(Stmt::InsnRaw {
+        prefix: vec![0xd5, 0x00],
+        opcode: vec![0xa1],
+        reg_field: 0,
+        rm: None,
+        imm: vec![(e, Some(8))],
+        disp_shift: 0,
+        force_disp8: false,
+        force_disp32: false,
+        line: line_no,
+    })
+}
+
 pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLabels, aliases: &RegAliases, noprefix: bool, arch: &str, bits: u8, equ_defs: &EquDefs) -> Result<Stmt, String> {
     // Split off instruction prefixes (lock/rep/...).
     let mut idx = 0;
@@ -989,6 +1018,9 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
             line: line_no,
         });
     }
+    if mn == "jmpabs" {
+        return parse_jmpabs(g, idx, line_no, lineno, numlabels);
+    }
     // `sysexitq` is sysexit with REX.W (like sysretq above).
     if mn == "sysexitq" {
         if g.len() != idx + 1 {
@@ -1035,6 +1067,7 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         2 => prefixes.push("force_disp32".to_string()),
         _ => {}
     }
+
     let mut opcode = if mn == "pmulhrw" || mn == "rmpquery" {
         0
     } else {
@@ -1340,7 +1373,19 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                 // A bare displacement (no parens) is an absolute address
                 // (SIB disp32; moffs for movabs), not RIP-relative.
                 if branch && !indirect && base.is_none() && index.is_none() && !rel {
-                    gas_operands.push(Operand::imm(disp));
+                    // Explicit size suffixes (`calll`, `jmpw`) size
+                    // the branch displacement form.
+                    let suffix_bits = match mn.as_bytes().last() {
+                        Some(b'l') if mn.len() > 1 && is_branch_mnemonic(&mn[..mn.len() - 1]) => op::BITS32,
+                        Some(b'w') if mn.len() > 1 && is_branch_mnemonic(&mn[..mn.len() - 1]) => op::BITS16,
+                        Some(b'q') if mn.len() > 1 && is_branch_mnemonic(&mn[..mn.len() - 1]) => op::BITS64,
+                        _ => 0,
+                    };
+                    let mut imm_op = Operand::imm(disp);
+                    if suffix_bits != 0 {
+                        imm_op.ty |= suffix_bits;
+                    }
+                    gas_operands.push(imm_op);
                     if !t.eat_punct(",") {
                         break;
                     }
@@ -1937,6 +1982,9 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
             items: vec![DataItem::Str(bytes)],
             line: line_no,
         });
+    }
+    if mn == "jmpabs" {
+        return parse_jmpabs(g, idx, line_no, lineno, numlabels);
     }
     // `sysexitq` is sysexit with REX.W (like sysretq above).
     if mn == "sysexitq" {

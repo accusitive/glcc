@@ -18,7 +18,6 @@ i386/avx-wig.s
 i386/bundle.s
 i386/cdr.s
 i386/cet.s
-i386/code16-2.s
 i386/debug1.s
 i386/dw2-compress-2.s
 i386/dw2-compress-3.s
@@ -103,7 +102,6 @@ i386/x86-64-apx-evex-promoted-bad.s
 i386/x86-64-apx-evex-promoted.s
 i386/x86-64-apx_f-evex.s
 i386/x86-64-apx-jmpabs-inval.s
-i386/x86-64-apx-jmpabs.s
 i386/x86-64-apx-ndd-optimize.s
 i386/x86-64-apx-ndd.s
 i386/x86-64-apx-nf.s

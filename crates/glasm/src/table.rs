@@ -104,7 +104,7 @@ const PFE_ERR: i32 = -2;
 const PFE_WHAT: i32 = -3;
 const PFE_MULTI: i32 = -4;
 
-fn prefix_byte(pfx: i32, bits: u8, _gcc16: bool) -> i32 {
+fn prefix_byte(pfx: i32, bits: u8, gcc16: bool) -> i32 {
     match pfx {
         P_WAIT => 0x9b,
         P_LOCK => 0xf0,
@@ -1581,6 +1581,12 @@ fn emit_prefixes(bytes: &mut Vec<u8>, ins: &InsState) {
             continue;
         }
         let pfx = ins.prefixes[j];
+        // In .code16gcc the 32-bit operand size is the default, so a
+        // template-forced `osp` 66 (no explicit user prefix) is
+        // not emitted.
+        if ins.gcc16 && j == PPS_OSIZE && pfx == P_NONE {
+            continue;
+        }
         let r = ins.need_pfx[j];
         let mut c = prefix_byte(pfx, ins.bits, ins.gcc16);
         // A template `np`/`!asp` requirement must not cancel an
@@ -1686,7 +1692,34 @@ fn jmp_match(ins: &InsState, temp: &Template, mnemonic: &str) -> i32 {
         // Be optimistic in pass 1.
         return MOK_GOOD;
     }
+    // An explicitly sized branch operand (`calll`/`callw`) pins
+    // the displacement form.
+    {
+        let tsize = temp.opd[0] & op::SIZE_MASK & !(op::NEAR | op::FAR | op::SHORT | op::ABS);
+        let osize = op0.ty & op::SIZE_MASK;
+        if tsize == op::BITS16 && osize == op::BITS32 {
+            return MERR_INVALOP;
+        }
+        if tsize == op::BITS32 && osize == op::BITS16 {
+            return MERR_INVALOP;
+        }
+    }
     if op0.off.segment != Some(ins.loc_sect) {
+        // Cross-section / extern target: in 16-bit code the rel16
+        // form carries it (rel32 only for gcc16 calls); rel8 cannot.
+        if ins.bits == 16 {
+            let tsize = temp.opd[0] & op::SIZE_MASK & !(op::NEAR | op::FAR | op::SHORT | op::ABS);
+            if is_short || tsize == op::BITS8 {
+                return MERR_INVALOP;
+            }
+            if tsize == op::BITS32 && !(ins.gcc16 && mnemonic == "call") {
+                return MOK_GOOD - 1;
+            }
+            if tsize == op::BITS16 && ins.gcc16 && mnemonic == "call" {
+                return MOK_GOOD - 1;
+            }
+            return MOK_GOOD;
+        }
         // Cross-segment jump.
         return MERR_INVALOP;
     }
@@ -1724,6 +1757,29 @@ fn template_has_rex2(temp: &Template) -> bool {
             0xc4..=0xc7 => pos += 2,
             0o171..=0o173 => pos += 1,
             0xe8 | 0xe9 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the template's bytecode contains an unconditional
+/// o32 (`\321`) size prefix.
+fn template_has_o32(temp: &Template) -> bool {
+    let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
+    let mut pos = 0usize;
+    while pos < codes.len() {
+        let c = codes[pos];
+        pos += 1;
+        match c {
+            0 => break,
+            1..=4 => pos += c as usize,
+            8..=11 => pos += 1,
+            0xa0..=0xa3 | 0xa8 => pos += 4,
+            0xb0..=0xb3 | 0xb8 => pos += 2,
+            0xc4..=0xc7 => pos += 2,
+            0o171..=0o173 => pos += 1,
+            0xd1 => return true,
             _ => {}
         }
     }
@@ -1992,8 +2048,9 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         if tsize != 0 {
             if isize_[i] != tsize {
                 if has_ar {
-                    if if_anysize {
-                        // accepted regardless
+                    if if_anysize || (ins.gcc16 && temp.opd[i] & (op::NEAR | op::SHORT) != 0) {
+                        // accepted regardless (gcc16 branch operands
+                        // keep their template displacement size)
                     } else if if_sx && !is_reg {
                         return MERR_OPSIZEINVAL;
                     }
@@ -2006,9 +2063,13 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
                         && i == 0
                         && temp.opd[i] & (op::NEAR | op::SHORT) != 0
                         && matches!(tsize, x if x == op::BITS32 || x == op::BITS64);
+                    let gcc16_branch_ok = ins.gcc16
+                        && i == 0
+                        && temp.opd[i] & (op::NEAR | op::SHORT) != 0
+                        && tsize == op::BITS16;
                     // A GPR register operand may fill a vector-sized
                     // r/m slot (vmovw/movd family).
-                    let gpr_vec_ok = cross_branch_ok || is_reg
+                    let gpr_vec_ok = cross_branch_ok || gcc16_branch_ok || is_reg
                         && type_ & op::REG_CLASS_GPR != 0
                         && matches!(tsize, x if x == op::BITS128 || x == op::BITS256 || x == op::BITS512);
                     if !gpr_vec_ok {
@@ -2132,6 +2193,22 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         && !( -128 + 2..=127 + 15).contains(&(ins.ops[0].off.value - ins.loc_off))
     {
         result - 1
+    } else {
+        result
+    };
+    // In 16-bit code, branches take the rel16 form (rel32 only for
+    // gcc16 calls, whose rel32 form carries the 66 prefix);
+    // cross-section targets skip rel8 (needs a PC16 relocation).
+    let result = if ins.gnu_pref && result >= MOK_FIRST && ins.bits == 16 && oprs >= 1 {
+        let tsize = temp.opd[0] & msize_mask;
+        let branchy = temp.opd[0] & (op::NEAR | op::SHORT | op::ABS) != 0;
+        let demote = branchy
+            && ((ins.gcc16 && mnemonic == "call" && tsize == op::BITS16)
+                || (!(ins.gcc16 && mnemonic == "call") && tsize == op::BITS32)
+                || (tsize == op::BITS8
+                    && ins.ops[0].off.segment.is_some()
+                    && ins.ops[0].off.segment != Some(ins.loc_sect)));
+        if demote { result - 1 } else { result }
     } else {
         result
     };
@@ -2622,6 +2699,27 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
     }
 
     if suppress_osize {
+        sized.prefixes[PPS_OSIZE] = P_NONE;
+        sized.need_pfx[PPS_OSIZE] = 0;
+    }
+    // GAS prefixes a bare `ret` with 66 in .code16gcc (its operand
+    // size defaults to 32 there); the ret template has no size
+    // bytecode of its own.
+    if insn.gcc16 && sized.bits == 16 && insns_gen::MNEMONICS[insn.opcode] == "ret" && insn.operands.is_empty() {
+        sized.prefixes[PPS_OSIZE] = P_O32;
+    }
+    // In .code16gcc, an osz-default operand-size prefix is not
+    // emitted (the 32-bit size is the mode default); templates
+    // with an unconditional o32 bytecode (rel32 call) keep theirs.
+    if insn.gcc16
+        && sized.bits == 16
+        && sized.prefixes[PPS_OSIZE] == P_O32
+        && sized.user_osize == P_NONE
+        && insns_gen::MNEMONICS[insn.opcode] != "ret"
+        && ((temp.opd[0] & op::FAR != 0
+            && insn.operands.iter().any(|o| o.basereg >= 0 || o.indexreg >= 0))
+            || !template_has_o32(temp))
+    {
         sized.prefixes[PPS_OSIZE] = P_NONE;
         sized.need_pfx[PPS_OSIZE] = 0;
     }
