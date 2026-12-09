@@ -25,7 +25,7 @@ glcc_lower_mir = { path = "../glcc_lower_mir" }
 # "MIR → object" lives in glcc_backend. Both in-tree adapters are built
 # in so the explorer can toggle between them; both are pure Rust and
 # compile for wasm32.
-glcc_backend = { path = "../glcc_backend", default-features = false, features = ["cranelift", "native"] }
+glcc_backend = { path = "../glcc_backend", default-features = false, features = ["cranelift", "native", "inline-asm"] }
 [[bin]]
 name = "glcc-explorer"
 path = "src/main.rs"

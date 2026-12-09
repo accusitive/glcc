@@ -24,7 +24,9 @@ use crate::assemble::{Fixup, Reloc, Section, Symbol, Target};
 use crate::common::{err_op, expect_ops, fits_signed};
 use crate::encoding::{Encoded, FieldLayout, FixupReq};
 use crate::expr::{EvalCtx, Expr, ModKind, RValue};
+#[cfg(feature = "text-asm")]
 use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
+#[cfg(feature = "text-asm")]
 use crate::gas::GTok;
 use object::{Architecture, Endianness};
 use object::elf::{R_AARCH64_ABS32, R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_LO21, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, R_AARCH64_CONDBR19, R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC, R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_TSTBR14};
@@ -150,6 +152,7 @@ pub enum Operand {
     Mem(MemOp),
 }
 
+#[cfg(feature = "text-asm")]
 pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<crate::insn::Stmt, String> {
     let mut t = GToks { g, pos: 0 };
     let GTok::Ident(mn) = t.bump().ok_or("expected instruction")? else {
@@ -216,6 +219,7 @@ pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::ga
 
 /// Register names: x/w0..30, fp/lr, sp/wsp, xzr/wzr. Bare register
 /// names shadow symbols in operand position, like GNU as.
+#[cfg(feature = "text-asm")]
 fn reg(name: &str) -> Option<Reg> {
     let lower = name.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix('x') {
@@ -245,6 +249,7 @@ fn reg(name: &str) -> Option<Reg> {
     }
 }
 
+#[cfg(feature = "text-asm")]
 fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Operand, String> {
     match t.peek() {
         Some(GTok::Punct("[")) => parse_mem(t, lineno, numlabels).map(Operand::Mem),
@@ -267,6 +272,7 @@ fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels
 
 /// `[base]`, `[base, off]`, `[base, off]!`, `[base], off`,
 /// `[base, reg, lsl #3]`.
+#[cfg(feature = "text-asm")]
 fn parse_mem(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<MemOp, String> {
     if !t.eat_punct("[") {
         return Err("expected `['".into());
@@ -295,6 +301,7 @@ fn parse_mem(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) ->
     Ok(MemOp { base, off, mode: MemMode::Offset })
 }
 
+#[cfg(feature = "text-asm")]
 fn parse_mem_off(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<MemOff, String> {
     // `:lo12:`-style modifiers lex as `:` `name` `:`.
     if let Some(GTok::Punct(":")) = t.peek() {
@@ -329,6 +336,7 @@ fn parse_mem_off(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels
 // `#` immediates, `:mod:` prefixes, `[`/`]` memory syntax.
 // ---------------------------------------------------------------------
 
+#[cfg(feature = "text-asm")]
 impl GToks<'_> {
     fn peek_shift(&self) -> Option<ShiftKind> {
         if let Some(GTok::Ident(n)) = self.peek()

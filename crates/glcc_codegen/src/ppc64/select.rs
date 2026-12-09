@@ -229,7 +229,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             panic!("glcc native backend: atomic read-modify-write is not yet supported")
         }
         InstKind::InlineAsm { .. } => {
+            #[cfg(feature = "inline-asm")]
             super::asm::select_asm(sel, mir, inst);
+            #[cfg(not(feature = "inline-asm"))]
+            panic!("glcc native backend: inline asm is disabled in this build (glcc_codegen `inline-asm` feature)");
             true
         }
         InstKind::VaStart { ap } => {

@@ -8,6 +8,7 @@ pub mod regs;
 pub mod tables;
 
 mod arith;
+#[cfg(feature = "inline-asm")]
 mod asm;
 mod call;
 mod cond;
@@ -27,6 +28,7 @@ use crate::sel::FuncSel;
 
 use tables::{Op, op_id, op_of};
 
+#[cfg(feature = "inline-asm")]
 pub use asm::FRAG_LOCAL;
 
 pub struct X64 {

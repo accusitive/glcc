@@ -9,6 +9,7 @@
 use isa::TargetIsa;
 
 pub mod aarch64;
+#[cfg(feature = "inline-asm")]
 pub mod asm;
 mod debug;
 mod eh;
@@ -24,7 +25,13 @@ pub mod ra;
 pub mod sched;
 pub mod sel;
 pub mod x64;
+#[cfg(feature = "inline-asm")]
 pub use x64::FRAG_LOCAL;
+/// Fragment-local symbol spelling the fragment merge in `object`
+/// compares against. With `inline-asm` off no fragment is ever
+/// produced, but the comparison code still compiles.
+#[cfg(not(feature = "inline-asm"))]
+pub const FRAG_LOCAL: &str = "<glcc-frag-local>";
 
 /// Machine targets the native backend supports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

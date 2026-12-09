@@ -100,6 +100,11 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 out.bytes.extend_from_slice(&[0, 0, 0, 0]);
                 out.block_refs.push((at, target));
             }
+            #[cfg(not(feature = "inline-asm"))]
+            crate::machine::OpId::ASM => {
+                panic!("glcc native backend: inline asm is disabled in this build (glcc_codegen `inline-asm` feature)");
+            }
+            #[cfg(feature = "inline-asm")]
             crate::machine::OpId::ASM => {
                 // Render the template with the registers the allocator
                 // chose and splice the glasm-assembled bytes in. The

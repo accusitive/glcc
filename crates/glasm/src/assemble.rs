@@ -119,7 +119,10 @@ impl SymLookup for SymTab<'_> {
         // A register name in an expression is its GAS register number
         // (`movl %eax, %gs:sym(%rip)` aside, `.set x, %rdi` aliases).
         if let Some(reg) = name.strip_prefix('%') {
+            #[cfg(feature = "text-asm")]
             let n = crate::gas::gas_reg_number(reg).or_else(|| crate::regs::lookup(reg).map(|r| crate::regs::info(r).val as i64));
+            #[cfg(not(feature = "text-asm"))]
+            let n = crate::regs::lookup(reg).map(|r| crate::regs::info(r).val as i64);
             if let Some(n) = n {
                 return Some(SymbolVal { index: 0, defined: true, extern_: false, sect: None, value: n, seen: true });
             }

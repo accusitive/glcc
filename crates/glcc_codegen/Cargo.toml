@@ -4,9 +4,20 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
+[features]
+default = ["inline-asm"]
+# Inline asm (MIR `Asm` blocks and file-scope asm text) is planned in
+# `asm/`, rendered to text after register allocation, and assembled
+# with glasm's text frontends — which pull in the generated nasm
+# instruction tables (`glasm_data`, ~2.8 MB of source). Without this
+# feature, MIR containing inline asm and non-empty file-scope asm
+# text are rejected, and `glasm` links without its text assemblers.
+# Enable it only if the C you feed the backend may contain asm.
+inline-asm = ["glasm/text-asm"]
+
 [dependencies]
 glcc_mir = { path = "../glcc_mir" }
-glasm = { path = "../glasm" }
+glasm = { path = "../glasm", default-features = false }
 glcc_dwarf = { path = "../glcc_dwarf" }
 # The register allocator. Cranelift itself runs on this allocator, so the
 # behavior (spilling, move elision, reuse constraints) is the battle-tested

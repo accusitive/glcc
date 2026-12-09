@@ -940,6 +940,16 @@ fn referenced_globals(mir: &glcc_mir::Module) -> std::collections::HashSet<glcc_
 /// assemble-then-`ld -r` sidecar merge for the native backend, whose
 /// `ld -r` FILE symbols made objtool mistake the output for a linked
 /// object.
+#[cfg(not(feature = "inline-asm"))]
+fn merge_file_scope_asm(_asm: &mut AsmModule, text: &str, _garch: glasm::Arch) -> Result<(), String> {
+    if text.trim().is_empty() {
+        Ok(())
+    } else {
+        Err("file-scope asm is disabled in this build (glcc_codegen `inline-asm` feature)".to_string())
+    }
+}
+
+#[cfg(feature = "inline-asm")]
 fn merge_file_scope_asm(asm: &mut AsmModule, text: &str, garch: glasm::Arch) -> Result<(), String> {
     let stmts = glasm::gas::parse_module(text, garch).map_err(|errs| errs.iter().map(|e| format!("line {}: {}", e.line, e.msg)).collect::<Vec<_>>().join("; "))?;
     let extra = glasm::assemble::assemble_with(&stmts, garch, false).map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "))?;

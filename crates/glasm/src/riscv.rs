@@ -17,7 +17,9 @@ use crate::assemble::{Fixup, Reloc, Section, Symbol, Target};
 use crate::common::{err_op, fits_signed, sign_extend as sext};
 use crate::encoding::{Encoded, FieldLayout, FixupReq};
 use crate::expr::{EvalCtx, Expr, ModKind, RValue};
+#[cfg(feature = "text-asm")]
 use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
+#[cfg(feature = "text-asm")]
 use crate::gas::GTok;
 use object::{Architecture, Endianness};
 use std::collections::HashMap;
@@ -81,6 +83,7 @@ impl Operand {
     }
 }
 
+#[cfg(feature = "text-asm")]
 pub fn parse_insn(g: &[crate::gas::GTok], line_no: u32, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<crate::insn::Stmt, String> {
     let mut t = GToks { g, pos: 0 };
     let GTok::Ident(mn) = t.bump().ok_or("expected instruction")? else {
@@ -106,6 +109,7 @@ pub fn parse_insn(g: &[crate::gas::GTok], line_no: u32, lineno: usize, numlabels
     })))
 }
 
+#[cfg(feature = "text-asm")]
 fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Operand, String> {
     match t.peek() {
         Some(GTok::Reg(name)) => {
@@ -159,6 +163,7 @@ fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels
     }
 }
 
+#[cfg(feature = "text-asm")]
 fn parse_reg_operand(t: &mut GToks) -> Result<u8, String> {
     match t.bump() {
         Some(GTok::Reg(name)) => gpr(name).ok_or_else(|| format!("unknown register `%{name}'")),
@@ -169,6 +174,7 @@ fn parse_reg_operand(t: &mut GToks) -> Result<u8, String> {
 
 /// `%hi(sym)` — the `%name` was lexed as a Reg token and the `(` already
 /// consumed by the caller; the inner expression and `)` follow.
+#[cfg(feature = "text-asm")]
 fn parse_modifier(name: &str, t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Expr, String> {
     let kind = match name {
         "hi" => ModKind::Hi,
@@ -184,6 +190,7 @@ fn parse_modifier(name: &str, t: &mut GToks, lineno: usize, numlabels: &crate::g
     Ok(Expr::Mod { kind, inner: Box::new(inner) })
 }
 
+#[cfg(feature = "text-asm")]
 impl GToks<'_> {
     /// RISC-V expression up to the next `(`, `)` or `,` (parens are
     /// register/memory syntax, not grouping).

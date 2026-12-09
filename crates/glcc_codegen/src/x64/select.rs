@@ -7,6 +7,7 @@ use crate::sel::{
 };
 
 use super::arith::{divide, mulh};
+#[cfg(feature = "inline-asm")]
 use super::asm::select_asm;
 use super::call::call;
 use super::cond::{emit_icmp, icc, select_cc};
@@ -277,7 +278,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::InlineAsm { .. } => {
+            #[cfg(feature = "inline-asm")]
             select_asm(sel, mir, inst);
+            #[cfg(not(feature = "inline-asm"))]
+            panic!("glcc native backend: inline asm is disabled in this build (glcc_codegen `inline-asm` feature)");
             true
         }
         InstKind::VaStart { ap } => {

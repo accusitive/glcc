@@ -11,11 +11,17 @@ license = "MIT OR Apache-2.0"
 # independent: a build can carry native only, Cranelift only, or both.
 
 [features]
-default = ["native"]
+default = ["native", "inline-asm"]
 native = ["dep:glcc_codegen"]
+# Forwarded to the native backend: without it, MIR containing inline
+# asm (and file-scope asm text) is rejected by `glcc_codegen`, and
+# glasm links without its text assemblers / generated instruction
+# tables. Only enable if your generated MIR may contain asm.
+inline-asm = ["glcc_codegen/inline-asm"]
 # The deliberately small reference backend in `src/template.rs`. Off by
-# default; `-fbackend=template` becomes available when enabled.
-template = ["dep:glasm"]
+# default; `-fbackend=template` becomes available when enabled. It
+# emits assembly text, so it always carries glasm's text assemblers.
+template = ["dep:glasm", "glasm/text-asm"]
 cranelift = [
     "dep:glcc_lower_cl",
     "dep:glcc_dwarf",
@@ -29,11 +35,11 @@ cranelift = [
 [dependencies]
 glcc_frontend = { path = "../glcc_frontend" }
 glcc_mir = { path = "../glcc_mir" }
-glcc_codegen = { path = "../glcc_codegen", optional = true }
+glcc_codegen = { path = "../glcc_codegen", default-features = false, optional = true }
 glcc_lower_cl = { path = "../glcc_lower_cl", optional = true }
 glcc_dwarf = { path = "../glcc_dwarf", optional = true }
 # The reference backend writes x86-64 text and assembles it in-process.
-glasm = { path = "../glasm", optional = true }
+glasm = { path = "../glasm", default-features = false, optional = true }
 cranelift-codegen = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", default-features = false, features = ["x86", "arm64", "riscv64"], optional = true }
 cranelift-module = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", optional = true }
 cranelift-native = { git = "https://github.com/accusitive/wasmtime", branch = "inline-asm-prototype", optional = true }

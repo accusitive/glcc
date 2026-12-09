@@ -110,6 +110,9 @@
 //!
 //! - `native` (default): [`NativeBackend`], the in-repo machine-code
 //!   backend (`glcc_codegen`);
+//! - `inline-asm` (default): forwarded to the native backend; without
+//!   it, MIR containing inline asm is rejected and the assembler
+//!   instruction tables are not linked (see `glcc_codegen`);
 //! - `cranelift`: [`CraneliftBackend`], the production backend
 //!   (`glcc_lower_cl` + `glcc_dwarf`);
 //! - `template`: [`TemplateBackend`], the integer-only reference backend

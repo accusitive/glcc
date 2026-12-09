@@ -18,11 +18,14 @@ pub(crate) fn assemble_in_process(input: &OsStr, output: &Path, target: Target) 
     let arch = integrated_as_arch(target).ok_or_else(|| format!("glasm has no assembler for {}", target.triple()))?;
     let src = std::fs::read_to_string(input)
         .map_err(|e| format!("cannot read '{}': {e}", Path::new(input).display()))?;
+    #[cfg(feature = "inline-asm")]
     let assembled = if target.os == Os::Windows || target.os == Os::Xenon {
         glasm::gas::assemble_to_coff(&src, arch)
     } else {
         glasm::gas::assemble_to_elf(&src, arch)
     };
+    #[cfg(not(feature = "inline-asm"))]
+    let assembled: Result<Vec<u8>, Vec<glasm::AsmError>> = Err(vec![glasm::AsmError { line: 0, msg: "the integrated assembler is disabled in this build (glcc `inline-asm` feature)".to_string() }]);
     let bytes = assembled.map_err(|errs| {
         errs.iter()
             .map(|e| format!("line {}: {}", e.line, e.msg))
@@ -57,7 +60,7 @@ pub(crate) fn integrated_as_ok(job: &Job) -> bool {
         Os::Xenon => job.target.arch == Arch::Ppc64,
         Os::Windows => job.target.arch == Arch::X86_64,
     };
-    job.integrated_as && format_ok && integrated_as_arch(job.target).is_some()
+    job.integrated_as && cfg!(feature = "inline-asm") && format_ok && integrated_as_arch(job.target).is_some()
 }
 
 /// Dedicated assembler for raw `.s` input and glcc's generated asm

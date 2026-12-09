@@ -12,7 +12,16 @@ license = "MIT OR Apache-2.0"
 # the native backend is the small, dependency-free default; the
 # Cranelift backend is the production one (`--features cranelift`).
 # At least one must be enabled.
-default = ["native"]
+default = ["native", "inline-asm"]
+# The integrated assembler (glasm text frontends + generated nasm
+# instruction tables) and inline-asm support in the native backend.
+# Without it, `-fintegrated-as` falls back to the external assembler
+# and asm-containing input is rejected by the native backend; the
+# Cranelift backend's out-of-line asm path still needs an assembler
+# (in-process or external). Disable only when your input never
+# contains asm and you do not rely on `-fintegrated-as`.
+# See `docs/embedding.md`.
+inline-asm = ["glasm/text-asm", "glcc_backend/inline-asm", "glcc_codegen?/inline-asm"]
 # Each feature enables the matching adapter in `glcc_backend`; the
 # driver itself is backend-agnostic.
 cranelift = ["glcc_backend/cranelift"]
@@ -24,7 +33,7 @@ template = ["glcc_backend/template"]
 native = ["glcc_backend/native", "dep:glcc_codegen"]
 
 [dependencies]
-glasm = { path = "crates/glasm" }
+glasm = { path = "crates/glasm", default-features = false }
 glcc_backend = { path = "crates/glcc_backend", default-features = false }
 glcc_frontend = { path = "crates/glcc_frontend" }
 glcc_pp = { path = "crates/glcc_pp" }
@@ -32,7 +41,7 @@ glcc_toolchain = { path = "crates/glcc_toolchain" }
 glcc_mir = { path = "crates/glcc_mir" }
 glcc_lower_mir = { path = "crates/glcc_lower_mir" }
 glcc_prism = { path = "crates/glcc_prism" }
-glcc_codegen = { path = "crates/glcc_codegen", optional = true }
+glcc_codegen = { path = "crates/glcc_codegen", default-features = false, optional = true }
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "coff", "std"] }
 
 [build-dependencies]

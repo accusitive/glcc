@@ -21,6 +21,7 @@ pub mod regs;
 pub mod tables;
 
 mod arith;
+#[cfg(feature = "inline-asm")]
 mod asm;
 mod call;
 mod cond;

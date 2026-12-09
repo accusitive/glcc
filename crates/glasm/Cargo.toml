@@ -8,17 +8,30 @@ edition = "2024"
 # compatibility frontend handles glcc's generated asm. First target:
 # x86-64, ELF64 relocatable objects.
 
+[features]
+default = ["text-asm"]
+# The text assemblers (nasm-syntax `parse`, GAS `gas`, the x86 table
+# encoder `table`/`x86`) plus the generated nasm instruction tables in
+# `glasm_data` (~2.8 MB of source). Without it, glasm is only the
+# object model: `assemble` modules built programmatically (sections,
+# symbols, pre-encoded bytes) still serialize via `elf`/`coff`, but no
+# assembly text can be parsed or encoded, and the `glasm` binary is
+# not built. Embedders that never assemble text (e.g. the native
+# backend without inline asm) should disable it.
+text-asm = ["dep:glasm_data"]
+
 [lib]
 name = "glasm"
 
 [[bin]]
 name = "glasm"
 path = "src/bin/glasm.rs"
+required-features = ["text-asm"]
 
 [dependencies]
 # Generated nasm instruction/register tables (own crate so the ~3 MB
 # table does not recompile on every assembler edit).
-glasm_data = { path = "../glasm_data" }
+glasm_data = { path = "../glasm_data", optional = true }
 # ELF64 writing (sections, symbol table, relocations), same version the
 # workspace already uses for Cranelift object output.
 object = { version = "0.40.0", default-features = false, features = ["write", "std"] }

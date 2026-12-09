@@ -27,7 +27,9 @@ use crate::assemble::{Fixup, Reloc, Section, Symbol, Target};
 use crate::common::{err_op, expect_ops, fits_signed};
 use crate::encoding::{Encoded, FieldLayout, FixupReq};
 use crate::expr::{EvalCtx, Expr, ModKind, RValue};
+#[cfg(feature = "text-asm")]
 use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
+#[cfg(feature = "text-asm")]
 use crate::gas::GTok;
 use object::elf::{R_PPC64_ADDR16, R_PPC64_ADDR16_DS, R_PPC64_ADDR16_HA, R_PPC64_ADDR16_HI, R_PPC64_ADDR16_LO, R_PPC64_ADDR16_LO_DS, R_PPC64_ADDR32, R_PPC64_ADDR64, R_PPC64_DTPREL16, R_PPC64_DTPREL16_DS, R_PPC64_DTPREL16_HA, R_PPC64_DTPREL16_LO, R_PPC64_DTPREL16_LO_DS, R_PPC64_GOT16, R_PPC64_GOT16_DS, R_PPC64_GOT16_HA, R_PPC64_GOT16_LO, R_PPC64_GOT16_LO_DS, R_PPC64_GOT_TPREL16_DS, R_PPC64_REL14, R_PPC64_REL16, R_PPC64_REL24, R_PPC64_REL32, R_PPC64_REL64, R_PPC64_TOC16, R_PPC64_TOC16_DS, R_PPC64_TOC16_HA, R_PPC64_TOC16_LO, R_PPC64_TOC16_LO_DS, R_PPC64_TPREL16, R_PPC64_TPREL16_DS, R_PPC64_TPREL16_HA, R_PPC64_TPREL16_LO, R_PPC64_TPREL16_LO_DS};
 use object::{Architecture, Endianness};
@@ -87,6 +89,7 @@ pub fn reg_number(name: &str) -> Option<u8> {
     None
 }
 
+#[cfg(feature = "text-asm")]
 pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<crate::insn::Stmt, String> {
     let mut t = GToks { g, pos: 0 };
     let GTok::Ident(mn) = t.bump().ok_or("expected instruction")? else {
@@ -116,6 +119,7 @@ pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::ga
     })))
 }
 
+#[cfg(feature = "text-asm")]
 fn modifier(kind_name: &str) -> Result<Option<ModKind>, String> {
     Ok(Some(match kind_name {
         "ha" => ModKind::Ha,
@@ -127,6 +131,7 @@ fn modifier(kind_name: &str) -> Result<Option<ModKind>, String> {
 
 /// Combines a chained `@a@b` suffix sequence into one modifier kind
 /// (`@toc@l`, `@got@tprel`, `@tprel@ha`, ...), as GNU as does.
+#[cfg(feature = "text-asm")]
 fn combine_mods(names: &[String]) -> Result<ModKind, String> {
     let ns: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
     Ok(match ns.as_slice() {
@@ -150,6 +155,7 @@ fn combine_mods(names: &[String]) -> Result<ModKind, String> {
     })
 }
 
+#[cfg(feature = "text-asm")]
 fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Operand, String> {
     // `%ha(sym)`-style modifiers lex as register tokens.
     if let Some(GTok::Reg(name)) = t.peek().cloned()
@@ -187,6 +193,7 @@ fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels
 
 /// Whether the `(` at the cursor opens a memory operand:
 /// `(reg)` or `(reg,` follows.
+#[cfg(feature = "text-asm")]
 fn is_mem_paren(t: &GToks) -> bool {
     let reg_like = match t.g.get(t.pos + 1) {
         Some(GTok::Ident(name)) => reg_number(name).is_some(),
@@ -197,6 +204,7 @@ fn is_mem_paren(t: &GToks) -> bool {
     reg_like && matches!(t.g.get(t.pos + 2), Some(GTok::Punct(")")) | Some(GTok::Punct(",")))
 }
 
+#[cfg(feature = "text-asm")]
 fn parse_reg_token(t: &mut GToks) -> Result<u8, String> {
     match t.bump().cloned() {
         Some(GTok::Ident(name)) => reg_number(&name).ok_or_else(|| format!("unknown register `{name}'")),
@@ -208,6 +216,7 @@ fn parse_reg_token(t: &mut GToks) -> Result<u8, String> {
 
 /// Collects an expression up to `,`, `(` (memory) or `@mod`. A leading
 /// `@mod` suffix wraps the expression in a relocation modifier.
+#[cfg(feature = "text-asm")]
 fn collect_expr(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels, _saw_paren: &mut bool) -> Result<Expr, String> {
     let mut toks = Vec::new();
     let mut at_names: Vec<String> = Vec::new();

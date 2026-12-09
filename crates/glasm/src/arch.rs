@@ -53,7 +53,10 @@ impl Arch {
 
     pub(crate) fn backend(&self) -> Box<dyn Backend> {
         match self {
+            #[cfg(feature = "text-asm")]
             Arch::X86_64 => Box::new(crate::x86::X86Backend),
+            #[cfg(not(feature = "text-asm"))]
+            Arch::X86_64 => Box::new(DisabledX86Backend),
             Arch::Riscv32 | Arch::Riscv64 => Box::new(crate::riscv::RiscvBackend { arch: *self }),
             Arch::Aarch64 => Box::new(crate::aarch64::A64Backend),
             Arch::Ppc64 => Box::new(crate::ppc64::Ppc64Backend),
@@ -137,8 +140,46 @@ pub(crate) trait Backend {
     }
 }
 
+/// Without `text-asm` there is no x86 encoder to dispatch to.
+#[cfg(not(feature = "text-asm"))]
+struct DisabledX86Backend;
+
+#[cfg(not(feature = "text-asm"))]
+impl Backend for DisabledX86Backend {
+    fn encode(&self, _insn: &Insn, _ctx: &EvalCtx, _relax_state: u8) -> Result<Encoded, String> {
+        Err("x86 text assembly is disabled in this build (glasm `text-asm` feature)".to_string())
+    }
+
+    fn finalize_all(
+        &self,
+        _sections: &mut [crate::assemble::Section],
+        _symbols: &mut Vec<crate::assemble::Symbol>,
+        _fixups: Vec<crate::assemble::Fixup>,
+        _relocs: &mut Vec<crate::assemble::Reloc>,
+    ) -> Result<(), Vec<String>> {
+        Err(vec!["x86 text assembly is disabled in this build (glasm `text-asm` feature)".to_string()])
+    }
+
+    fn relax_step(&self, _fixup: &crate::assemble::Fixup, _delta: i64, _state: u8) -> Option<u8> {
+        None
+    }
+
+    fn object_arch(&self) -> Architecture {
+        Architecture::X86_64
+    }
+
+    fn endianness(&self) -> Endianness {
+        Endianness::Little
+    }
+
+    fn text_fill(&self) -> &'static [u8] {
+        &[0x90]
+    }
+}
+
 /// Parse a GAS-syntax instruction line for this arch; x86 goes through
 /// the AT&T translator, the other arches have native operand syntaxes.
+#[cfg(feature = "text-asm")]
 pub fn parse_gas_insn(
     arch: Arch,
     g: &[crate::gas::GTok],

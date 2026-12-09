@@ -19,6 +19,11 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, flavor: Flavor) {
             crate::machine::OpId::NOP => {}
             crate::machine::OpId::RET => word(out, 0x4E80_0020),         // blr
             crate::machine::OpId::UNREACHABLE => word(out, 0x7FE0_0008), // trap
+            #[cfg(not(feature = "inline-asm"))]
+            crate::machine::OpId::ASM => {
+                panic!("glcc native backend: inline asm is disabled in this build (glcc_codegen `inline-asm` feature)");
+            }
+            #[cfg(feature = "inline-asm")]
             crate::machine::OpId::ASM => {
                 // Render the template with the registers the
                 // allocator chose and splice the glasm-assembled
