@@ -35,6 +35,18 @@ pub(crate) fn ljmp_off_size(word: &str) -> Option<u8> {
     }
 }
 
+/// Whether a register is a 32-bit GPR (implies 32-bit addressing in
+/// GAS when used as a base/index, with an `addr32` prefix).
+fn is_gpr32(r: usize) -> bool {
+    let f = regs::flags(r);
+    f & op::BITS32 != 0 && f & op::BITS64 == 0
+}
+
+/// GAS explicit-REX prefix words: `rex`, `rex64`, `rex.wr`, ...
+pub fn is_rex_prefix(word: &str) -> bool {
+    word == "rex" || word == "rex64" || word == "rex32" || word == "rex8" || word == "rex16" || word.strip_prefix("rex.").is_some_and(|s| !s.is_empty() && s.chars().all(|c| "wrxb".contains(c)))
+}
+
 /// `ljmpl $seg, $off`: the direct far jump `EA <off> <seg>`, emitted
 /// as raw data (the encoder has no ptr16:N colon-operand form).
 pub(crate) fn parse_ljmp(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLabels) -> Result<Vec<Stmt>, String> {
@@ -89,6 +101,8 @@ struct GasInsn {
     src_size: Option<u64>,
     /// x87 p-forms keep GAS operand order.
     keep_order: bool,
+    /// `.s` suffix store-direction preference (-1), else 0.
+    dir: i8,
 }
 
 fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
@@ -98,6 +112,7 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
             mem_size,
             src_size,
             keep_order,
+            dir: 0,
         })
     }
     // Two-part forms: movzXY / movsXY (movzbl, movswq, ...). Single
@@ -133,6 +148,14 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
         ("lodsl", "lodsd"),
         ("cmpsl", "cmpsd"),
         ("scasl", "scasd"),
+        // Bare string ops default to the dword form in GAS.
+        ("movs", "movsd"),
+        ("ins", "insd"),
+        ("outs", "outsd"),
+        ("stos", "stosd"),
+        ("lods", "lodsd"),
+        ("cmps", "cmpsd"),
+        ("scas", "scasd"),
     ];
     for (gas, intel) in SPECIAL {
         if mn == *gas {
@@ -153,16 +176,41 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
     if let Some((base, size)) = x87_size_suffix(mn) {
         return insn(leak(base), Some(size), None, false);
     }
-    // Integer forms take precedence over same-named SSE mnemonics
-    // (movq the SSE move vs movq the integer alias).
+    // A full table hit wins over suffix stripping (vpandnq, vpsrldq,
+    // pextrw are their own mnemonics); the encoder retries the
+    // stripped base when the full form's templates don't match
+    // (addq, integer movq).
+    if crate::parse::opcode_index(mn).is_some() {
+        return insn(leak(mn), None, None, false);
+    }
     if let Some((base, size)) = strip_size_suffix(mn) {
         if crate::parse::opcode_index(base).is_some() {
             let keep = false;
             return insn(leak(base), Some(size), None, keep);
         }
     }
-    if crate::parse::opcode_index(mn).is_some() {
-        return insn(leak(mn), None, None, false);
+    // `.s` suffix: store-direction preference for bidirectional forms.
+    if let Some(base) = mn.strip_suffix(".s")
+        && crate::parse::opcode_index(base).is_some()
+    {
+        return Some(GasInsn {
+            intel: leak(base),
+            mem_size: None,
+            src_size: None,
+            keep_order: false,
+            dir: -1,
+        });
+    }
+    // Vector-length suffixes (vfpclasspdz, vcvtqq2psx): size the
+    // memory operand; register operands carry their own length.
+    if let Some((base, size)) = match mn.as_bytes().last() {
+        Some(b'z') => Some((&mn[..mn.len() - 1], op::BITS512)),
+        Some(b'y') => Some((&mn[..mn.len() - 1], op::BITS256)),
+        Some(b'x') => Some((&mn[..mn.len() - 1], op::BITS128)),
+        _ => None,
+    } && crate::parse::opcode_index(base).is_some()
+    {
+        return insn(leak(base), Some(size), None, false);
     }
     None
 }
@@ -236,9 +284,25 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
     // Split off instruction prefixes (lock/rep/...).
     let mut idx = 0;
     let mut prefixes = Vec::new();
+    // Encoding forcers: `{vex}` / `{evex}` / `{rex}` before the mnemonic.
+    while matches!(g.get(idx), Some(GTok::Punct("{"))) {
+        match (g.get(idx + 1), g.get(idx + 2)) {
+            (Some(GTok::Ident(name)), Some(GTok::Punct("}")))
+                if matches!(name.as_str(), "vex" | "vex2" | "vex3" | "evex" | "rex" | "rex2" | "load" | "store" | "disp8" | "disp32") =>
+            {
+                prefixes.push(format!("force_{name}"));
+                idx += 3;
+            }
+            _ => break,
+        }
+    }
     while let Some(GTok::Ident(word)) = g.get(idx) {
         match word.as_str() {
-            "lock" | "rep" | "repe" | "repz" | "repne" | "repnz" | "bnd" | "xacquire" | "xrelease" => {
+            "lock" | "rep" | "repe" | "repz" | "repne" | "repnz" | "bnd" | "xacquire" | "xrelease" | "notrack" | "data16" | "data32" | "addr32" | "addr16" => {
+                prefixes.push(word.clone());
+                idx += 1;
+            }
+            w if is_rex_prefix(w) => {
                 prefixes.push(word.clone());
                 idx += 1;
             }
@@ -270,14 +334,45 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         mem_size,
         src_size,
         keep_order,
+        dir,
     } = gas_insn;
+    if dir < 0 {
+        prefixes.push("force_store".to_string());
+    }
     let mut opcode = crate::parse::opcode_index(intel).ok_or_else(|| format!("unknown instruction `{intel}'"))?;
     let branch = is_branch_mnemonic(intel);
 
     let mut t = GToks { g: &g[idx + 1..], pos: 0 };
+    // Branch prediction hint: `jz,pt target` / `jz,pn target`.
+    if matches!(t.g.get(t.pos), Some(GTok::Punct(",")))
+        && let Some(GTok::Ident(h)) = t.g.get(t.pos + 1)
+        && (h == "pt" || h == "pn")
+    {
+        prefixes.push(format!("hint_{h}"));
+        t.bump();
+        t.bump();
+    }
     let mut gas_operands: Vec<Operand> = Vec::new();
+    // A leading `{rn-sae}`-style decorator applies to the destination.
+    let mut pending_round: i8 = -1;
+    let mut pending_sae = false;
+    // A 32-bit base/index register (or `%eip`) implies `addr32`.
+    let mut implied_addr32 = false;
     if t.pos < t.g.len() {
         loop {
+            if matches!(t.g.get(t.pos), Some(GTok::Punct("{"))) {
+                let mut tmp = Operand::imm(Expr::Int(0));
+                parse_evex_decorators(&mut t, &mut tmp)?;
+                if tmp.round >= 0 || tmp.sae {
+                    pending_round = tmp.round;
+                    pending_sae = tmp.sae;
+                }
+                t.eat_punct(",");
+                if t.pos >= t.g.len() {
+                    break;
+                }
+                continue;
+            }
             // Segment override: `%fs:` / `%gs:` ahead of a memory operand.
             let mut seg: i32 = -1;
             if let (Some(GTok::Reg(name)), Some(GTok::Punct(":"))) = (t.g.get(t.pos), t.g.get(t.pos + 1))
@@ -295,7 +390,8 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
             } else {
                 t.eat_punct("*")
             };
-            let operand = if matches!(t.g.get(t.pos), Some(GTok::Imm)) {
+            let mut force_sib = false;
+            let mut operand = if matches!(t.g.get(t.pos), Some(GTok::Imm)) {
                 // $immediate: size-agnostic (the suffix sizes memory).
                 if seg != -1 {
                     return Err("segment override on an immediate operand".into());
@@ -342,8 +438,14 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                         let Some(GTok::Reg(bname)) = t.bump() else { unreachable!() };
                         if bname == regs::RIP {
                             rel = true;
+                        } else if bname == "eip" {
+                            // 32-bit RIP: absolute 32-bit displacement.
+                            implied_addr32 = true;
                         } else {
                             let r = regs::lookup(bname).ok_or_else(|| format!("unknown register `%{bname}'"))?;
+                            if is_gpr32(r) {
+                                implied_addr32 = true;
+                            }
                             base = Some(r as i32);
                         }
                     } else if let Some(GTok::Ident(name)) = t.g.get(t.pos)
@@ -354,18 +456,33 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                         if regs::info(r as usize).name == regs::RIP {
                             rel = true;
                         } else {
+                            if is_gpr32(r as usize) {
+                                implied_addr32 = true;
+                            }
                             base = Some(r);
                         }
                     }
                     if t.eat_punct(",") {
                         if matches!(t.g.get(t.pos), Some(GTok::Reg(_))) {
                             let Some(GTok::Reg(iname)) = t.bump() else { unreachable!() };
-                            let r = regs::lookup(iname).ok_or_else(|| format!("unknown register `%{iname}'"))?;
-                            index = Some(r as i32);
+                            if iname == "riz" || iname == "eiz" {
+                                // GAS spells "no index" (%riz/%eiz) with
+                                // an explicit SIB byte.
+                                force_sib = true;
+                            } else {
+                                let r = regs::lookup(iname).ok_or_else(|| format!("unknown register `%{iname}'"))?;
+                                if is_gpr32(r) {
+                                    implied_addr32 = true;
+                                }
+                                index = Some(r as i32);
+                            }
                         } else if let Some(GTok::Ident(name)) = t.g.get(t.pos)
                             && let Some(&r) = aliases.get(name.as_str())
                         {
                             t.bump();
+                            if is_gpr32(r as usize) {
+                                implied_addr32 = true;
+                            }
                             index = Some(r);
                         }
                         if t.eat_punct(",") {
@@ -386,8 +503,8 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                 }
 
                 // Jump targets are immediates; everything else is memory.
-                // Bare displacement on a data instruction is rip-relative,
-                // matching GAS in 64-bit mode; `*sym` is absolute.
+                // A bare displacement (no parens) is an absolute address
+                // (SIB disp32; moffs for movabs), not RIP-relative.
                 if branch && !indirect && base.is_none() && index.is_none() && !rel {
                     gas_operands.push(Operand::imm(disp));
                     if !t.eat_punct(",") {
@@ -403,9 +520,17 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                 if let Some(b) = bits {
                     ty = ty & !op::SIZE_MASK | b;
                 }
-                let rel = rel || (base.is_none() && index.is_none() && !indirect && !rel && !had_paren && false);
-                let is_rip_rel = rel || (base.is_none() && index.is_none() && !indirect);
-                let eaflags = if is_rip_rel && !indirect { eaf::REL } else { 0 };
+                let bare_abs = base.is_none() && index.is_none() && !rel;
+                let eaflags = if rel {
+                    eaf::REL
+                } else if bare_abs && intel != "movabs" {
+                    eaf::SIB
+                } else {
+                    0
+                };
+                if bare_abs {
+                    ty |= op::MEM_OFFS;
+                }
                 let mut operand = Operand {
                     ty,
                     basereg: -1,
@@ -415,20 +540,51 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                     disp: Some(disp),
                     imm: None,
                     eaflags,
+                    mask: -1,
+                    zero: false,
+                    bcast: false,
+                    round: -1,
+                    sae: false,
                 };
                 if let Some(b) = base {
-                    operand.ty &= regs::flags(b as usize) | !op::RN_L16;
                     operand.basereg = b;
                 }
                 if let Some(i) = index {
-                    operand.ty &= regs::flags(i as usize) | !op::RN_L16;
                     operand.indexreg = i;
+                }
+                // Narrow by both registers' flags as a union (a VSIB
+                // vector index keeps its class alongside the GPR base).
+                match (base, index) {
+                    (Some(b), Some(i)) => operand.ty &= (regs::flags(b as usize) | regs::flags(i as usize)) | !op::RN_L16,
+                    (Some(b), None) => operand.ty &= regs::flags(b as usize) | !op::RN_L16,
+                    (None, Some(i)) => operand.ty &= regs::flags(i as usize) | !op::RN_L16,
+                    (None, None) => {}
+                }
+                // kmov loads type their memory operand with the opmask
+                // r/m class; VSIB gathers carry the X/Y/ZMEM subclass
+                // of their index register. Keep both reachable.
+                operand.ty |= op::RM_OPMASK | op::MEMORY;
+                if let Some(i) = index {
+                    let f = regs::flags(i as usize);
+                    operand.ty |= if f & op::REG_CLASS_RM_ZMM != 0 {
+                        op::ZMEM
+                    } else if f & op::REG_CLASS_RM_YMM != 0 {
+                        op::YMEM
+                    } else if f & op::REG_CLASS_RM_XMM != 0 {
+                        op::XMEM
+                    } else {
+                        0
+                    };
                 }
                 if operand.ty & op::SIZE_MASK == 0 {
                     operand.ty |= op::RM_SEL;
                 }
                 operand
             };
+            if force_sib {
+                operand.eaflags |= eaf::SIB;
+            }
+            parse_evex_decorators(&mut t, &mut operand)?;
             gas_operands.push(operand);
             if !t.eat_punct(",") {
                 break;
@@ -438,6 +594,17 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
             return Err(format!("unexpected token after operands: {:?}", t.g[t.pos]));
         }
     }
+
+    if pending_round >= 0 || pending_sae {
+        if let Some(dest) = gas_operands.last_mut() {
+            dest.round = pending_round;
+            dest.sae = pending_sae;
+        }
+    }
+    if implied_addr32 && !prefixes.iter().any(|p| p == "addr32") {
+        prefixes.push("addr32".to_string());
+    }
+    prefixes.push("gnu_pref".to_string());
 
     // One-operand shifts (`shrl %edx`) shift by one in GAS: fill the
     // missing immediate ahead of the r/m operand.
@@ -462,8 +629,614 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         opcode,
         prefixes,
         operands,
+        bits: 64,
         line: line_no,
     })))
+}
+
+const INTEL_SIZES: &[(&str, u64)] = &[
+    ("byte", op::BITS8),
+    ("word", op::BITS16),
+    ("dword", op::BITS32),
+    ("qword", op::BITS64),
+    ("tbyte", op::BITS80),
+    ("tword", op::BITS80),
+    ("xmmword", op::BITS128),
+    ("oword", op::BITS128),
+    ("ymmword", op::BITS256),
+    ("yword", op::BITS256),
+    ("zmmword", op::BITS512),
+    ("zword", op::BITS512),
+];
+
+fn intel_opcode(mn: &str) -> Option<(usize, Option<u64>)> {
+    if let Some(i) = crate::parse::opcode_index(mn) {
+        return Some((i, None));
+    }
+    if let Some((base, size)) = strip_size_suffix(mn)
+        && let Some(i) = crate::parse::opcode_index(base)
+    {
+        return Some((i, Some(size)));
+    }
+    if let Some((base, size)) = x87_size_suffix(mn)
+        && let Some(i) = crate::parse::opcode_index(base)
+    {
+        return Some((i, Some(size)));
+    }
+    match mn.as_bytes().last() {
+        Some(b'z') => crate::parse::opcode_index(&mn[..mn.len() - 1]).map(|i| (i, Some(op::BITS512))),
+        Some(b'y') => crate::parse::opcode_index(&mn[..mn.len() - 1]).map(|i| (i, Some(op::BITS256))),
+        Some(b'x') => crate::parse::opcode_index(&mn[..mn.len() - 1]).map(|i| (i, Some(op::BITS128))),
+        _ => None,
+    }
+}
+
+fn expr_has_sym(e: &Expr) -> bool {
+    match e {
+        Expr::Sym(_) => true,
+        Expr::Mod { inner, .. } => expr_has_sym(inner),
+        Expr::Add(a, b) | Expr::Sub(a, b) | Expr::Mul(a, b) | Expr::Div(a, b) | Expr::Shl(a, b) | Expr::Shr(a, b) | Expr::And(a, b) | Expr::Or(a, b) | Expr::Xor(a, b) => expr_has_sym(a) || expr_has_sym(b),
+        Expr::Neg(a) | Expr::BitNot(a) => expr_has_sym(a),
+        Expr::Cmp { l, r, .. } => expr_has_sym(l) || expr_has_sym(r),
+        Expr::LogAnd(a, b) | Expr::LogOr(a, b) => expr_has_sym(a) || expr_has_sym(b),
+        _ => false,
+    }
+}
+
+/// Intel-syntax (`.intel_syntax`) instruction parsing over GAS tokens:
+/// dest-first operands, `[]` memory, bare registers/immediates.
+pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLabels, aliases: &RegAliases) -> Result<Stmt, String> {
+    let mut idx = 0;
+    let mut prefixes = Vec::new();
+    while matches!(g.get(idx), Some(GTok::Punct("{"))) {
+        match (g.get(idx + 1), g.get(idx + 2)) {
+            (Some(GTok::Ident(name)), Some(GTok::Punct("}")))
+                if matches!(name.as_str(), "vex" | "vex2" | "vex3" | "evex" | "rex" | "rex2" | "load" | "store" | "disp8" | "disp32") =>
+            {
+                prefixes.push(format!("force_{name}"));
+                idx += 3;
+            }
+            _ => break,
+        }
+    }
+    while let Some(GTok::Ident(word)) = g.get(idx) {
+        match word.as_str() {
+            "lock" | "rep" | "repe" | "repz" | "repne" | "repnz" | "bnd" | "xacquire" | "xrelease" | "notrack" | "data16" | "data32" | "addr32" | "addr16" => {
+                prefixes.push(word.clone());
+                idx += 1;
+            }
+            w if is_rex_prefix(w) => {
+                prefixes.push(word.clone());
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    let GTok::Ident(mn) = g.get(idx).ok_or("expected instruction after prefix")? else {
+        return Err(format!("expected instruction, got {:?}", g.get(idx)));
+    };
+    let mn = mn.to_ascii_lowercase();
+    if mn == "sysretq" {
+        if !prefixes.is_empty() || g.len() != idx + 1 {
+            return Err("`sysretq' takes no operands or prefixes".into());
+        }
+        return Ok(Stmt::Data {
+            size: 1,
+            items: vec![DataItem::Str(vec![0x48, 0x0f, 0x07])],
+            line: line_no,
+        });
+    }
+    let (mn_name, force_store) = match mn.strip_suffix(".s") {
+        Some(b) if intel_opcode(b).is_some() => (b.to_string(), true),
+        _ => (mn.clone(), false),
+    };
+    if force_store {
+        prefixes.push("force_store".to_string());
+    }
+    let (opcode, suffix_size) = intel_opcode(&mn_name).ok_or_else(|| format!("unknown or unsupported instruction `{mn}'"))?;
+    let branch = is_branch_mnemonic(crate::insns_gen::MNEMONICS[opcode]);
+    let mut t = GToks { g: &g[idx + 1..], pos: 0 };
+    if matches!(t.g.get(t.pos), Some(GTok::Punct(",")))
+        && let Some(GTok::Ident(h)) = t.g.get(t.pos + 1)
+        && (h == "pt" || h == "pn")
+    {
+        prefixes.push(format!("hint_{h}"));
+        t.bump();
+        t.bump();
+    }
+    let mut operands: Vec<Operand> = Vec::new();
+    let mut implied_addr32 = false;
+    let mut pending_round: i8 = -1;
+    let mut pending_sae = false;
+    if t.pos < t.g.len() {
+        loop {
+            if matches!(t.g.get(t.pos), Some(GTok::Punct("{"))) {
+                let mut tmp = Operand::imm(Expr::Int(0));
+                parse_evex_decorators(&mut t, &mut tmp)?;
+                if tmp.round >= 0 || tmp.sae {
+                    pending_round = tmp.round;
+                    pending_sae = tmp.sae;
+                }
+                t.eat_punct(",");
+                if t.pos >= t.g.len() {
+                    break;
+                }
+                continue;
+            }
+            let mut operand = parse_intel_operand(&mut t, lineno, numlabels, aliases, branch, suffix_size, &mut implied_addr32)?;
+            parse_evex_decorators(&mut t, &mut operand)?;
+            operands.push(operand);
+            if !t.eat_punct(",") {
+                break;
+            }
+        }
+        if t.pos < t.g.len() {
+            return Err(format!("unexpected token after operands: {:?}", t.g[t.pos]));
+        }
+    }
+    // A rounding decorator written after the last Intel operand
+    // applies to the destination (the first operand).
+    if operands.len() > 1 && operands[0].round < 0 && !operands[0].sae {
+        for op in operands.iter_mut().skip(1) {
+            if op.round >= 0 || op.sae {
+                pending_round = op.round;
+                pending_sae = op.sae;
+                op.round = -1;
+                op.sae = false;
+            }
+        }
+    }
+    if pending_round >= 0 || pending_sae {
+        if let Some(dest) = operands.first_mut() {
+            dest.round = pending_round;
+            dest.sae = pending_sae;
+        }
+    }
+    if implied_addr32 && !prefixes.iter().any(|p| p == "addr32") {
+        prefixes.push("addr32".to_string());
+    }
+    prefixes.push("gnu_pref".to_string());
+    Ok(Stmt::Insn(crate::arch::Insn::X86(X86Insn {
+        opcode,
+        prefixes,
+        operands,
+        bits: 64,
+        line: line_no,
+    })))
+}
+
+fn intel_mem_operand(seg: i32, base: Option<i32>, index: Option<(i32, u8)>, disp: Expr, mem_size: Option<u64>, far: bool, rel: bool, force_sib: bool, eiz_scale: u8) -> Operand {
+    let mut ty = op::MEMORY_ANY;
+    if let Some(bits) = mem_size {
+        ty |= bits;
+    }
+    if far {
+        ty |= op::FAR;
+    }
+    let (basereg, eaflags) = if rel {
+        (-1, eaf::REL)
+    } else if force_sib || (base.is_none() && index.is_none()) {
+        // GAS absolute (and explicit %eiz): SIB disp32 form, never moffs.
+        (base.unwrap_or(-1), eaf::SIB)
+    } else {
+        (base.unwrap_or(-1), 0)
+    };
+    let mut operand = Operand {
+        ty,
+        basereg,
+        indexreg: index.map(|(r, _)| r).unwrap_or(-1),
+        scale: index.map(|(_, k)| k).unwrap_or(eiz_scale),
+        seg,
+        disp: Some(disp),
+        imm: None,
+        eaflags,
+        mask: -1,
+        zero: false,
+        bcast: false,
+        round: -1,
+        sae: false,
+    };
+    match (basereg, index) {
+        (b, Some((ir, _))) if b >= 0 => operand.ty &= (regs::flags(b as usize) | regs::flags(ir as usize)) | !op::RN_L16,
+        (b, _) if b >= 0 => operand.ty &= regs::flags(b as usize) | !op::RN_L16,
+        (_, Some((ir, _))) => operand.ty &= regs::flags(ir as usize) | !op::RN_L16,
+        _ => {}
+    }
+    if basereg == -1 && index.is_none() && eaflags & eaf::REL != 0 {
+        operand.ty |= op::IP_REL;
+    } else if basereg == -1 && index.is_none() && !rel {
+        operand.ty |= op::MEM_OFFS;
+    }
+    operand.ty |= op::RM_OPMASK | op::MEMORY;
+    if let Some((ir, _)) = index {
+        let f = regs::flags(ir as usize);
+        operand.ty |= if f & op::REG_CLASS_RM_ZMM != 0 {
+            op::ZMEM
+        } else if f & op::REG_CLASS_RM_YMM != 0 {
+            op::YMEM
+        } else if f & op::REG_CLASS_RM_XMM != 0 {
+            op::XMEM
+        } else {
+            0
+        };
+    }
+    if operand.ty & op::SIZE_MASK == 0 {
+        operand.ty |= op::RM_SEL;
+    }
+    operand
+}
+
+enum TermReg {
+    Rip,
+    Eip,
+    Eiz,
+    Reg(i32),
+}
+
+/// If a bracket term chunk is `[reg]` or `[reg*k]`, returns the register
+/// (or the rip/eip marker) and scale.
+fn chunk_reg(chunk: &[GTok]) -> Option<(TermReg, u8)> {
+    let name_of = |tok: &GTok| -> Option<String> {
+        match tok {
+            GTok::Reg(n) => Some(n.clone()),
+            GTok::Ident(n) => Some(n.to_ascii_lowercase()),
+            _ => None,
+        }
+    };
+    let (name, scale) = match chunk {
+        [tok] => (name_of(tok)?, 1u8),
+        [tok, GTok::Star, GTok::Int(k)] if matches!(*k, 1 | 2 | 4 | 8) => (name_of(tok)?, *k as u8),
+        _ => return None,
+    };
+    if name == regs::RIP {
+        return Some((TermReg::Rip, scale));
+    }
+    if name == "eip" {
+        return Some((TermReg::Eip, scale));
+    }
+    if name == "eiz" || name == "riz" {
+        return Some((TermReg::Eiz, scale));
+    }
+    regs::lookup(&name).map(|r| (TermReg::Reg(r as i32), scale))
+}
+
+fn parse_intel_bracket(t: &mut GToks, lineno: usize, numlabels: &NumLabels, seg_in: i32, mem_size: Option<u64>, far: bool, implied_addr32: &mut bool) -> Result<Operand, String> {
+    t.bump(); // [
+    let start = t.pos;
+    let mut depth = 1i32;
+    let mut end = start;
+    while end < t.g.len() {
+        match &t.g[end] {
+            GTok::Punct("[") => depth += 1,
+            GTok::Punct("]") => {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        end += 1;
+    }
+    if depth != 0 {
+        return Err("unbalanced `[`".into());
+    }
+    let mut inner: &[GTok] = &t.g[start..end];
+    t.pos = end + 1;
+    let mut seg = seg_in;
+    if inner.len() >= 2 && matches!(&inner[1], GTok::Punct(":")) {
+        let segname = match &inner[0] {
+            GTok::Ident(n) => Some(n.to_ascii_lowercase()),
+            GTok::Reg(n) => Some(n.clone()),
+            _ => None,
+        };
+        if let Some(sn) = segname
+            && SEG_REGS.contains(&sn.as_str())
+        {
+            seg = regs::lookup(&sn).expect("segment register name") as i32;
+            inner = &inner[2..];
+        }
+    }
+    // Split into signed terms at top-level +/-.
+    let mut terms: Vec<(bool, &[GTok])> = Vec::new();
+    let mut sign = false;
+    let mut term_start = 0usize;
+    if matches!(inner.first(), Some(GTok::Punct("-")) | Some(GTok::Punct("+"))) {
+        sign = matches!(inner.first(), Some(GTok::Punct("-")));
+        term_start = 1;
+    }
+    let mut depth = 0i32;
+    for i in term_start..inner.len() {
+        match &inner[i] {
+            GTok::Punct("(") | GTok::Punct("[") => depth += 1,
+            GTok::Punct(")") | GTok::Punct("]") => depth -= 1,
+            GTok::Punct("+") | GTok::Punct("-") if depth == 0 && i > term_start => {
+                terms.push((sign, &inner[term_start..i]));
+                sign = matches!(&inner[i], GTok::Punct("-"));
+                term_start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    terms.push((sign, &inner[term_start..]));
+
+    let mut base: Option<i32> = None;
+    let mut index: Option<(i32, u8)> = None;
+    let mut rel = false;
+    let mut saw_eip = false;
+    let mut force_sib = false;
+    let mut eiz_scale: u8 = 1;
+    let mut disp = Expr::Int(0);
+    for (minus, chunk) in terms {
+        if chunk.is_empty() {
+            continue;
+        }
+        if let Some((treg, k)) = chunk_reg(chunk) {
+            if minus {
+                return Err("cannot subtract a register in an effective address".into());
+            }
+            match treg {
+                TermReg::Rip => {
+                    if base.is_some() || index.is_some() || rel || saw_eip {
+                        return Err("invalid effective address with %rip base".into());
+                    }
+                    rel = true;
+                }
+                TermReg::Eip => {
+                    if base.is_some() || index.is_some() || rel || saw_eip {
+                        return Err("invalid effective address with %eip base".into());
+                    }
+                    saw_eip = true;
+                    *implied_addr32 = true;
+                }
+                TermReg::Eiz => {
+                    if index.is_some() {
+                        return Err("too many registers in effective address".into());
+                    }
+                    force_sib = true;
+                    eiz_scale = k;
+                }
+                TermReg::Reg(r) => {
+                    if is_gpr32(r as usize) {
+                        *implied_addr32 = true;
+                    }
+                    if k > 1 || (base.is_some() && index.is_none()) {
+                        if index.is_some() {
+                            return Err("too many registers in effective address".into());
+                        }
+                        index = Some((r, k));
+                    } else if base.is_none() {
+                        base = Some(r);
+                    } else {
+                        return Err("too many registers in effective address".into());
+                    }
+                }
+            }
+        } else {
+            let mut ct = GToks { g: chunk, pos: 0 };
+            let e = ct.expr(lineno, numlabels)?;
+            disp = if minus {
+                Expr::Sub(Box::new(disp), Box::new(e))
+            } else {
+                Expr::Add(Box::new(disp), Box::new(e))
+            };
+        }
+    }
+    Ok(intel_mem_operand(seg, base, index, disp, mem_size, far, rel, force_sib, eiz_scale))
+}
+
+pub(crate) fn parse_intel_operand(t: &mut GToks, lineno: usize, numlabels: &NumLabels, aliases: &RegAliases, branch: bool, suffix_size: Option<u64>, implied_addr32: &mut bool) -> Result<Operand, String> {
+    let mut seg: i32 = -1;
+    let mut mem_size = suffix_size;
+    let mut far = false;
+    let mut bcst = false;
+    loop {
+        match t.g.get(t.pos) {
+            Some(GTok::Ident(name)) => {
+                let lower = name.to_ascii_lowercase();
+                if lower == "bcst" {
+                    bcst = true;
+                    t.bump();
+                    continue;
+                }
+                if let Some((_, bits)) = INTEL_SIZES.iter().find(|(p, _)| *p == lower) {
+                    mem_size = Some(*bits);
+                    t.bump();
+                    if matches!(t.g.get(t.pos), Some(GTok::Ident(n)) if n.eq_ignore_ascii_case("ptr")) {
+                        t.bump();
+                    }
+                    continue;
+                }
+                if lower == "ptr" {
+                    t.bump();
+                    continue;
+                }
+                if lower == "flat" && matches!(t.g.get(t.pos + 1), Some(GTok::Punct(":"))) {
+                    t.bump();
+                    t.bump();
+                    continue;
+                }
+                if SEG_REGS.contains(&lower.as_str()) && matches!(t.g.get(t.pos + 1), Some(GTok::Punct(":"))) {
+                    seg = regs::lookup(&lower).expect("segment register name") as i32;
+                    t.bump();
+                    t.bump();
+                    continue;
+                }
+                if lower == "short" || lower == "near" {
+                    t.bump();
+                    continue;
+                }
+                if lower == "far" {
+                    far = true;
+                    t.bump();
+                    if matches!(t.g.get(t.pos), Some(GTok::Ident(n)) if n.eq_ignore_ascii_case("ptr")) {
+                        t.bump();
+                    }
+                    continue;
+                }
+                break;
+            }
+            Some(GTok::Reg(name)) if SEG_REGS.contains(&name.as_str()) && matches!(t.g.get(t.pos + 1), Some(GTok::Punct(":"))) => {
+                seg = regs::lookup(name).expect("segment register name") as i32;
+                t.bump();
+                t.bump();
+                continue;
+            }
+            _ => break,
+        }
+    }
+    if matches!(t.g.get(t.pos), Some(GTok::Punct("["))) {
+        // A broadcast size word (`dword bcst [...]`) sizes the element,
+        // not the memory operand the template matches on.
+        let eff_size = if bcst { None } else { mem_size };
+        let mut o = parse_intel_bracket(t, lineno, numlabels, seg, eff_size, far, implied_addr32)?;
+        o.bcast |= bcst;
+        return Ok(o);
+    }
+    if matches!(t.g.get(t.pos), Some(GTok::Imm)) {
+        if seg != -1 {
+            return Err("segment override on an immediate operand".into());
+        }
+        t.bump();
+        let mut o = Operand::imm(t.expr(lineno, numlabels)?);
+        if let Some(b) = mem_size {
+            o.ty |= b;
+        }
+        return Ok(o);
+    }
+    if let Some(GTok::Reg(name)) = t.g.get(t.pos).cloned() {
+        if seg != -1 {
+            return Err("segment override on a register operand".into());
+        }
+        let r = regs::lookup(&name).ok_or_else(|| format!("unknown register `%{name}'"))?;
+        t.bump();
+        return Ok(Operand::reg(r as i32, regs::flags(r)));
+    }
+    if let Some(GTok::Ident(name)) = t.g.get(t.pos).cloned() {
+        let lower = name.to_ascii_lowercase();
+        if lower == "st" {
+            if seg != -1 {
+                return Err("segment override on a register operand".into());
+            }
+            t.bump();
+            let mut n = 0i64;
+            if t.eat_punct("(") {
+                match t.bump() {
+                    Some(GTok::Int(k)) => n = *k,
+                    _ => return Err("expected x87 register number in `st(...)'".into()),
+                }
+                if !t.eat_punct(")") {
+                    return Err("expected `)' after x87 register number".into());
+                }
+            }
+            let rname = format!("st{n}");
+            let r = regs::lookup(&rname).ok_or_else(|| format!("unknown register `{rname}'"))?;
+            return Ok(Operand::reg(r as i32, regs::flags(r)));
+        }
+        if lower == "offset" {
+            if seg != -1 {
+                return Err("segment override on an immediate operand".into());
+            }
+            t.bump();
+            let mut o = Operand::imm(t.expr(lineno, numlabels)?);
+            if let Some(b) = mem_size {
+                o.ty |= b;
+            }
+            return Ok(o);
+        }
+        if let Some(r) = regs::lookup(&lower) {
+            if seg != -1 {
+                return Err("segment override on a register operand".into());
+            }
+            t.bump();
+            return Ok(Operand::reg(r as i32, regs::flags(r)));
+        }
+        if let Some(&r) = aliases.get(name.as_str()) {
+            if seg != -1 {
+                return Err("segment override on a register operand".into());
+            }
+            t.bump();
+            return Ok(Operand::reg(r, regs::flags(r as usize)));
+        }
+    }
+    // Bare expression: a symbolic expression is an absolute memory
+    // operand (or a branch target); a constant is an immediate.
+    let e = t.expr(lineno, numlabels)?;
+    if seg != -1 {
+        // `ds:foo` / `ds:0x1234`: absolute memory with an override.
+        return Ok(intel_mem_operand(seg, None, None, e, mem_size, far, false, false, 1));
+    }
+    if branch && !far {
+        let mut o = Operand::imm(e);
+        if let Some(b) = mem_size {
+            o.ty |= b;
+        }
+        Ok(o)
+    } else if expr_has_sym(&e) {
+        Ok(intel_mem_operand(seg, None, None, e, mem_size, far, false, false, 1))
+    } else {
+        let mut o = Operand::imm(e);
+        if let Some(b) = mem_size {
+            o.ty |= b;
+        }
+        Ok(o)
+    }
+}
+
+/// Consumes EVEX decorator groups (`{k2}`, `{z}`, `{1to16}`, `{rn-sae}`)
+/// following an operand, recording them on the operand.
+pub(crate) fn parse_evex_decorators(t: &mut GToks, operand: &mut Operand) -> Result<(), String> {
+    while t.eat_punct("{") {
+        // `{:dN}` / `{:uN}` size hints carry no encoding of their own
+        // in a normal instruction (the tuple type decides scaling).
+        if matches!(t.g.get(t.pos), Some(GTok::Punct(":"))) {
+            t.bump();
+            match t.bump() {
+                Some(GTok::Ident(_)) => {}
+                other => return Err(format!("unexpected token in EVEX decorator: {other:?}")),
+            }
+            if !t.eat_punct("}") {
+                return Err("expected `}' in EVEX decorator".into());
+            }
+            continue;
+        }
+        loop {
+            match t.bump().cloned() {
+                Some(GTok::Punct("}")) => break,
+                Some(GTok::Reg(name)) => {
+                    let r = regs::lookup(&name).ok_or_else(|| format!("unknown register `%{name}'"))?;
+                    operand.mask = r as i32;
+                }
+                Some(GTok::Ident(name)) if name == "z" => operand.zero = true,
+                Some(GTok::Ident(name)) if name == "sae" => operand.sae = true,
+                Some(GTok::Ident(name)) if name.starts_with("1to") => operand.bcast = true,
+                Some(GTok::Ident(name)) if name.len() >= 2 && name.starts_with('k') && name[1..].bytes().all(|b| b.is_ascii_digit()) => {
+                    let r = regs::lookup(&name).ok_or_else(|| format!("unknown register `{name}'"))?;
+                    operand.mask = r as i32;
+                }
+                Some(GTok::Ident(name)) => {
+                    let rc = match name.as_str() {
+                        "rn" => 0,
+                        "rd" => 1,
+                        "ru" => 2,
+                        "rz" | "tz" => 3,
+                        _ => return Err(format!("unknown EVEX decorator `{{{name}}}'")),
+                    };
+                    if !t.eat_punct("-") {
+                        return Err(format!("expected `-sae' after `{{{name}'"));
+                    }
+                    match t.bump() {
+                        Some(GTok::Ident(s)) if s == "sae" => {}
+                        _ => return Err("expected `sae' in rounding decorator".into()),
+                    }
+                    operand.round = rc;
+                    operand.sae = true;
+                }
+                other => return Err(format!("unexpected token in EVEX decorator: {other:?}")),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether a `(` follows at or after `pos` before the operand ends.

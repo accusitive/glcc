@@ -8,6 +8,55 @@ use object::{Architecture, Endianness};
 
 pub struct X86Backend;
 
+/// One GNU NOP of exactly `n` bytes (table from tc-i386's
+/// `md_emit_nops`); `n` must be in 0..=11.
+fn nop_chunk(n: i64) -> &'static [u8] {
+    match n {
+        0 => &[],
+        1 => &[0x90],
+        2 => &[0x66, 0x90],
+        3 => &[0x0f, 0x1f, 0x00],
+        4 => &[0x0f, 0x1f, 0x40, 0x00],
+        5 => &[0x0f, 0x1f, 0x44, 0x00, 0x00],
+        6 => &[0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00],
+        7 => &[0x0f, 0x1f, 0x80, 0x00, 0x00, 0x00, 0x00],
+        8 => &[0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        9 => &[0x66, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        10 => &[0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+        _ => &[0x66, 0x66, 0x2e, 0x0f, 0x1f, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+/// GNU's `.nops` sequence: a short/long jump over the padding when it
+/// reaches 88 bytes, then a short remainder chunk followed by
+/// max-sized chunks. `max` is clamped to the 1..=11 table range.
+fn gnu_nops(count: i64, max: i64) -> Vec<u8> {
+    let max = max.clamp(1, 11);
+    let mut out = Vec::new();
+    let mut rest = count.max(0);
+    if rest >= 88 {
+        if rest - 2 <= 127 {
+            out.push(0xeb);
+            out.push((rest - 2) as u8);
+            rest -= 2;
+        } else {
+            out.push(0xe9);
+            out.extend_from_slice(&((rest - 5) as i32).to_le_bytes());
+            rest -= 5;
+        }
+    }
+    let rem = rest % max;
+    if rem != 0 {
+        out.extend_from_slice(nop_chunk(rem));
+    }
+    let mut left = rest - rem;
+    while left > 0 {
+        out.extend_from_slice(nop_chunk(max));
+        left -= max;
+    }
+    out
+}
+
 impl Backend for X86Backend {
     fn encode(&self, insn: &Insn, ctx: &crate::expr::EvalCtx, _relax_state: u8) -> Result<crate::encoding::Encoded, String> {
         match insn {
@@ -26,7 +75,7 @@ impl Backend for X86Backend {
         let mut errors = Vec::new();
         for f in &fixups {
             let data = &mut sections[f.section].data;
-            if let Err(msgs) = self.finalize_one(data, f, relocs) {
+            if let Err(msgs) = self.finalize_one(data, f, symbols, relocs) {
                 // Name the extern symbol when the error is about one.
                 let msgs = msgs.into_iter().map(|m| {
                     if let (crate::expr::RValue::ExternRef { sym, .. }, false) = (&f.val, false) {
@@ -60,10 +109,55 @@ impl Backend for X86Backend {
     fn text_fill(&self) -> &'static [u8] {
         &[0x90]
     }
+
+    fn default_align_fill(&self) -> Option<u8> {
+        Some(0x90)
+    }
+
+    fn align_pad(&self, pad: i64, after_insn: bool) -> Vec<u8> {
+        // GNU's text alignment: a lone 0x90 up front unless the
+        // preceding item was an instruction, then `.nops` padding.
+        if pad <= 0 {
+            return Vec::new();
+        }
+        if after_insn {
+            return gnu_nops(pad, 11);
+        }
+        let mut out = vec![0x90];
+        out.extend(gnu_nops(pad - 1, 11));
+        out
+    }
+
+    fn nops(&self, count: i64, max: i64) -> Result<Vec<u8>, String> {
+        Ok(gnu_nops(count, max))
+    }
 }
 
 impl X86Backend {
-    fn finalize_one(&self, data: &mut [u8], f: &Fixup, relocs: &mut Vec<Reloc>) -> Result<(), Vec<String>> {
+    /// The ELF relocation type for one field, following GNU as: PLT32
+    /// for branches to symbols, PC32 for other PC-relative fields,
+    /// 32S only for instruction fields against undefined symbols
+    /// (data fields and defined symbols take plain 32).
+    fn reloc_type(&self, f: &Fixup, symbol_target: bool, undefined_target: bool) -> u32 {
+        use object::elf::*;
+        if f.pcrel {
+            return match f.size {
+                4 if f.layout == crate::encoding::FieldLayout::X86Branch && symbol_target => R_X86_64_PLT32.0,
+                4 => R_X86_64_PC32.0,
+                8 => R_X86_64_PC64.0,
+                _ => R_X86_64_PC32.0,
+            };
+        }
+        match f.size {
+            1 => R_X86_64_8.0,
+            2 => R_X86_64_16.0,
+            4 if f.insn.is_some() && undefined_target => R_X86_64_32S.0,
+            4 => R_X86_64_32.0,
+            _ => R_X86_64_64.0,
+        }
+    }
+
+    fn finalize_one(&self, data: &mut [u8], f: &Fixup, symbols: &[crate::assemble::Symbol], relocs: &mut Vec<Reloc>) -> Result<(), Vec<String>> {
         let pos = f.offset as usize;
         match &f.val {
             RValue::Const(v) => {
@@ -73,7 +167,7 @@ impl X86Backend {
                 patch(data, pos, *v, f.size);
                 Ok(())
             }
-            RValue::SectVal { sect: target, off, .. } => {
+            RValue::SectVal { sect: target, off, sym } => {
                 if f.pcrel && *target == f.section {
                     let d = off - f.pcrel_base();
                     if f.size == 1 && !(-128..=127).contains(&d) {
@@ -84,25 +178,32 @@ impl X86Backend {
                     patch(data, pos, d, f.size);
                     Ok(())
                 } else {
-                    if f.size == 1 {
-                        return Err(vec!["byte-sized relocation is not possible".into()]);
-                    }
+                    // Defined global/weak symbols are named directly
+                    // (with the addend rebased past the symbol); locals
+                    // fold into their section, like GNU as.
+                    let named = sym.filter(|&i| symbols[i].global || symbols[i].extern_);
+                    let (target, addend) = match named {
+                        Some(i) => (Target::Symbol(i), f.reloc_addend(off - symbols[i].value)),
+                        None => (Target::Section(*target), f.reloc_addend(*off)),
+                    };
                     relocs.push(Reloc {
                         section: f.section,
                         offset: f.offset,
                         size: f.size,
                         pcrel: f.pcrel,
-                        addend: f.reloc_addend(*off),
-                        target: Target::Section(*target),
+                        addend,
+                        target,
                         r_type: 0,
+                        elf_type: self.reloc_type(f, named.is_some(), false),
                     });
                     Ok(())
                 }
             }
             RValue::ExternRef { sym, off } => {
-                if f.size < 4 {
+                if f.size < 4 && f.pcrel {
                     return Err(vec![format!("extern reference needs a 4+ byte field (size {}, offset {:#x})", f.size, f.offset)]);
                 }
+                let data_field = f.insn.is_none();
                 relocs.push(Reloc {
                     section: f.section,
                     offset: f.offset,
@@ -110,7 +211,10 @@ impl X86Backend {
                     pcrel: f.pcrel,
                     addend: f.reloc_addend(*off),
                     target: Target::Symbol(*sym),
+                    // Data fields against externs take plain 32;
+                    // instruction immediates take 32S.
                     r_type: 0,
+                        elf_type: self.reloc_type(f, true, !data_field),
                 });
                 Ok(())
             }
@@ -126,6 +230,7 @@ impl X86Backend {
                     addend: *off,
                     target: Target::Section(*sect),
                     r_type: 0,
+                        elf_type: self.reloc_type(f, false, false),
                 });
                 Ok(())
             }
@@ -138,6 +243,7 @@ impl X86Backend {
                     addend: *off,
                     target: Target::Symbol(*sym),
                     r_type: 0,
+                        elf_type: self.reloc_type(f, true, false),
                 });
                 Ok(())
             }

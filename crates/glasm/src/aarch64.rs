@@ -1644,6 +1644,7 @@ fn push_reloc(relocs: &mut Vec<Reloc>, f: &Fixup, val: &RValue, r_type: u32) {
         addend,
         target,
         r_type,
+        elf_type: 0,
     });
 }
 

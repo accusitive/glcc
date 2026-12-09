@@ -18,6 +18,9 @@ use std::collections::HashMap;
 #[derive(Clone)]
 struct GasMacro {
     params: Vec<(String, Option<String>)>,
+    /// The last parameter is `:vararg`: it captures the remaining
+    /// arguments joined by commas.
+    vararg: bool,
     body: Vec<String>,
 }
 
@@ -115,7 +118,7 @@ impl Preproc {
             let word = first_word(&code);
             if !active {
                 match word.as_deref() {
-                    Some("if" | "ifdef" | "ifndef" | "ifb" | "ifnb" | "ifc" | "ifnc") => conds.push((false, true)),
+                    Some("if" | "ifdef" | "ifndef" | "ifb" | "ifnb" | "ifc" | "ifnc" | "ifeq" | "ifne" | "iflt" | "ifle" | "ifgt" | "ifge") => conds.push((false, true)),
                     Some("else") => {
                         let parent_active = conds[..conds.len().saturating_sub(1)].iter().all(|(a, _)| *a);
                         if let Some(frame) = conds.last_mut()
@@ -157,7 +160,7 @@ impl Preproc {
                 continue;
             }
             match word.as_deref() {
-                Some(name) if matches!(name, "if" | "ifdef" | "ifndef" | "ifb" | "ifnb" | "ifc" | "ifnc") => {
+                Some(name) if matches!(name, "if" | "ifdef" | "ifndef" | "ifb" | "ifnb" | "ifc" | "ifnc" | "ifeq" | "ifne" | "iflt" | "ifle" | "ifgt" | "ifge") => {
                     let taken = self.eval_cond(&name, code.trim()[name.len() + 1..].trim(), line)?;
                     conds.push((taken, taken));
                     i += 1;
@@ -189,13 +192,26 @@ impl Preproc {
                 }
                 Some("exitm") => return Err(PPStop::Exit),
                 Some("macro") => {
-                    let (name, params, body, end) = self.collect_macro(&lines, i, line)?;
-                    self.macros.insert(name, GasMacro { params, body });
+                    let (name, params, vararg, body, end) = self.collect_macro(&lines, i, line)?;
+                    self.macros.insert(name, GasMacro { params, vararg, body });
                     i = end;
                 }
                 Some("purgem") => {
                     let name = code.trim()[".purgem".len()..].trim();
                     self.macros.remove(name);
+                    i += 1;
+                }
+                Some("include") => {
+                    let path = include_path(&code, line)?;
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| fatal(line, format!("cannot read `.include' file `{path}': {e}")))?;
+                    let text = super::lexer::strip_block_comments(&text);
+                    let included: Vec<PPLine> = text.lines().map(|l| (l.to_string(), line)).collect();
+                    match self.process(included, depth + 1) {
+                        Ok(lines) => out.extend(lines),
+                        Err(PPStop::Exit) => {}
+                        Err(e) => return Err(e),
+                    }
                     i += 1;
                 }
                 Some("endm") => {
@@ -362,7 +378,7 @@ impl Preproc {
 
     /// Collect a `.macro` definition: parameters from the header, body
     /// through the matching `.endm`.
-    fn collect_macro(&mut self, lines: &[PPLine], start: usize, line: u32) -> PPResult<(String, Vec<(String, Option<String>)>, Vec<String>, usize)> {
+    fn collect_macro(&mut self, lines: &[PPLine], start: usize, line: u32) -> PPResult<(String, Vec<(String, Option<String>)>, bool, Vec<String>, usize)> {
         let header = strip_line_comment(&lines[start].0, self.mode);
         let header = header.trim()[".macro".len()..].trim();
         let mut parts = header.splitn(2, [' ', '\t']);
@@ -371,6 +387,7 @@ impl Preproc {
             return Err(fatal(line, "`.macro' needs a name"));
         }
         let mut params = Vec::new();
+        let mut vararg = false;
         if let Some(rest) = parts.next() {
             for param in split_args(rest) {
                 if param.is_empty() {
@@ -378,16 +395,22 @@ impl Preproc {
                 }
                 // `:req`/`:vararg`/`:green` qualifiers qualify the name
                 // (`type:req` binds `	ype`); split at the colon.
-                let param = param.split(':').next().unwrap_or(&param).trim().to_string();
+                let (param, is_vararg) = match param.strip_suffix(":vararg") {
+                    Some(p) => (p.to_string(), true),
+                    None => (param.split(':').next().unwrap_or(&param).trim().to_string(), false),
+                };
+                if is_vararg {
+                    vararg = true;
+                }
                 match param.split_once('=') {
                     Some((name, default)) => params.push((name.trim().to_string(), Some(default.trim().to_string()))),
-                    None => params.push((param, None)),
+                    None => params.push((param.trim().to_string(), None)),
                 }
             }
         }
         let (body, end) = collect_block(lines, start + 1, ".macro", ".endm", self.mode)?;
         let body: Vec<String> = body.into_iter().map(|(text, _)| text).collect();
-        Ok((name, params, body, end))
+        Ok((name, params, vararg, body, end))
     }
 
     fn expand(&mut self, def: &GasMacro, arg_text: &str, line: u32, depth: usize) -> PPResult<Vec<PPLine>> {
@@ -408,12 +431,27 @@ impl Preproc {
             }
             positional.push(arg.clone());
         }
-        for (slot, arg) in positional.into_iter().enumerate() {
-            if slot < values.len() {
+        let nparams = values.len();
+        let fixed = if def.vararg && nparams > 0 { nparams - 1 } else { nparams };
+        let mut pos = positional.into_iter();
+        for slot in 0..fixed {
+            if let Some(arg) = pos.next() {
                 values[slot] = Some(arg);
-            } else {
-                return Err(fatal(line, format!("too many macro arguments ({} given, {} expected)", args.len(), def.params.len())));
             }
+        }
+        let rest: Vec<String> = pos.collect();
+        if def.vararg && nparams > 0 {
+            if !rest.is_empty() {
+                if values[nparams - 1].is_none() {
+                    // The vararg tail is the raw remaining text (its
+                    // internal spacing and commas are preserved).
+                    values[nparams - 1] = Some(vararg_remainder(arg_text, fixed));
+                } else {
+                    return Err(fatal(line, format!("too many macro arguments ({} given, {} expected)", args.len(), def.params.len())));
+                }
+            }
+        } else if !rest.is_empty() {
+            return Err(fatal(line, format!("too many macro arguments ({} given, {} expected)", args.len(), def.params.len())));
         }
         // An unbound parameter without a default is empty (GAS);
         // leaving it raw would leak `\param` into the output.
@@ -461,6 +499,23 @@ impl Preproc {
             "ifndef" => {
                 let sym = rest.trim();
                 sym.is_empty() || !self.syms.contains_key(sym)
+            }
+            "ifeq" | "ifne" | "iflt" | "ifle" | "ifgt" | "ifge" => {
+                let mut parts = split_args(rest).into_iter();
+                let a = self.eval_expr(parts.next().unwrap_or_default().trim(), line)?;
+                // One-argument form compares against zero.
+                let b = match parts.next() {
+                    Some(second) => self.eval_expr(second.trim(), line)?,
+                    None => 0,
+                };
+                match name {
+                    "ifeq" => a == b,
+                    "ifne" => a != b,
+                    "iflt" => a < b,
+                    "ifle" => a <= b,
+                    "ifgt" => a > b,
+                    _ => a >= b,
+                }
             }
             "ifb" => split_args(rest).into_iter().next().map(|a| a.trim().is_empty()).unwrap_or(true),
             "ifnb" => !split_args(rest).into_iter().next().map(|a| a.trim().is_empty()).unwrap_or(true),
@@ -552,14 +607,15 @@ impl SymLookup for PPSyms<'_> {
                 value: *v,
             });
         }
-        let reg = name.strip_prefix('%')?;
+        let reg = name.strip_prefix('%').unwrap_or(name);
+        let value = gas_reg_number(reg).or_else(|| crate::regs::lookup(reg).map(|r| crate::regs::info(r).val as i64))?;
         Some(SymbolVal {
             index: 0,
             defined: true,
             seen: true,
             extern_: false,
             sect: None,
-            value: gas_reg_number(reg)?,
+            value,
         })
     }
 }
@@ -609,6 +665,30 @@ fn strip_line_comment(line: &str, mode: LexMode) -> String {
 
 /// The first directive word of a line (without the leading dot), when
 /// the line opens with one.
+/// The quoted path of a `.include "file"` line.
+fn include_path(code: &str, line: u32) -> PPResult<String> {
+    let mut chars = code.char_indices();
+    let start = chars.find(|(_, c)| *c == '"').map(|(i, _)| i + 1);
+    let Some(start) = start else {
+        return Err(fatal(line, "expected a quoted file name for `.include'"));
+    };
+    let mut path = String::new();
+    let mut escaped = false;
+    for (_, c) in chars {
+        if escaped {
+            path.push(c);
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if c == '"' {
+            return Ok(path);
+        } else {
+            path.push(c);
+        }
+    }
+    Err(fatal(line, "unterminated `.include' file name"))
+}
+
 fn first_word(code: &str) -> Option<String> {
     let trimmed = code.trim_start();
     if !trimmed.starts_with('.') {
@@ -616,6 +696,47 @@ fn first_word(code: &str) -> Option<String> {
     }
     let end = trimmed.find(|c: char| c.is_whitespace()).unwrap_or(trimmed.len());
     Some(trimmed[1..end].trim_end().to_string())
+}
+
+/// The raw text after the first `fixed` top-level comma-separated
+/// fields of a macro invocation (the `:vararg` tail).
+fn vararg_remainder(text: &str, fixed: usize) -> String {
+    if fixed == 0 {
+        return text.trim().to_string();
+    }
+    let mut depth = 0i32;
+    let mut commas = 0usize;
+    let mut in_q: Option<char> = None;
+    let mut esc = false;
+    for (i, c) in text.char_indices() {
+        if esc {
+            esc = false;
+            continue;
+        }
+        if c == '\\' {
+            esc = true;
+            continue;
+        }
+        if let Some(q) = in_q {
+            if c == q {
+                in_q = None;
+            }
+            continue;
+        }
+        match c {
+            '"' | '\'' => in_q = Some(c),
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                commas += 1;
+                if commas == fixed {
+                    return text[i + 1..].trim().to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    text.trim().to_string()
 }
 
 /// Split macro arguments on commas and on separating whitespace, outside

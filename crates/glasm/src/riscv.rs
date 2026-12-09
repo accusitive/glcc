@@ -443,6 +443,8 @@ impl Backend for RiscvBackend {
             extern_: false,
             global: false,
             weak: false,
+            vis: 0,
+            common: None,
             sect: None,
             value: 0,
         });
@@ -1866,6 +1868,7 @@ fn finalize_fixup(
                 addend: 0,
                 target: Target::Symbol(target),
                 r_type: if is_i { R_RISCV_PCREL_LO12_I } else { R_RISCV_PCREL_LO12_S },
+                elf_type: 0,
             });
             push_relax(relocs, f, relax_sym, 0);
             Ok(())
@@ -1975,6 +1978,8 @@ fn intern_at(symbols: &mut Vec<Symbol>, sect: usize, off: i64) -> usize {
         extern_: false,
         global: false,
         weak: false,
+        vis: 0,
+        common: None,
         sect: Some(sect),
         value: off,
     });
@@ -2008,6 +2013,7 @@ fn push_reloc(relocs: &mut Vec<Reloc>, symbols: &[Symbol], f: &Fixup, val: &RVal
         addend,
         target,
         r_type,
+        elf_type: 0,
     });
     addend
 }
@@ -2021,5 +2027,6 @@ fn push_relax(relocs: &mut Vec<Reloc>, f: &Fixup, relax_sym: usize, addend: i64)
         addend,
         target: Target::Symbol(relax_sym),
         r_type: R_RISCV_RELAX,
+        elf_type: 0,
     });
 }

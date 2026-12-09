@@ -4,7 +4,7 @@
 use crate::arch::Backend;
 use crate::assemble::{Module, Target};
 use crate::insn::SectionFlags;
-use object::elf::{STB_GLOBAL, STB_WEAK, STV_DEFAULT};
+use object::elf::{STB_GLOBAL, STB_WEAK};
 use object::write::SectionId;
 use object::write::{Object, Relocation, Symbol, SymbolFlags, SymbolSection};
 use object::{Architecture, BinaryFormat, RelocationFlags, SectionKind, SymbolKind, SymbolScope};
@@ -59,20 +59,32 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
             // Local relocation target: internal label (STB_LOCAL).
         }
         let is_local = !(sym.global || sym.extern_);
-        let scope = if sym.extern_ {
+        let scope = if sym.common.is_some() {
+            SymbolScope::Linkage
+        } else if sym.extern_ {
             SymbolScope::Unknown
         } else if is_local {
             SymbolScope::Compilation
         } else {
             SymbolScope::Linkage
         };
-        let section = match (sym.extern_, sym.sect) {
-            (true, _) => SymbolSection::Undefined,
-            (false, Some(si)) => SymbolSection::Section(section_ids[si]),
-            // Defined with no section: an absolute symbol (.set of a
-            // constant expression).
-            (false, None) if sym.defined => SymbolSection::Absolute,
-            (false, None) => SymbolSection::Undefined,
+        let section = if sym.common.is_some() {
+            SymbolSection::Common
+        } else {
+            match (sym.extern_, sym.sect) {
+                (true, _) => SymbolSection::Undefined,
+                (false, Some(si)) => SymbolSection::Section(section_ids[si]),
+                // Defined with no section: an absolute symbol (.set of a
+                // constant expression).
+                (false, None) if sym.defined => SymbolSection::Absolute,
+                (false, None) => SymbolSection::Undefined,
+            }
+        };
+        // SHN_COMMON carries alignment in st_value and the block size
+        // in st_size.
+        let (value, size) = match sym.common {
+            Some((csize, calign)) => (calign, csize),
+            None => (sym.value as u64, 0),
         };
         let kind = match sym.sect.map(|si| &module.sections[si]) {
             Some(section) if section.name == ".opd" => {
@@ -99,15 +111,15 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
         };
         let id = obj.add_symbol(Symbol {
             name: sym.name.as_bytes().to_vec(),
-            value: sym.value as u64,
-            size: 0,
+            value,
+            size,
             kind,
             scope,
             weak: sym.weak,
             section,
             flags: SymbolFlags::Elf {
                 st_info: bind | object::elf::STT_NOTYPE,
-                st_other: STV_DEFAULT.into(),
+                st_other: object::elf::SymbolVisibility(sym.vis).into(),
             },
         });
         symbol_ids[i] = Some(id);
@@ -133,7 +145,9 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
             Target::Symbol(i) => symbol_ids[i].ok_or_else(|| format!("relocation against non-linking symbol {i}"))?,
             Target::Abs => abs_symbol,
         };
-        let r_type = match r.r_type {
+        let r_type = if r.elf_type != 0 {
+            r.elf_type
+        } else { match r.r_type {
             0 => {
                 // x86: derived from shape (pcrel, size); the other
                 // backends set r_type explicitly during finalize.
@@ -148,7 +162,7 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
                 }
             }
             t => t,
-        };
+        } };
         obj.add_relocation(
             section_ids[r.section],
             Relocation {

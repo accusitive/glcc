@@ -462,6 +462,8 @@ fn resolve_function_refs(
                 extern_: false,
                 global: sym.global,
                 weak: sym.weak,
+                vis: 0,
+                common: None,
                 sect: Some(idx),
                 value: base + sym.value,
             });
@@ -524,6 +526,8 @@ fn resolve_function_refs(
             extern_: false,
             global: sym.global,
             weak: sym.weak,
+            vis: 0,
+            common: None,
             sect: Some(0),
             value: func_start as i64 + *offset as i64,
         });
@@ -553,6 +557,7 @@ fn resolve_function_refs(
                 addend,
                 target: RelocTarget::Section(target_sect),
                 r_type,
+                elf_type: 0,
             });
             continue;
         }
@@ -565,6 +570,8 @@ fn resolve_function_refs(
                     extern_: true,
                     global: true,
                     weak: false,
+                    vis: 0,
+                    common: None,
                     sect: None,
                     value: 0,
                 });
@@ -600,6 +607,7 @@ fn resolve_function_refs(
             addend: req.addend,
             target: RelocTarget::Symbol(sym),
             r_type,
+            elf_type: 0,
         });
     }
     // Inline-asm side sections: relocate fields that live in those
@@ -637,6 +645,8 @@ fn resolve_function_refs(
                             extern_: true,
                             global: true,
                             weak: false,
+                            vis: 0,
+                            common: None,
                             sect: None,
                             value: 0,
                         });
@@ -660,6 +670,7 @@ fn resolve_function_refs(
                 addend,
                 target,
                 r_type,
+                elf_type: 0,
             });
         }
     }
@@ -684,6 +695,8 @@ fn define_function(asm: &mut AsmModule, sym: usize, name: &str, start: u32, desc
         extern_: false,
         global: false,
         weak: false,
+        vis: 0,
+        common: None,
         sect: Some(0),
         value: start as i64,
     });
@@ -699,6 +712,7 @@ fn define_function(asm: &mut AsmModule, sym: usize, name: &str, start: u32, desc
         addend: 0,
         target: RelocTarget::Symbol(code_symbol),
         r_type: r_type64,
+        elf_type: 0,
     });
     // Words 1 (TOC base) and 2 (environment pointer) stay zero: this
     // backend addresses globals absolutely and does not use a TOC.
@@ -770,6 +784,8 @@ fn sym_index(
         extern_,
         global: !local,
         weak,
+        vis: 0,
+        common: None,
         sect: None,
         value: 0,
     });
@@ -839,6 +855,7 @@ fn emit_global(
             addend,
             target,
             r_type,
+            elf_type: 0,
         });
     }
     Ok(())
@@ -902,6 +919,8 @@ fn emit_refptrs(
             extern_: false,
             global: false,
             weak: false,
+            vis: 0,
+            common: None,
             sect: Some(section),
             value: off as i64,
         });
@@ -914,6 +933,7 @@ fn emit_refptrs(
             addend: 0,
             target: RelocTarget::Symbol(target),
             r_type: r_type64,
+            elf_type: 0,
         });
     }
 }
@@ -966,6 +986,7 @@ fn emit_init_array(asm: &mut AsmModule, isa: &'static dyn TargetIsa, mir: &glcc_
             addend: 0,
             target: RelocTarget::Symbol(func_syms[f.index()].expect("init func symbol")),
             r_type,
+            elf_type: 0,
         });
     }
 }

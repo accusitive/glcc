@@ -22,7 +22,7 @@ mod x86;
 pub use labels::NumLabels;
 pub use lexer::GTok;
 pub use stmt::RegAliases;
-pub use x86::{gas_reg_number, parse_x86_insn};
+pub use x86::{gas_reg_number, is_rex_prefix, parse_intel_insn, parse_x86_insn};
 
 use crate::arch::Arch;
 use crate::assemble::{self, AsmError};
@@ -99,11 +99,23 @@ pub fn parse_module(src: &str, arch: Arch) -> Result<Vec<Stmt>, Vec<ParseError>>
     let aliases = scan_reg_aliases(&texts, mode);
     let mut stmts = Vec::new();
     let mut errors = Vec::new();
+    let mut intel = false;
+    let mut cur_bits: u8 = 64;
     for (lineno, (text, src_line)) in expanded.iter().enumerate() {
         // GAS `;` separates statements on a line.
         for part in split_statements(text, mode) {
-            match parse_line(part, *src_line, lineno, &numlabels, arch, &aliases) {
-                Ok(ss) => stmts.extend(ss),
+            match parse_line(part, *src_line, lineno, &numlabels, arch, &aliases, intel) {
+                Ok(mut ss) => {
+                    for s in &mut ss {
+                        match s {
+                            Stmt::IntelSyntax(on, _) => intel = *on,
+                            Stmt::Bits(b, _) => cur_bits = *b,
+                            Stmt::Insn(crate::arch::Insn::X86(ins)) => ins.bits = cur_bits,
+                            _ => {}
+                        }
+                    }
+                    stmts.extend(ss);
+                }
                 Err(msg) => errors.push(ParseError { line: *src_line, msg }),
             }
         }

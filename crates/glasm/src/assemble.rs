@@ -39,6 +39,10 @@ pub struct Symbol {
     pub global: bool,
     /// GAS `.weak`: weak binding in the emitted object.
     pub weak: bool,
+    /// ELF STV_* visibility (0 = default).
+    pub vis: u8,
+    /// SHN_COMMON storage (size, align) from `.comm`.
+    pub common: Option<(u64, u64)>,
     pub sect: Option<usize>,
     pub value: i64,
 }
@@ -60,6 +64,9 @@ pub struct Reloc {
     pub target: Target,
     /// ELF relocation type constant for the target architecture.
     pub r_type: u32,
+    /// ELF relocation type when it differs from the shape-derived
+    /// default and from `r_type` (x86 PLT32/32S choices); 0 = derive.
+    pub elf_type: u32,
 }
 
 pub struct Module {
@@ -167,6 +174,12 @@ pub fn assemble_with(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: 
                     let s = &mut symbols[sym];
                     s.global = true;
                     s.weak = true;
+                }
+            }
+            Stmt::Visibility { names, vis, .. } => {
+                for n in names {
+                    let sym = intern(&mut symbols, n);
+                    symbols[sym].vis = *vis;
                 }
             }
             Stmt::Extern(names, line) => {
@@ -290,6 +303,8 @@ fn intern(symbols: &mut Vec<Symbol>, name: &str) -> usize {
         extern_: false,
         global: false,
         weak: false,
+        vis: 0,
+        common: None,
         sect: None,
         value: 0,
     });
@@ -328,7 +343,19 @@ fn run_pass(
     // active before them, `.previous`/`.popsection` restore it.
     let mut prev_sect: Option<usize> = None;
     let mut sect_stack: Vec<(Option<usize>, usize)> = Vec::new();
+    // Whether the last item emitted into each section was an
+    // instruction (x86 alignment padding depends on it).
+    let mut prev_insn: HashMap<usize, bool> = HashMap::new();
     for stmt in stmts {
+        match stmt {
+            Stmt::Insn(_) => {
+                prev_insn.insert(cur_sect, true);
+            }
+            Stmt::Data { .. } | Stmt::Reserve { .. } | Stmt::Lleb { .. } | Stmt::Nops { .. } | Stmt::IncBin { .. } | Stmt::Times { .. } | Stmt::Org(..) | Stmt::Comm { .. } => {
+                prev_insn.insert(cur_sect, false);
+            }
+            _ => {}
+        }
         match stmt {
             Stmt::Label(name, line) => {
                 let i = intern(symbols, name);
@@ -345,7 +372,7 @@ fn run_pass(
                 s.sect = Some(cur_sect);
                 s.value = cur_off;
             }
-            Stmt::Global(..) | Stmt::Weak(..) | Stmt::Extern(..) => {}
+            Stmt::Global(..) | Stmt::Weak(..) | Stmt::Extern(..) | Stmt::Visibility { .. } | Stmt::IntelSyntax(..) => {}
             Stmt::Section(spec) => {
                 prev_sect = Some(cur_sect);
                 cur_sect = ensure_section(sections, &spec.name, spec.flags.clone());
@@ -430,29 +457,62 @@ fn run_pass(
                     Err(m) => errors.push(AsmError { line: *line, msg: m }),
                 }
             }
-            Stmt::Bits(bits, line) => {
-                if *bits != 64 {
-                    errors.push(AsmError {
-                        line: *line,
-                        msg: format!("bits {bits} is not supported; only 64"),
-                    });
-                }
-            }
-            Stmt::Align(e, line) => {
-                match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
-                    Ok(RValue::Const(a)) if a > 0 && (a & (a - 1)) == 0 => {
+            // Width selection is stamped onto instructions at parse
+            // time (see gas::parse_module); nothing to do here.
+            Stmt::Bits(..) => {}
+            Stmt::Align { value, fill, max, line } => {
+                let eval_const = |e: &Expr, errors: &mut Vec<AsmError>| match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
+                    Ok(RValue::Const(n)) => Some(n),
+                    Ok(_) => {
+                        errors.push(AsmError { line: *line, msg: "align argument must be constant".into() });
+                        None
+                    }
+                    Err(m) => {
+                        errors.push(AsmError { line: *line, msg: m });
+                        None
+                    }
+                };
+                match eval_const(value, &mut errors) {
+                    Some(a) if a > 0 && (a & (a - 1)) == 0 => {
                         // A leading `.balign` is not only intra-section
                         // padding: the section itself must be aligned
                         // (kernel page tables declare PAGE_SIZE here).
                         sections[cur_sect].align = (a as u64).max(sections[cur_sect].align);
                         let pad = pad_to(cur_off, a);
-                        emit_fill(sections, cur_sect, &mut cur_off, pad, backend.text_fill());
+                        // GAS `, max`: padding beyond max skips the
+                        // alignment entirely.
+                        let skip = max
+                            .as_ref()
+                            .and_then(|e| eval_const(e, &mut errors))
+                            .is_some_and(|m| pad > m);
+                        if !skip {
+                            let fill = fill.as_ref().and_then(|e| eval_const(e, &mut errors));
+                            let exec = matches!(
+                                sections[cur_sect].flags,
+                                SectionFlags::Text | SectionFlags::Custom { exec: true, .. }
+                            );
+                            let bytes: Vec<u8> = match fill {
+                                Some(f) if backend.default_align_fill() == Some(f as u8) && exec => {
+                                    backend.align_pad(pad, prev_insn.get(&cur_sect).copied().unwrap_or(false))
+                                }
+                                Some(f) => vec![f as u8; pad.max(0) as usize],
+                                None if exec => {
+                                    backend.align_pad(pad, prev_insn.get(&cur_sect).copied().unwrap_or(false))
+                                }
+                                None => vec![0; pad.max(0) as usize],
+                            };
+                            for b in bytes {
+                                sections[cur_sect].data.push(b);
+                                cur_off += 1;
+                            }
+                        }
+                        prev_insn.insert(cur_sect, false);
                     }
-                    Ok(_) => errors.push(AsmError {
+                    Some(_) => errors.push(AsmError {
                         line: *line,
                         msg: "align must be a power of two".into(),
                     }),
-                    Err(m) => errors.push(AsmError { line: *line, msg: m }),
+                    None => {}
                 }
             }
             Stmt::Org(e, line) => {
@@ -501,6 +561,88 @@ fn run_pass(
                         }
                         Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, v, size),
                     }
+                }
+            }
+            Stmt::Lleb { signed, items, line } => {
+                for e in items {
+                    match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
+                        Ok(RValue::Const(v)) => {
+                            let mut bytes = Vec::new();
+                            if *signed {
+                                let mut x = v;
+                                loop {
+                                    let mut b = (x & 0x7f) as u8;
+                                    x >>= 7;
+                                    let done = (x == 0 && b & 0x40 == 0) || (x == -1 && b & 0x40 != 0);
+                                    if !done {
+                                        b |= 0x80;
+                                    }
+                                    bytes.push(b);
+                                    if done {
+                                        break;
+                                    }
+                                }
+                            } else {
+                                let mut x = v as u64;
+                                loop {
+                                    let mut b = (x & 0x7f) as u8;
+                                    x >>= 7;
+                                    if x != 0 {
+                                        b |= 0x80;
+                                    }
+                                    bytes.push(b);
+                                    if x == 0 {
+                                        break;
+                                    }
+                                }
+                            }
+                            for b in bytes {
+                                sections[cur_sect].data.push(b);
+                                cur_off += 1;
+                            }
+                        }
+                        Ok(_) => errors.push(AsmError {
+                            line: *line,
+                            msg: "leb128 value must be an absolute constant".into(),
+                        }),
+                        Err(m) => errors.push(AsmError { line: *line, msg: m }),
+                    }
+                }
+            }
+            Stmt::Nops { count, max, line } => {
+                let count = match eval_expr(symbols, undefined, cur_sect, cur_off, count) {
+                    Ok(RValue::Const(n)) => n.max(0),
+                    Ok(_) => {
+                        errors.push(AsmError { line: *line, msg: ".nops count must be constant".into() });
+                        0
+                    }
+                    Err(m) => {
+                        errors.push(AsmError { line: *line, msg: m });
+                        0
+                    }
+                };
+                let max = match max {
+                    None => 11,
+                    Some(e) => match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
+                        Ok(RValue::Const(n)) => n,
+                        Ok(_) => {
+                            errors.push(AsmError { line: *line, msg: ".nops size must be constant".into() });
+                            11
+                        }
+                        Err(m) => {
+                            errors.push(AsmError { line: *line, msg: m });
+                            11
+                        }
+                    },
+                };
+                match backend.nops(count, max) {
+                    Ok(bytes) => {
+                        for b in bytes {
+                            sections[cur_sect].data.push(b);
+                            cur_off += 1;
+                        }
+                    }
+                    Err(m) => errors.push(AsmError { line: *line, msg: m }),
                 }
             }
             Stmt::Reserve { size, count, line } => {
@@ -646,30 +788,205 @@ fn run_pass(
                         (0, 1)
                     }
                 };
-                // Carve the block out of .bss regardless of the current
-                // section.
-                let bss = ensure_section(sections, ".bss", SectionFlags::Bss);
-                let bss_off = sections[bss].data.len() as i64;
-                let pad = pad_to(bss_off, align as i64);
-                for _ in 0..pad {
-                    sections[bss].data.push(0);
-                }
                 let i = intern(symbols, name);
-                let sym = &mut symbols[i];
-                if sym.defined || sym.extern_ {
+                if symbols[i].defined || (symbols[i].extern_ && symbols[i].common.is_none()) {
                     errors.push(AsmError {
                         line: *line,
                         msg: format!("symbol `{name}' redefined"),
                     });
                 }
-                sym.defined = true;
-                sym.seen = true;
-                sym.global = *global;
-                sym.sect = Some(bss);
-                sym.value = sections[bss].data.len() as i64;
-                for _ in 0..size {
-                    sections[bss].data.push(0);
+                if *global {
+                    // `.comm`: an SHN_COMMON symbol; references resolve
+                    // like externs with a zero addend.
+                    let sym = &mut symbols[i];
+                    sym.defined = true;
+                    sym.seen = true;
+                    sym.global = true;
+                    sym.extern_ = true;
+                    sym.common = Some((size.max(0) as u64, align.max(1) as u64));
+                    sym.sect = None;
+                    sym.value = 0;
+                } else {
+                    // `.lcomm`: carve the block out of .bss regardless
+                    // of the current section.
+                    let bss = ensure_section(sections, ".bss", SectionFlags::Bss);
+                    let bss_off = sections[bss].data.len() as i64;
+                    let pad = pad_to(bss_off, align as i64);
+                    for _ in 0..pad {
+                        sections[bss].data.push(0);
+                    }
+                    let sym = &mut symbols[i];
+                    sym.defined = true;
+                    sym.seen = true;
+                    sym.global = false;
+                    sym.sect = Some(bss);
+                    sym.value = sections[bss].data.len() as i64;
+                    for _ in 0..size {
+                        sections[bss].data.push(0);
+                    }
                 }
+            }
+            Stmt::InsnRaw { prefix, opcode, reg_field, rm, imm, disp_shift, force_disp8, force_disp32, line } => {
+                let disp_shift = *disp_shift;
+                let start = cur_off;
+                // Immediates first (their sizes feed RIP-relative layout).
+                let mut imm_items: Vec<(Option<i64>, Option<RValue>, usize)> = Vec::new();
+                let mut imm_total: usize = 0;
+                for (e, hint) in imm.iter() {
+                    match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
+                        Ok(RValue::Const(v)) => {
+                            let sz = hint.map(|h| h as usize).unwrap_or_else(|| {
+                                if (-128..=255).contains(&v) {
+                                    1
+                                } else if (-32768..=65535).contains(&v) {
+                                    2
+                                } else if v >= i32::MIN as i64 && v <= u32::MAX as i64 {
+                                    4
+                                } else {
+                                    8
+                                }
+                            });
+                            imm_items.push((Some(v), None, sz));
+                            imm_total += sz;
+                        }
+                        Ok(v) => {
+                            let sz = hint.map(|h| h as usize).unwrap_or(4);
+                            imm_items.push((None, Some(v), sz));
+                            imm_total += sz;
+                        }
+                        Err(m) => errors.push(AsmError { line: *line, msg: m }),
+                    }
+                }
+                let imm_size = imm_total;
+                for b in prefix.iter().chain(opcode.iter()) {
+                    sections[cur_sect].data.push(*b);
+                    cur_off += 1;
+                }
+                if let Some(rm) = rm {
+                    match rm {
+                        RawRm::Reg(id) => {
+                            let m = 0xc0 | (reg_field << 3) | (crate::insns_gen::REGS[*id as usize].val as u8 & 7);
+                            sections[cur_sect].data.push(m);
+                            cur_off += 1;
+                        }
+                        RawRm::Mem { base, index, scale, disp, rel, force_sib } => {
+                            let bv = base.map(|id| crate::insns_gen::REGS[id as usize].val);
+                            let iv = index.map(|id| crate::insns_gen::REGS[id as usize].val);
+                            let evald = eval_expr(symbols, undefined, cur_sect, cur_off, disp);
+                            let known: Option<i64> = match &evald {
+                                Ok(RValue::Const(v)) => Some(*v),
+                                Ok(RValue::SectVal { sect, off, .. }) if *sect == cur_sect => Some(*off),
+                                _ => None,
+                            };
+                            let addr32 = prefix.contains(&0x67);
+                            // (modrm, sib, disp_size, rip_rel_field)
+                            let (modrm, sib, disp_size): (u8, Option<u8>, usize) = if *rel && base.is_none() && index.is_none() {
+                                ((0 << 6) | (reg_field << 3) | 5, None, 4)
+                            } else if base.is_none() && index.is_none() {
+                                if addr32 {
+                                    ((0 << 6) | (reg_field << 3) | 5, None, 4)
+                                } else {
+                                    ((0 << 6) | (reg_field << 3) | 4, Some(0x25), 4)
+                                }
+                            } else {
+                                let base_rm = bv.map_or(5, |b| (b & 7) as u8);
+                                let need_sib = index.is_some() || base.is_none() || base_rm == 4 || *force_sib;
+                                let (mod_, dsize) = if base.is_none() {
+                                    (0u8, 4usize)
+                                } else if let Some(v) = known {
+                                    if *force_disp32 {
+                                        (2, 4)
+                                    } else if (((v >> disp_shift) as i8 as i64) << disp_shift) == v {
+                                        if v == 0 && bv.is_some_and(|b| b & 7 != 5) && !*force_disp8 {
+                                            (0, 0)
+                                        } else {
+                                            (1, 1)
+                                        }
+                                    } else {
+                                        (2, 4)
+                                    }
+                                } else if *force_disp8 {
+                                    (1, 1)
+                                } else {
+                                    (2, 4)
+                                };
+                                let sib = if need_sib {
+                                    let sc = match scale {
+                                        1 => 0u8,
+                                        2 => 1,
+                                        4 => 2,
+                                        _ => 3,
+                                    };
+                                    let ib = iv.map_or(4, |i| (i & 7) as u8);
+                                    let bb = bv.map_or(5, |b| (b & 7) as u8);
+                                    Some((sc << 6) | (ib << 3) | bb)
+                                } else {
+                                    None
+                                };
+                                let rm_bits = if need_sib { 4 } else { base_rm };
+                                ((mod_ << 6) | (reg_field << 3) | rm_bits, sib, if base.is_none() { 4 } else { dsize })
+                            };
+                            sections[cur_sect].data.push(modrm);
+                            cur_off += 1;
+                            if let Some(s) = sib {
+                                sections[cur_sect].data.push(s);
+                                cur_off += 1;
+                            }
+                            if disp_size > 0 {
+                                let at = (cur_off - start) as u32;
+                                match (&evald, known) {
+                                    (Ok(RValue::Const(v)), _) => {
+                                        let dv = if disp_size == 1 { v >> disp_shift } else { *v };
+                                        for i in 0..disp_size {
+                                            sections[cur_sect].data.push((dv >> (i * 8)) as u8);
+                                            cur_off += 1;
+                                        }
+                                    }
+                                    (Ok(_), Some(v)) if !*rel => {
+                                        let dv = if disp_size == 1 { v >> disp_shift } else { v };
+                                        for i in 0..disp_size {
+                                            sections[cur_sect].data.push((dv >> (i * 8)) as u8);
+                                            cur_off += 1;
+                                        }
+                                    }
+                                    (Ok(RValue::SectVal { sect, off, .. }), Some(v)) if *rel => {
+                                        let _ = sect;
+                                        let total = (cur_off - start) as i64 + disp_size as i64 + imm_size as i64;
+                                        let field = v - start - total;
+                                        for i in 0..disp_size {
+                                            sections[cur_sect].data.push((field >> (i * 8)) as u8);
+                                            cur_off += 1;
+                                        }
+                                        let _ = off;
+                                    }
+                                    (Ok(v), _) => {
+                                        let rel_base = ((cur_off - start) as usize + disp_size + imm_size) as u32;
+                                        insn_raw_fixup(&mut fixups, sections.as_mut_slice(), cur_sect, &mut cur_off, v.clone(), disp_size as u8, *rel, at, rel_base);
+                                    }
+                                    (Err(m), _) => {
+                                        errors.push(AsmError { line: *line, msg: m.clone() });
+                                        for _ in 0..disp_size {
+                                            sections[cur_sect].data.push(0);
+                                            cur_off += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                for (imm_const, imm_val, sz) in imm_items {
+                    if let Some(v) = imm_const {
+                        for i in 0..sz {
+                            sections[cur_sect].data.push((v >> (i * 8)) as u8);
+                            cur_off += 1;
+                        }
+                    } else if let Some(v) = imm_val {
+                        let at = (cur_off - start) as u32;
+                        insn_raw_fixup(&mut fixups, sections.as_mut_slice(), cur_sect, &mut cur_off, v, sz as u8, false, at, at);
+                    }
+                }
+                prev_insn.insert(cur_sect, true);
             }
             Stmt::Insn(insn) => {
                 emit_insn(
@@ -722,6 +1039,27 @@ fn emit_fill(sections: &mut [Section], sect: usize, cur_off: &mut i64, mut pad: 
         *cur_off += 1;
         pad -= 1;
         i += 1;
+    }
+}
+
+/// Manual fixup for `.insn` fields (tagged with a dummy instruction
+/// index so instruction-field reloc types apply).
+#[allow(clippy::too_many_arguments)]
+fn insn_raw_fixup(fixups: &mut Vec<Fixup>, sections: &mut [Section], cur_sect: usize, cur_off: &mut i64, val: RValue, size: u8, pcrel: bool, at: u32, rel_base: u32) {
+    fixups.push(Fixup {
+        section: cur_sect,
+        offset: *cur_off,
+        at,
+        size,
+        val,
+        pcrel,
+        rel_base,
+        layout: FieldLayout::Flat,
+        insn: Some(usize::MAX),
+    });
+    for _ in 0..size {
+        sections[cur_sect].data.push(0);
+        *cur_off += 1;
     }
 }
 

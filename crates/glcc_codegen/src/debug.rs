@@ -189,6 +189,7 @@ pub(crate) fn attach(asm: &mut AsmModule, debug: &LoweredDebug, module: &mir::Mo
             addend: reloc.addend,
             target,
             r_type,
+            elf_type: 0,
         });
     }
     Ok(())

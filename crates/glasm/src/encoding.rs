@@ -10,6 +10,9 @@ use crate::expr::RValue;
 pub enum FieldLayout {
     /// Plain little-endian field, `size` bytes wide.
     Flat,
+    /// x86 branch displacement (jmp/jcc/call rel fields): the ELF
+    /// finalizer uses PLT32 instead of PC32 for symbol targets.
+    X86Branch,
     // RISC-V.
     /// B-type branch: imm[12] bit 31, imm[10:5] bits 30..25,
     /// imm[4:1] bits 11..8, imm[11] bit 7.

@@ -49,8 +49,14 @@ pub mod op {
     pub const RN_ZERO: u64 = (1 << (11 + 18)) | RN_L16;
     pub const RN_NZERO: u64 = (1 << (12 + 18)) | RN_L16;
 
+    /// VSIB memory subclasses by index-register vector size.
+    pub const XMEM: u64 = (1 << (18 + 2)) | MEMORY;
+    pub const YMEM: u64 = (1 << (18 + 3)) | MEMORY;
+    pub const ZMEM: u64 = (1 << (18 + 4)) | MEMORY;
+
     pub const REG_EA: u64 = REGMEM | REGISTER;
     pub const RM_GPR: u64 = REG_CLASS_GPR | REGMEM;
+    pub const RM_BND: u64 = REG_CLASS_BND | REGMEM;
     pub const REG_GPR: u64 = REG_CLASS_GPR | REG_EA;
     pub const FPUREG: u64 = REG_CLASS_FPUREG | REGISTER;
     pub const RM_MMX: u64 = REG_CLASS_RM_MMX | REGMEM;
@@ -73,7 +79,7 @@ pub mod op {
     pub const RM_ZERO: u64 = RN_ZERO | REGMEM;
     pub const RM_NZERO: u64 = RN_NZERO | REGMEM;
     /// All r/m classes a memory operand can match (nasm MEMORY_ANY).
-    pub const MEMORY_ANY: u64 = MEMORY | RM_GPR | RM_MMX | RM_XMM | RM_YMM | RM_ZMM | RM_L16 | RM_ZERO | RM_NZERO;
+    pub const MEMORY_ANY: u64 = MEMORY | RM_GPR | RM_MMX | RM_XMM | RM_YMM | RM_ZMM | RM_L16 | RM_ZERO | RM_NZERO | RM_OPMASK | RM_BND;
     /// RM_SEL: valid segment selector class (added to unsized r/m).
     pub const RM_SEL: u64 = (1 << (18 + 13)) | REGMEM;
 
@@ -119,6 +125,16 @@ pub struct Operand {
     /// Immediate expression.
     pub imm: Option<Expr>,
     pub eaflags: u32,
+    /// EVEX opmask decorator `{kN}`: REGS index of the k register.
+    pub mask: i32,
+    /// EVEX `{z}` zeroing on this operand.
+    pub zero: bool,
+    /// EVEX broadcast `{1toN}` on this operand.
+    pub bcast: bool,
+    /// EVEX embedded rounding `{rn-sae}` etc: 0=rn, 1=rd, 2=ru, 3=rz.
+    pub round: i8,
+    /// EVEX `{sae}` suppress-all-exceptions on this operand.
+    pub sae: bool,
 }
 
 impl Operand {
@@ -132,6 +148,11 @@ impl Operand {
             disp: None,
             imm: Some(expr),
             eaflags: 0,
+            mask: -1,
+            zero: false,
+            bcast: false,
+            round: -1,
+            sae: false,
         }
     }
 
@@ -145,6 +166,11 @@ impl Operand {
             disp: None,
             imm: None,
             eaflags: 0,
+            mask: -1,
+            zero: false,
+            bcast: false,
+            round: -1,
+            sae: false,
         }
     }
 }
@@ -157,6 +183,8 @@ pub struct X86Insn {
     /// Instruction prefixes (lock/rep/...), lowercased.
     pub prefixes: Vec<String>,
     pub operands: Vec<Operand>,
+    /// Assembly mode width (16/32/64) from `.code16/32/64` / `bits`.
+    pub bits: u8,
     pub line: u32,
 }
 
@@ -201,7 +229,14 @@ pub enum Stmt {
         count: Expr,
         line: u32,
     },
-    Align(Expr, u32),
+    Align {
+        value: Expr,
+        /// GAS `.align n, fill`: explicit fill byte (None = default).
+        fill: Option<Expr>,
+        /// GAS `.align n, fill, max`: skip padding beyond this many bytes.
+        max: Option<Expr>,
+        line: u32,
+    },
     /// GAS `.org expr`: zero-fill up to the given absolute offset in
     /// the current section (typically `label + const`, e.g. the
     /// kernel's `.org 2b+%c3` bug-table padding).
@@ -249,6 +284,58 @@ pub enum Stmt {
         global: bool,
         line: u32,
     },
+    /// GAS `.uleb128`/`.sleb128`: one LEB128-encoded value per item.
+    Lleb {
+        signed: bool,
+        items: Vec<Expr>,
+        line: u32,
+    },
+    /// GAS x86 `.nops count[, max]`: pad with GNU's NOP sequences.
+    Nops {
+        count: Expr,
+        max: Option<Expr>,
+        line: u32,
+    },
+    /// GAS `.hidden`/`.internal`/`.protected`: symbol visibility
+    /// (ELF STV_* value) for the named symbols.
+    Visibility {
+        names: Vec<String>,
+        vis: u8,
+        line: u32,
+    },
+    /// GAS `.intel_syntax` (true) / `.att_syntax` (false): dialect
+    /// switch for following lines; no encoding effect itself.
+    IntelSyntax(bool, u32),
+    /// GAS `.insn`: a raw encoding with fully computed prefix/opcode
+    /// bytes; only the ModRM displacement field is resolved at
+    /// assembly time (it may be symbolic).
+    InsnRaw {
+        prefix: Vec<u8>,
+        opcode: Vec<u8>,
+        reg_field: u8,
+        rm: Option<RawRm>,
+        /// Immediate operands with optional `{:uN}` size hints.
+        imm: Vec<(Expr, Option<u8>)>,
+        /// Compressed-displacement shift for EVEX disp8*N forms.
+        disp_shift: u32,
+        force_disp8: bool,
+        force_disp32: bool,
+        line: u32,
+    },
+}
+
+/// The r/m operand of an `.insn` encoding.
+#[derive(Clone, Debug)]
+pub enum RawRm {
+    Reg(i32),
+    Mem {
+        base: Option<i32>,
+        index: Option<i32>,
+        scale: u8,
+        disp: Expr,
+        rel: bool,
+        force_sib: bool,
+    },
 }
 
 impl Stmt {
@@ -258,7 +345,7 @@ impl Stmt {
             | Stmt::IncBin { line: l, .. }
             | Stmt::Data { line: l, .. }
             | Stmt::Reserve { line: l, .. }
-            | Stmt::Align(_, l)
+            | Stmt::Align { line: l, .. }
             | Stmt::Org(_, l)
             | Stmt::Global(_, l)
             | Stmt::Weak(_, l)
@@ -266,6 +353,11 @@ impl Stmt {
             | Stmt::Bits(_, l)
             | Stmt::Times { line: l, .. }
             | Stmt::Comm { line: l, .. }
+            | Stmt::Lleb { line: l, .. }
+            | Stmt::Nops { line: l, .. }
+            | Stmt::Visibility { line: l, .. }
+            | Stmt::IntelSyntax(_, l)
+            | Stmt::InsnRaw { line: l, .. }
             | Stmt::PopSection(l)
             | Stmt::Previous(l) => *l,
             Stmt::Set { line: l, .. } => *l,

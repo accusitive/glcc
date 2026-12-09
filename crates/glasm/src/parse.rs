@@ -429,8 +429,17 @@ fn expand_stmt_locals(stmt: &mut Stmt, parent: &str) {
                 }
             }
         }
-        Stmt::Reserve { count, .. } | Stmt::Align(count, _) => {
+        Stmt::Reserve { count, .. } => {
             expand_expr(count, parent);
+        }
+        Stmt::Align { value, fill, max, .. } => {
+            expand_expr(value, parent);
+            if let Some(f) = fill {
+                expand_expr(f, parent);
+            }
+            if let Some(m) = max {
+                expand_expr(m, parent);
+            }
         }
         Stmt::Times { count, inner, .. } => {
             expand_expr(count, parent);
@@ -532,7 +541,12 @@ fn parse_directive_named(word: &str, t: &mut Toks, line_no: u32) -> Result<Stmt,
         },
         "align" | "alignb" => {
             let e = parse_expr(t, 0)?;
-            Ok(Stmt::Align(e, line_no))
+            Ok(Stmt::Align {
+                value: e,
+                fill: None,
+                max: None,
+                line: line_no,
+            })
         }
         "times" => {
             let count = parse_expr(t, 0)?;
@@ -642,6 +656,7 @@ fn parse_instruction(t: &mut Toks, line_no: u32) -> Result<Stmt, String> {
         opcode,
         prefixes,
         operands,
+        bits: 64,
         line: line_no,
     })))
 }
@@ -694,6 +709,11 @@ fn parse_operand(t: &mut Toks) -> Result<Operand, String> {
             disp: Some(e),
             imm: None,
             eaflags: crate::insn::eaf::REL,
+            mask: -1,
+            zero: false,
+            bcast: false,
+            round: -1,
+            sae: false,
         };
         o.ty |= op::RM_SEL;
         return Ok(o);
@@ -742,14 +762,32 @@ fn mem_operand(mem: MemParts, size_bits: Option<u64>) -> Operand {
         disp: Some(mem.disp),
         imm: None,
         eaflags,
+        mask: -1,
+        zero: false,
+        bcast: false,
+        round: -1,
+        sae: false,
     };
-    if basereg != -1 {
-        operand.ty &= regs::flags(basereg as usize) | !op::RN_L16;
-    } else if operand.indexreg == -1 {
-        operand.ty |= if eaflags & crate::insn::eaf::REL != 0 { op::IP_REL } else { op::MEM_OFFS };
+    match (basereg, operand.indexreg) {
+        (b, i) if b != -1 && i != -1 => operand.ty &= (regs::flags(b as usize) | regs::flags(i as usize)) | !op::RN_L16,
+        (b, _) if b != -1 => operand.ty &= regs::flags(b as usize) | !op::RN_L16,
+        (_, i) if i != -1 => operand.ty &= regs::flags(i as usize) | !op::RN_L16,
+        _ => {
+            operand.ty |= if eaflags & crate::insn::eaf::REL != 0 { op::IP_REL } else { op::MEM_OFFS };
+        }
     }
+    operand.ty |= op::RM_OPMASK | op::MEMORY;
     if operand.indexreg != -1 {
-        operand.ty &= regs::flags(operand.indexreg as usize) | !op::RN_L16;
+        let f = regs::flags(operand.indexreg as usize);
+        operand.ty |= if f & crate::insn::op::REG_CLASS_RM_ZMM != 0 {
+            crate::insn::op::ZMEM
+        } else if f & crate::insn::op::REG_CLASS_RM_YMM != 0 {
+            crate::insn::op::YMEM
+        } else if f & crate::insn::op::REG_CLASS_RM_XMM != 0 {
+            crate::insn::op::XMEM
+        } else {
+            0
+        };
     }
     if operand.ty & op::SIZE_MASK == 0 {
         operand.ty |= op::RM_SEL;

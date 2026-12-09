@@ -102,6 +102,22 @@ pub(crate) trait Backend {
     }
     /// Fill pattern for padding in executable sections (a NOP).
     fn text_fill(&self) -> &'static [u8];
+    /// The fill byte that means "use the default NOP padding" in an
+    /// explicit `.align n, fill` (x86: 0x90).
+    fn default_align_fill(&self) -> Option<u8> {
+        None
+    }
+    /// Bytes for `pad` bytes of alignment padding in an executable
+    /// section (GNU as emits multi-byte NOPs on x86, the repeated
+    /// `text_fill` pattern elsewhere).
+    fn align_pad(&self, pad: i64, _after_insn: bool) -> Vec<u8> {
+        let pat = self.text_fill();
+        (0..pad.max(0) as usize).map(|i| pat[i % pat.len()]).collect()
+    }
+    /// Bytes for GAS `.nops count, max` (x86 only).
+    fn nops(&self, _count: i64, _max: i64) -> Result<Vec<u8>, String> {
+        Err("`.nops' is not supported on this architecture".into())
+    }
 }
 
 /// Parse a GAS-syntax instruction line for this arch; x86 goes through

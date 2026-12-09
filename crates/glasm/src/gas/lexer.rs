@@ -94,7 +94,7 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                 }
                 _ => break, // comment
             },
-            b'/' if mode == LexMode::A64 && b.get(i + 1) == Some(&b'/') => break,
+            b'/' if b.get(i + 1) == Some(&b'/') => break,
             b'$' => {
                 if mode != LexMode::X86 {
                     return Err(format!("unexpected character `$'"));
@@ -156,6 +156,10 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                         }
                     }
                 }
+                if text.starts_with("1to") && text.len() > 3 && text[3..].bytes().all(|b| b.is_ascii_digit()) {
+                    out.push(GTok::Ident(text.to_string()));
+                    continue;
+                }
                 if let Some(v) = gas_parse_number(text) {
                     out.push(GTok::Int(v));
                 } else {
@@ -165,6 +169,14 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                     out.push(GTok::BigInt(v));
                 }
             }
+            b'{' => {
+                out.push(GTok::Punct("{"));
+                i += 1;
+            }
+            b'}' => {
+                out.push(GTok::Punct("}"));
+                i += 1;
+            }
             b'(' => {
                 out.push(GTok::Punct("("));
                 i += 1;
@@ -173,7 +185,7 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                 out.push(GTok::Punct(")"));
                 i += 1;
             }
-            b'[' | b']' if mode == LexMode::A64 => {
+            b'[' | b']' => {
                 out.push(GTok::Punct(if c == b'[' { "[" } else { "]" }));
                 i += 1;
             }
@@ -189,6 +201,7 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                 // Two-character operators (`==`, `!=`, `<=`, `>=`, `&&`,
                 // `||`) matter for `.if`/`.skip` expressions.
                 let two: Option<&'static str> = match c {
+                    b'<' if b.get(i + 1) == Some(&b'>') => Some("!="),
                     b'=' if b.get(i + 1) == Some(&b'=') => Some("=="),
                     b'!' if b.get(i + 1) == Some(&b'=') => Some("!="),
                     b'<' if b.get(i + 1) == Some(&b'=') => Some("<="),
@@ -344,7 +357,7 @@ pub(crate) fn split_statements(line: &str, mode: LexMode) -> Vec<&str> {
     while i < b.len() {
         match b[i] {
             b'#' if mode != LexMode::A64 => break,
-            b'/' if mode == LexMode::A64 && b.get(i + 1) == Some(&b'/') => break,
+            b'/' if b.get(i + 1) == Some(&b'/') => break,
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth = depth.saturating_sub(1),
             b'"' | b'\'' => {

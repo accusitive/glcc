@@ -222,6 +222,8 @@ fn dwref_slot(
         extern_: false,
         global: false,
         weak: false,
+        vis: 0,
+        common: None,
         sect: Some(section),
         value: offset as i64,
     });
@@ -234,6 +236,7 @@ fn dwref_slot(
         addend: 0,
         target: RelocTarget::Symbol(target),
         r_type,
+        elf_type: 0,
     });
     cache.insert(name.to_string(), symbol);
     symbol
@@ -288,6 +291,7 @@ fn write_cie(
             addend: 0,
             target: RelocTarget::Symbol(symbol),
             r_type,
+            elf_type: 0,
         });
         data.extend_from_slice(&[0; 4]);
         data.push(0x1b); // LSDA: pcrel|sdata4
@@ -349,6 +353,7 @@ pub(crate) fn emit(
                 addend: 0,
                 target: RelocTarget::Symbol(slot_symbol),
                 r_type,
+                elf_type: 0,
             });
         }
     }
@@ -396,6 +401,7 @@ pub(crate) fn emit(
             addend: frame.start as i64,
             target: RelocTarget::Section(text_section),
             r_type,
+            elf_type: 0,
         });
         data.extend_from_slice(&[0; 4]);
         data.extend_from_slice(&frame.len.to_le_bytes());
@@ -410,6 +416,7 @@ pub(crate) fn emit(
                 addend: lsda as i64,
                 target: RelocTarget::Section(lsda_section),
                 r_type,
+                elf_type: 0,
             });
             data.extend_from_slice(&[0; 4]);
         } else {
@@ -558,6 +565,7 @@ fn emit_seh(
                 addend: 0,
                 target: RelocTarget::Symbol(personality),
                 r_type: rva_type,
+                elf_type: 0,
             });
 
             let (bytes, slots) = build_lsda(&eh.sites, eh.type_table.len());
@@ -577,6 +585,7 @@ fn emit_seh(
                     addend: 0,
                     target: RelocTarget::Symbol(slot_symbol),
                     r_type: pcrel_type,
+                    elf_type: 0,
                 });
             }
         }
@@ -596,6 +605,7 @@ fn emit_seh(
                 addend,
                 target: RelocTarget::Section(target),
                 r_type: rva_type,
+                elf_type: 0,
             });
         }
     }
@@ -620,6 +630,8 @@ fn seh_personality_symbol(asm: &mut AsmModule) -> usize {
         extern_: true,
         global: true,
         weak: false,
+        vis: 0,
+        common: None,
         sect: None,
         value: 0,
     });
