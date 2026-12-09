@@ -44,7 +44,7 @@ fn is_gpr32(r: usize) -> bool {
 
 /// GAS explicit-REX prefix words: `rex`, `rex64`, `rex.wr`, ...
 pub fn is_rex_prefix(word: &str) -> bool {
-    word == "rex" || word == "rex64" || word == "rex32" || word == "rex8" || word == "rex16" || word.strip_prefix("rex.").is_some_and(|s| !s.is_empty() && s.chars().all(|c| "wrxb".contains(c)))
+    word == "rex" || word == "rex64" || word == "rex32" || word == "rex8" || word == "rex16" || matches!(word, "rexx" | "rexy" | "rexz") || word.strip_prefix("rex.").is_some_and(|s| !s.is_empty() && s.chars().all(|c| "wrxb".contains(c)))
 }
 
 /// `ljmpl $seg, $off`: the direct far jump `EA <off> <seg>`, emitted
@@ -115,16 +115,21 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
             dir: 0,
         })
     }
-    // Two-part forms: movzXY / movsXY (movzbl, movswq, ...). Single
-    // suffixes (movsb/movsw/movsl/movsq string ops) fall through.
+    // Two-part forms: movzXY / movsXY (movzbl, movswq, ...), exactly
+    // two size letters. Single suffixes (movsb/movsw/movsl/movsq
+    // string ops) and table mnemonics sharing the prefix
+    // (movsldup, movzxb) fall through.
+    let two_suffix = |rest: &str| {
+        rest.len() == 2 && rest.bytes().all(|b| matches!(b, b'b' | b'w' | b'l' | b'q'))
+    };
     if let Some(rest) = mn.strip_prefix("movz") {
-        if rest.len() >= 2 {
+        if two_suffix(rest) {
             let (src, dst) = parse_two_suffixes(rest);
             return insn("movzx", Some(dst), Some(src), false);
         }
     }
     if let Some(rest) = mn.strip_prefix("movs") {
-        if matches!(rest.as_bytes().first(), Some(b'b') | Some(b'w') | Some(b'l') | Some(b'q')) && rest.len() >= 2 {
+        if two_suffix(rest) {
             let (src, dst) = parse_two_suffixes(rest);
             return insn("movsx", Some(dst), Some(src), false);
         }
@@ -182,6 +187,19 @@ fn translate_mnemonic(mn: &str) -> Option<GasInsn> {
     // (addq, integer movq).
     if crate::parse::opcode_index(mn).is_some() {
         return insn(leak(mn), None, None, false);
+    }
+    // vbitrevb/w/d/q are their own mnemonics; the last letter is not
+    // a GAS size suffix and must not size the memory operand.
+    if mn.starts_with("vbitrev") && matches!(mn.as_bytes().last(), Some(b'b' | b'w' | b'd' | b'q')) {
+        return insn("vbitrev", None, None, false);
+    }
+    // `q` here sizes the GPR destination (cvtss2siq) or is REX.W
+    // (pcmpestriq), never the memory source operand.
+    if let Some(base) = mn.strip_suffix('q')
+        && (base.ends_with("2si") || matches!(base, "pcmpestri" | "pcmpestrm" | "pcmpistri" | "pcmpistrm"))
+        && crate::parse::opcode_index(base).is_some()
+    {
+        return insn(leak(base), None, None, false);
     }
     if let Some((base, size)) = strip_size_suffix(mn) {
         if crate::parse::opcode_index(base).is_some() {
@@ -265,8 +283,31 @@ fn strip_size_suffix(mn: &str) -> Option<(&str, u64)> {
     Some((base, size))
 }
 
+/// Instructions whose GPR operand is 32-bit even when spelled with a
+/// 64-bit register in GAS (`extractps $0,%xmm0,%rcx` encodes %ecx
+/// with no REX.W; see rexw.s).
+const REXW_IGNORED: &[&str] = &[
+    "extractps", "movmskpd", "movmskps", "pextrb", "pextrw", "pinsrb", "pinsrw", "pmovmskb",
+    "vextractps", "vmovmskpd", "vmovmskps", "vpextrb", "vpextrw", "vpinsrb", "vpinsrw", "vpmovmskb",
+];
+
+/// Truncates 64-bit GPR register operands to 32-bit for the
+/// REX.W-ignored instructions above.
+fn downgrade_gpr64(operands: &mut [Operand], intel: &str) {
+    if !REXW_IGNORED.contains(&intel) {
+        return;
+    }
+    for o in operands.iter_mut() {
+        if o.basereg >= 0 && o.indexreg < 0 && o.disp.is_none() && o.imm.is_none()
+            && o.ty & op::REG_CLASS_GPR != 0 && o.ty & op::BITS64 != 0
+        {
+            o.ty = o.ty & !op::BITS64 | op::BITS32;
+        }
+    }
+}
+
 fn is_branch_mnemonic(intel: &str) -> bool {
-    if intel == "jmp" || intel == "call" {
+    if matches!(intel, "jmp" | "call" | "loop" | "loope" | "loopne" | "loopq" | "loopeq" | "loopneq" | "jcxz" | "jecxz" | "jrcxz" | "xbegin") {
         return true;
     }
     // Conditional branches: jcc (jne, jb, ...) but not jmpq-style names.
@@ -463,7 +504,15 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
                         }
                     }
                     if t.eat_punct(",") {
-                        if matches!(t.g.get(t.pos), Some(GTok::Reg(_))) {
+                        // Scale-only form (`(%esp,1)`): a bare scale
+                        // with no index register.
+                        if let Some(GTok::Int(k)) = t.g.get(t.pos)
+                            && matches!(*k, 1 | 2 | 4 | 8)
+                            && matches!(t.g.get(t.pos + 1), Some(GTok::Punct(")")))
+                        {
+                            scale = *k as u8;
+                            t.bump();
+                        } else if matches!(t.g.get(t.pos), Some(GTok::Reg(_))) {
                             let Some(GTok::Reg(iname)) = t.bump() else { unreachable!() };
                             if iname == "riz" || iname == "eiz" {
                                 // GAS spells "no index" (%riz/%eiz) with
@@ -625,6 +674,63 @@ pub fn parse_x86_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &NumLa
         opcode = sse;
     }
 
+    downgrade_gpr64(&mut operands, intel);
+    if intel == "vmovw" {
+        for o in operands.iter_mut() {
+            if o.basereg >= 0 && o.indexreg < 0 && o.disp.is_none() && o.imm.is_none()
+                && o.ty & op::REG_CLASS_GPR != 0 && o.ty & op::BITS32 != 0 && o.ty & op::BITS64 == 0
+            {
+                o.ty = o.ty & !op::BITS32 | op::BITS16;
+            }
+        }
+    }
+
+    // GAS `movd` with a 64-bit GPR operand is the SSE `movq` form
+    // (`movd %rax,%xmm1` encodes with REX.W); the mirror `vmovd`.
+    let mov_alias = match intel {
+        "movd" => Some("movq"),
+        "vmovd" => Some("vmovq"),
+        _ => None,
+    };
+    if let Some(alias) = mov_alias
+        && operands.iter().any(|o| o.basereg >= 0 && o.indexreg < 0 && o.disp.is_none() && o.ty & op::REG_CLASS_GPR != 0 && o.ty & op::BITS64 != 0)
+        && let Some(i) = crate::parse::opcode_index(alias)
+    {
+        opcode = i;
+    }
+
+    // The `q` in pcmpestriq & friends is REX.W, not a memory size.
+    if matches!(mn.as_str(), "pcmpestriq" | "pcmpestrmq" | "pcmpistriq" | "pcmpistrmq") {
+        prefixes.push("rex.w".to_string());
+    }
+    // crc32's 64-bit-destination byte-source template lacks the o64
+    // bytecode; force REX.W for a 64-bit GPR destination.
+    if intel == "crc32"
+        && operands.first().is_some_and(|o| o.basereg >= 0 && o.disp.is_none() && o.ty & op::REG_CLASS_GPR != 0 && o.ty & op::BITS64 != 0)
+    {
+        prefixes.push("rex.w".to_string());
+    }
+
+    // GAS `movsb`/`movsw`/`movsl` with operands are the sign-extending
+    // moves (`movsb %al,%ax` is movsbw), not the string instruction:
+    // remap to movsx and size a memory source by the suffix.
+    if matches!(mn.as_str(), "movsb" | "movsw" | "movsl") && operands.len() == 2 {
+        let src_bits = match mn.as_str() {
+            "movsb" => op::BITS8,
+            "movsw" => op::BITS16,
+            _ => op::BITS32,
+        };
+        if let Some(i) = crate::parse::opcode_index("movsx") {
+            opcode = i;
+            // Source is the last operand in Intel order.
+            if let Some(src) = operands.last_mut()
+                && src.disp.is_some()
+            {
+                src.ty = src.ty & !op::SIZE_MASK | src_bits;
+            }
+        }
+    }
+
     Ok(Stmt::Insn(crate::arch::Insn::X86(X86Insn {
         opcode,
         prefixes,
@@ -651,6 +757,19 @@ const INTEL_SIZES: &[(&str, u64)] = &[
 
 fn intel_opcode(mn: &str) -> Option<(usize, Option<u64>)> {
     if let Some(i) = crate::parse::opcode_index(mn) {
+        return Some((i, None));
+    }
+    if mn.starts_with("vbitrev") && matches!(mn.as_bytes().last(), Some(b'b' | b'w' | b'd' | b'q'))
+        && let Some(i) = crate::parse::opcode_index("vbitrev")
+    {
+        return Some((i, None));
+    }
+    // `q` sizes the GPR destination (cvtss2siq) or is REX.W
+    // (pcmpestriq), never the memory operand.
+    if let Some(base) = mn.strip_suffix('q')
+        && (base.ends_with("2si") || matches!(base, "pcmpestri" | "pcmpestrm" | "pcmpistri" | "pcmpistrm"))
+        && let Some(i) = crate::parse::opcode_index(base)
+    {
         return Some((i, None));
     }
     if let Some((base, size)) = strip_size_suffix(mn)
@@ -733,7 +852,7 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
     if force_store {
         prefixes.push("force_store".to_string());
     }
-    let (opcode, suffix_size) = intel_opcode(&mn_name).ok_or_else(|| format!("unknown or unsupported instruction `{mn}'"))?;
+    let (mut opcode, suffix_size) = intel_opcode(&mn_name).ok_or_else(|| format!("unknown or unsupported instruction `{mn}'"))?;
     let branch = is_branch_mnemonic(crate::insns_gen::MNEMONICS[opcode]);
     let mut t = GToks { g: &g[idx + 1..], pos: 0 };
     if matches!(t.g.get(t.pos), Some(GTok::Punct(",")))
@@ -796,6 +915,38 @@ pub fn parse_intel_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &Num
         prefixes.push("addr32".to_string());
     }
     prefixes.push("gnu_pref".to_string());
+    // REX.W-ignored GPR operands and the movd/movq alias (a qword
+    // memory operand or a 64-bit GPR makes `movd` the SSE `movq`).
+    let intel_name = crate::insns_gen::MNEMONICS[opcode];
+    downgrade_gpr64(&mut operands, intel_name);
+    if intel_name == "vmovw" {
+        for o in operands.iter_mut() {
+            if o.basereg >= 0 && o.indexreg < 0 && o.disp.is_none() && o.imm.is_none()
+                && o.ty & op::REG_CLASS_GPR != 0 && o.ty & op::BITS32 != 0 && o.ty & op::BITS64 == 0
+            {
+                o.ty = o.ty & !op::BITS32 | op::BITS16;
+            }
+        }
+    }
+    let mov_alias = match intel_name {
+        "movd" => Some("movq"),
+        "vmovd" => Some("vmovq"),
+        _ => None,
+    };
+    if let Some(alias) = mov_alias
+        && operands.iter().any(|o| o.basereg >= 0 && o.indexreg < 0 && o.disp.is_none() && o.imm.is_none() && o.ty & op::REG_CLASS_GPR != 0 && o.ty & op::BITS64 != 0)
+        && let Some(i) = crate::parse::opcode_index(alias)
+    {
+        opcode = i;
+    }
+    if matches!(mn_name.as_str(), "pcmpestriq" | "pcmpestrmq" | "pcmpistriq" | "pcmpistrmq") {
+        prefixes.push("rex.w".to_string());
+    }
+    if intel_name == "crc32"
+        && operands.first().is_some_and(|o| o.basereg >= 0 && o.disp.is_none() && o.ty & op::REG_CLASS_GPR != 0 && o.ty & op::BITS64 != 0)
+    {
+        prefixes.push("rex.w".to_string());
+    }
     Ok(Stmt::Insn(crate::arch::Insn::X86(X86Insn {
         opcode,
         prefixes,

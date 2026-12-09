@@ -709,6 +709,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
     let mut data16 = false;
     let mut addr32 = false;
     let mut notrack = false;
+    let mut seg_word: Option<u8> = None;
     let mut rex_bits: u32 = 0;
     while let Some(GTok::Ident(word)) = t.peek().cloned() {
         match word.as_str() {
@@ -718,6 +719,12 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
             "data16" => data16 = true,
             "addr32" | "addr16" => addr32 = true,
             "notrack" => notrack = true,
+            "cs" => seg_word = Some(0x2e),
+            "ss" => seg_word = Some(0x36),
+            "ds" => seg_word = Some(0x3e),
+            "es" => seg_word = Some(0x26),
+            "fs" => seg_word = Some(0x64),
+            "gs" => seg_word = Some(0x65),
             w if super::is_rex_prefix(w) => {
                 if w == "rex64" {
                     rex_bits |= 8;
@@ -982,6 +989,8 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
     }
     let mut prefix: Vec<u8> = Vec::new();
     if let Some(b) = seg_byte {
+        prefix.push(b);
+    } else if let Some(b) = seg_word {
         prefix.push(b);
     } else if notrack {
         prefix.push(0x3e);

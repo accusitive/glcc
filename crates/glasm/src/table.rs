@@ -331,6 +331,9 @@ struct InsState {
     gnu_pref: bool,
     /// `{load}` (1) / `{store}` (-1) direction forcer, 0 = none.
     force_dir: i8,
+    /// Explicit user operand-size prefix (P_O16/P_O32/P_O64), which
+    /// template size bytecodes must not overwrite.
+    user_osize: i32,
 }
 
 // Prefix slots, in emit order.
@@ -362,14 +365,23 @@ const MERR_REGSET: i32 = 19;
 const MERR_WRONGIMM: i32 = 20;
 const MOK_FIRST: i32 = 21;
 const MOK_GOOD: i32 = 30;
+/// A match that only succeeded via the memory-operand REGISTER
+/// relaxation; accepted only when no exact template matches.
+const MRELAXED: i32 = -50;
 
 fn regflag(o: &NOperand) -> u64 {
+    if o.basereg < 0 {
+        return 0;
+    }
     insns_gen::REGS[o.basereg as usize].flags
 }
 
 fn regval(o: &NOperand) -> i32 {
     if o.ty & op::IMMEDIATE != 0 {
         return o.off.value as i32;
+    }
+    if o.basereg < 0 {
+        return 0;
     }
     insns_gen::REGS[o.basereg as usize].val
 }
@@ -1144,7 +1156,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
             // \320: o16; \321: o32.
             0xd0 => {
                 ins.op_size = 16;
-                if ins.prefixes[PPS_OSIZE] != P_OSP {
+                if !matches!(ins.user_osize, P_O16 | P_O32 | P_O64) && ins.prefixes[PPS_OSIZE] != P_OSP {
                     ins.prefixes[PPS_OSIZE] = P_O16;
                 }
             }
@@ -1153,7 +1165,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                     return Err("instruction not valid with 32-bit operand size".into());
                 }
                 ins.op_size = 32;
-                if ins.prefixes[PPS_OSIZE] != P_OSP {
+                if !matches!(ins.user_osize, P_O16 | P_O32 | P_O64) && ins.prefixes[PPS_OSIZE] != P_OSP {
                     ins.prefixes[PPS_OSIZE] = P_O32;
                 }
             }
@@ -1169,7 +1181,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                     if ins.rex & REX_NW == 0 {
                         ins.rex |= REX_W;
                     }
-                } else {
+                } else if !matches!(ins.user_osize, P_O16 | P_O32 | P_O64) {
                     ins.prefixes[PPS_OSIZE] = P_O64;
                 }
             }
@@ -1228,7 +1240,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
             // \342: osm — o-size matching the assembly mode (64 here).
             0xe2 => {
                 ins.op_size = ins.bits;
-                if ins.prefixes[PPS_OSIZE] != P_OSP {
+                if !matches!(ins.user_osize, P_O16 | P_O32 | P_O64) && ins.prefixes[PPS_OSIZE] != P_OSP {
                     ins.prefixes[PPS_OSIZE] = match ins.bits {
                         16 => P_O16,
                         32 => P_O32,
@@ -1394,7 +1406,9 @@ fn emit_prefixes(bytes: &mut Vec<u8>, ins: &InsState) {
         let pfx = ins.prefixes[j];
         let r = ins.need_pfx[j];
         let mut c = prefix_byte(pfx, ins.bits);
-        if r != 0 && r != c && !((r <= 0 || r == PFE_NULL) && c <= 0) {
+        // A template `np`/`!asp` requirement must not cancel an
+        // explicit user prefix byte (GAS `data16 ldmxcsr` keeps 66).
+        if r != 0 && r != c && !(r == PFE_NULL && c > 0) && !((r <= 0 || r == PFE_NULL) && c <= 0) {
             match pfx {
                 P_NONE | P_O16 | P_O32 | P_O64 | P_A16 | P_A32 | P_A64 => c = r,
                 _ => {}
@@ -1429,6 +1443,7 @@ impl InsState {
             vex: None,
             gnu_pref: self.gnu_pref,
             force_dir: self.force_dir,
+            user_osize: self.user_osize,
         }
     }
 }
@@ -1498,6 +1513,46 @@ fn jmp_match(ins: &InsState, temp: &Template) -> i32 {
     MOK_GOOD
 }
 
+/// Whether operand `idx` is used as the r/m operand of a ModRM
+/// bytecode in this template (vs. a `+r` byte or the reg field).
+fn template_uses_rm(temp: &Template, idx: usize) -> bool {
+    let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
+    let mut pos = 0usize;
+    let mut opex = 0u8;
+    while pos < codes.len() {
+        let c = codes[pos];
+        pos += 1;
+        let op1 = (c & 3) as usize + ((opex & 1) as usize) * 4;
+        let op2 = ((c >> 3) & 3) as usize + ((opex & 2) as usize) * 2;
+        opex = 0;
+        match c {
+            0 => break,
+            1..=4 => pos += c as usize,
+            5..=7 => opex = c,
+            8..=11 => {
+                if op1 == idx {
+                    return false;
+                }
+                pos += 1;
+            }
+            0xa0..=0xa3 | 0xa8 => pos += 4,
+            0xb0..=0xb3 | 0xb8 => pos += 2,
+            0xc4..=0xc7 => pos += 2,
+            0o171..=0o173 => pos += 1,
+            0x40..=0x9f => {
+                if op2 == idx {
+                    return true;
+                }
+                if op1 == idx {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn matches(temp: &Template, ins: &InsState) -> i32 {
     let oprs = ins.ops.len();
     if temp.operands as usize != oprs {
@@ -1512,6 +1567,7 @@ fn matches(temp: &Template, ins: &InsState) -> i32 {
         return MERR_ENCMISMATCH;
     }
 
+    let mut relaxed = false;
     let jsize_mask = op::NEAR | op::FAR | op::SHORT | op::ABS;
     let msize_mask = op::SIZE_MASK & !jsize_mask;
 
@@ -1584,7 +1640,19 @@ fn matches(temp: &Template, ins: &InsState) -> i32 {
             }
         }
 
-        if ttype & !itype[i] & !(msize_mask | op::REGSET_MASK) != 0 {
+        // A memory operand may fill a REGISTER|REGMEM template slot
+        // whose bytecode is a ModRM form (vsm3msg1's only template is
+        // reg-typed but encodes r/m); NASM's table lacks the mem
+        // variant GNU as accepts.
+        let itype_eff = if itype[i] & op::MEMORY != 0 && itype[i] & op::REGISTER == 0 && template_uses_rm(temp, i) {
+            if ttype & op::REGISTER != 0 {
+                relaxed = true;
+            }
+            itype[i] | op::REGISTER
+        } else {
+            itype[i]
+        };
+        if ttype & !itype_eff & !(msize_mask | op::REGSET_MASK) != 0 {
             return MERR_INVALOP;
         }
         if !ttype & itype[i] & op::REGSET_MASK != 0 {
@@ -1727,11 +1795,18 @@ fn matches(temp: &Template, ins: &InsState) -> i32 {
     };
     // `{load}`/`{store}` (and the `.s` suffix) prefer the ModRM
     // direction of bidirectional forms without forbidding the other.
-    if ins.force_dir != 0 && result >= MOK_FIRST {
+    let result = if ins.force_dir != 0 && result >= MOK_FIRST {
         let dir = template_dir(temp);
         if dir != 0 && dir != ins.force_dir {
-            return result - 1;
+            result - 1
+        } else {
+            result
         }
+    } else {
+        result
+    };
+    if relaxed && result >= MOK_FIRST {
+        return MRELAXED;
     }
     result
 }
@@ -1896,15 +1971,19 @@ fn feature_level(temp: &Template) -> u32 {
     lvl
 }
 
-fn find_match(ins: &InsState, opcode: usize) -> Option<&'static Template> {
+fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'static Template> {
     let list: &'static [Template] = insns_gen::INSTRUCTIONS[opcode];
     let mut best: Option<(usize, i32)> = None;
     // GAS dialect: among VEX/EVEX candidates the encoding requiring
     // the oldest ISA extension wins (vpaddd=VEX/AVX2 over EVEX/
     // AVX512VL, vpdpbusd=EVEX/AVX512VNNI over VEX/AVX-VNNI).
     let mut vec_best: Option<(usize, i32, u32)> = None;
+    let mut relaxed_best: Option<usize> = None;
     for (i, temp) in list.iter().enumerate() {
         let m = matches(temp, ins);
+        if m == MRELAXED && relaxed_best.is_none() {
+            relaxed_best = Some(i);
+        }
         if ins.gnu_pref && m >= MOK_FIRST && template_enc(temp) >= 1 && !(template_enc(temp) == 2 && template_evex_map(temp) >= 4) {
             let level = feature_level(temp);
             let better = match vec_best {
@@ -1927,8 +2006,17 @@ fn find_match(ins: &InsState, opcode: usize) -> Option<&'static Template> {
     {
         return Some(&list[i]);
     }
-    let (i, m) = best?;
-    if m >= MOK_FIRST { Some(&list[i]) } else { None }
+    let (i, m) = match best {
+        Some(b) => b,
+        None => return if allow_relaxed { relaxed_best.map(|ri| &list[ri]) } else { None },
+    };
+    if m >= MOK_FIRST {
+        Some(&list[i])
+    } else if allow_relaxed {
+        relaxed_best.map(|ri| &list[ri])
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -1940,6 +2028,12 @@ fn rex_prefix_bits(word: &str) -> u32 {
     let mut bits = 0;
     if word == "rex64" {
         bits |= REX_W;
+    } else if word == "rexx" {
+        bits |= REX_R;
+    } else if word == "rexy" {
+        bits |= REX_X;
+    } else if word == "rexz" {
+        bits |= REX_B;
     } else if let Some(suffix) = word.strip_prefix("rex.") {
         for c in suffix.chars() {
             bits |= match c {
@@ -2042,10 +2136,11 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
         vex: None,
         gnu_pref,
         force_dir,
+        user_osize: prefixes[PPS_OSIZE],
     };
 
     let mut promoted_evex = false;
-    let temp = match find_match(&ins, insn.opcode) {
+    let temp = match find_match(&ins, insn.opcode, false) {
         Some(t) => t,
         None => {
             // GAS size-suffix alias whose full spelling is also a table
@@ -2056,7 +2151,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
                 .filter(|b| !b.is_empty())
                 .and_then(crate::parse::opcode_index)
                 .filter(|&i| i != insn.opcode);
-            match retry.and_then(|bi| find_match(&ins, bi)) {
+            match retry.and_then(|bi| find_match(&ins, bi, false)) {
                 Some(t) => t,
                 None => {
                     // APX-promoted EVEX: `{evex}` on a legacy-only form
@@ -2064,17 +2159,23 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
                     if ins.prefixes[PPS_REX] == P_EVEX {
                         let mut probe = ins.clone_state();
                         probe.prefixes[PPS_REX] = P_NONE;
-                        match find_match(&probe, insn.opcode).or_else(|| retry.and_then(|bi| find_match(&probe, bi))) {
+                        match find_match(&probe, insn.opcode, false).or_else(|| retry.and_then(|bi| find_match(&probe, bi, false))) {
                             Some(t) => {
                                 promoted_evex = true;
                                 t
                             }
                             None => {
-                                return Err(format!("no valid encoding for `{}` with these operands", insns_gen::MNEMONICS[insn.opcode]));
+                                match find_match(&ins, insn.opcode, true).or_else(|| retry.and_then(|bi| find_match(&ins, bi, true))) {
+                                    Some(t) => t,
+                                    None => return Err(format!("no valid encoding for `{}` with these operands", insns_gen::MNEMONICS[insn.opcode])),
+                                }
                             }
                         }
                     } else {
-                        return Err(format!("no valid encoding for `{}` with these operands", insns_gen::MNEMONICS[insn.opcode]));
+                        match find_match(&ins, insn.opcode, true).or_else(|| retry.and_then(|bi| find_match(&ins, bi, true))) {
+                            Some(t) => t,
+                            None => return Err(format!("no valid encoding for `{}` with these operands", insns_gen::MNEMONICS[insn.opcode])),
+                        }
                     }
                 }
             }

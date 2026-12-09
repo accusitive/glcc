@@ -12,8 +12,6 @@ i386/avx10_2-512-sm4.s
 i386/avx-16bit.s
 i386/avx2-wig.s
 i386/avx512_bf16_vl.s
-i386/avx512_bmm.s
-i386/avx512_bmm_vl.s
 i386/avx512dq.s
 i386/avx512dq_vl.s
 i386/avx512f-16bit.s
@@ -78,7 +76,6 @@ i386/intel-got64.s
 i386/intelpcrel.s
 i386/intel-suffix.s
 i386/jump16.s
-i386/katmai.s
 i386/lea16.s
 i386/lea64.s
 i386/line-comment.s
@@ -86,7 +83,6 @@ i386/mixed-mode-reloc.s
 i386/modrm.s
 i386/movdir-16bit.s
 i386/movrs-inval.s
-i386/movs.s
 i386/movz.s
 i386/mpx-16bit.s
 i386/mpx-add-bnd-prefix.s
@@ -126,9 +122,7 @@ i386/rela.s
 i386/relax-3.s
 i386/reloc64.s
 i386/rex.s
-i386/rexw.s
 i386/rmpquery.s
-i386/rtm.s
 i386/separator.s
 i386/sib.s
 i386/simd16.s
@@ -137,13 +131,10 @@ i386/size-2.s
 i386/size-3.s
 i386/size-4.s
 i386/sizing.s
-i386/sm3.s
 i386/sse2-16bit.s
 i386/sse2avx-apx.s
 i386/sse2avx-evex.s
 i386/sse2avx.s
-i386/sse2.s
-i386/ssemmx2.s
 i386/sse-noavx.s
 i386/string-ok.s
 i386/sub.s
@@ -200,8 +191,6 @@ i386/x86-64-avx10_2-512-sm4.s
 i386/x86-64-avx10_2-evex-promote.s
 i386/x86-64-avx2-wig.s
 i386/x86-64-avx512_bf16_vl.s
-i386/x86-64-avx512_bmm.s
-i386/x86-64-avx512_bmm_vl.s
 i386/x86-64-avx512bw.s
 i386/x86-64-avx512bw-wig.s
 i386/x86-64-avx512dq.s
@@ -227,7 +216,6 @@ i386/x86-64-branch-6.s
 i386/x86-64-branch.s
 i386/x86-64-bundle.s
 i386/x86-64-cet.s
-i386/x86-64-crc32.s
 i386/x86-64-crx.s
 i386/x86-64-disp32.s
 i386/x86-64-disp.s
@@ -283,18 +271,13 @@ i386/x86-64-property-9.s
 i386/x86-64-pseudos-apx.s
 i386/x86-64-pseudos.s
 i386/x86-64-reg.s
-i386/x86-64-rtm.s
 i386/x86_64.s
 i386/x86-64-segment.s
 i386/x86-64-segovr.s
 i386/x86-64-sib.s
-i386/x86-64-simd.s
 i386/x86-64-size-5.s
-i386/x86-64-sm3.s
 i386/x86-64-sse2avx.s
 i386/x86-64-sse3.s
-i386/x86-64-sse4_1.s
-i386/x86-64-sse4_2.s
 i386/x86-64-sse-noavx.s
 i386/x86-64-suffix.s
 i386/x86-64-sysenter-amd.s
