@@ -559,7 +559,7 @@ fn run_pass(
                                 *(&mut cur_off) += 1;
                             }
                         }
-                        Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, v, size),
+                        Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, v, size, backend.endianness() == object::Endianness::Big),
                     }
                 }
             }
@@ -739,7 +739,7 @@ fn run_pass(
                                             cur_off += 1;
                                         }
                                     }
-                                    Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, *v, *size),
+                                    Some(v) => emit_field(sections, cur_sect, &mut cur_off, &mut fixups, *v, *size, backend.endianness() == object::Endianness::Big),
                                 }
                             }
                         }
@@ -1064,13 +1064,14 @@ fn insn_raw_fixup(fixups: &mut Vec<Fixup>, sections: &mut [Section], cur_sect: u
 }
 
 /// Emits one data field of `size` bytes, recording a fixup when the value
-/// is not a plain constant.
-fn emit_field(sections: &mut [Section], sect: usize, cur_off: &mut i64, fixups: &mut Vec<Fixup>, val: RValue, size: u8) {
+/// is not a plain constant. Constants land in target byte order.
+fn emit_field(sections: &mut [Section], sect: usize, cur_off: &mut i64, fixups: &mut Vec<Fixup>, val: RValue, size: u8, big_endian: bool) {
     let data = &mut sections[sect].data;
     match &val {
         RValue::Const(v) => {
             for i in 0..size as u16 {
-                data.push((v >> (i * 8)) as u8);
+                let shift = if big_endian { (size as u16 - 1 - i) * 8 } else { i * 8 };
+                data.push((v >> shift) as u8);
             }
         }
         v => {

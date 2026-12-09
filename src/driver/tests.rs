@@ -1702,6 +1702,29 @@ assert!(parse(&["-fintegrated-as", "-fno-integrated-as", "a.c"])
 }
 
 #[test]
+fn integrated_as_ppc64_assembles_s() {
+    let dir = std::env::temp_dir().join(format!("glcc-ia-ppc64-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = dir.join("ia.s");
+    std::fs::write(&s, ".text\n.globl f\nf:\taddi 3,4,5\n\tblr\n").unwrap();
+    let obj = dir.join("ia.o");
+    let out = assemble_in_process(s.as_os_str(), &obj, Target::PPC64);
+    assert!(out.is_ok(), "{out:?}");
+    let bytes = std::fs::read(&obj).unwrap();
+    assert_eq!(&bytes[..4], &[0x7f, b'E', b'L', b'F']);
+    let file = object::File::parse(&*bytes).unwrap();
+    assert_eq!(file.architecture(), object::Architecture::PowerPc64);
+    // The PS3 target assembles through the same encoder with its
+    // own ELF identity.
+    let obj3 = dir.join("ia3.o");
+    let out3 = assemble_in_process(s.as_os_str(), &obj3, Target::PS3);
+    assert!(out3.is_ok(), "{out3:?}");
+    let bytes3 = std::fs::read(&obj3).unwrap();
+    assert_eq!(bytes3[7], 0x66, "EI_OSABI for CellOS Lv-2");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn integrated_as_assembles_s_and_generated_text() {
 // Raw .s through the in-process assembler (the file is GAS syntax).
 let dir = std::env::temp_dir().join(format!("glcc-ia-{}", std::process::id()));

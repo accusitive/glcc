@@ -65,6 +65,23 @@ pub enum FieldLayout {
     /// Scaled load/store field relocating against a GOT entry
     /// (`ldr x, [x, :got_lo12:sym]`).
     A64GotLo12,
+    // PowerPC64. All fields sit in the low halfword of a big-endian
+    // instruction word (`at` is the instruction offset, 0).
+    /// I-form branch: imm24 at bits 25..2 (b/bl), signed, scaled by 4.
+    PpcRel24,
+    /// BC-form branch: imm14 at bits 15..2 (bc/beq/...), signed, scaled by 4.
+    PpcRel14,
+    /// D-form low half: imm16 at bits 15..0 (`sym@l`, R_PPC64_ADDR16_LO).
+    PpcAddr16Lo,
+    /// D-form adjusted high half (`sym@ha`, R_PPC64_ADDR16_HA).
+    PpcAddr16Ha,
+    /// D-form high half (`sym@hi`, R_PPC64_ADDR16_HI).
+    PpcAddr16Hi,
+    /// D-form plain imm16 against a symbol (R_PPC64_ADDR16).
+    PpcAddr16,
+    /// DS-form displacement: imm16 at bits 15..0 holds disp[15:2]
+    /// shifted left 2 (`ld sym(rA)`, R_PPC64_ADDR16_DS).
+    PpcAddr16Ds,
 }
 
 pub struct FixupReq {
