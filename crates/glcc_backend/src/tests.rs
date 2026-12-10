@@ -183,13 +183,14 @@ fn emit_options_default_to_the_host_target() {
 fn builtins_expose_enabled_adapters_in_preference_order() {
     let registry = Registry::with_builtins();
 
-    let mut expected = Vec::new();
-    #[cfg(feature = "cranelift")]
-    expected.push("cranelift");
-    #[cfg(feature = "native")]
-    expected.push("native");
-    #[cfg(feature = "template")]
-    expected.push("template");
+    let expected = vec![
+        #[cfg(feature = "cranelift")]
+        "cranelift",
+        #[cfg(feature = "native")]
+        "native",
+        #[cfg(feature = "template")]
+        "template",
+    ];
 
     assert_eq!(registry.iter().map(MirBackend::name).collect::<Vec<_>>(), expected);
     for name in &expected {
@@ -331,7 +332,9 @@ mod native_adapter {
 
     #[test]
     fn rejects_exception_handling_on_other_arches() {
-        let error = NativeBackend.emit(&eh_module(), &EmitOptions::new(Target::AARCH64)).expect_err("EH is unsupported on aarch64");
+        let error = NativeBackend
+            .emit(&eh_module(), &EmitOptions::new(Target::AARCH64))
+            .expect_err("EH is unsupported on aarch64");
         assert!(error.contains("exception handling"), "{error}");
     }
 }

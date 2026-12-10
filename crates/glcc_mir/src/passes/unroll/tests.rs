@@ -52,16 +52,7 @@ fn counted_loop_with(start: i128, bound: i128, body_on_true: bool) -> (Module, F
     } else {
         (IcmpPred::Sge, exit, exit_args, body, body_args)
     };
-    let cond = emit(
-        &mut func,
-        header,
-        InstKind::Icmp {
-            pred,
-            lhs: i,
-            rhs: bound,
-        },
-        Ty::Bool,
-    );
+    let cond = emit(&mut func, header, InstKind::Icmp { pred, lhs: i, rhs: bound }, Ty::Bool);
     func.blocks[header].term = Some(Terminator::CondBr {
         cond,
         then_block,

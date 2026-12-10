@@ -67,7 +67,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             let addr1 = self.scaled_index_addr(func, frame, b_slot, idx1, &fe::parse::Ty::LongLong, elem_size, lane_ty.clone()).0;
             let from0 = self.load(func, frame, addr0, lane_ty.clone(), false);
             let from1 = self.load(func, frame, addr1, lane_ty.clone(), false);
-            let val = self.emit(func, frame, mir::InstKind::Select { cond: in_v0, then_val: from0, else_val: from1 }, lane_ty.clone());
+            let val = self.emit(
+                func,
+                frame,
+                mir::InstKind::Select {
+                    cond: in_v0,
+                    then_val: from0,
+                    else_val: from1,
+                },
+                lane_ty.clone(),
+            );
             let dst = self.iconst(func, 64, i128::from(lane));
             let out_addr = self.scaled_index_addr(func, frame, out_slot, dst, &fe::parse::Ty::LongLong, elem_size, lane_ty.clone()).0;
             self.store(func, frame, out_addr, val, false);
@@ -103,44 +112,45 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 a_val
             };
             let total_lanes = shape.lanes * if args.len() > 1 { 2 } else { 1 };
-            let lanes: SmallVec<[u8; 8]> = indices
-                .iter()
-                .map(|i| if *i >= 0 && *i <= i128::from(total_lanes) { *i as u8 } else { 0 })
-                .collect();
+            let lanes: SmallVec<[u8; 8]> = indices.iter().map(|i| if *i >= 0 && *i <= i128::from(total_lanes) { *i as u8 } else { 0 }).collect();
             self.emit(func, frame, mir::InstKind::ShuffleVector { lhs: a_val, rhs: b_val, lanes }, mir_ty)
         } else {
-        let elem_size = shape.elem_mir.size_bytes();
-        let a_val = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-        let a_slot = self.alloca(func, frame, lower_ty(&args[0].ty, self.sema, self.interner));
-        self.store(func, frame, a_slot, a_val, false);
-        let b_slot = if args.len() > 1 {
-            let b_val = self.expr_value(module, func, frame, funcs, externs, globals, &args[1]);
-            let b_slot = self.alloca(func, frame, lower_ty(&args[1].ty, self.sema, self.interner));
-            self.store(func, frame, b_slot, b_val, false);
-            b_slot
-        } else {
-            a_slot
-        };
-        let out_slot = self.alloca(func, frame, mir_ty.clone());
-        let total_lanes = shape.lanes as u64 * if args.len() > 1 { 2 } else { 1 };
-        for (lane, idx) in indices.iter().enumerate() {
-            let val = if *idx >= 0 && (*idx as u64) < total_lanes {
-                let (slot, within) = if (*idx as u64) < shape.lanes as u64 {
-                    (a_slot, *idx as u64)
-                } else {
-                    (b_slot, *idx as u64 - shape.lanes as u64)
-                };
-                let sel = self.iconst(func, 64, within as i128);
-                let addr = self.scaled_index_addr(func, frame, slot, sel, &fe::parse::Ty::LongLong, elem_size, shape.elem_mir.clone()).0;
-                self.load(func, frame, addr, shape.elem_mir.clone(), false)
+            let elem_size = shape.elem_mir.size_bytes();
+            let a_val = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
+            let a_slot = self.alloca(func, frame, lower_ty(&args[0].ty, self.sema, self.interner));
+            self.store(func, frame, a_slot, a_val, false);
+            let b_slot = if args.len() > 1 {
+                let b_val = self.expr_value(module, func, frame, funcs, externs, globals, &args[1]);
+                let b_slot = self.alloca(func, frame, lower_ty(&args[1].ty, self.sema, self.interner));
+                self.store(func, frame, b_slot, b_val, false);
+                b_slot
             } else {
-                self.undef_value(func, shape.elem_mir.clone())
+                a_slot
             };
-            let dst = self.iconst(func, 64, lane as i128);
-            let out_addr = self.scaled_index_addr(func, frame, out_slot, dst, &fe::parse::Ty::LongLong, elem_size, shape.elem_mir.clone()).0;
-            self.store(func, frame, out_addr, val, false);
-        }
-        self.load(func, frame, out_slot, mir_ty, false)
+            let out_slot = self.alloca(func, frame, mir_ty.clone());
+            let total_lanes = shape.lanes as u64 * if args.len() > 1 { 2 } else { 1 };
+            for (lane, idx) in indices.iter().enumerate() {
+                let val = if *idx >= 0 && (*idx as u64) < total_lanes {
+                    let (slot, within) = if (*idx as u64) < shape.lanes as u64 {
+                        (a_slot, *idx as u64)
+                    } else {
+                        (b_slot, *idx as u64 - shape.lanes as u64)
+                    };
+                    let sel = self.iconst(func, 64, within as i128);
+                    let addr = self
+                        .scaled_index_addr(func, frame, slot, sel, &fe::parse::Ty::LongLong, elem_size, shape.elem_mir.clone())
+                        .0;
+                    self.load(func, frame, addr, shape.elem_mir.clone(), false)
+                } else {
+                    self.undef_value(func, shape.elem_mir.clone())
+                };
+                let dst = self.iconst(func, 64, lane as i128);
+                let out_addr = self
+                    .scaled_index_addr(func, frame, out_slot, dst, &fe::parse::Ty::LongLong, elem_size, shape.elem_mir.clone())
+                    .0;
+                self.store(func, frame, out_addr, val, false);
+            }
+            self.load(func, frame, out_slot, mir_ty, false)
         }
     }
 }

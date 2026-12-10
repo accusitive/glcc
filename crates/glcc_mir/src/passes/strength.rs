@@ -136,8 +136,20 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
     }
     let (back_args, latch_arm) = match &func.blocks[latch].term {
         Some(Terminator::Br { dest, args }) if *dest == header => (args.clone(), LatchArm::Br),
-        Some(Terminator::CondBr { then_block, else_block, then_args, else_args, .. }) if *then_block == header && *else_block != header => (then_args.clone(), LatchArm::CondBrThen),
-        Some(Terminator::CondBr { then_block, else_block, then_args: _, else_args, .. }) if *else_block == header && *then_block != header => (else_args.clone(), LatchArm::CondBrElse),
+        Some(Terminator::CondBr {
+            then_block,
+            else_block,
+            then_args,
+            else_args,
+            ..
+        }) if *then_block == header && *else_block != header => (then_args.clone(), LatchArm::CondBrThen),
+        Some(Terminator::CondBr {
+            then_block,
+            else_block,
+            then_args: _,
+            else_args,
+            ..
+        }) if *else_block == header && *then_block != header => (else_args.clone(), LatchArm::CondBrElse),
         _ => return false,
     };
     if back_args.len() != func.blocks[header].params.len() {
@@ -212,7 +224,10 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
             continue;
         }
         let ty = func.values[addr].ty.clone();
-        match families.iter_mut().find(|f: &&mut Family| f.root == aff.root && f.root_int == aff.root_int && f.inv == aff.inv && f.coeff == aff.iv_coeff && f.ty == ty) {
+        match families
+            .iter_mut()
+            .find(|f: &&mut Family| f.root == aff.root && f.root_int == aff.root_int && f.inv == aff.inv && f.coeff == aff.iv_coeff && f.ty == ty)
+        {
             Some(f) => {
                 f.base_off = f.base_off.min(aff.base_off);
                 f.addrs.push((addr, aff.base_off));
@@ -249,9 +264,13 @@ fn try_reduce(func: &mut Function, dom: &DomInfo, header: Block, set: &HashSet<B
         let nparams = func.blocks[header].params.len();
         let ok = match &func.blocks[pred].term {
             Some(Terminator::Br { dest, args }) => *dest == header && args.len() == nparams,
-            Some(Terminator::CondBr { then_block, else_block, then_args, else_args, .. }) => {
-                (*then_block != header || then_args.len() == nparams) && (*else_block != header || else_args.len() == nparams)
-            }
+            Some(Terminator::CondBr {
+                then_block,
+                else_block,
+                then_args,
+                else_args,
+                ..
+            }) => (*then_block != header || then_args.len() == nparams) && (*else_block != header || else_args.len() == nparams),
             Some(Terminator::Invoke { normal, normal_args, .. }) => *normal == header && normal_args.len() == nparams,
             _ => false,
         };
@@ -421,11 +440,7 @@ fn offset_value(func: &mut Function, addr: Value, phi: Value, delta: Value, ty: 
         loc: None,
     });
     func.values[ptr].def = Def::Inst(i3);
-    let pos = func.blocks[block]
-        .insts
-        .iter()
-        .position(|&i| i == def_inst)
-        .expect("defining inst is in its block");
+    let pos = func.blocks[block].insts.iter().position(|&i| i == def_inst).expect("defining inst is in its block");
     for (n, inst) in [i1, i2, i3].iter().enumerate() {
         func.blocks[block].insts.insert(pos + 1 + n, *inst);
     }
@@ -438,10 +453,13 @@ fn offset_value(func: &mut Function, addr: Value, phi: Value, delta: Value, ty: 
 fn append_inits(func: &mut Function, pred: Block, header: Block, iv_index: usize, families: &[Family], new_params: &[Value]) {
     let arm_ivs: Vec<Option<Value>> = match &func.blocks[pred].term {
         Some(Terminator::Br { dest, args }) if *dest == header => vec![Some(args[iv_index])],
-        Some(Terminator::CondBr { then_block, else_block, then_args, else_args, .. }) => vec![
-            (then_block == &header).then(|| then_args[iv_index]),
-            (else_block == &header).then(|| else_args[iv_index]),
-        ],
+        Some(Terminator::CondBr {
+            then_block,
+            else_block,
+            then_args,
+            else_args,
+            ..
+        }) => vec![(then_block == &header).then(|| then_args[iv_index]), (else_block == &header).then(|| else_args[iv_index])],
         Some(Terminator::Invoke { normal, normal_args, .. }) if *normal == header => vec![Some(normal_args[iv_index])],
         _ => vec![],
     };
@@ -455,7 +473,13 @@ fn append_inits(func: &mut Function, pred: Block, header: Block, iv_index: usize
             let inits = arm_iter.next().expect("one arm");
             args.extend(inits);
         }
-        Some(Terminator::CondBr { then_block, else_block, then_args, else_args, .. }) => {
+        Some(Terminator::CondBr {
+            then_block,
+            else_block,
+            then_args,
+            else_args,
+            ..
+        }) => {
             if then_block == &header {
                 let inits = arm_iter.next().expect("then arm");
                 then_args.extend(inits);

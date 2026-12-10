@@ -1,8 +1,8 @@
 use super::*;
-use smallvec::smallvec;
 use crate::ir::{Const, Terminator};
 use crate::ty::{FloatKind, GepIndex, Signature};
 use crate::verify::verify_func;
+use smallvec::smallvec;
 
 fn param(func: &mut Function, block: Block, ty: Ty, index: u32) -> Value {
     let v = func.values.push(ValueData {
@@ -71,12 +71,44 @@ fn four_lane_add() -> (Function, Block, Value, Value) {
     let src = param(&mut func, entry, Ty::ptr(Ty::int(32)), 0);
     let dst = param(&mut func, entry, Ty::ptr(Ty::int(32)), 1);
     for i in 0u64..4 {
-        let from = emit(&mut func, entry, InstKind::GetElementPtr { base: src, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::int(32)));
-        let to = emit(&mut func, entry, InstKind::GetElementPtr { base: dst, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::int(32)));
-        let loaded = emit(&mut func, entry, InstKind::Load { addr: from, flags: MemFlags::plain() }, Ty::int(32));
+        let from = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: src,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
+        let to = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: dst,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
+        let loaded = emit(
+            &mut func,
+            entry,
+            InstKind::Load {
+                addr: from,
+                flags: MemFlags::plain(),
+            },
+            Ty::int(32),
+        );
         let one = iconst(&mut func, 32, 1);
         let bumped = emit(&mut func, entry, InstKind::Add(loaded, one), Ty::int(32));
-        emit_unit(&mut func, entry, InstKind::Store { addr: to, val: bumped, flags: MemFlags::plain() });
+        emit_unit(
+            &mut func,
+            entry,
+            InstKind::Store {
+                addr: to,
+                val: bumped,
+                flags: MemFlags::plain(),
+            },
+        );
     }
     func.blocks[entry].term = Some(Terminator::Return { val: None });
     (func, entry, src, dst)
@@ -104,10 +136,42 @@ fn eight_lanes_form_two_groups() {
     let src = param(&mut func, entry, Ty::ptr(Ty::int(32)), 0);
     let dst = param(&mut func, entry, Ty::ptr(Ty::int(32)), 1);
     for i in 0u64..8 {
-        let from = emit(&mut func, entry, InstKind::GetElementPtr { base: src, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::int(32)));
-        let to = emit(&mut func, entry, InstKind::GetElementPtr { base: dst, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::int(32)));
-        let loaded = emit(&mut func, entry, InstKind::Load { addr: from, flags: MemFlags::plain() }, Ty::int(32));
-        emit_unit(&mut func, entry, InstKind::Store { addr: to, val: loaded, flags: MemFlags::plain() });
+        let from = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: src,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
+        let to = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: dst,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
+        let loaded = emit(
+            &mut func,
+            entry,
+            InstKind::Load {
+                addr: from,
+                flags: MemFlags::plain(),
+            },
+            Ty::int(32),
+        );
+        emit_unit(
+            &mut func,
+            entry,
+            InstKind::Store {
+                addr: to,
+                val: loaded,
+                flags: MemFlags::plain(),
+            },
+        );
     }
     func.blocks[entry].term = Some(Terminator::Return { val: None });
     assert!(run(&mut func));
@@ -121,8 +185,24 @@ fn one_splat_covers_repeated_stores() {
     let dst = param(&mut func, entry, Ty::ptr(Ty::int(32)), 0);
     let x = param(&mut func, entry, Ty::int(32), 1);
     for i in 0u64..4 {
-        let to = emit(&mut func, entry, InstKind::GetElementPtr { base: dst, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::int(32)));
-        emit_unit(&mut func, entry, InstKind::Store { addr: to, val: x, flags: MemFlags::plain() });
+        let to = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: dst,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
+        emit_unit(
+            &mut func,
+            entry,
+            InstKind::Store {
+                addr: to,
+                val: x,
+                flags: MemFlags::plain(),
+            },
+        );
     }
     func.blocks[entry].term = Some(Terminator::Return { val: None });
     assert!(run(&mut func));
@@ -141,13 +221,37 @@ fn reversed_seed_order_splices_after_address_def() {
     let dst = param(&mut func, entry, Ty::ptr(Ty::int(64)), 0);
     let x = param(&mut func, entry, Ty::int(64), 1);
     // Higher offset first, then address math and the lower-offset store.
-    let hi = emit(&mut func, entry, InstKind::GetElementPtr { base: dst, indices: smallvec![GepIndex::ConstIndex(2)] }, Ty::ptr(Ty::int(64)));
-    emit_unit(&mut func, entry, InstKind::Store { addr: hi, val: x, flags: MemFlags::plain() });
+    let hi = emit(
+        &mut func,
+        entry,
+        InstKind::GetElementPtr {
+            base: dst,
+            indices: smallvec![GepIndex::ConstIndex(2)],
+        },
+        Ty::ptr(Ty::int(64)),
+    );
+    emit_unit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: hi,
+            val: x,
+            flags: MemFlags::plain(),
+        },
+    );
     let eight = iconst(&mut func, 64, 8);
     let base = emit(&mut func, entry, InstKind::PtrToInt(dst), Ty::int(64));
     let sum = emit(&mut func, entry, InstKind::Add(base, eight), Ty::int(64));
     let lo = emit(&mut func, entry, InstKind::IntToPtr(sum), Ty::ptr(Ty::int(64)));
-    emit_unit(&mut func, entry, InstKind::Store { addr: lo, val: x, flags: MemFlags::plain() });
+    emit_unit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: lo,
+            val: x,
+            flags: MemFlags::plain(),
+        },
+    );
     func.blocks[entry].term = Some(Terminator::Return { val: None });
 
     assert!(run(&mut func));
@@ -173,10 +277,42 @@ fn non_adjacent_stores_stay_scalar() {
     let dst = param(&mut func, entry, Ty::ptr(Ty::int(32)), 1);
     // Stride 8 bytes: no run of adjacent i32 lanes.
     for i in 0u64..4 {
-        let from = emit(&mut func, entry, InstKind::GetElementPtr { base: src, indices: smallvec![GepIndex::ConstIndex(i * 2)] }, Ty::ptr(Ty::int(32)));
-        let to = emit(&mut func, entry, InstKind::GetElementPtr { base: dst, indices: smallvec![GepIndex::ConstIndex(i * 2)] }, Ty::ptr(Ty::int(32)));
-        let loaded = emit(&mut func, entry, InstKind::Load { addr: from, flags: MemFlags::plain() }, Ty::int(32));
-        emit_unit(&mut func, entry, InstKind::Store { addr: to, val: loaded, flags: MemFlags::plain() });
+        let from = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: src,
+                indices: smallvec![GepIndex::ConstIndex(i * 2)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
+        let to = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: dst,
+                indices: smallvec![GepIndex::ConstIndex(i * 2)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
+        let loaded = emit(
+            &mut func,
+            entry,
+            InstKind::Load {
+                addr: from,
+                flags: MemFlags::plain(),
+            },
+            Ty::int(32),
+        );
+        emit_unit(
+            &mut func,
+            entry,
+            InstKind::Store {
+                addr: to,
+                val: loaded,
+                flags: MemFlags::plain(),
+            },
+        );
     }
     func.blocks[entry].term = Some(Terminator::Return { val: None });
     assert!(!run(&mut func));
@@ -190,16 +326,48 @@ fn mixed_ops_stay_scalar() {
     let src = param(&mut func, entry, Ty::ptr(Ty::int(32)), 0);
     let dst = param(&mut func, entry, Ty::ptr(Ty::int(32)), 1);
     for i in 0u64..4 {
-        let from = emit(&mut func, entry, InstKind::GetElementPtr { base: src, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::int(32)));
-        let to = emit(&mut func, entry, InstKind::GetElementPtr { base: dst, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::int(32)));
-        let loaded = emit(&mut func, entry, InstKind::Load { addr: from, flags: MemFlags::plain() }, Ty::int(32));
+        let from = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: src,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
+        let to = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: dst,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
+        let loaded = emit(
+            &mut func,
+            entry,
+            InstKind::Load {
+                addr: from,
+                flags: MemFlags::plain(),
+            },
+            Ty::int(32),
+        );
         let one = iconst(&mut func, 32, 1);
         let mixed = if i % 2 == 0 {
             emit(&mut func, entry, InstKind::Add(loaded, one), Ty::int(32))
         } else {
             emit(&mut func, entry, InstKind::Sub(loaded, one), Ty::int(32))
         };
-        emit_unit(&mut func, entry, InstKind::Store { addr: to, val: mixed, flags: MemFlags::plain() });
+        emit_unit(
+            &mut func,
+            entry,
+            InstKind::Store {
+                addr: to,
+                val: mixed,
+                flags: MemFlags::plain(),
+            },
+        );
     }
     func.blocks[entry].term = Some(Terminator::Return { val: None });
     assert!(!run(&mut func));
@@ -215,16 +383,64 @@ fn interleaved_read_blocks_the_group() {
     let dst = param(&mut func, entry, Ty::ptr(Ty::int(32)), 1);
     let mut addrs = Vec::new();
     for i in 0u64..4 {
-        let to = emit(&mut func, entry, InstKind::GetElementPtr { base: dst, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::int(32)));
+        let to = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: dst,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
         addrs.push(to);
     }
     let x = param(&mut func, entry, Ty::int(32), 2);
     // Store order: lanes 0, 2, read of lane 2, lanes 1, 3.
-    emit_unit(&mut func, entry, InstKind::Store { addr: addrs[0], val: x, flags: MemFlags::plain() });
-    emit_unit(&mut func, entry, InstKind::Store { addr: addrs[2], val: x, flags: MemFlags::plain() });
-    let peeked = emit(&mut func, entry, InstKind::Load { addr: addrs[2], flags: MemFlags::plain() }, Ty::int(32));
-    emit_unit(&mut func, entry, InstKind::Store { addr: addrs[1], val: x, flags: MemFlags::plain() });
-    emit_unit(&mut func, entry, InstKind::Store { addr: addrs[3], val: x, flags: MemFlags::plain() });
+    emit_unit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: addrs[0],
+            val: x,
+            flags: MemFlags::plain(),
+        },
+    );
+    emit_unit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: addrs[2],
+            val: x,
+            flags: MemFlags::plain(),
+        },
+    );
+    let peeked = emit(
+        &mut func,
+        entry,
+        InstKind::Load {
+            addr: addrs[2],
+            flags: MemFlags::plain(),
+        },
+        Ty::int(32),
+    );
+    emit_unit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: addrs[1],
+            val: x,
+            flags: MemFlags::plain(),
+        },
+    );
+    emit_unit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: addrs[3],
+            val: x,
+            flags: MemFlags::plain(),
+        },
+    );
     func.blocks[entry].term = Some(Terminator::Return { val: Some(peeked) });
     assert!(!run(&mut func));
     let _ = src;
@@ -243,15 +459,55 @@ fn call_between_seeds_blocks_global_group() {
     let callee = crate::ir::Func::from_usize(0);
     let mut addrs = Vec::new();
     for i in 0u64..4 {
-        let to = emit(&mut func, entry, InstKind::GetElementPtr { base, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::int(32)));
+        let to = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
         addrs.push(to);
     }
     let x = iconst(&mut func, 32, 7);
-    emit_unit(&mut func, entry, InstKind::Store { addr: addrs[0], val: x, flags: MemFlags::plain() });
-    emit_unit(&mut func, entry, InstKind::Store { addr: addrs[1], val: x, flags: MemFlags::plain() });
+    emit_unit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: addrs[0],
+            val: x,
+            flags: MemFlags::plain(),
+        },
+    );
+    emit_unit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: addrs[1],
+            val: x,
+            flags: MemFlags::plain(),
+        },
+    );
     emit_unit(&mut func, entry, InstKind::Call { callee, args: smallvec![] });
-    emit_unit(&mut func, entry, InstKind::Store { addr: addrs[2], val: x, flags: MemFlags::plain() });
-    emit_unit(&mut func, entry, InstKind::Store { addr: addrs[3], val: x, flags: MemFlags::plain() });
+    emit_unit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: addrs[2],
+            val: x,
+            flags: MemFlags::plain(),
+        },
+    );
+    emit_unit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: addrs[3],
+            val: x,
+            flags: MemFlags::plain(),
+        },
+    );
     func.blocks[entry].term = Some(Terminator::Return { val: None });
     assert!(!run(&mut func));
 }
@@ -263,7 +519,15 @@ fn volatile_store_breaks_the_run() {
     let dst = param(&mut func, entry, Ty::ptr(Ty::int(32)), 0);
     let x = param(&mut func, entry, Ty::int(32), 1);
     for i in 0u64..4 {
-        let to = emit(&mut func, entry, InstKind::GetElementPtr { base: dst, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::int(32)));
+        let to = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: dst,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::int(32)),
+        );
         let mut flags = MemFlags::plain();
         flags.volatile = i == 1;
         emit_unit(&mut func, entry, InstKind::Store { addr: to, val: x, flags });
@@ -279,12 +543,47 @@ fn float_lanes_vectorize() {
     let src = param(&mut func, entry, Ty::ptr(Ty::Float(FloatKind::F32)), 0);
     let dst = param(&mut func, entry, Ty::ptr(Ty::Float(FloatKind::F32)), 1);
     for i in 0u64..4 {
-        let from = emit(&mut func, entry, InstKind::GetElementPtr { base: src, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::Float(FloatKind::F32)));
-        let to = emit(&mut func, entry, InstKind::GetElementPtr { base: dst, indices: smallvec![GepIndex::ConstIndex(i)] }, Ty::ptr(Ty::Float(FloatKind::F32)));
-        let loaded = emit(&mut func, entry, InstKind::Load { addr: from, flags: MemFlags::plain() }, Ty::Float(FloatKind::F32));
-        let half = func.push_const(Const::Float { kind: FloatKind::F32, bits: (0.5f32).to_bits() as u128 });
+        let from = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: src,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::Float(FloatKind::F32)),
+        );
+        let to = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: dst,
+                indices: smallvec![GepIndex::ConstIndex(i)],
+            },
+            Ty::ptr(Ty::Float(FloatKind::F32)),
+        );
+        let loaded = emit(
+            &mut func,
+            entry,
+            InstKind::Load {
+                addr: from,
+                flags: MemFlags::plain(),
+            },
+            Ty::Float(FloatKind::F32),
+        );
+        let half = func.push_const(Const::Float {
+            kind: FloatKind::F32,
+            bits: (0.5f32).to_bits() as u128,
+        });
         let scaled = emit(&mut func, entry, InstKind::FMul(loaded, half), Ty::Float(FloatKind::F32));
-        emit_unit(&mut func, entry, InstKind::Store { addr: to, val: scaled, flags: MemFlags::plain() });
+        emit_unit(
+            &mut func,
+            entry,
+            InstKind::Store {
+                addr: to,
+                val: scaled,
+                flags: MemFlags::plain(),
+            },
+        );
     }
     func.blocks[entry].term = Some(Terminator::Return { val: None });
     assert!(run(&mut func));

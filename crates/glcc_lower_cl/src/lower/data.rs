@@ -132,4 +132,3 @@ pub(crate) fn write_const(bytes: &mut [u8], off: usize, c: &mir::Const) {
         }
     }
 }
-

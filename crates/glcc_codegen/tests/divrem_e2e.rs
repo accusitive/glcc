@@ -53,7 +53,13 @@ fn urem_then_udiv_of_same_dividend_executes() {
     std::fs::write(dir.join("main.c"), MAIN_C).unwrap();
     let exe = dir.join("divrem");
     let status = std::process::Command::new("cc")
-        .args(["-O2", dir.join("main.c").to_str().unwrap(), dir.join("rev.o").to_str().unwrap(), "-o", exe.to_str().unwrap()])
+        .args([
+            "-O2",
+            dir.join("main.c").to_str().unwrap(),
+            dir.join("rev.o").to_str().unwrap(),
+            "-o",
+            exe.to_str().unwrap(),
+        ])
         .status()
         .expect("spawn cc");
     assert!(status.success(), "link failed");

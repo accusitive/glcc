@@ -10,10 +10,30 @@ use super::regs;
 use super::tables::{Op, op_id};
 
 enum Deferred {
-    StorePiece { src: VReg, class: crate::machine::RegClass, slot: u32, off: i64, shift_bits: i64 },
-    LoadScalar { dst: VReg, ty: Ty, disp: i64 },
-    CopyStack { slot: u32, disp: i64, off: i64, len: u64, align: u64 },
-    VariadicAggregate { slot: u32, start: i64, chunks: usize },
+    StorePiece {
+        src: VReg,
+        class: crate::machine::RegClass,
+        slot: u32,
+        off: i64,
+        shift_bits: i64,
+    },
+    LoadScalar {
+        dst: VReg,
+        ty: Ty,
+        disp: i64,
+    },
+    CopyStack {
+        slot: u32,
+        disp: i64,
+        off: i64,
+        len: u64,
+        align: u64,
+    },
+    VariadicAggregate {
+        slot: u32,
+        start: i64,
+        chunks: usize,
+    },
 }
 
 pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
@@ -48,10 +68,10 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         // area on a 16-byte boundary (even slot); scalar-only
         // variadics keep the unrounded slot (see ppu-lv2-gcc dumps
         // for f1/vsum in docs/ps3.md).
-        let fetches_vector = mir.insts.iter().any(|i| {
-            matches!(&i.kind, glcc_mir::InstKind::VaArg { .. })
-                && i.result.is_some_and(|r| super::vmx::is_vector(&mir.values[r].ty))
-        });
+        let fetches_vector = mir
+            .insts
+            .iter()
+            .any(|i| matches!(&i.kind, glcc_mir::InstKind::VaArg { .. }) && i.result.is_some_and(|r| super::vmx::is_vector(&mir.values[r].ty)));
         if fetches_vector {
             final_slot = final_slot.div_ceil(2) * 2;
         }

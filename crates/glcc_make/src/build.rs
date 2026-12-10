@@ -324,11 +324,11 @@ impl<'a> Builder<'a> {
     fn plan_from_rule(&self, target: &str, rule: &Rule) -> Plan {
         let mut prereqs = rule.prereqs.clone();
         let mut stem = String::new();
-        if let Some(pattern) = &rule.static_pattern {
-            if let Some(s) = pattern_match(pattern, target) {
-                stem = s;
-                prereqs = prereqs.iter().map(|p| substitute_percent(p, &stem)).collect();
-            }
+        if let Some(pattern) = &rule.static_pattern
+            && let Some(s) = pattern_match(pattern, target)
+        {
+            stem = s;
+            prereqs = prereqs.iter().map(|p| substitute_percent(p, &stem)).collect();
         }
         if stem.is_empty() {
             stem = self.explicit_stem(target);
@@ -376,24 +376,24 @@ impl<'a> Builder<'a> {
             }
         }
 
-        if recipe.is_empty() {
-            if let Some(implicit) = self.find_implicit(target, 0)? {
-                for p in &implicit.prereqs {
-                    if !prereqs.contains(p) {
-                        prereqs.push(p.clone());
-                    }
+        if recipe.is_empty()
+            && let Some(implicit) = self.find_implicit(target, 0)?
+        {
+            for p in &implicit.prereqs {
+                if !prereqs.contains(p) {
+                    prereqs.push(p.clone());
                 }
-                order_only.extend(implicit.order_only);
-                recipe = implicit.rule.recipe.clone();
-                recipe_lines = implicit.rule.recipe_lines.clone();
-                recipe_file = implicit.rule.file.clone();
-                recipe_line = implicit.rule.line;
-                stem = implicit.stem;
-                if grouped_siblings.is_empty() {
-                    grouped_siblings = if implicit.rule.grouped { implicit.rule.targets.clone() } else { Vec::new() };
-                }
-                exists_rule = true;
             }
+            order_only.extend(implicit.order_only);
+            recipe = implicit.rule.recipe.clone();
+            recipe_lines = implicit.rule.recipe_lines.clone();
+            recipe_file = implicit.rule.file.clone();
+            recipe_line = implicit.rule.line;
+            stem = implicit.stem;
+            if grouped_siblings.is_empty() {
+                grouped_siblings = if implicit.rule.grouped { implicit.rule.targets.clone() } else { Vec::new() };
+            }
+            exists_rule = true;
         }
 
         let file_exists = Path::new(target).exists();
@@ -508,10 +508,7 @@ impl<'a> Builder<'a> {
         // replaces this provisional value.
         self.can_make_cache.insert(name.to_string(), false);
         self.can_make_stack.insert(name.to_string());
-        let result = match self.find_implicit(name, depth + 1) {
-            Ok(Some(_)) => true,
-            _ => false,
-        };
+        let result = matches!(self.find_implicit(name, depth + 1), Ok(Some(_)));
         self.can_make_stack.remove(name);
         self.can_make_cache.insert(name.to_string(), result);
         result
@@ -778,12 +775,12 @@ fn split_prefixes(line: &str) -> (String, &str) {
     let mut rest = line.trim_start();
     let mut prefixes = String::new();
     loop {
-        if let Some(c) = rest.chars().next() {
-            if matches!(c, '@' | '-' | '+') {
-                prefixes.push(c);
-                rest = &rest[c.len_utf8()..];
-                continue;
-            }
+        if let Some(c) = rest.chars().next()
+            && matches!(c, '@' | '-' | '+')
+        {
+            prefixes.push(c);
+            rest = &rest[c.len_utf8()..];
+            continue;
         }
         break;
     }

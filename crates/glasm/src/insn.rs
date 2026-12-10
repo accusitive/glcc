@@ -73,7 +73,7 @@ pub mod op {
     pub const REG8: u64 = REG_GPR | BITS8;
     pub const REG_HIGH: u64 = REG8 | RN_NZERO | (1 << (18 + 3));
 
-    pub const MEM_OFFS: u64 = (1 << (18 + 0)) | MEMORY;
+    pub const MEM_OFFS: u64 = (1 << 18) | MEMORY;
     pub const IP_REL: u64 = (1 << (18 + 1)) | MEMORY;
     pub const RM_L16: u64 = RN_L16 | REGMEM;
     pub const RM_ZERO: u64 = RN_ZERO | REGMEM;
@@ -83,7 +83,7 @@ pub mod op {
     /// RM_SEL: valid segment selector class (added to unsized r/m).
     pub const RM_SEL: u64 = (1 << (18 + 13)) | REGMEM;
 
-    pub const IMM_NORMAL: u64 = (1 << (18 + 0)) | IMMEDIATE;
+    pub const IMM_NORMAL: u64 = (1 << 18) | IMMEDIATE;
     pub const UNITY: u64 = (1 << (18 + 1)) | IMMEDIATE;
     pub const SBYTEWORD: u64 = (1 << (18 + 2)) | IMMEDIATE;
     pub const SBYTEDWORD: u64 = (1 << (18 + 3)) | IMMEDIATE;
@@ -225,7 +225,12 @@ pub enum SectionFlags {
     /// Zero-initialized thread-local data (ELF `.tbss`, `SHT_NOBITS`
     /// with `SHF_TLS`).
     TlsBss,
-    Custom { write: bool, exec: bool, nobits: bool, align: Option<u64> },
+    Custom {
+        write: bool,
+        exec: bool,
+        nobits: bool,
+        align: Option<u64>,
+    },
 }
 
 #[derive(Clone, Debug)]

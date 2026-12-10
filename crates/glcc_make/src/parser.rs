@@ -105,7 +105,7 @@ impl Make {
             let line = raw.strip_suffix('\n').unwrap_or(raw);
             let line = line.strip_suffix('\r').unwrap_or(line);
 
-            let active = conds.last().map_or(true, |f| f.active);
+            let active = conds.last().is_none_or(|f| f.active);
 
             let trimmed_start = line.trim_start();
             if let Some(kind) = conditional_kind(trimmed_start) {
@@ -720,18 +720,17 @@ impl Make {
         };
         let idx = self.db.add_rule(rule);
 
-        if !self.parsing_builtin {
-            if self.db.default_goal.is_none() {
-                if let Some(first) = targets.iter().find(|t| !t.starts_with('.') || t.contains('/')) {
-                    self.db.default_goal = Some(first.clone());
-                }
-            }
+        if !self.parsing_builtin
+            && self.db.default_goal.is_none()
+            && let Some(first) = targets.iter().find(|t| !t.starts_with('.') || t.contains('/'))
+        {
+            self.db.default_goal = Some(first.clone());
         }
         Ok(Some(idx))
     }
 
     fn handle_conditional(&mut self, kind: CondKind, line: &str, conds: &mut Vec<CondFrame>) -> Result<(), String> {
-        let parent_active = conds.last().map_or(true, |f| f.active);
+        let parent_active = conds.last().is_none_or(|f| f.active);
         match kind {
             CondKind::Ifeq | CondKind::Ifneq => {
                 let rest = strip_directive(line, if kind == CondKind::Ifeq { "ifeq" } else { "ifneq" });
@@ -928,13 +927,17 @@ fn parse_quoted(text: &str) -> Option<(String, &str)> {
 fn definition_header(line: &str) -> Option<String> {
     let mut text = line;
     loop {
+        let mut stripped = false;
         for prefix in ["override", "export", "private"] {
             if let Some(after) = strip_keyword(text, prefix) {
                 text = after;
-                continue;
+                stripped = true;
+                break;
             }
         }
-        break;
+        if !stripped {
+            break;
+        }
     }
     if text == "define" || text.starts_with("define ") || text.starts_with("define\t") {
         return Some(text.to_string());

@@ -1,6 +1,6 @@
 use glcc_mir::{Function, Inst, InstKind, Value};
 
-use crate::machine::{MemOperand, MInst, Operand, PReg, Reg, SymOperand, SymTarget, VReg, Width};
+use crate::machine::{MInst, MemOperand, Operand, PReg, Reg, SymOperand, SymTarget, VReg, Width};
 use crate::sel::{FuncSel, is_f64, is_wide_float, result_vreg, single_operand, single_value};
 
 use super::tables::{Op, op_id};
@@ -22,7 +22,13 @@ fn is_f80(mir: &Function, v: Value) -> bool {
 }
 
 fn slot_mem(slot: u32) -> MemOperand {
-    MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None }
+    MemOperand {
+        base: Some(Reg::FI(slot)),
+        index: None,
+        scale: 0,
+        disp: 0,
+        sym: None,
+    }
 }
 
 /// Spill a wide-float value into a fresh 16-byte frame slot, returning
@@ -30,17 +36,29 @@ fn slot_mem(slot: u32) -> MemOperand {
 /// every pointer-taking helper call goes through one of these.
 fn spill_wide(sel: &mut FuncSel, v: VReg) -> u32 {
     let slot = sel.slot(16, 16);
-    sel.emit(MInst::new(op_id(Op::MovupsS), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(slot_mem(slot))]));
+    sel.emit(MInst::new(
+        op_id(Op::MovupsS),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(slot_mem(slot))],
+    ));
     slot
 }
 
 fn load_wide(sel: &mut FuncSel, dst: VReg, slot: u32) {
-    sel.emit(MInst::new(op_id(Op::MovupsL), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot))]));
+    sel.emit(MInst::new(
+        op_id(Op::MovupsL),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot))],
+    ));
 }
 
 fn slot_addr(sel: &mut FuncSel, slot: u32) -> VReg {
     let vr = sel.alloc_vreg();
-    sel.emit(MInst::new(sel.isa.lea_op(), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(slot_mem(slot))]));
+    sel.emit(MInst::new(
+        sel.isa.lea_op(),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(slot_mem(slot))],
+    ));
     vr
 }
 
@@ -53,7 +71,11 @@ fn call_helper(sel: &mut FuncSel, name: &'static str, result: Option<(VReg, PReg
     if let Some((dst, preg)) = result {
         ops.push(Operand::FixedReg(Reg::V(dst), preg));
     }
-    ops.push(Operand::Sym(SymOperand { target: SymTarget::Named(name), reloc: crate::machine::RelocKind::Plt32, addend: 0 }));
+    ops.push(Operand::Sym(SymOperand {
+        target: SymTarget::Named(name),
+        reloc: crate::machine::RelocKind::Plt32,
+        addend: 0,
+    }));
     let mut pregs: smallvec::SmallVec<[PReg; 8]> = smallvec::SmallVec::new();
     for (v, preg) in args {
         ops.push(Operand::Reg(Reg::V(*v)));
@@ -94,24 +116,52 @@ pub(super) fn fneg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     if is_wide_float(&mir.values[src_v].ty) {
         let slot = spill_wide(sel, src);
         let hi = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(hi)), Operand::Mem(MemOperand { disp: 8, ..slot_mem(slot) })]));
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(hi)), Operand::Mem(MemOperand { disp: 8, ..slot_mem(slot) })],
+        ));
         let sign = sel.alloc_vreg();
         let bits = 0x8000_0000_0000_0000u64 as i64;
-        sel.emit(MInst::new(sel.isa.const_move_op(bits), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(sign)), Operand::Imm(bits)]));
+        sel.emit(MInst::new(
+            sel.isa.const_move_op(bits),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(sign)), Operand::Imm(bits)],
+        ));
         let flipped = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::XorRR), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(flipped)), Operand::Reg(Reg::V(hi)), Operand::Reg(Reg::V(sign))]));
-        sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(flipped)), Operand::Mem(MemOperand { disp: 8, ..slot_mem(slot) })]));
+        sel.emit(MInst::new(
+            op_id(Op::XorRR),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(flipped)), Operand::Reg(Reg::V(hi)), Operand::Reg(Reg::V(sign))],
+        ));
+        sel.emit(MInst::new(
+            op_id(Op::Store),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(flipped)), Operand::Mem(MemOperand { disp: 8, ..slot_mem(slot) })],
+        ));
         load_wide(sel, dst, slot);
         return true;
     }
     let double = is_f64(mir, src_v);
     let bits: i64 = if double { 0x8000_0000_0000_0000u64 as i64 } else { 0x8000_0000u64 as i64 };
     let gpr = sel.alloc_vreg();
-    sel.emit(MInst::new(sel.isa.const_move_op(bits), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(gpr)), Operand::Imm(bits)]));
+    sel.emit(MInst::new(
+        sel.isa.const_move_op(bits),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(gpr)), Operand::Imm(bits)],
+    ));
     let neg0 = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
-    sel.emit(MInst::new(op_id(Op::MovqG2X), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(neg0)), Operand::Reg(Reg::V(gpr))]));
+    sel.emit(MInst::new(
+        op_id(Op::MovqG2X),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(neg0)), Operand::Reg(Reg::V(gpr))],
+    ));
     let op = if double { Op::SubSD } else { Op::SubSS };
-    sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(neg0)), Operand::Reg(Reg::V(src))]));
+    sel.emit(MInst::new(
+        op_id(op),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(neg0)), Operand::Reg(Reg::V(src))],
+    ));
     true
 }
 
@@ -201,13 +251,29 @@ pub(super) fn wide_float_fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) -> 
             let b_nan = sel.alloc_vreg();
             cmp(sel, "__glccrt_f80_ne", bv, bv, b_nan);
             let unordered = sel.alloc_vreg();
-            sel.emit(MInst::new(op_id(Op::OrRR), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(unordered)), Operand::Reg(Reg::V(a_nan)), Operand::Reg(Reg::V(b_nan))]));
+            sel.emit(MInst::new(
+                op_id(Op::OrRR),
+                Width::W32,
+                smallvec::smallvec![Operand::Reg(Reg::V(unordered)), Operand::Reg(Reg::V(a_nan)), Operand::Reg(Reg::V(b_nan))],
+            ));
             if matches!(pred, glcc_mir::FcmpPred::Uno) {
-                sel.emit(MInst::new(op_id(Op::MovRR), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(unordered))]));
+                sel.emit(MInst::new(
+                    op_id(Op::MovRR),
+                    Width::W32,
+                    smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(unordered))],
+                ));
             } else {
                 let one = sel.alloc_vreg();
-                sel.emit(MInst::new(sel.isa.const_move_op(1), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(one)), Operand::Imm(1)]));
-                sel.emit(MInst::new(op_id(Op::XorRR), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(unordered)), Operand::Reg(Reg::V(one))]));
+                sel.emit(MInst::new(
+                    sel.isa.const_move_op(1),
+                    Width::W32,
+                    smallvec::smallvec![Operand::Reg(Reg::V(one)), Operand::Imm(1)],
+                ));
+                sel.emit(MInst::new(
+                    op_id(Op::XorRR),
+                    Width::W32,
+                    smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(unordered)), Operand::Reg(Reg::V(one))],
+                ));
             }
         }
         _ => {
@@ -248,8 +314,16 @@ fn f128_fcmp(sel: &mut FuncSel, pred: glcc_mir::FcmpPred, av: VReg, bv: VReg, ds
     let ret = sel.isa.abi().ret_reg();
     let cmp = sel.alloc_vreg();
     call_helper(sel, name, Some((cmp, ret)), &[(av, vec_args[0]), (bv, vec_args[1])]);
-    sel.emit(MInst::new(op_id(Op::TestRR), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(cmp)), Operand::Reg(Reg::V(cmp))]));
-    sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc as i64)]));
+    sel.emit(MInst::new(
+        op_id(Op::TestRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(cmp)), Operand::Reg(Reg::V(cmp))],
+    ));
+    sel.emit(MInst::new(
+        op_id(Op::Setcc),
+        Width::W8,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc as i64)],
+    ));
 }
 
 /// Integer/float conversion involving a wide float. F80 rides the
@@ -336,40 +410,24 @@ pub(super) fn wide_float_conv(sel: &mut FuncSel, mir: &Function, inst: Inst) -> 
             let vret = sel.isa.abi().vec_ret_reg();
             match (from, to) {
                 (FloatKind::F32, FloatKind::F80) | (FloatKind::F64, FloatKind::F80) => {
-                    let name = if from == FloatKind::F32 {
-                        "__glccrt_f80_from_f32"
-                    } else {
-                        "__glccrt_f80_from_f64"
-                    };
+                    let name = if from == FloatKind::F32 { "__glccrt_f80_from_f32" } else { "__glccrt_f80_from_f64" };
                     let out = sel.slot(16, 16);
                     let out_addr = slot_addr(sel, out);
                     call_helper(sel, name, None, &[(out_addr, g[0]), (src, varg[0])]);
                     load_wide(sel, dst, out);
                 }
                 (FloatKind::F80, FloatKind::F32) | (FloatKind::F80, FloatKind::F64) => {
-                    let name = if to == FloatKind::F32 {
-                        "__glccrt_f80_to_f32"
-                    } else {
-                        "__glccrt_f80_to_f64"
-                    };
+                    let name = if to == FloatKind::F32 { "__glccrt_f80_to_f32" } else { "__glccrt_f80_to_f64" };
                     let slot = spill_wide(sel, src);
                     let addr = slot_addr(sel, slot);
                     call_helper(sel, name, Some((dst, vret)), &[(addr, g[0])]);
                 }
                 (FloatKind::F32, FloatKind::F128) | (FloatKind::F64, FloatKind::F128) => {
-                    let name = if from == FloatKind::F32 {
-                        "__glcc_extendsftf2"
-                    } else {
-                        "__glcc_extenddftf2"
-                    };
+                    let name = if from == FloatKind::F32 { "__glcc_extendsftf2" } else { "__glcc_extenddftf2" };
                     call_helper(sel, name, Some((dst, vret)), &[(src, varg[0])]);
                 }
                 (FloatKind::F128, FloatKind::F32) | (FloatKind::F128, FloatKind::F64) => {
-                    let name = if to == FloatKind::F32 {
-                        "__glcc_trunctfsf2"
-                    } else {
-                        "__glcc_trunctfdf2"
-                    };
+                    let name = if to == FloatKind::F32 { "__glcc_trunctfsf2" } else { "__glcc_trunctfdf2" };
                     call_helper(sel, name, Some((dst, vret)), &[(src, varg[0])]);
                 }
                 (FloatKind::F80, FloatKind::F128) | (FloatKind::F128, FloatKind::F80) => {
@@ -396,25 +454,41 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
     let dst = result_vreg(sel, mir, inst);
     let (cc1, cc2): (u8, u8) = match pred {
-        glcc_mir::FcmpPred::Eq => (0x4, 0xB),  // e & np
-        glcc_mir::FcmpPred::Ne => (0x5, 0xA),  // ne | p
-        glcc_mir::FcmpPred::Lt => (0x2, 0xB),  // b & np
-        glcc_mir::FcmpPred::Le => (0x6, 0xB),  // be & np
-        glcc_mir::FcmpPred::Gt => (0x7, 0xB),  // a & np
-        glcc_mir::FcmpPred::Ge => (0x3, 0xB),  // ae & np
+        glcc_mir::FcmpPred::Eq => (0x4, 0xB),      // e & np
+        glcc_mir::FcmpPred::Ne => (0x5, 0xA),      // ne | p
+        glcc_mir::FcmpPred::Lt => (0x2, 0xB),      // b & np
+        glcc_mir::FcmpPred::Le => (0x6, 0xB),      // be & np
+        glcc_mir::FcmpPred::Gt => (0x7, 0xB),      // a & np
+        glcc_mir::FcmpPred::Ge => (0x3, 0xB),      // ae & np
         glcc_mir::FcmpPred::Uno => (0xA, u8::MAX), // p
         glcc_mir::FcmpPred::Ord => (0xB, u8::MAX), // np
     };
     if cc2 == u8::MAX {
-        sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc1 as i64)]));
+        sel.emit(MInst::new(
+            op_id(Op::Setcc),
+            Width::W8,
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc1 as i64)],
+        ));
         return;
     }
     let t1 = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(t1)), Operand::Imm(cc1 as i64)]));
+    sel.emit(MInst::new(
+        op_id(Op::Setcc),
+        Width::W8,
+        smallvec::smallvec![Operand::Reg(Reg::V(t1)), Operand::Imm(cc1 as i64)],
+    ));
     let t2 = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(t2)), Operand::Imm(cc2 as i64)]));
+    sel.emit(MInst::new(
+        op_id(Op::Setcc),
+        Width::W8,
+        smallvec::smallvec![Operand::Reg(Reg::V(t2)), Operand::Imm(cc2 as i64)],
+    ));
     let logic = if cc1 == 0x5 { Op::OrRR } else { Op::AndRR };
-    sel.emit(MInst::new(op_id(logic), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(t1)), Operand::Reg(Reg::V(t2))]));
+    sel.emit(MInst::new(
+        op_id(logic),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(t1)), Operand::Reg(Reg::V(t2))],
+    ));
 }
 
 pub(super) fn load_float(sel: &mut FuncSel, mir: &Function, inst: Inst) {

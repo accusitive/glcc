@@ -11,8 +11,8 @@ use cranelift_module::{FuncId, Module};
 
 use glcc_mir as mir;
 
-use crate::abi::{self, SigLayout};
 use super::super::*;
+use crate::abi::{self, SigLayout};
 
 impl<'m> Body<'m> {
     #[allow(clippy::too_many_arguments)]

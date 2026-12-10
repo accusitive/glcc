@@ -188,7 +188,12 @@ fn eh_constructs_dump() {
 
 fn emit_unit(func: &mut Function, block: Block, kind: InstKind) {
     let inst = Inst::from_usize(func.insts.len());
-    func.insts.push(InstData { block, kind, result: None, loc: None });
+    func.insts.push(InstData {
+        block,
+        kind,
+        result: None,
+        loc: None,
+    });
     func.blocks[block].insts.push(inst);
 }
 
@@ -214,21 +219,14 @@ fn find_inline_asm(func: &Function) -> &InstData {
 /// checked on the instruction line inside a minimal parser input.
 fn asm_module_text(func: &Function) -> String {
     let line = asm_line(func, find_inline_asm(func));
-    let param_types: Vec<String> = func.blocks[func.entry]
-        .params
-        .iter()
-        .map(|p| ty_str(&func.values[*p].ty))
-        .collect();
+    let param_types: Vec<String> = func.blocks[func.entry].params.iter().map(|p| ty_str(&func.values[*p].ty)).collect();
     let params: Vec<String> = func.blocks[func.entry]
         .params
         .iter()
         .map(|p| format!("%{}:{}", p.index(), ty_str(&func.values[*p].ty)))
         .collect();
     let params_line = if params.is_empty() { String::new() } else { format!(".params {}\n", params.join(", ")) };
-    format!(
-        ".func @r sig=({}) -> void\n{params_line}b0:\n  {line}\n  ret\n",
-        param_types.join(", ")
-    )
+    format!(".func @r sig=({}) -> void\n{params_line}b0:\n  {line}\n  ret\n", param_types.join(", "))
 }
 
 fn parse_asm(func: &Function) -> Module {
@@ -257,14 +255,18 @@ fn only_inline_asm(module: &Module) -> &AsmBlock {
 
 #[test]
 fn inline_asm_round_trips_every_field() {
-    let struct_ty = Ty::Struct { fields: vec![Ty::int(64), Ty::int(32)], offsets: vec![0, 8], size: 16 };
-    let array_ty = Ty::Array { elem: Box::new(Ty::int(32)), len: 3 };
+    let struct_ty = Ty::Struct {
+        fields: vec![Ty::int(64), Ty::int(32)],
+        offsets: vec![0, 8],
+        size: 16,
+    };
+    let array_ty = Ty::Array {
+        elem: Box::new(Ty::int(32)),
+        len: 3,
+    };
     let vector_ty = Ty::vector_shape(Ty::Float(FloatKind::F32), 4);
     let ptr_ty = Ty::ptr_bits(Ty::int(8), 32);
-    let sig = Signature::new(
-        vec![Ty::int(64), vector_ty.clone(), array_ty.clone(), ptr_ty.clone(), struct_ty.clone()],
-        Ty::Void,
-    );
+    let sig = Signature::new(vec![Ty::int(64), vector_ty.clone(), array_ty.clone(), ptr_ty.clone(), struct_ty.clone()], Ty::Void);
     let (mut f, entry) = Function::new("asm_all", sig);
     let i64_value = param(&mut f, entry, Ty::int(64));
     let vector_value = param(&mut f, entry, vector_ty.clone());
@@ -276,12 +278,48 @@ fn inline_asm_round_trips_every_field() {
     let block = AsmBlock {
         template: template.to_string(),
         operands: vec![
-            AsmOperand { value: i64_value, constraint: "=r".into(), ty: Ty::int(64), tie: None, name: Some("out".into()) },
-            AsmOperand { value: i64_value, constraint: "0".into(), ty: Ty::int(64), tie: Some(0), name: None },
-            AsmOperand { value: vector_value, constraint: "x".into(), ty: vector_ty.clone(), tie: None, name: Some("vec".into()) },
-            AsmOperand { value: array_value, constraint: "m".into(), ty: array_ty.clone(), tie: None, name: None },
-            AsmOperand { value: ptr_value, constraint: "rm".into(), ty: ptr_ty.clone(), tie: None, name: Some("p".into()) },
-            AsmOperand { value: struct_value, constraint: "g".into(), ty: struct_ty.clone(), tie: None, name: None },
+            AsmOperand {
+                value: i64_value,
+                constraint: "=r".into(),
+                ty: Ty::int(64),
+                tie: None,
+                name: Some("out".into()),
+            },
+            AsmOperand {
+                value: i64_value,
+                constraint: "0".into(),
+                ty: Ty::int(64),
+                tie: Some(0),
+                name: None,
+            },
+            AsmOperand {
+                value: vector_value,
+                constraint: "x".into(),
+                ty: vector_ty.clone(),
+                tie: None,
+                name: Some("vec".into()),
+            },
+            AsmOperand {
+                value: array_value,
+                constraint: "m".into(),
+                ty: array_ty.clone(),
+                tie: None,
+                name: None,
+            },
+            AsmOperand {
+                value: ptr_value,
+                constraint: "rm".into(),
+                ty: ptr_ty.clone(),
+                tie: None,
+                name: Some("p".into()),
+            },
+            AsmOperand {
+                value: struct_value,
+                constraint: "g".into(),
+                ty: struct_ty.clone(),
+                tie: None,
+                name: None,
+            },
         ],
         outputs: 1,
         clobbers: vec!["cc".into(), "memory".into(), "xmm0".into()],
@@ -406,7 +444,11 @@ fn indirect_call_dump_shows_signature() {
     emit(
         &mut f,
         entry,
-        InstKind::CallIndirect { callee: fp, args: smallvec::smallvec![arg], sig: call_sig },
+        InstKind::CallIndirect {
+            callee: fp,
+            args: smallvec::smallvec![arg],
+            sig: call_sig,
+        },
         Ty::Void,
     );
     f.blocks[entry].term = Some(Terminator::Return { val: None });

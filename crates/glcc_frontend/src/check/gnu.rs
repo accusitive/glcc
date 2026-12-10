@@ -29,10 +29,7 @@ impl<'a> Sema<'a> {
         Ok(CheckedExpr {
             ty: param,
             span,
-            kind: CheckedExprKind::Bswap {
-                arg: self.alloc(checked),
-                bits,
-            },
+            kind: CheckedExprKind::Bswap { arg: self.alloc(checked), bits },
         })
     }
 
@@ -126,7 +123,7 @@ impl<'a> Sema<'a> {
                 let ty = arg.ty.unqualified().clone();
                 let bits = match ty {
                     Ty::BitInt { width, .. } => width,
-                    ref ty => u32::from(int_type_size(ty, &self.target).expect("unsigned integer has a size")) * 8,
+                    ref ty => int_type_size(ty, &self.target).expect("unsigned integer has a size") * 8,
                 };
                 (ty, bits)
             }
@@ -339,9 +336,7 @@ impl<'a> Sema<'a> {
         Ok(CheckedExpr {
             ty: v0.ty.clone(),
             span,
-            kind: CheckedExprKind::Shuffle {
-                args: self.alloc_slice(checked),
-            },
+            kind: CheckedExprKind::Shuffle { args: self.alloc_slice(checked) },
         })
     }
 
@@ -375,13 +370,18 @@ impl<'a> Sema<'a> {
         }
         let mut indices = Vec::with_capacity(checked.len() - first_idx);
         for arg in &checked[first_idx..] {
-            let crate::eval::Value::Int(idx) = crate::eval::eval_const(arg, self, interner).ok_or_else(|| CompileError::new("`__builtin_shufflevector` indices must be constants", arg.span))? else {
+            let crate::eval::Value::Int(idx) =
+                crate::eval::eval_const(arg, self, interner).ok_or_else(|| CompileError::new("`__builtin_shufflevector` indices must be constants", arg.span))?
+            else {
                 return Err(CompileError::new("`__builtin_shufflevector` indices must be integers", arg.span));
             };
             indices.push(idx);
         }
         Ok(CheckedExpr {
-            ty: Ty::Vector { elem: elem.clone(), len: indices.len() as u32 },
+            ty: Ty::Vector {
+                elem: elem.clone(),
+                len: indices.len() as u32,
+            },
             span,
             kind: CheckedExprKind::ShuffleVector {
                 args: self.alloc_slice(checked[..operand_count].iter().cloned()),
@@ -428,14 +428,7 @@ impl<'a> Sema<'a> {
     /// PowerPC AltiVec intrinsics (`__builtin_vec_*`): shape-checked
     /// here, lowered from the `Altivec` node. Constant lane indices
     /// and perm selectors fold into `aux` at check time.
-    pub(super) fn check_altivec_builtin(
-        &self,
-        op: AltivecOp,
-        name: &str,
-        args: &[Expr<'a>],
-        interner: &Interner,
-        span: Span,
-    ) -> Result<CheckedExpr<'a>, CompileError> {
+    pub(super) fn check_altivec_builtin(&self, op: AltivecOp, name: &str, args: &[Expr<'a>], interner: &Interner, span: Span) -> Result<CheckedExpr<'a>, CompileError> {
         use crate::check::builtins::AltivecOp::*;
         if self.target.arch != crate::target::Arch::Ppc64 {
             return Err(CompileError::new(format!("`{name}` requires a PowerPC64 target"), span));
@@ -522,7 +515,13 @@ impl<'a> Sema<'a> {
                 if size == 0 || 16 % size != 0 {
                     return Err(err("scalar must fill a 16-byte vector"));
                 }
-                (Ty::Vector { elem: Box::new(scalar), len: (16 / size) as u32 }, None)
+                (
+                    Ty::Vector {
+                        elem: Box::new(scalar),
+                        len: (16 / size) as u32,
+                    },
+                    None,
+                )
             }
             SplatVec => {
                 arity(2)?;
@@ -539,7 +538,13 @@ impl<'a> Sema<'a> {
                 }
                 let lanes = (16 / size) as u32;
                 let lane = const_lane(1, lanes)?;
-                (Ty::Vector { elem: Box::new(scalar), len: lanes }, Some(vec![lane]))
+                (
+                    Ty::Vector {
+                        elem: Box::new(scalar),
+                        len: lanes,
+                    },
+                    Some(vec![lane]),
+                )
             }
             Extract => {
                 arity(2)?;
@@ -581,7 +586,13 @@ impl<'a> Sema<'a> {
                     Ty::LongLong => Ty::UnsignedLongLong,
                     other => other.clone(),
                 };
-                (Ty::Vector { elem: Box::new(unsigned), len: lanes }, None)
+                (
+                    Ty::Vector {
+                        elem: Box::new(unsigned),
+                        len: lanes,
+                    },
+                    None,
+                )
             }
             CtF => {
                 // GCC's form takes an optional rounding-mode argument;
@@ -590,7 +601,13 @@ impl<'a> Sema<'a> {
                     return Err(err("takes 1 or 2 arguments"));
                 }
                 let (_, lanes) = vec_shape(0)?;
-                (Ty::Vector { elem: Box::new(Ty::Float), len: lanes }, None)
+                (
+                    Ty::Vector {
+                        elem: Box::new(Ty::Float),
+                        len: lanes,
+                    },
+                    None,
+                )
             }
             CtS | CtU => {
                 if !(1..=2).contains(&checked.len()) {
@@ -611,7 +628,13 @@ impl<'a> Sema<'a> {
             }
             Lvsl | Lvsr => {
                 arity(1)?;
-                (Ty::Vector { elem: Box::new(Ty::UnsignedChar), len: 16 }, None)
+                (
+                    Ty::Vector {
+                        elem: Box::new(Ty::UnsignedChar),
+                        len: 16,
+                    },
+                    None,
+                )
             }
             Ld => {
                 arity(2)?;
@@ -641,7 +664,13 @@ impl<'a> Sema<'a> {
                     Ty::Int
                 };
                 let size = self.type_size(&elem, interner).unwrap_or(4);
-                (Ty::Vector { elem: Box::new(elem), len: (16 / size) as u32 }, Some(vec![n as u32]))
+                (
+                    Ty::Vector {
+                        elem: Box::new(elem),
+                        len: (16 / size) as u32,
+                    },
+                    Some(vec![n as u32]),
+                )
             }
         };
         Ok(CheckedExpr {
@@ -719,14 +748,7 @@ impl<'a> Sema<'a> {
     /// Clang `__builtin_elementwise_*`: the lane-wise operation over
     /// any GNU vector shape, its signedness taken from the element
     /// type (`sqrt` also takes a scalar).
-    pub(super) fn check_elementwise(
-        &self,
-        name: &str,
-        kind: ElementwiseKind,
-        args: &[Expr<'a>],
-        interner: &Interner,
-        span: Span,
-    ) -> Result<CheckedExpr<'a>, CompileError> {
+    pub(super) fn check_elementwise(&self, name: &str, kind: ElementwiseKind, args: &[Expr<'a>], interner: &Interner, span: Span) -> Result<CheckedExpr<'a>, CompileError> {
         let checked = args.iter().map(|a| self.check_expr(a, interner)).collect::<Result<Vec<_>, _>>()?;
         let vector_elem = |c: &CheckedExpr<'a>| match c.ty.unqualified() {
             Ty::Vector { elem, .. } => Some((**elem).clone()),

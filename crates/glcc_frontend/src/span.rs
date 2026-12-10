@@ -287,9 +287,8 @@ impl CompileError {
 pub fn byte_range(source: &str, span: Span) -> Range<usize> {
     fn offset_of(source: &str, ln: u64, col: u64) -> usize {
         let mut off = 0usize;
-        let mut cur_ln = 1u64;
-        for line in source.split_inclusive('\n') {
-            if cur_ln == ln {
+        for (index, line) in source.split_inclusive('\n').enumerate() {
+            if index as u64 + 1 == ln {
                 // `col` counts characters (see the lexer); convert to bytes,
                 // clamped to the visible line (excluding the terminator).
                 let body = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n'));
@@ -298,7 +297,6 @@ pub fn byte_range(source: &str, span: Span) -> Range<usize> {
                 return off + bytes.min(body.len());
             }
             off += line.len();
-            cur_ln += 1;
         }
         source.len()
     }

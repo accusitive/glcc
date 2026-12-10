@@ -79,13 +79,9 @@ pub struct PatternTable {
 /// 64-bit limbs.
 pub fn aggregate_field(ty: &glcc_mir::Ty, index: u32) -> (u64, glcc_mir::Ty) {
     match ty {
-        glcc_mir::Ty::Struct { fields, offsets, .. } => {
-            (*offsets.get(index as usize).expect("aggregate index in range"), fields[index as usize].clone())
-        }
+        glcc_mir::Ty::Struct { fields, offsets, .. } => (*offsets.get(index as usize).expect("aggregate index in range"), fields[index as usize].clone()),
         glcc_mir::Ty::Array { elem, .. } => (elem.size_bytes() * index as u64, (**elem).clone()),
-        glcc_mir::Ty::WideInt { .. } => {
-            (index as u64 * (glcc_mir::ty::LIMB_BITS / 8) as u64, ty.limb_ty(index))
-        }
+        glcc_mir::Ty::WideInt { .. } => (index as u64 * (glcc_mir::ty::LIMB_BITS / 8) as u64, ty.limb_ty(index)),
         other => panic!("glcc native backend: aggregate element through {other:?}"),
     }
 }
@@ -173,12 +169,8 @@ impl<'a> FuncSel<'a> {
         let type_index = |clause: &glcc_mir::LpadClause| -> u32 {
             match clause {
                 glcc_mir::LpadClause::Cleanup => 0,
-                glcc_mir::LpadClause::Catch(global) => {
-                    eh_type_table.iter().position(|entry| entry.as_ref() == Some(global)).map_or(0, |i| i as u32 + 1)
-                }
-                glcc_mir::LpadClause::CatchAll => {
-                    eh_type_table.iter().position(Option::is_none).map_or(0, |i| i as u32 + 1)
-                }
+                glcc_mir::LpadClause::Catch(global) => eh_type_table.iter().position(|entry| entry.as_ref() == Some(global)).map_or(0, |i| i as u32 + 1),
+                glcc_mir::LpadClause::CatchAll => eh_type_table.iter().position(Option::is_none).map_or(0, |i| i as u32 + 1),
             }
         };
         let eh_chains: Vec<SmallVec<[u32; 4]>> = mir
@@ -273,8 +265,6 @@ impl<'a> FuncSel<'a> {
         }
     }
 
-
-
     /// The register holding `v`, creating (and for constants,
     /// materializing in the current block) as needed.
     pub fn value_vreg(&mut self, mir: &Function, v: Value) -> VReg {
@@ -296,7 +286,13 @@ impl<'a> FuncSel<'a> {
                     crate::machine::Width::W64,
                     smallvec![
                         Operand::Reg(Reg::V(vr)),
-                        Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None })
+                        Operand::Mem(crate::machine::MemOperand {
+                            base: Some(Reg::FI(slot)),
+                            index: None,
+                            scale: 0,
+                            disp: 0,
+                            sym: None
+                        })
                     ],
                 ));
                 if self.cur == self.mir_entry {
@@ -351,7 +347,13 @@ impl<'a> FuncSel<'a> {
             ValLoc::Slot(s) => Reg::FI(s),
             ValLoc::Reg(vr) => Reg::V(vr),
         };
-        crate::machine::MemOperand { base: Some(base), index: None, scale: 0, disp: 0, sym: None }
+        crate::machine::MemOperand {
+            base: Some(base),
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: None,
+        }
     }
 
     fn materialize_const(&mut self, mir: &Function, v: Value, dst: VReg) {
@@ -366,7 +368,13 @@ impl<'a> FuncSel<'a> {
                 Width::W64,
                 smallvec![
                     Operand::Reg(Reg::V(dst)),
-                    Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None }),
+                    Operand::Mem(crate::machine::MemOperand {
+                        base: Some(Reg::FI(slot)),
+                        index: None,
+                        scale: 0,
+                        disp: 0,
+                        sym: None
+                    }),
                 ],
             ));
             return;
@@ -393,16 +401,8 @@ impl<'a> FuncSel<'a> {
                 _ => crate::machine::Width::W64,
             };
             let gpr = self.alloc_vreg();
-            self.emit(MInst::new(
-                self.isa.const_move_op(bits),
-                width,
-                smallvec![Operand::Reg(Reg::V(gpr)), Operand::Imm(bits)],
-            ));
-            self.emit(MInst::new(
-                self.isa.gpr_to_vec_op(),
-                width,
-                smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(gpr))],
-            ));
+            self.emit(MInst::new(self.isa.const_move_op(bits), width, smallvec![Operand::Reg(Reg::V(gpr)), Operand::Imm(bits)]));
+            self.emit(MInst::new(self.isa.gpr_to_vec_op(), width, smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(gpr))]));
             return;
         }
         let value = match &mir.values[v].def {
@@ -432,10 +432,7 @@ impl<'a> FuncSel<'a> {
         let zero = self.isa.zero_reg_op();
         let (op, ops) = match zero {
             Some(zero) if value == 0 => (zero, smallvec![Operand::Reg(Reg::V(dst))]),
-            _ => (
-                self.isa.const_move_op(value),
-                smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(value)],
-            ),
+            _ => (self.isa.const_move_op(value), smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(value)]),
         };
         self.emit(MInst::new(op, width, ops));
     }
@@ -569,11 +566,7 @@ impl<'a> FuncSel<'a> {
                 for i in 0..2 {
                     let mut chunk = [0u8; 8];
                     chunk.copy_from_slice(&image[i * 8..i * 8 + 8]);
-                    let value = if self.isa.big_endian() {
-                        i64::from_be_bytes(chunk)
-                    } else {
-                        i64::from_le_bytes(chunk)
-                    };
+                    let value = if self.isa.big_endian() { i64::from_be_bytes(chunk) } else { i64::from_le_bytes(chunk) };
                     let vr = self.alloc_vreg();
                     self.emit(MInst::new(
                         self.isa.const_move_op(value),
@@ -585,7 +578,13 @@ impl<'a> FuncSel<'a> {
                         Width::W64,
                         smallvec![
                             Operand::Reg(Reg::V(vr)),
-                            Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: (i * 8) as i64, sym: None }),
+                            Operand::Mem(crate::machine::MemOperand {
+                                base: Some(Reg::FI(slot)),
+                                index: None,
+                                scale: 0,
+                                disp: (i * 8) as i64,
+                                sym: None
+                            }),
                         ],
                     ));
                 }
@@ -631,7 +630,13 @@ impl<'a> FuncSel<'a> {
                 }
             }
 
-            let base = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+            let base = crate::machine::MemOperand {
+                base: Some(Reg::FI(slot)),
+                index: None,
+                scale: 0,
+                disp: 0,
+                sym: None,
+            };
             let unit = align.min(8) as usize;
             let mut off = 0usize;
             while off < size {
@@ -657,11 +662,7 @@ impl<'a> FuncSel<'a> {
                     _ => Width::W8,
                 };
                 let vr = self.alloc_vreg();
-                self.emit(MInst::new(
-                    self.isa.const_move_op(value),
-                    width,
-                    smallvec![Operand::Reg(Reg::V(vr)), Operand::Imm(value)],
-                ));
+                self.emit(MInst::new(self.isa.const_move_op(value), width, smallvec![Operand::Reg(Reg::V(vr)), Operand::Imm(value)]));
                 self.emit(MInst::new(
                     self.isa.store_op(),
                     width,
@@ -728,7 +729,7 @@ impl<'a> FuncSel<'a> {
 }
 
 /// Select a whole MIR function into machine IR.
-pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool, pic: bool) -> MFunction {
+pub fn select_function(isa: &'static dyn TargetIsa, module: &glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool, pic: bool) -> MFunction {
     let mut sel = FuncSel::new(isa, module, func_id, mir, kernel_code_model, pic);
 
     // Block parameters: every MIR block param gets a vreg up front, so
@@ -1015,9 +1016,7 @@ fn try_pattern(sel: &mut FuncSel, mir: &Function, table: &PatternTable, inst: In
                 continue;
             }
         }
-        if !shape_matches(mir, operands.first().copied(), &p.lhs)
-            || !shape_matches(mir, operands.get(1).copied(), &p.rhs)
-        {
+        if !shape_matches(mir, operands.first().copied(), &p.lhs) || !shape_matches(mir, operands.get(1).copied(), &p.rhs) {
             continue;
         }
         for e in &p.emit {
@@ -1029,7 +1028,8 @@ fn try_pattern(sel: &mut FuncSel, mir: &Function, table: &PatternTable, inst: In
                 EmitWidth::OfOpnd(n) => value_width(&mir.values[operands[n as usize]].ty),
                 EmitWidth::Fixed(w) => w,
             };
-            let slots: SmallVec<[Operand; 4]> = e.slots
+            let slots: SmallVec<[Operand; 4]> = e
+                .slots
                 .iter()
                 .map(|s| match s {
                     SlotSel::Result => {
@@ -1040,8 +1040,7 @@ fn try_pattern(sel: &mut FuncSel, mir: &Function, table: &PatternTable, inst: In
                     SlotSel::OpndImm(i) => {
                         let v = operands[*i as usize];
                         let value = match &mir.values[v].def {
-                            Def::Const(Const::Int { value, .. }) => i64::try_from(*value)
-                                .unwrap_or_else(|_| panic!("glcc native backend: 65+-bit immediate not yet supported")),
+                            Def::Const(Const::Int { value, .. }) => i64::try_from(*value).unwrap_or_else(|_| panic!("glcc native backend: 65+-bit immediate not yet supported")),
                             Def::Const(Const::Null) => 0,
                             d => panic!("glcc native backend: OpndImm on non-constant {d:?}"),
                         };
@@ -1276,7 +1275,12 @@ fn split_critical_edges(f: &mut MFunction) {
             // definition at all (the split edge would carry them into
             // their own defining block), and regalloc2 then reports
             // them as live-in to the entry.
-            let args = f.blocks[bi].insts.last().and_then(|i| i.branch.as_ref()).map(|br| br.args[edge].clone()).unwrap_or_default();
+            let args = f.blocks[bi]
+                .insts
+                .last()
+                .and_then(|i| i.branch.as_ref())
+                .map(|br| br.args[edge].clone())
+                .unwrap_or_default();
             let new: BlockId = f.blocks.len() as u32;
             let mut jmp = MInst::new(OpId::JMP, crate::machine::Width::W64, smallvec![]);
             jmp.branch = Some(crate::machine::BranchInfo {

@@ -94,4 +94,3 @@ fn const_u8(func: &Function, value: Value) -> Option<u8> {
 
 #[cfg(test)]
 mod tests;
-

@@ -1,13 +1,13 @@
 use super::*;
 
-mod scalar;
-mod system;
+mod helpers;
 mod mmx;
-mod sse1;
-mod sse2;
 mod packed_int;
 mod platform;
-mod helpers;
+mod scalar;
+mod sse1;
+mod sse2;
+mod system;
 
 impl<'s, 'i> Lowerer<'s, 'i> {
     /// Lower a GCC x86 `__builtin_ia32_*` call. Pure MIR where the
@@ -38,12 +38,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::Ia32Op::Sfence => self.lower_ia32_scalar(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::NoOperand { .. } => self.lower_ia32_scalar(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::Bsr32 | fe::check::Ia32Op::Bsr64 => self.lower_ia32_scalar(module, func, frame, funcs, externs, globals, op, args, fe_ty),
-            fe::check::Ia32Op::Rol8
-            | fe::check::Ia32Op::Rol16
-            | fe::check::Ia32Op::Ror8
-            | fe::check::Ia32Op::Ror16 => self.lower_ia32_scalar(
-                module, func, frame, funcs, externs, globals, op, args, fe_ty,
-            ),
+            fe::check::Ia32Op::Rol8 | fe::check::Ia32Op::Rol16 | fe::check::Ia32Op::Ror8 | fe::check::Ia32Op::Ror16 => {
+                self.lower_ia32_scalar(module, func, frame, funcs, externs, globals, op, args, fe_ty)
+            }
             fe::check::Ia32Op::AddCarry { .. } => self.lower_ia32_scalar(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::Sbb { .. } => self.lower_ia32_scalar(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::Tzcnt { .. } | fe::check::Ia32Op::Lzcnt { .. } => self.lower_ia32_scalar(module, func, frame, funcs, externs, globals, op, args, fe_ty),

@@ -18,9 +18,9 @@ use crate::common::{err_op, fits_signed, sign_extend as sext};
 use crate::encoding::{Encoded, FieldLayout, FixupReq};
 use crate::expr::{EvalCtx, Expr, ModKind, RValue};
 #[cfg(feature = "text-asm")]
-use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
-#[cfg(feature = "text-asm")]
 use crate::gas::GTok;
+#[cfg(feature = "text-asm")]
+use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
 use object::{Architecture, Endianness};
 use std::collections::HashMap;
 
@@ -285,7 +285,7 @@ fn enc_j(imm21: i64, rd: u8, opc: u32) -> u32 {
 /// CI with a plain 6-bit signed immediate.
 fn enc_ci(funct3: u32, rd_rs1: u8, imm6: i64) -> u32 {
     let imm = imm6 as u32;
-    (funct3 << 13) | (((imm as u32) >> 5 & 1) << 12) | ((rd_rs1 as u32) << 7) | ((imm as u32 & 0x1f) << 2) | OPC_C1
+    (funct3 << 13) | ((imm >> 5 & 1) << 12) | ((rd_rs1 as u32) << 7) | ((imm & 0x1f) << 2) | OPC_C1
 }
 
 /// CI on opcode C2 with a pre-spread field.
@@ -391,7 +391,16 @@ impl Enc {
     }
 
     fn fixup(&mut self, at: usize, size: u8, val: RValue, pcrel: bool, layout: FieldLayout) {
-        self.fixups.push(FixupReq { at, size, val, pcrel, field_kind: 0, rel32s: false, rel_base: 0, layout });
+        self.fixups.push(FixupReq {
+            at,
+            size,
+            val,
+            pcrel,
+            field_kind: 0,
+            rel32s: false,
+            rel_base: 0,
+            layout,
+        });
     }
 }
 
@@ -436,7 +445,7 @@ impl Backend for RiscvBackend {
         for f in &fixups {
             if f.layout == FieldLayout::RvPcrelHi20 {
                 let start = f.offset - f.at as i64;
-                hi_targets.insert((f.section, start), f.val.clone());
+                hi_targets.insert((f.section, start), f.val);
             }
         }
 
@@ -594,7 +603,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
         }
         "j" => {
             expect_ops(ops, 1, mn)?;
-            let target = branch_target(&ops[0].as_expr().unwrap(), ctx)?;
+            let target = branch_target(ops[0].as_expr().unwrap(), ctx)?;
             emit_jal(enc, 0, target, ctx, relax_state)?;
         }
         "jr" => {
@@ -640,7 +649,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
         }
         "beqz" | "bnez" | "blez" | "bgez" | "bltz" | "bgtz" => {
             let rs = one_reg(ops, mn)?;
-            let target = branch_target(&ops[1].as_expr().unwrap(), ctx)?;
+            let target = branch_target(ops[1].as_expr().unwrap(), ctx)?;
             // beqz/bnez/bltz/bgez compare rs against x0 (`bge rs, x0`
             // and friends); blez/bgtz flip the operands.
             let funct3 = match mn {
@@ -658,7 +667,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
                 return Err(err_op(mn));
             };
             let (rs2, rs1) = (*rs2, *rs1);
-            let target = branch_target(&ops[2].as_expr().unwrap(), ctx)?;
+            let target = branch_target(ops[2].as_expr().unwrap(), ctx)?;
             let funct3 = match mn {
                 "bgt" => 4,
                 "ble" => 5,
@@ -734,7 +743,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
                 _ => return Err(format!("{mn}: shift amount must be constant")),
             };
             let (f7, f3, opc) = shift_fields(mn, rv64)?;
-            if shamt < 0 || shamt >= 64 || (mn.ends_with('w') && shamt >= 32) {
+            if !(0..64).contains(&shamt) || (mn.ends_with('w') && shamt >= 32) {
                 return Err(format!("{mn}: shift amount {shamt} out of range"));
             }
             enc.push(enc_r(f7, shamt as u8, rs1, f3, rd, opc));
@@ -784,7 +793,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
         },
         "beq" | "bne" | "blt" | "bge" | "bltu" | "bgeu" => {
             let (rs1, rs2) = two_regs(ops, mn)?;
-            let target = branch_target(&ops[2].as_expr().unwrap(), ctx)?;
+            let target = branch_target(ops[2].as_expr().unwrap(), ctx)?;
             let funct3 = match mn {
                 "beq" => 0,
                 "bne" => 1,
@@ -1219,14 +1228,19 @@ fn emit_addi(enc: &mut Enc, rd: u8, rs1: u8, imm: Imm, _ctx: &EvalCtx) -> Result
             enc.push_c(enc_ci2(3, 2, field));
             return Ok(());
         }
-        if rs1 == 2 && rd != 0 && rd != 2 && *c > 0 && *c < 256 && *c % 4 == 0 {
-            if let Some(rp) = rvc_reg(rd) {
-                // c.addi4spn
-                let imm = *c as u32;
-                let field = (((imm >> 4) & 3) << 11) | (((imm >> 6) & 0xf) << 7) | (((imm >> 2) & 1) << 6) | (((imm >> 3) & 1) << 5);
-                enc.push_c(enc_ciw(0, rp, field));
-                return Ok(());
-            }
+        if rs1 == 2
+            && rd != 0
+            && rd != 2
+            && *c > 0
+            && *c < 256
+            && *c % 4 == 0
+            && let Some(rp) = rvc_reg(rd)
+        {
+            // c.addi4spn
+            let imm = *c as u32;
+            let field = (((imm >> 4) & 3) << 11) | (((imm >> 6) & 0xf) << 7) | (((imm >> 2) & 1) << 6) | (((imm >> 3) & 1) << 5);
+            enc.push_c(enc_ciw(0, rp, field));
+            return Ok(());
         }
     }
     emit_i(enc, rd, rs1, imm, 0x0, OPC_OP_IMM)
@@ -1234,15 +1248,16 @@ fn emit_addi(enc: &mut Enc, rd: u8, rs1: u8, imm: Imm, _ctx: &EvalCtx) -> Result
 
 /// andi with c.andi compression (CB format, *p regs).
 fn emit_andi(enc: &mut Enc, rd: u8, rs1: u8, imm: Imm, _ctx: &EvalCtx) -> Result<(), String> {
-    if let Imm::Const(c) = &imm {
-        if rd == rs1 && *c != 0 && fits_signed(*c, 6) {
-            if let Some(rp) = rvc_reg(rd) {
-                // c.andi: CI with the andi funct2 tag at [11:10].
-                let imm = *c as u32 & 0x3f;
-                enc.push_c((4 << 13) | (0b10 << 10) | (((imm >> 5) & 1) << 12) | ((rp as u32) << 7) | ((imm & 0x1f) << 2) | OPC_C1);
-                return Ok(());
-            }
-        }
+    if let Imm::Const(c) = &imm
+        && rd == rs1
+        && *c != 0
+        && fits_signed(*c, 6)
+        && let Some(rp) = rvc_reg(rd)
+    {
+        // c.andi: CI with the andi funct2 tag at [11:10].
+        let imm = *c as u32 & 0x3f;
+        enc.push_c((4 << 13) | (0b10 << 10) | (((imm >> 5) & 1) << 12) | ((rp as u32) << 7) | ((imm & 0x1f) << 2) | OPC_C1);
+        return Ok(());
     }
     emit_i(enc, rd, rs1, imm, 0x7, OPC_OP_IMM)
 }
@@ -1469,7 +1484,7 @@ fn emit_branch(enc: &mut Enc, funct3: u32, rs1: u8, rs2: u8, target: Imm, ctx: &
 
 fn branch_val(target: &Imm) -> RValue {
     match target {
-        Imm::Fix(v) => v.clone(),
+        Imm::Fix(v) => *v,
         Imm::Const(c) => RValue::Const(*c),
         Imm::PcrelLo(_) => unreachable!("checked by the encoders"),
     }
@@ -1548,22 +1563,26 @@ fn compress_load(enc: &mut Enc, rd: u8, base: u8, disp: i64, funct3: u32) {
         }
         (2, 8..=15) => {
             // c.lw: uimm[5:3]@[12:10], uimm[2]@[6], uimm[6]@[5].
-            if let (Some(rdp), Some(rs1p)) = (rvc_reg(rd), rvc_reg(base)) {
-                if disp >= 0 && (disp & 3) == 0 && disp < 128 {
-                    let u = disp as u32;
-                    let field = (((u >> 3) & 7) << 10) | (((u >> 2) & 1) << 6) | (((u >> 6) & 1) << 5);
-                    replace_with_compressed(enc, enc_cl(2, rdp, field, rs1p));
-                }
+            if let (Some(rdp), Some(rs1p)) = (rvc_reg(rd), rvc_reg(base))
+                && disp >= 0
+                && (disp & 3) == 0
+                && disp < 128
+            {
+                let u = disp as u32;
+                let field = (((u >> 3) & 7) << 10) | (((u >> 2) & 1) << 6) | (((u >> 6) & 1) << 5);
+                replace_with_compressed(enc, enc_cl(2, rdp, field, rs1p));
             }
         }
         (3, 8..=15) => {
             // c.ld: uimm[5:3]@[12:10], uimm[7:6]@[6:5].
-            if let (Some(rdp), Some(rs1p)) = (rvc_reg(rd), rvc_reg(base)) {
-                if disp >= 0 && (disp & 7) == 0 && disp < 256 {
-                    let u = disp as u32;
-                    let field = (((u >> 3) & 7) << 10) | (((u >> 6) & 3) << 6);
-                    replace_with_compressed(enc, enc_cl(3, rdp, field, rs1p));
-                }
+            if let (Some(rdp), Some(rs1p)) = (rvc_reg(rd), rvc_reg(base))
+                && disp >= 0
+                && (disp & 7) == 0
+                && disp < 256
+            {
+                let u = disp as u32;
+                let field = (((u >> 3) & 7) << 10) | (((u >> 6) & 3) << 6);
+                replace_with_compressed(enc, enc_cl(3, rdp, field, rs1p));
             }
         }
         _ => {}
@@ -1619,11 +1638,17 @@ fn emit_store(enc: &mut Enc, ops: &[Operand], funct3: u32, ctx: &EvalCtx) -> Res
             emit_auipc(enc, rt, val, true, ctx)?;
             let word = enc_s(0, rs2, rt, funct3, OPC_STORE);
             enc.bytes.extend_from_slice(&word.to_le_bytes());
-            enc.fixup(4, 4, RValue::SectVal {
+            enc.fixup(
+                4,
+                4,
+                RValue::SectVal {
                     sect: ctx.cur_sect,
                     off: here,
                     sym: None,
-                }, false, FieldLayout::RvPcrelLo12S);
+                },
+                false,
+                FieldLayout::RvPcrelLo12S,
+            );
             Ok(())
         }
         Operand::Reg(_) => Err("store needs a memory operand".into()),
@@ -1651,22 +1676,26 @@ fn compress_store(enc: &mut Enc, rs2: u8, base: u8, disp: i64, funct3: u32) {
         }
         (2, 8..=15) => {
             // c.sw: same field layout as c.lw.
-            if let (Some(rsp), Some(rs1p)) = (rvc_reg(rs2), rvc_reg(base)) {
-                if disp >= 0 && (disp & 3) == 0 && disp < 128 {
-                    let u = disp as u32;
-                    let field = (((u >> 3) & 7) << 10) | (((u >> 2) & 1) << 6) | (((u >> 6) & 1) << 5);
-                    replace_with_compressed(enc, enc_cs(6, rsp, field, rs1p));
-                }
+            if let (Some(rsp), Some(rs1p)) = (rvc_reg(rs2), rvc_reg(base))
+                && disp >= 0
+                && (disp & 3) == 0
+                && disp < 128
+            {
+                let u = disp as u32;
+                let field = (((u >> 3) & 7) << 10) | (((u >> 2) & 1) << 6) | (((u >> 6) & 1) << 5);
+                replace_with_compressed(enc, enc_cs(6, rsp, field, rs1p));
             }
         }
         (3, 8..=15) => {
             // c.sd: same field layout as c.ld.
-            if let (Some(rsp), Some(rs1p)) = (rvc_reg(rs2), rvc_reg(base)) {
-                if disp >= 0 && (disp & 7) == 0 && disp < 256 {
-                    let u = disp as u32;
-                    let field = (((u >> 3) & 7) << 10) | (((u >> 6) & 3) << 6);
-                    replace_with_compressed(enc, enc_cs(7, rsp, field, rs1p));
-                }
+            if let (Some(rsp), Some(rs1p)) = (rvc_reg(rs2), rvc_reg(base))
+                && disp >= 0
+                && (disp & 7) == 0
+                && disp < 256
+            {
+                let u = disp as u32;
+                let field = (((u >> 3) & 7) << 10) | (((u >> 6) & 3) << 6);
+                replace_with_compressed(enc, enc_cs(7, rsp, field, rs1p));
             }
         }
         _ => {}
@@ -1694,7 +1723,7 @@ fn load_const(enc: &mut Enc, reg: u8, value: i64, ctx: &EvalCtx, rv64: bool) -> 
         load_const(enc, reg, up, ctx, rv64)?;
         enc.push(enc_r(0, (shift & 0x3f) as u8, reg, 0x1, reg, OPC_OP_IMM));
         if reg != 0 {
-            let c = (((shift as u32) >> 5) << 12) | ((rd_field(reg)) << 7) | (((shift as u32) & 0x1f) << 2) | OPC_C2;
+            let c = ((shift >> 5) << 12) | ((rd_field(reg)) << 7) | ((shift & 0x1f) << 2) | OPC_C2;
             replace_with_compressed(enc, c);
         }
         if lower != 0 {
@@ -1888,7 +1917,7 @@ fn finalize_fixup(
     }
 }
 
-fn finalize_lo12(data: &mut [u8], f: &Fixup, symbols: &mut Vec<Symbol>, relocs: &mut Vec<Reloc>, relax_sym: usize) -> Result<(), Vec<String>> {
+fn finalize_lo12(data: &mut [u8], f: &Fixup, symbols: &mut [Symbol], relocs: &mut Vec<Reloc>, relax_sym: usize) -> Result<(), Vec<String>> {
     let is_i = f.layout == FieldLayout::RvLo12I;
     match &f.val {
         RValue::Const(c) => {

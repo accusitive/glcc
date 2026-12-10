@@ -12,6 +12,9 @@ use smallvec::smallvec;
 
 use crate::ir::{Alu, Body, Op, Program, RegTy, Src, Stmt, Swizzle, VReg};
 
+/// One multiply term of a dot tree: ((left base, lane), (right base, lane)).
+type LanePair = ((Base, u8), (Base, u8));
+
 /// Fusion peepholes over the built program:
 ///
 /// 1. sink single-use `mov`s into their consumer's operand (source
@@ -34,7 +37,19 @@ fn negate_src(src: Src) -> Src {
     match src {
         Src::VReg { v, swizzle, negate } => Src::VReg { v, swizzle, negate: !negate },
         Src::Input { input, swizzle, negate } => Src::Input { input, swizzle, negate: !negate },
-        Src::Uniform { object, reg, swizzle, negate, rel } => Src::Uniform { object, reg, swizzle, negate: !negate, rel },
+        Src::Uniform {
+            object,
+            reg,
+            swizzle,
+            negate,
+            rel,
+        } => Src::Uniform {
+            object,
+            reg,
+            swizzle,
+            negate: !negate,
+            rel,
+        },
         Src::ConstF32(value) => Src::ConstF32(-value),
         Src::ConstI32(value) => Src::ConstI32(-value),
         Src::Undef => Src::Undef,
@@ -52,11 +67,23 @@ enum Base {
 
 fn src_base(src: &Src) -> Option<(Base, u8)> {
     match src {
-        Src::VReg { v, swizzle: Some(lanes), negate: false } if lanes.len() == 1 => Some((Base::V(*v), lanes[0])),
-        Src::Uniform { object, reg, swizzle: Some(lanes), negate: false, rel: None } if lanes.len() == 1 => {
-            Some((Base::Uniform(*object, *reg), lanes[0]))
-        }
-        Src::Input { input, swizzle: Some(lanes), negate: false } if lanes.len() == 1 => Some((Base::Input(*input), lanes[0])),
+        Src::VReg {
+            v,
+            swizzle: Some(lanes),
+            negate: false,
+        } if lanes.len() == 1 => Some((Base::V(*v), lanes[0])),
+        Src::Uniform {
+            object,
+            reg,
+            swizzle: Some(lanes),
+            negate: false,
+            rel: None,
+        } if lanes.len() == 1 => Some((Base::Uniform(*object, *reg), lanes[0])),
+        Src::Input {
+            input,
+            swizzle: Some(lanes),
+            negate: false,
+        } if lanes.len() == 1 => Some((Base::Input(*input), lanes[0])),
         _ => None,
     }
 }
@@ -113,10 +140,7 @@ fn fuse_body(body: &mut Body, regs: &[RegTy], uses: &HashMap<VReg, u32>, kind: F
             }
             FuseKind::Mad => {
                 let is_mul = |src: &Src| match src {
-                    Src::VReg { v, .. } => by_dst
-                        .get(v)
-                        .is_some_and(|&i| matches!(&body.stmts[i], Stmt::Op(Op { kind: Alu::Mul, .. })))
-                        && uses.get(v).copied().unwrap_or(0) == 1,
+                    Src::VReg { v, .. } => by_dst.get(v).is_some_and(|&i| matches!(&body.stmts[i], Stmt::Op(Op { kind: Alu::Mul, .. }))) && uses.get(v).copied().unwrap_or(0) == 1,
                     _ => false,
                 };
                 let mul_sides: Vec<usize> = srcs.iter().enumerate().filter(|(_, src)| is_mul(src)).map(|(i, _)| i).collect();
@@ -165,9 +189,7 @@ fn fuse_body(body: &mut Body, regs: &[RegTy], uses: &HashMap<VReg, u32>, kind: F
             .stmts
             .iter()
             .filter(|stmt| match stmt {
-                Stmt::Op(Op { dst, kind: Alu::Mov, srcs }) if srcs.len() == 1 && matches!(srcs[0], Src::Undef) => {
-                    !consumed.contains(dst)
-                }
+                Stmt::Op(Op { dst, kind: Alu::Mov, srcs }) if srcs.len() == 1 && matches!(srcs[0], Src::Undef) => !consumed.contains(dst),
                 _ => true,
             })
             .cloned()
@@ -192,7 +214,13 @@ fn whole_src(base: Base, width: u8) -> Src {
     let swizzle = Some((0..width).collect::<Swizzle>());
     match base {
         Base::V(v) => Src::VReg { v, swizzle, negate: false },
-        Base::Uniform(object, reg) => Src::Uniform { object, reg, swizzle, negate: false, rel: None },
+        Base::Uniform(object, reg) => Src::Uniform {
+            object,
+            reg,
+            swizzle,
+            negate: false,
+            rel: None,
+        },
         Base::Input(input) => Src::Input { input, swizzle, negate: false },
     }
 }
@@ -201,13 +229,8 @@ fn whole_src(base: Base, width: u8) -> Src {
 /// needs 3 or 4 single-use terms pairing the same two bases on
 /// distinct lanes.
 #[allow(clippy::type_complexity)]
-fn dot_tree(
-    stmts: &[Stmt],
-    by_dst: &HashMap<VReg, usize>,
-    uses: &HashMap<VReg, u32>,
-    index: usize,
-) -> Option<(u8, Base, Base, Vec<(u8, u8)>)> {
-    let mut terms: Vec<((Base, u8), (Base, u8))> = Vec::new();
+fn dot_tree(stmts: &[Stmt], by_dst: &HashMap<VReg, usize>, uses: &HashMap<VReg, u32>, index: usize) -> Option<(u8, Base, Base, Vec<(u8, u8)>)> {
+    let mut terms: Vec<LanePair> = Vec::new();
     if !collect_terms(stmts, by_dst, uses, index, &mut terms) {
         return None;
     }
@@ -248,13 +271,7 @@ fn dot_tree(
 /// Recursively flatten an add tree into its multiply terms. Every
 /// intermediate node must be single-use; leaves are single-use float
 /// multiplies of one-lane sources.
-fn collect_terms(
-    stmts: &[Stmt],
-    by_dst: &HashMap<VReg, usize>,
-    uses: &HashMap<VReg, u32>,
-    index: usize,
-    terms: &mut Vec<((Base, u8), (Base, u8))>,
-) -> bool {
+fn collect_terms(stmts: &[Stmt], by_dst: &HashMap<VReg, usize>, uses: &HashMap<VReg, u32>, index: usize, terms: &mut Vec<LanePair>) -> bool {
     let (kind, srcs) = match &stmts[index] {
         Stmt::Op(Op { kind, srcs, .. }) => (kind, srcs),
         _ => return false,
@@ -476,17 +493,31 @@ fn compose_src(def: &Src, swizzle: Option<&Swizzle>, negate: bool) -> Src {
         }
     };
     match def {
-        Src::VReg { v, swizzle: def_swizzle, negate: def_negate } => Src::VReg {
+        Src::VReg {
+            v,
+            swizzle: def_swizzle,
+            negate: def_negate,
+        } => Src::VReg {
             v: *v,
             swizzle: composed_swizzle(def_swizzle),
             negate: *def_negate ^ negate,
         },
-        Src::Input { input, swizzle: def_swizzle, negate: def_negate } => Src::Input {
+        Src::Input {
+            input,
+            swizzle: def_swizzle,
+            negate: def_negate,
+        } => Src::Input {
             input: *input,
             swizzle: composed_swizzle(def_swizzle),
             negate: *def_negate ^ negate,
         },
-        Src::Uniform { object, reg, swizzle: def_swizzle, negate: def_negate, rel } => Src::Uniform {
+        Src::Uniform {
+            object,
+            reg,
+            swizzle: def_swizzle,
+            negate: def_negate,
+            rel,
+        } => Src::Uniform {
             object: *object,
             reg: *reg,
             swizzle: composed_swizzle(def_swizzle),

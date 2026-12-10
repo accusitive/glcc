@@ -17,11 +17,10 @@ fn run(cases: &[(&str, &str)]) {
 
 #[test]
 fn ppc64_basic_integer() {
-    run(
-        &[
-            (
-                "d_imm",
-                r"
+    run(&[
+        (
+            "d_imm",
+            r"
         addi 3,4,5
         addis 3,4,-5
         li 3,0x1234
@@ -35,10 +34,10 @@ fn ppc64_basic_integer() {
         andi. 3,4,255
         andis. 3,4,0xff00
         ",
-            ),
-            (
-                "x_arith",
-                r"
+        ),
+        (
+            "x_arith",
+            r"
         add 3,4,5
         subf 3,4,5
         addc. 3,4,5
@@ -51,10 +50,10 @@ fn ppc64_basic_integer() {
         addze 3,4
         subfme. 3,4
         ",
-            ),
-            (
-                "x_logic",
-                r"
+        ),
+        (
+            "x_logic",
+            r"
         and 3,4,5
         or 3,4,5
         xor. 3,4,5
@@ -69,10 +68,10 @@ fn ppc64_basic_integer() {
         neg 3,4
         neg. 3,4
         ",
-            ),
-            (
-                "cmp",
-                r"
+        ),
+        (
+            "cmp",
+            r"
         cmpw 1,3,4
         cmpd 1,3,4
         cmplw 2,3,4
@@ -82,10 +81,10 @@ fn ppc64_basic_integer() {
         cmplwi 2,3,5
         cmpldi 2,3,5
         ",
-            ),
-            (
-                "shifts_rotates",
-                r"
+        ),
+        (
+            "shifts_rotates",
+            r"
         slw 3,4,5
         srw. 3,4,5
         sraw 3,4,5
@@ -112,10 +111,10 @@ fn ppc64_basic_integer() {
         srawi 3,4,5
         sradi 3,4,5
         ",
-            ),
-            (
-                "rotates64",
-                r"
+        ),
+        (
+            "rotates64",
+            r"
         rldicl 3,4,5,6
         rldicr 3,4,5,40
         rldimi 3,4,5,6
@@ -130,18 +129,16 @@ fn ppc64_basic_integer() {
         sldi 3,4,63
         srdi 3,4,63
         ",
-            ),
-        ],
-    );
+        ),
+    ]);
 }
 
 #[test]
 fn ppc64_load_store() {
-    run(
-        &[
-            (
-                "d_form",
-                r"
+    run(&[
+        (
+            "d_form",
+            r"
         ld 3,8(4)
         ldu 3,-16(4)
         std 3,8(4)
@@ -160,10 +157,10 @@ fn ppc64_load_store() {
         stfs 0,8(4)
         stfd 1,-8(4)
         ",
-            ),
-            (
-                "x_form",
-                r"
+        ),
+        (
+            "x_form",
+            r"
         ldx 3,4,5
         lwzx 3,4,5
         lbzx 3,4,5
@@ -183,18 +180,16 @@ fn ppc64_load_store() {
         dcbst 4,5
         dcbf 4,5
         ",
-            ),
-        ],
-    );
+        ),
+    ]);
 }
 
 #[test]
 fn ppc64_branches_fp_spr() {
-    run(
-        &[
-            (
-                "branches",
-                r"
+    run(&[
+        (
+            "branches",
+            r"
         .text
 foo:    b foo
         bl ext
@@ -209,19 +204,19 @@ foo:    b foo
         bge foo
         bc 12,2,foo
         ",
-            ),
-            (
-                "branches_local",
-                r"
+        ),
+        (
+            "branches_local",
+            r"
 1:      b 1b
         bl 1b
         beq 1b
         nop
         ",
-            ),
-            (
-                "fp",
-                r"
+        ),
+        (
+            "fp",
+            r"
         fadd 0,1,2
         fsub. 0,1,2
         fmul 0,1,2
@@ -243,10 +238,10 @@ foo:    b foo
         fcfid 0,1
         mffs 0
         ",
-            ),
-            (
-                "spr_cr",
-                r"
+        ),
+        (
+            "spr_cr",
+            r"
         mflr 3
         mtlr 3
         mfctr 3
@@ -274,18 +269,16 @@ foo:    b foo
         creqv 2,3,4
         nop
         ",
-            ),
-        ],
-    );
+        ),
+    ]);
 }
 
 #[test]
 fn ppc64_relocations() {
-    run(
-        &[
-            (
-                "ha_lo_ext",
-                r"
+    run(&[
+        (
+            "ha_lo_ext",
+            r"
         addi 3,0,ext@ha
         addi 3,3,ext@l
         addis 3,0,ext@ha
@@ -299,20 +292,20 @@ fn ppc64_relocations() {
         .long ext
         .short ext
         ",
-            ),
-            (
-                "global_defined",
-                r"
+        ),
+        (
+            "global_defined",
+            r"
         bl foo
         .globl foo
 foo:    nop
         b foo
         .quad foo
         ",
-            ),
-            (
-                "local_data",
-                r"
+        ),
+        (
+            "local_data",
+            r"
         .data
 sym:    .quad 0
         .text
@@ -321,10 +314,10 @@ sym:    .quad 0
         addi 3,3,sym@l
         .quad sym
         ",
-            ),
-            (
-                "toc_got_tls",
-                r"
+        ),
+        (
+            "toc_got_tls",
+            r"
         ld 3,sym@toc(2)
         std 3,sym@toc(2)
         lwa 3,sym@toc(2)
@@ -351,18 +344,16 @@ sym:    .quad 0
         addi 3,2,sym@toc-16
         ld 3,8+sym@toc(2)
         ",
-            ),
-        ],
-    );
+        ),
+    ]);
 }
 
 #[test]
 fn ppc64_vmx_vsx() {
-    run(
-        &[
-            (
-                "vmx_arith",
-                r"
+    run(&[
+        (
+            "vmx_arith",
+            r"
         vaddubm 30,22,24
         vand 3,4,5
         vor 3,4,5
@@ -391,10 +382,10 @@ fn ppc64_vmx_vsx() {
         dss 3
         dssall
         ",
-            ),
-            (
-                "vsx_arith",
-                r"
+        ),
+        (
+            "vsx_arith",
+            r"
         xsadddp 40,50,60
         xssubsp 40,50,60
         xsmuldp 40,50,60
@@ -418,10 +409,10 @@ fn ppc64_vmx_vsx() {
         xsrqpi 0,12,18,3
         xsrqpxp 0,4,11,0
         ",
-            ),
-            (
-                "vsx_moves_loads",
-                r"
+        ),
+        (
+            "vsx_moves_loads",
+            r"
         lxsdx 40,10,20
         lxvd2x 40,10,20
         lxvdsx 40,10,20
@@ -446,9 +437,8 @@ fn ppc64_vmx_vsx() {
         lxvp 62,-16(0)
         stxvp 8,0(29)
         ",
-            ),
-        ],
-    );
+        ),
+    ]);
 }
 
 /// The PS3 flavor shares the encoder; only the ELF identity differs

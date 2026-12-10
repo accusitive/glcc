@@ -71,7 +71,13 @@ pub fn build(interface: &Interface, module: &Module, func: &Function) -> Result<
             return Err("prism: entry parameters do not match the interface".to_string());
         }
         let sources: Vec<PVal> = (input_index..input_index + count)
-            .map(|i| PVal::Src(Src::Input { input: i, swizzle: None, negate: false }))
+            .map(|i| {
+                PVal::Src(Src::Input {
+                    input: i,
+                    swizzle: None,
+                    negate: false,
+                })
+            })
             .collect();
         env.insert(param, PVal::Agg(sources));
         input_index += count;

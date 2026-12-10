@@ -116,69 +116,86 @@ pub(super) fn select_asm(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             _ => PReg::gpr(11),
         })
         .collect();
-    let probe_of = |i: usize| plan.slots[i].pin.unwrap_or_else(|| {
-        if i < stand_ins.len() {
-            stand_ins[i]
-        } else {
-            PReg::gpr(11)
-        }
-    });
-    let (sym_relocs, side_sections, text_symbols) = match crate::asm::blob_ppc64(&block.template, &plan.slots, &block.labels, block.is_basic, is_goto, unique, &probe_of, sel.isa.asm_arch()) {
-        Ok((_, relocs, sides, text_symbols)) => {
-            let resolve_one = |rel: &crate::asm::FragmentReloc| -> (crate::machine::AsmSymReloc, crate::machine::SymOperand) {
-                let local = rel.local.clone().or_else(|| {
-                    rel.sym
-                        .strip_prefix("<section ")
-                        .and_then(|s| s.strip_suffix('>'))
-                        .map(|s| (s.to_string(), 0))
-                });
-                let reloc = ppc_reloc_kind(rel);
-                if let Some(local) = local {
-                    return (
-                        crate::machine::AsmSymReloc { offset: rel.offset, size: rel.size, pcrel: rel.pcrel, addend: rel.addend, local: Some(local), sym: rel.sym.clone() },
-                        crate::machine::SymOperand { target: crate::machine::SymTarget::Named(FRAG_LOCAL), reloc, addend: 0 },
-                    );
-                }
-                let target = find_module_sym(sel.module, &rel.sym).unwrap_or_else(|| {
-                    crate::machine::SymTarget::Named(Box::leak(rel.sym.clone().into_boxed_str()))
-                });
-                (
-                    crate::machine::AsmSymReloc { offset: rel.offset, size: rel.size, pcrel: rel.pcrel, addend: rel.addend, local: None, sym: rel.sym.clone() },
-                    crate::machine::SymOperand { target, reloc, addend: 0 },
-                )
-            };
-            let resolved = relocs.iter().map(resolve_one).collect();
-            let sides = sides
-                .into_iter()
-                .map(|s| crate::machine::AsmSideSection {
-                    name: s.name,
-                    write: s.write,
-                    exec: s.exec,
-                    nobits: s.nobits,
-                    data: s.data,
-                    relocs: s.relocs.iter().map(resolve_one).collect(),
-                    symbols: s
-                        .symbols
-                        .iter()
-                        .map(|sym| crate::machine::AsmSideSymbol {
-                            name: sym.name.clone(),
-                            value: sym.value,
-                            global: sym.global,
-                            weak: sym.weak,
-                        })
-                        .collect(),
-                })
-                .collect();
-            let text_symbols: Vec<crate::machine::AsmSideSymbol> = text_symbols
-                .into_iter()
-                .map(|sym| crate::machine::AsmSideSymbol { name: sym.name, value: sym.value, global: sym.global, weak: sym.weak })
-                .collect();
-            (resolved, sides, text_symbols)
-        }
-        Err(reason) => panic!("glcc native backend: inline asm cannot be lowered: {reason}
+    let probe_of = |i: usize| plan.slots[i].pin.unwrap_or_else(|| if i < stand_ins.len() { stand_ins[i] } else { PReg::gpr(11) });
+    let (sym_relocs, side_sections, text_symbols) =
+        match crate::asm::blob_ppc64(&block.template, &plan.slots, &block.labels, block.is_basic, is_goto, unique, &probe_of, sel.isa.asm_arch()) {
+            Ok((_, relocs, sides, text_symbols)) => {
+                let resolve_one = |rel: &crate::asm::FragmentReloc| -> (crate::machine::AsmSymReloc, crate::machine::SymOperand) {
+                    let local = rel
+                        .local
+                        .clone()
+                        .or_else(|| rel.sym.strip_prefix("<section ").and_then(|s| s.strip_suffix('>')).map(|s| (s.to_string(), 0)));
+                    let reloc = ppc_reloc_kind(rel);
+                    if let Some(local) = local {
+                        return (
+                            crate::machine::AsmSymReloc {
+                                offset: rel.offset,
+                                size: rel.size,
+                                pcrel: rel.pcrel,
+                                addend: rel.addend,
+                                local: Some(local),
+                                sym: rel.sym.clone(),
+                            },
+                            crate::machine::SymOperand {
+                                target: crate::machine::SymTarget::Named(FRAG_LOCAL),
+                                reloc,
+                                addend: 0,
+                            },
+                        );
+                    }
+                    let target = find_module_sym(sel.module, &rel.sym).unwrap_or_else(|| crate::machine::SymTarget::Named(Box::leak(rel.sym.clone().into_boxed_str())));
+                    (
+                        crate::machine::AsmSymReloc {
+                            offset: rel.offset,
+                            size: rel.size,
+                            pcrel: rel.pcrel,
+                            addend: rel.addend,
+                            local: None,
+                            sym: rel.sym.clone(),
+                        },
+                        crate::machine::SymOperand { target, reloc, addend: 0 },
+                    )
+                };
+                let resolved = relocs.iter().map(resolve_one).collect();
+                let sides = sides
+                    .into_iter()
+                    .map(|s| crate::machine::AsmSideSection {
+                        name: s.name,
+                        write: s.write,
+                        exec: s.exec,
+                        nobits: s.nobits,
+                        data: s.data,
+                        relocs: s.relocs.iter().map(resolve_one).collect(),
+                        symbols: s
+                            .symbols
+                            .iter()
+                            .map(|sym| crate::machine::AsmSideSymbol {
+                                name: sym.name.clone(),
+                                value: sym.value,
+                                global: sym.global,
+                                weak: sym.weak,
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                let text_symbols: Vec<crate::machine::AsmSideSymbol> = text_symbols
+                    .into_iter()
+                    .map(|sym| crate::machine::AsmSideSymbol {
+                        name: sym.name,
+                        value: sym.value,
+                        global: sym.global,
+                        weak: sym.weak,
+                    })
+                    .collect();
+                (resolved, sides, text_symbols)
+            }
+            Err(reason) => panic!(
+                "glcc native backend: inline asm cannot be lowered: {reason}
 TEMPLATE:
-{}", block.template),
-    };
+{}",
+                block.template
+            ),
+        };
     let mut ops: smallvec::SmallVec<[Operand; 4]> = smallvec::smallvec![];
     let mut slot_vregs: Vec<Option<crate::machine::VReg>> = vec![None; plan.slots.len()];
     for i in 0..plan.slots.len() {
@@ -220,7 +237,10 @@ TEMPLATE:
                         .expect("read-modify-write output without `+` or a tied input");
                     sel.value_vreg(mir, tied.value)
                 };
-                let d = if matches!(block.operands[i].ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) | glcc_mir::Ty::Float(glcc_mir::FloatKind::F64)) {
+                let d = if matches!(
+                    block.operands[i].ty,
+                    glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) | glcc_mir::Ty::Float(glcc_mir::FloatKind::F64)
+                ) {
                     sel.alloc_vreg_class(crate::machine::RegClass::Vec)
                 } else if matches!(block.operands[i].ty, glcc_mir::Ty::Vector { .. }) {
                     sel.alloc_vreg_class(crate::machine::RegClass::Vmx)
@@ -238,7 +258,10 @@ TEMPLATE:
                 slot_vregs[i] = Some(d);
             }
             crate::machine::AsmSlotKind::Reg if slot.is_def => {
-                let v = if matches!(block.operands[i].ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) | glcc_mir::Ty::Float(glcc_mir::FloatKind::F64)) {
+                let v = if matches!(
+                    block.operands[i].ty,
+                    glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) | glcc_mir::Ty::Float(glcc_mir::FloatKind::F64)
+                ) {
                     sel.alloc_vreg_class(crate::machine::RegClass::Vec)
                 } else if matches!(block.operands[i].ty, glcc_mir::Ty::Vector { .. }) {
                     sel.alloc_vreg_class(crate::machine::RegClass::Vmx)
@@ -272,11 +295,7 @@ TEMPLATE:
         let src = sel.value_vreg(mir, operand.value);
         let mem = sel.mem_of(mir, block.operands[target].value);
         let (op, width) = store_op_for(&block.operands[target].ty);
-        sel.emit(MInst::new(
-            op_id(op),
-            width,
-            smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(mem)],
-        ));
+        sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(mem)]));
     }
 
     let reg_outputs: Vec<usize> = (0..outputs).filter(|&i| matches!(plan.slots[i].kind, crate::machine::AsmSlotKind::Reg)).collect();
@@ -301,11 +320,7 @@ TEMPLATE:
         let v = slot_vregs[i].expect("register output has a vreg");
         let mem = sel.mem_of(mir, block.operands[i].value);
         let (op, width) = store_op_for(&block.operands[i].ty);
-        sel.emit(MInst::new(
-            op_id(op),
-            width,
-            smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(mem)],
-        ));
+        sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(mem)]));
     }
 
     if is_goto {

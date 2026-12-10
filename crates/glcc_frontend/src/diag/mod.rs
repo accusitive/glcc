@@ -225,8 +225,7 @@ pub fn did_you_mean<'a>(needle: &str, candidates: impl IntoIterator<Item = &'a s
             continue;
         }
         match best {
-            Some((best_distance, best_candidate))
-                if distance > best_distance || (distance == best_distance && candidate >= best_candidate) => {}
+            Some((best_distance, best_candidate)) if distance > best_distance || (distance == best_distance && candidate >= best_candidate) => {}
             _ => best = Some((distance, candidate)),
         }
     }
@@ -263,4 +262,3 @@ fn edit_distance(a: &str, b: &str, limit: usize) -> usize {
 
 #[cfg(test)]
 mod tests;
-

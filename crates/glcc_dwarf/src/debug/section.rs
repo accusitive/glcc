@@ -3,8 +3,8 @@
 
 use std::collections::HashMap;
 
-use gimli::write::{EndianVec, RelocateWriter, Relocation, RelocationTarget, Sections};
 use gimli::SectionId;
+use gimli::write::{EndianVec, RelocateWriter, Relocation, RelocationTarget, Sections};
 use object::write::{Object, SectionKind};
 use object::{RelocationEncoding, RelocationKind};
 
@@ -251,7 +251,12 @@ mod tests {
             size: 2,
             srclocs: vec![SrcLocRow { start: 0, end: 2, loc: row }],
             external: true,
-            params: vec![VarDebug { name: Some("x".into()), decl: Some(at), debug_ty: Some(0), loc: VarLoc::Fbreg(-4) }],
+            params: vec![VarDebug {
+                name: Some("x".into()),
+                decl: Some(at),
+                debug_ty: Some(0),
+                loc: VarLoc::Fbreg(-4),
+            }],
             vars: vec![],
             scopes: vec![],
         });

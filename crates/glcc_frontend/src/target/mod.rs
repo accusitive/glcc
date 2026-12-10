@@ -523,7 +523,16 @@ impl Target {
 
     /// Every target `--target` accepts, in the order error messages
     /// list them.
-    pub const SUPPORTED: &[Target] = &[Target::X86_64, Target::AARCH64, Target::RISCV64, Target::PPC64, Target::PS3, Target::XENON, Target::WINDOWS_X86_64, Target::WINDOWS_X86_64_GNU];
+    pub const SUPPORTED: &[Target] = &[
+        Target::X86_64,
+        Target::AARCH64,
+        Target::RISCV64,
+        Target::PPC64,
+        Target::PS3,
+        Target::XENON,
+        Target::WINDOWS_X86_64,
+        Target::WINDOWS_X86_64_GNU,
+    ];
 
     /// Rust triple (`rustc --target` spelling) naming this target: the
     /// only spelling `--target` accepts, e.g. `x86_64-unknown-linux-gnu`

@@ -38,7 +38,14 @@ pub enum Enc {
     /// the destination.
     SegSelf { seg: u8, disp: i32, reg_slot: u8 },
     /// `opcode /r` plus a 32-bit immediate (three-operand imul).
-    RmI { opc: u8, opc8: u8, dir: Dir, reg_slot: u8, rm_slot: u8, imm_slot: u8 },
+    RmI {
+        opc: u8,
+        opc8: u8,
+        dir: Dir,
+        reg_slot: u8,
+        rm_slot: u8,
+        imm_slot: u8,
+    },
     /// Opcode group with register-or-memory in `rm_slot`, a constant
     /// `digit` in the reg field, and an immediate (0x80/0x81/0x83,
     /// C6/C7 families — see `encode_grp`).
@@ -129,7 +136,10 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                         other => panic!("glcc native backend: asm operand {other:?} was not allocated"),
                     }
                 }
-                let (bytes, relocs, sides, text_symbols) = crate::asm::blob_x86_64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i))
+                let (bytes, relocs, sides, text_symbols) =
+                    crate::asm::blob_x86_64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| {
+                        preg_of(blob, inst, i)
+                    })
                     .unwrap_or_else(|reason| panic!("glcc native backend: inline asm encoding failed: {reason}"));
                 out.bytes.extend_from_slice(&bytes);
                 // The probe at selection time used stand-in registers,
@@ -210,7 +220,13 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
     }
     let enc = &super::tables::ENCODINGS[op_of(inst.op) as usize];
     match *enc {
-        Enc::Rm { opc, opc8, dir, reg_slot, rm_slot } => {
+        Enc::Rm {
+            opc,
+            opc8,
+            dir,
+            reg_slot,
+            rm_slot,
+        } => {
             let reg_field = match dir {
                 Dir::Digit(d) => d,
                 _ => ops_reg(inst, reg_slot),
@@ -224,7 +240,13 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             };
             emit_rm(f, inst, out, &[0x0F, opc], reg_field, rm_slot);
         }
-        Enc::LockRm { opc, opc8, dir, reg_slot, rm_slot } => {
+        Enc::LockRm {
+            opc,
+            opc8,
+            dir,
+            reg_slot,
+            rm_slot,
+        } => {
             let reg_field = match dir {
                 Dir::Digit(d) => d,
                 _ => ops_reg(inst, reg_slot),
@@ -232,7 +254,13 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             // CMPXCHG is 0F-prefixed (B0/B1 select the width).
             emit_rm_locked(f, inst, out, &[0x0F, pick(inst.width, opc, opc8)], reg_field, rm_slot, true);
         }
-        Enc::LockRmPlain { opc, opc8, dir, reg_slot, rm_slot } => {
+        Enc::LockRmPlain {
+            opc,
+            opc8,
+            dir,
+            reg_slot,
+            rm_slot,
+        } => {
             let reg_field = match dir {
                 Dir::Digit(d) => d,
                 _ => ops_reg(inst, reg_slot),
@@ -248,7 +276,14 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             out.bytes.push(0x25); // SIB: no index, disp32 follows
             out.bytes.extend_from_slice(&disp.to_le_bytes());
         }
-        Enc::RmI { opc, dir, reg_slot, rm_slot, imm_slot, .. } => {
+        Enc::RmI {
+            opc,
+            dir,
+            reg_slot,
+            rm_slot,
+            imm_slot,
+            ..
+        } => {
             // imul r, r/m, imm32 (0x69); the imm8 form is a size win we
             // can pick later.
             let reg_field = match dir {
@@ -261,7 +296,13 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             let imm_size = if inst.width == Width::W16 { 2 } else { 4 };
             emit_imm(out, ops_imm(inst, imm_slot), imm_size);
         }
-        Enc::GrpI { opc, opc8, digit, rm_slot, imm_slot } => {
+        Enc::GrpI {
+            opc,
+            opc8,
+            digit,
+            rm_slot,
+            imm_slot,
+        } => {
             encode_grp(f, inst, out, opc, opc8, digit, rm_slot, imm_slot);
         }
         Enc::Grp0 { opc, opc8, digit, rm_slot } => {
@@ -311,7 +352,14 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 Operand::Sym(s) => s.clone(),
                 other => panic!("glcc native backend: symbol immediate slot has {other:?} at encode time"),
             };
-            out.relocs.push(RelocReq { at, size: 4, pcrel: false, addend: 0, local: None, sym });
+            out.relocs.push(RelocReq {
+                at,
+                size: 4,
+                pcrel: false,
+                addend: 0,
+                local: None,
+                sym,
+            });
         }
         Enc::PlusRI { opc, reg_slot, imm_slot } => {
             let hw = ops_reg(inst, reg_slot);
@@ -363,7 +411,13 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             let cc = ops_imm(inst, cc_slot) as u8;
             emit_rm(f, inst, out, &[0x0F, 0x40 + cc], ops_reg(inst, 0), rm_slot);
         }
-        Enc::Sse { prefix, opc, dir, reg_slot, rm_slot } => {
+        Enc::Sse {
+            prefix,
+            opc,
+            dir,
+            reg_slot,
+            rm_slot,
+        } => {
             if prefix != 0 {
                 out.bytes.push(prefix);
             }
@@ -373,14 +427,26 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             };
             emit_rm(f, inst, out, &[0x0F, opc], reg_field, rm_slot);
         }
-        Enc::SseImm { prefix, opc, reg_slot, rm_slot, imm_slot } => {
+        Enc::SseImm {
+            prefix,
+            opc,
+            reg_slot,
+            rm_slot,
+            imm_slot,
+        } => {
             if prefix != 0 {
                 out.bytes.push(prefix);
             }
             emit_rm(f, inst, out, &[0x0F, opc], ops_reg(inst, reg_slot), rm_slot);
             emit_imm(out, ops_imm(inst, imm_slot), 1);
         }
-        Enc::SseGrpI { prefix, opc, digit, rm_slot, imm_slot } => {
+        Enc::SseGrpI {
+            prefix,
+            opc,
+            digit,
+            rm_slot,
+            imm_slot,
+        } => {
             if prefix != 0 {
                 out.bytes.push(prefix);
             }
@@ -396,7 +462,14 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 Some(Operand::Sym(s)) => s.clone(),
                 other => panic!("glcc native backend: call without symbol {other:?}"),
             };
-            out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel: true, addend: -4, local: None, sym });
+            out.relocs.push(RelocReq {
+                at,
+                size: 4,
+                pcrel: true,
+                addend: -4,
+                local: None,
+                sym,
+            });
         }
         Enc::CallRm => {
             let callee = inst
@@ -440,7 +513,7 @@ fn encode_jmp_table(inst: &MInst, out: &mut EncOut) {
     // Layout: 20 bytes of code, then 4-byte entries.
     const CODE: u32 = 20;
     out.bytes.extend_from_slice(&[0x4C, 0x8D, 0x15, 0, 0, 0, 0]); // lea table(%rip), %r10
-    out.bytes[3..7].copy_from_slice(&((CODE as i32 - 7) as i32).to_le_bytes());
+    out.bytes[3..7].copy_from_slice(&(CODE as i32 - 7).to_le_bytes());
 
     let rex = 0x48 | 0x01 | ((idx >> 3) & 1) << 2; // W, B(r11), R(idx)
     out.bytes.extend_from_slice(&[rex, 0x89, 0xC0 | ((idx & 7) << 3) | 3]); // mov %idx, %r11
@@ -471,11 +544,7 @@ fn encode_grp(f: &MFunction, inst: &MInst, out: &mut EncOut, opc: u8, opc8: u8, 
 }
 
 fn pick(width: Width, opc: u8, opc8: u8) -> u8 {
-    if width == Width::W8 {
-        opc8
-    } else {
-        opc
-    }
+    if width == Width::W8 { opc8 } else { opc }
 }
 
 fn ops_reg(inst: &MInst, slot: u8) -> u8 {
@@ -596,8 +665,8 @@ fn emit_mem(f: &MFunction, inst: &MInst, out: &mut EncOut, opcode: &[u8], reg: u
 
     let byte_operand = inst.width == Width::W8 || matches!(op_of(inst.op), Op::Movzx8 | Op::Movsx8);
     let force8 = byte_operand && (reg >= 4 || base_hw.is_some_and(|h| h >= 4) || index_hw.is_some_and(|h| h >= 4));
-    let b = base_hw.is_some_and(|h| rex_bit(h));
-    let x = index_hw.is_some_and(|h| rex_bit(h));
+    let b = base_hw.is_some_and(rex_bit);
+    let x = index_hw.is_some_and(rex_bit);
     let r = rex_bit(reg);
     emit_rex_f(out, inst.width == Width::W64, r, x, b, force8);
 
@@ -645,10 +714,19 @@ fn emit_mem(f: &MFunction, inst: &MInst, out: &mut EncOut, opcode: &[u8], reg: u
                     if let Some(sym) = &m.sym {
                         let (pcrel, addend) = match sym.reloc {
                             crate::machine::RelocKind::SecRel32 => (false, sym.addend),
-                            crate::machine::RelocKind::PcRel32 | crate::machine::RelocKind::Plt32 | crate::machine::RelocKind::GotTpOff | crate::machine::RelocKind::GotPcRel => (true, sym.addend - 4),
+                            crate::machine::RelocKind::PcRel32 | crate::machine::RelocKind::Plt32 | crate::machine::RelocKind::GotTpOff | crate::machine::RelocKind::GotPcRel => {
+                                (true, sym.addend - 4)
+                            }
                             kind => panic!("glcc native backend: {kind:?} field with a base on x86-64"),
                         };
-                        out.relocs.push(RelocReq { at, size: 4, pcrel, addend, local: None, sym: sym.clone() });
+                        out.relocs.push(RelocReq {
+                            at,
+                            size: 4,
+                            pcrel,
+                            addend,
+                            local: None,
+                            sym: sym.clone(),
+                        });
                     }
                 }
             }
@@ -678,7 +756,14 @@ fn emit_sym_disp(out: &mut EncOut, m: &crate::machine::MemOperand) {
             // AArch64-only field shapes never reach the x86-64 encoder.
             _ => panic!("glcc native backend: {kind:?} field on x86-64", kind = sym.reloc),
         };
-        out.relocs.push(RelocReq { at: at as u32, size: 4, pcrel, addend, local: None, sym: sym.clone() });
+        out.relocs.push(RelocReq {
+            at,
+            size: 4,
+            pcrel,
+            addend,
+            local: None,
+            sym: sym.clone(),
+        });
     }
 }
 
@@ -818,20 +903,12 @@ mod tests {
         encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![vec(0), Operand::Reg(Reg::Spill(0))]), &mut out);
         encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::Spill(0)), vec(0)]), &mut out);
         // movups xmm0, [rbp-24]; movups [rbp-24], xmm0
-        assert_eq!(
-            out.bytes,
-            vec![
-                0x0F, 0x10, 0x85, 0xE8, 0xFF, 0xFF, 0xFF, 0x0F, 0x11, 0x85, 0xE8, 0xFF, 0xFF, 0xFF
-            ]
-        );
+        assert_eq!(out.bytes, vec![0x0F, 0x10, 0x85, 0xE8, 0xFF, 0xFF, 0xFF, 0x0F, 0x11, 0x85, 0xE8, 0xFF, 0xFF, 0xFF]);
     }
 
     #[test]
     fn xor_self_zeroes_at_the_instruction_width() {
-        for (width, bytes) in [
-            (Width::W32, vec![0x31, 0xC0]),
-            (Width::W64, vec![0x48, 0x31, 0xC0]),
-        ] {
+        for (width, bytes) in [(Width::W32, vec![0x31, 0xC0]), (Width::W64, vec![0x48, 0x31, 0xC0])] {
             let func = f();
             let mut out = EncOut::new();
             encode(&func, &MInst::new(OpId(16 + Op::XorSelf as u32), width, vec![gpr(0)]), &mut out);

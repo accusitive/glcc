@@ -102,4 +102,3 @@ fn utc_parts(secs: i64) -> Parts {
 
 #[cfg(test)]
 mod tests;
-

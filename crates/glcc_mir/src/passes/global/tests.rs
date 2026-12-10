@@ -539,7 +539,7 @@ fn keeps_invoke_targets_and_remaps_them() {
         normal_args: Default::default(),
         unwind,
     });
-    let keep = module.push_func(keep);
+    let _keep = module.push_func(keep);
 
     assert!(DeadModuleItems.run(&mut module));
     assert_eq!(module.funcs.len(), 2);
@@ -549,8 +549,10 @@ fn keeps_invoke_targets_and_remaps_them() {
     // `dead_fn` (index 0) is gone, so both survivors shift down one.
     let keep = Func::from_usize(1);
     let entry = module.funcs[keep].entry;
-    let Terminator::Invoke { callee: InvokeCallee::Func(target), .. } =
-        module.funcs[keep].blocks[entry].term.clone().unwrap()
+    let Terminator::Invoke {
+        callee: InvokeCallee::Func(target),
+        ..
+    } = module.funcs[keep].blocks[entry].term.clone().unwrap()
     else {
         panic!("the invoke was not remapped");
     };

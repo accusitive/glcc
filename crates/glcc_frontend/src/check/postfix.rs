@@ -3,45 +3,49 @@
 
 use super::*;
 
+/// One checked `_Generic` association: its type-name (`None` for
+/// `default`) and the checked controlling expression.
+type CheckedGenericAssoc<'a> = (Option<Ty>, CheckedExpr<'a>);
+
 impl<'a> Sema<'a> {
     pub(super) fn check_call(&self, func: &Expr<'a>, args: &[Expr<'a>], interner: &Interner, span: Span) -> Result<CheckedExpr<'a>, CompileError> {
         // GCC atomic builtins type-check against their arguments (the
         // types are generic over the pointed-to type), so they check
         // inline instead of resolving to a declared prototype.
-        if let Expr::Ident { name, .. } = func {
-            if let Some(text) = interner.resolve(*name) {
-                // prism (`-fprism`): `tex2D` names a file-scope sampler
-                // resource plus coordinates, checked into its own node.
-                // A user-defined `tex2D` (a defined function) wins.
-                if self.lang.prism && text == "tex2D" && !self.callee_is_defined(*name) {
-                    return self.check_tex2d(args, interner, span);
-                }
-                if text.starts_with("__atomic_") {
-                    return self.check_atomic(text, args, interner, span);
-                }
-                if text.starts_with("__c11_atomic_") {
-                    return self.check_c11_atomic(text, args, interner, span);
-                }
-                // The legacy `__sync` atomics (GCC §7.9.2), which the
-                // docs define in terms of the `__atomic` builtins.
-                if text.starts_with("__sync_")
-                    && let Some(result) = self.check_sync(text, args, interner, span)
-                {
-                    return result;
-                    // Otherwise this is an ordinary function whose
-                    // name merely starts with `__sync_` (the RCU tree
-                    // has one).
-                }
-                // Everything the builtin catalog knows: the compiler
-                // builtins it checks inline, the x86 intrinsic table,
-                // and the generated overflow/elementwise/interlocked
-                // families. Classes lowered later fall through to the
-                // ordinary call path below.
-                if let Some(class) = builtin_class(text)
-                    && let Some(result) = self.check_catalog_builtin(class, text, args, interner, span)
-                {
-                    return result;
-                }
+        if let Expr::Ident { name, .. } = func
+            && let Some(text) = interner.resolve(*name)
+        {
+            // prism (`-fprism`): `tex2D` names a file-scope sampler
+            // resource plus coordinates, checked into its own node.
+            // A user-defined `tex2D` (a defined function) wins.
+            if self.lang.prism && text == "tex2D" && !self.callee_is_defined(*name) {
+                return self.check_tex2d(args, interner, span);
+            }
+            if text.starts_with("__atomic_") {
+                return self.check_atomic(text, args, interner, span);
+            }
+            if text.starts_with("__c11_atomic_") {
+                return self.check_c11_atomic(text, args, interner, span);
+            }
+            // The legacy `__sync` atomics (GCC §7.9.2), which the
+            // docs define in terms of the `__atomic` builtins.
+            if text.starts_with("__sync_")
+                && let Some(result) = self.check_sync(text, args, interner, span)
+            {
+                return result;
+                // Otherwise this is an ordinary function whose
+                // name merely starts with `__sync_` (the RCU tree
+                // has one).
+            }
+            // Everything the builtin catalog knows: the compiler
+            // builtins it checks inline, the x86 intrinsic table,
+            // and the generated overflow/elementwise/interlocked
+            // families. Classes lowered later fall through to the
+            // ordinary call path below.
+            if let Some(class) = builtin_class(text)
+                && let Some(result) = self.check_catalog_builtin(class, text, args, interner, span)
+            {
+                return result;
             }
         }
         let callee = self.decay_checked(self.check_expr(func, interner)?);
@@ -86,11 +90,7 @@ impl<'a> Sema<'a> {
                     // convert the argument to that member type.
                     let target = match param.unqualified() {
                         Ty::Struct(id) if self.structs[id.0 as usize].transparent_union => {
-                            self.structs[id.0 as usize]
-                                .members
-                                .first()
-                                .map(|member| member.ty.clone())
-                                .unwrap_or_else(|| param.clone())
+                            self.structs[id.0 as usize].members.first().map(|member| member.ty.clone()).unwrap_or_else(|| param.clone())
                         }
                         _ => param.clone(),
                     };
@@ -175,15 +175,15 @@ impl<'a> Sema<'a> {
         // struct path; a non-swizzle spelling on a vector gets a
         // prism-specific error instead of "member access requires a
         // struct".
-        if self.lang.prism && !arrow && let Ty::Vector { .. } = checked.ty.unqualified() {
+        if self.lang.prism
+            && !arrow
+            && let Ty::Vector { .. } = checked.ty.unqualified()
+        {
             let text = interner.resolve(field).unwrap_or("");
             match prism::parse_swizzle(text) {
                 Some(lanes) => return self.swizzle_node(checked, &lanes, span),
                 None => {
-                    return Err(CompileError::new(
-                        format!("vectors have no member '{text}'; swizzles use the .xyzw or .rgba lanes"),
-                        span,
-                    ));
+                    return Err(CompileError::new(format!("vectors have no member '{text}'; swizzles use the .xyzw or .rgba lanes"), span));
                 }
             }
         }
@@ -230,16 +230,17 @@ impl<'a> Sema<'a> {
             offset += layout.member_offsets[index];
             let member = &self.structs[cur.0 as usize].members[index];
             if level + 1 == path.len()
-                && let Some(width_expr) = &member.bitfield {
-                    let w = *width_expr;
-                    // The unit byte this field starts in, relative to
-                    // the containing struct: `member_offsets` holds the
-                    // byte of the unit start, and `members` the exact
-                    // bit, keyed by the accessed name.
-                    if let Some(ml) = layout.members.iter().find(|m| m.name == member.name.unwrap()) {
-                        bitfield = Some((ml.bit.unwrap_or(0), w as u32));
-                    }
+                && let Some(width_expr) = &member.bitfield
+            {
+                let w = *width_expr;
+                // The unit byte this field starts in, relative to
+                // the containing struct: `member_offsets` holds the
+                // byte of the unit start, and `members` the exact
+                // bit, keyed by the accessed name.
+                if let Some(ml) = layout.members.iter().find(|m| m.name == member.name.unwrap()) {
+                    bitfield = Some((ml.bit.unwrap_or(0), w as u32));
                 }
+            }
             level_ty = member.ty.clone();
         }
         // C17 §6.3.1.1: a counter-intuitive bit-field's expression
@@ -249,13 +250,14 @@ impl<'a> Sema<'a> {
         // declared type stands (`long l : 40` reads as `long`,
         // matching GCC's full-width value).
         if let Some((_, width)) = &bitfield
-            && *width <= 32 {
-                ty = if ty.is_unsigned_in(self.target.char_signed) {
-                    if *width >= 32 { Ty::UnsignedInt } else { Ty::Int }
-                } else {
-                    Ty::Int
-                };
-            }
+            && *width <= 32
+        {
+            ty = if ty.is_unsigned_in(self.target.char_signed) {
+                if *width >= 32 { Ty::UnsignedInt } else { Ty::Int }
+            } else {
+                Ty::Int
+            };
+        }
         // A member of a `const`-qualified object is itself `const`
         // (C17 §6.7.3p5): `const struct S s; s.x = 1;` fails, as does
         // `p->x = 1;` through a `const struct S *p`.
@@ -364,14 +366,8 @@ impl<'a> Sema<'a> {
     /// first compatible type-name wins, else `default` (which must
     /// exist). Duplicate type-names and a second `default` are
     /// constraint violations.
-    fn check_generic_assocs(
-        &self,
-        ctrl_ty: &Ty,
-        assocs: &[GenericAssoc<'a>],
-        interner: &Interner,
-        span: Span,
-    ) -> Result<(usize, Vec<(Option<Ty>, CheckedExpr<'a>)>), CompileError> {
-        let mut checked: Vec<(Option<Ty>, CheckedExpr<'a>)> = Vec::with_capacity(assocs.len());
+    fn check_generic_assocs(&self, ctrl_ty: &Ty, assocs: &[GenericAssoc<'a>], interner: &Interner, span: Span) -> Result<(usize, Vec<CheckedGenericAssoc<'a>>), CompileError> {
+        let mut checked: Vec<CheckedGenericAssoc<'a>> = Vec::with_capacity(assocs.len());
         let mut default = None;
         let mut selected = None;
         for assoc in assocs {
@@ -476,7 +472,11 @@ impl<'a> Sema<'a> {
                     match crate::eval::eval_const(index, self, interner) {
                         Some(crate::eval::Value::Int(n)) if n >= 0 => {
                             offset = offset
-                                .checked_add((n as u64).checked_mul(elem_size).ok_or_else(|| CompileError::new("cannot compute layout for `offsetof`", *span))?)
+                                .checked_add(
+                                    (n as u64)
+                                        .checked_mul(elem_size)
+                                        .ok_or_else(|| CompileError::new("cannot compute layout for `offsetof`", *span))?,
+                                )
                                 .ok_or_else(|| CompileError::new("cannot compute layout for `offsetof`", *span))?;
                         }
                         // A negative constant index stays rejected like GCC.

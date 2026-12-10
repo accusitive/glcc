@@ -14,7 +14,15 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 return id;
             }
         }
-        module.module.push_extern(name, mir::Signature { params, ret, variadic: false, sret: false })
+        module.module.push_extern(
+            name,
+            mir::Signature {
+                params,
+                ret,
+                variadic: false,
+                sret: false,
+            },
+        )
     }
 
     /// Which `va_*` builtin a call target names, if any.
@@ -132,13 +140,37 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     }
                     dots.push(sum.expect("four lanes produce a dot"));
                 }
-                let splats: Vec<mir::Value> = dots
-                    .into_iter()
-                    .map(|d| self.emit(func, frame, mir::InstKind::Splat(d), v4.clone()))
-                    .collect();
-                let xy = self.emit(func, frame, mir::InstKind::ShuffleVector { lhs: splats[0], rhs: splats[1], lanes: SmallVec::from_slice(&[0, 5]) }, mir::Ty::vector_shape(f32_ty.clone(), 2));
-                let xyz = self.emit(func, frame, mir::InstKind::ShuffleVector { lhs: xy, rhs: splats[2], lanes: SmallVec::from_slice(&[0, 1, 4]) }, mir::Ty::vector_shape(f32_ty.clone(), 3));
-                Some(self.emit(func, frame, mir::InstKind::ShuffleVector { lhs: xyz, rhs: splats[3], lanes: SmallVec::from_slice(&[0, 1, 2, 4]) }, mir_ty.clone()))
+                let splats: Vec<mir::Value> = dots.into_iter().map(|d| self.emit(func, frame, mir::InstKind::Splat(d), v4.clone())).collect();
+                let xy = self.emit(
+                    func,
+                    frame,
+                    mir::InstKind::ShuffleVector {
+                        lhs: splats[0],
+                        rhs: splats[1],
+                        lanes: SmallVec::from_slice(&[0, 5]),
+                    },
+                    mir::Ty::vector_shape(f32_ty.clone(), 2),
+                );
+                let xyz = self.emit(
+                    func,
+                    frame,
+                    mir::InstKind::ShuffleVector {
+                        lhs: xy,
+                        rhs: splats[2],
+                        lanes: SmallVec::from_slice(&[0, 1, 4]),
+                    },
+                    mir::Ty::vector_shape(f32_ty.clone(), 3),
+                );
+                Some(self.emit(
+                    func,
+                    frame,
+                    mir::InstKind::ShuffleVector {
+                        lhs: xyz,
+                        rhs: splats[3],
+                        lanes: SmallVec::from_slice(&[0, 1, 2, 4]),
+                    },
+                    mir_ty.clone(),
+                ))
             }
         }
     }
@@ -273,9 +305,27 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             let ctz = self.emit(func, frame, mir::InstKind::Ctz(value), operand_mir.clone());
             let zero = self.iconst(func, bits, 0);
             let one = self.iconst(func, bits, 1);
-            let is_zero = self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Eq, lhs: value, rhs: zero }, mir::Ty::Bool);
+            let is_zero = self.emit(
+                func,
+                frame,
+                mir::InstKind::Icmp {
+                    pred: mir::IcmpPred::Eq,
+                    lhs: value,
+                    rhs: zero,
+                },
+                mir::Ty::Bool,
+            );
             let plus_one = self.emit(func, frame, mir::InstKind::Add(ctz, one), operand_mir.clone());
-            let raw = self.emit(func, frame, mir::InstKind::Select { cond: is_zero, then_val: zero, else_val: plus_one }, operand_mir.clone());
+            let raw = self.emit(
+                func,
+                frame,
+                mir::InstKind::Select {
+                    cond: is_zero,
+                    then_val: zero,
+                    else_val: plus_one,
+                },
+                operand_mir.clone(),
+            );
             return self.convert(func, frame, raw, &arg.ty, fe_ty);
         }
         // `parity(x)`: `int` 0/1 of the low bit of the popcount.
@@ -346,8 +396,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             ScalarKind::Bswap => mir::InstKind::Bswap(value),
             ScalarKind::Ceil => mir::InstKind::Ceil(value),
             ScalarKind::Floor => mir::InstKind::Floor(value),
-            ScalarKind::Trap | ScalarKind::Sync | ScalarKind::Abs | ScalarKind::Clrsb | ScalarKind::Ffs | ScalarKind::Parity | ScalarKind::Copysign
-            | ScalarKind::Min | ScalarKind::Max | ScalarKind::Sqrt => {
+            ScalarKind::Trap
+            | ScalarKind::Sync
+            | ScalarKind::Abs
+            | ScalarKind::Clrsb
+            | ScalarKind::Ffs
+            | ScalarKind::Parity
+            | ScalarKind::Copysign
+            | ScalarKind::Min
+            | ScalarKind::Max
+            | ScalarKind::Sqrt => {
                 unreachable!("handled above")
             }
         };
@@ -487,5 +545,4 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             self.emit(func, frame, kind, mir_ty.clone())
         }
     }
-
 }

@@ -174,6 +174,9 @@ impl FunctionPass for Slp {
     }
 }
 
+/// One seed store: (position, inst, address, value, flags, offset).
+type StoreSeed = (usize, Inst, Value, Value, MemFlags, u64);
+
 /// Seed runs of consecutive-offset stores, packed into groups and filtered
 /// by the safety check. A store already holding a vector value is not a
 /// seed (no supported element shape), which keeps the pass idempotent.
@@ -195,7 +198,7 @@ fn find_groups(func: &Function, block: Block, insts: &[Inst], escapes: &[bool]) 
     }
     // Group candidate seeds by object and element type, then find runs of
     // consecutive offsets inside each.
-    let mut by_key: HashMap<(Object, Ty), Vec<(usize, Inst, Value, Value, MemFlags, u64)>> = HashMap::new();
+    let mut by_key: HashMap<(Object, Ty), Vec<StoreSeed>> = HashMap::new();
     for (pos, inst, addr, val, flags) in stores {
         let Some((object, Some(offset))) = resolve(func, addr) else { continue };
         let elem = func.values[val].ty.clone();
@@ -206,12 +209,12 @@ fn find_groups(func: &Function, block: Block, insts: &[Inst], escapes: &[bool]) 
         let Some(lanes) = vector_lanes(&elem) else { continue };
         let step = elem.size_bytes();
         group.sort_by_key(|&(_, _, _, _, _, off)| off);
-        let mut run: Vec<(usize, Inst, Value, Value, MemFlags, u64)> = Vec::new();
+        let mut run: Vec<StoreSeed> = Vec::new();
         for entry in group {
-            if let Some(last) = run.last() {
-                if entry.5 != last.5 + step {
-                    chunk_run(func, block, std::mem::take(&mut run), &elem, lanes, &pos_of, &mut candidates);
-                }
+            if let Some(last) = run.last()
+                && entry.5 != last.5 + step
+            {
+                chunk_run(func, block, std::mem::take(&mut run), &elem, lanes, &pos_of, &mut candidates);
             }
             run.push(entry);
         }
@@ -220,14 +223,13 @@ fn find_groups(func: &Function, block: Block, insts: &[Inst], escapes: &[bool]) 
     // A leaf load reading bytes a later seed of the same group writes saw
     // the post-store value; the fresh vector load sees the pre-store one.
     candidates.retain(|group| {
-        group.reads.iter().all(|read| group.writes.iter().all(|write| write.pos >= read.pos || !read.overlaps(write)))
+        group
+            .reads
+            .iter()
+            .all(|read| group.writes.iter().all(|write| write.pos >= read.pos || !read.overlaps(write)))
     });
     // Other accesses in the block decide the rest.
-    let others: Vec<Access> = insts
-        .iter()
-        .enumerate()
-        .filter_map(|(pos, &inst)| inst_access(func, inst, pos))
-        .collect();
+    let others: Vec<Access> = insts.iter().enumerate().filter_map(|(pos, &inst)| inst_access(func, inst, pos)).collect();
     candidates.retain(|group| {
         let own: Vec<Inst> = group.seeds.iter().chain(&group.leaves).copied().collect();
         group.safe_against(&others, escapes, &own)
@@ -249,15 +251,7 @@ fn find_groups(func: &Function, block: Block, insts: &[Inst], escapes: &[bool]) 
 /// Cut one consecutive run into full lane-count chunks, each becoming a
 /// group when its stored values pack.
 #[allow(clippy::type_complexity)]
-fn chunk_run(
-    func: &Function,
-    block: Block,
-    run: Vec<(usize, Inst, Value, Value, MemFlags, u64)>,
-    elem: &Ty,
-    lanes: u32,
-    pos_of: &HashMap<Value, usize>,
-    out: &mut Vec<Group>,
-) {
+fn chunk_run(func: &Function, block: Block, run: Vec<(usize, Inst, Value, Value, MemFlags, u64)>, elem: &Ty, lanes: u32, pos_of: &HashMap<Value, usize>, out: &mut Vec<Group>) {
     for chunk in run.chunks(lanes as usize) {
         if chunk.len() != lanes as usize {
             break;
@@ -318,7 +312,14 @@ fn inst_access(func: &Function, inst: Inst, pos: usize) -> Option<Access> {
         // A call or inline-asm block may read and write any memory the
         // function can name.
         InstKind::Call { .. } | InstKind::CallIndirect { .. } | InstKind::CallExtern { .. } | InstKind::InlineAsm { .. } => {
-            return Some(Access { inst: Some(inst), pos, writes: true, object: None, offset: None, size: u64::MAX });
+            return Some(Access {
+                inst: Some(inst),
+                pos,
+                writes: true,
+                object: None,
+                offset: None,
+                size: u64::MAX,
+            });
         }
         _ => return None,
     };
@@ -374,9 +375,7 @@ fn pack(
     let defs: Option<Vec<(Inst, ElemOp)>> = values
         .iter()
         .map(|&v| match &func.values[v].def {
-            Def::Inst(inst) if func.insts[*inst].block == block && func.insts[*inst].result == Some(v) => {
-                elem_op(&func.insts[*inst].kind).map(|op| (*inst, op))
-            }
+            Def::Inst(inst) if func.insts[*inst].block == block && func.insts[*inst].result == Some(v) => elem_op(&func.insts[*inst].kind).map(|op| (*inst, op)),
             _ => None,
         })
         .collect();
@@ -400,15 +399,7 @@ fn pack(
 
 /// All lanes loading from the same object at consecutive offsets become a
 /// vector load based at the lowest offset.
-fn pack_loads(
-    func: &Function,
-    block: Block,
-    values: &[Value],
-    elem: &Ty,
-    pos_of: &HashMap<Value, usize>,
-    leaves: &mut Vec<Inst>,
-    reads: &mut Vec<Access>,
-) -> Option<Value> {
+fn pack_loads(func: &Function, block: Block, values: &[Value], elem: &Ty, pos_of: &HashMap<Value, usize>, leaves: &mut Vec<Inst>, reads: &mut Vec<Access>) -> Option<Value> {
     let step = elem.size_bytes();
     let mut base: Option<(Object, u64, Value)> = None;
     for &v in values {
@@ -474,13 +465,26 @@ fn materialize(func: &mut Function, block: Block, group: Group) -> Vec<Inst> {
     let mut out = Vec::new();
     {
         let mut emit = |func: &mut Function, kind: InstKind, result: Option<Ty>| {
-            let result = result.map(|ty| func.values.push(ValueData { ty, def: Def::Inst(Inst::from_usize(func.insts.len())) }));
+            let result = result.map(|ty| {
+                func.values.push(ValueData {
+                    ty,
+                    def: Def::Inst(Inst::from_usize(func.insts.len())),
+                })
+            });
             let inst = func.insts.push(InstData { block, kind, result, loc: None });
             out.push(inst);
             result
         };
         let value = emit_node(func, &group.node, ty, &mut emit);
-        emit(func, InstKind::Store { addr: group.addr, val: value, flags: group.flags }, None);
+        emit(
+            func,
+            InstKind::Store {
+                addr: group.addr,
+                val: value,
+                flags: group.flags,
+            },
+            None,
+        );
     }
     out
 }
@@ -489,7 +493,15 @@ fn materialize(func: &mut Function, block: Block, group: Group) -> Vec<Inst> {
 fn emit_node(func: &mut Function, node: &PackNode, ty: Ty, emit: &mut impl FnMut(&mut Function, InstKind, Option<Ty>) -> Option<Value>) -> Value {
     match node {
         PackNode::Splat(v) => emit(func, InstKind::Splat(*v), Some(ty)).unwrap(),
-        PackNode::Load { addr } => emit(func, InstKind::Load { addr: *addr, flags: MemFlags::plain() }, Some(ty)).unwrap(),
+        PackNode::Load { addr } => emit(
+            func,
+            InstKind::Load {
+                addr: *addr,
+                flags: MemFlags::plain(),
+            },
+            Some(ty),
+        )
+        .unwrap(),
         PackNode::Op(op, children) => {
             let values: Vec<Value> = children.iter().map(|child| emit_node(func, child, ty.clone(), emit)).collect();
             emit(func, op.kind(values[0], values[1]), Some(ty)).unwrap()

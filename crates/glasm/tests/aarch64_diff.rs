@@ -16,11 +16,10 @@ fn run(cases: &[(&str, &str)]) {
 
 #[test]
 fn aarch64_basic_integer() {
-    run(
-        &[
-            (
-                "regs_moves",
-                r"
+    run(&[
+        (
+            "regs_moves",
+            r"
         add x0, x1, x2
         add w3, w4, w5
         sub x6, x7, x8
@@ -42,10 +41,10 @@ fn aarch64_basic_integer() {
         udiv w3, w4, w5
         nop
         ",
-            ),
-            (
-                "add_imm",
-                r"
+        ),
+        (
+            "add_imm",
+            r"
         add x0, x1, #0
         add x2, x3, #4095
         add w4, w5, #255
@@ -61,10 +60,10 @@ fn aarch64_basic_integer() {
         add x20, x21, #0
         mov x23, #0
         ",
-            ),
-            (
-                "add_reg_shifts",
-                r"
+        ),
+        (
+            "add_reg_shifts",
+            r"
         add x0, x1, x2, lsl #3
         add x3, x4, x5, lsr #1
         add x6, x7, x8, asr #2
@@ -81,10 +80,10 @@ fn aarch64_basic_integer() {
         cmp x9, x10, lsl #2
         mov x11, x12, lsl #3
         ",
-            ),
-            (
-                "logical_imm",
-                r"
+        ),
+        (
+            "logical_imm",
+            r"
         and x0, x1, #1
         and x2, x3, #0xffff
         orr x4, x5, #0xf0f0f0f0f0f0f0f0
@@ -98,10 +97,10 @@ fn aarch64_basic_integer() {
         eor x18, x19, #0x00ff00ff00ff00ff
         ands x20, x21, #0x7fffffffffffffff
         ",
-            ),
-            (
-                "logical_reg",
-                r"
+        ),
+        (
+            "logical_reg",
+            r"
         and x0, x1, x2
         orr x3, x4, x5
         eor x6, x7, x8
@@ -122,10 +121,10 @@ fn aarch64_basic_integer() {
         mov x16, x17
         mov w18, w19
         ",
-            ),
-            (
-                "shifts",
-                r"
+        ),
+        (
+            "shifts",
+            r"
         lsl x0, x1, #3
         lsr x2, x3, #63
         asr x4, x5, #32
@@ -145,10 +144,10 @@ fn aarch64_basic_integer() {
         sxtb w1, w2
         uxth w3, w4
         ",
-            ),
-            (
-                "mov_imms",
-                r"
+        ),
+        (
+            "mov_imms",
+            r"
         mov x0, #1
         mov x1, #0xffff
         mov x2, #0x10000
@@ -174,10 +173,10 @@ fn aarch64_basic_integer() {
         movn x25, #0
         movn x26, #0x1234, lsl #48
         ",
-            ),
-            (
-                "cond_sel",
-                r"
+        ),
+        (
+            "cond_sel",
+            r"
         cset x0, ne
         cset w1, lt
         csetm x2, eq
@@ -190,10 +189,10 @@ fn aarch64_basic_integer() {
         csinv x16, x17, x18, pl
         csneg x19, x20, x21, vs
         ",
-            ),
-            (
-                "branches_local",
-                r"
+        ),
+        (
+            "branches_local",
+            r"
 1:      b.ne 2f
         b.eq 2f
         b.ge 2f
@@ -228,18 +227,16 @@ fn aarch64_basic_integer() {
 3:      nop
 2:      nop
         ",
-            ),
-        ],
-    );
+        ),
+    ]);
 }
 
 #[test]
 fn aarch64_load_store() {
-    run(
-        &[
-            (
-                "scaled_offset",
-                r"
+    run(&[
+        (
+            "scaled_offset",
+            r"
         ldr x0, [x1]
         ldr x2, [x3, #8]
         ldr x4, [x5, #4095*8]
@@ -258,10 +255,10 @@ fn aarch64_load_store() {
         ldrsw x30, [x0, #4]
         ldr x1, [x2, #255]
         ",
-            ),
-            (
-                "unscaled_auto",
-                r"
+        ),
+        (
+            "unscaled_auto",
+            r"
         ldr x0, [x1, #-8]
         ldr x2, [x3, #4]
         ldr x4, [x5, #255]
@@ -279,10 +276,10 @@ fn aarch64_load_store() {
         ldursw x28, [x29, #-3]
         sturh w30, [x0, #-2]
         ",
-            ),
-            (
-                "pre_post_index",
-                r"
+        ),
+        (
+            "pre_post_index",
+            r"
         str x0, [sp, #-16]!
         ldr x1, [sp], #16
         str w2, [x3, #-4]!
@@ -295,10 +292,10 @@ fn aarch64_load_store() {
         str x16, [x17], #-256
         ldrsb x18, [x19], #1
         ",
-            ),
-            (
-                "reg_index",
-                r"
+        ),
+        (
+            "reg_index",
+            r"
         ldr x0, [x1, x2]
         ldr x3, [x4, x5, lsl #3]
         ldr x6, [x7, w8, sxtw]
@@ -310,10 +307,10 @@ fn aarch64_load_store() {
         ldrb w24, [x25, x26]
         ldrsh w27, [x28, w29, uxtw #1]
         ",
-            ),
-            (
-                "ldp_stp",
-                r"
+        ),
+        (
+            "ldp_stp",
+            r"
         stp x29, x30, [sp, #-16]!
         ldp x29, x30, [sp], #16
         ldp x0, x1, [x2]
@@ -327,10 +324,10 @@ fn aarch64_load_store() {
         stp w23, w24, [sp, #8]!
         ldp w25, w26, [x27], #8
         ",
-            ),
-            (
-                "atomics_barriers",
-                r"
+        ),
+        (
+            "atomics_barriers",
+            r"
         dmb sy
         dmb ish
         dmb ishst
@@ -345,18 +342,16 @@ fn aarch64_load_store() {
         stlr x14, [x15]
         stlr w16, [x17]
         ",
-            ),
-        ],
-    );
+        ),
+    ]);
 }
 
 #[test]
 fn aarch64_relocations() {
-    run(
-        &[
-            (
-                "adrp_lo12_local",
-                r"
+    run(&[
+        (
+            "adrp_lo12_local",
+            r"
         .data
 sym:    .word 5
 arr:    .quad 1, 2, 3
@@ -370,10 +365,10 @@ arr:    .quad 1, 2, 3
         str x4, [x3, :lo12:arr+16]
         adr x5, sym
         ",
-            ),
-            (
-                "branch_extern",
-                r"
+        ),
+        (
+            "branch_extern",
+            r"
         .extern foo
         .extern bar
         .text
@@ -386,10 +381,10 @@ arr:    .quad 1, 2, 3
         tbnz w3, #1, bar
         bl foo
         ",
-            ),
-            (
-                "branch_local",
-                r"
+        ),
+        (
+            "branch_local",
+            r"
         .text
 1:      b 2f
         bl 2f
@@ -401,10 +396,10 @@ arr:    .quad 1, 2, 3
         nop
 2:      nop
         ",
-            ),
-            (
-                "data_words",
-                r#"
+        ),
+        (
+            "data_words",
+            r#"
         .data
 msg:    .string "hi"
 arr:    .word 1, 2, 3
@@ -414,9 +409,8 @@ arr:    .word 1, 2, 3
         .text
         nop
         "#,
-            ),
-        ],
-    );
+        ),
+    ]);
 }
 
 #[test]
@@ -439,11 +433,10 @@ fn debug_one() {
 #[test]
 fn aarch64_edge_cases() {
     // Forms the compiler's inline-asm wrappers and naked asm emit.
-    run(
-        &[
-            (
-                "wrapper_forms",
-                r"
+    run(&[
+        (
+            "wrapper_forms",
+            r"
         str x0, [sp, #-16]!
         ldr x0, [sp], #16
         mov x9, x0
@@ -454,10 +447,10 @@ fn aarch64_edge_cases() {
 .Lfn:
         ret
         ",
-            ),
-            (
-                "extended_more",
-                r"
+        ),
+        (
+            "extended_more",
+            r"
         add x0, x1, w2, uxtw
         adds x3, x4, w5, sxtw #2
         subs x6, x7, x8, uxtx
@@ -465,10 +458,10 @@ fn aarch64_edge_cases() {
         sub w12, w13, w14, uxtw #3
         cmp x15, w16, sxtw
         ",
-            ),
-            (
-                "mov_imm_torture",
-                r"
+        ),
+        (
+            "mov_imm_torture",
+            r"
         mov x0, #0x8000000000000000
         mov x1, #0x7fffffffffffffff
         mov x2, #0xffffffffffffff00
@@ -489,10 +482,10 @@ fn aarch64_edge_cases() {
         mov w17, #-0x80000000
         mov x18, #0x80000000
         ",
-            ),
-            (
-                "adrp_got",
-                r"
+        ),
+        (
+            "adrp_got",
+            r"
         .extern extsym
         .data
 loc:    .word 1
@@ -502,16 +495,15 @@ loc:    .word 1
         adrp x1, loc
         add x1, x1, :lo12:loc
         ",
-            ),
-            (
-                "bcond_far_local",
-                r"
+        ),
+        (
+            "bcond_far_local",
+            r"
         .text
 1:      b.ne 2f
         .space 400000
 2:      b 1b
         ",
-            ),
-        ],
-    );
+        ),
+    ]);
 }

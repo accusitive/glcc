@@ -14,26 +14,34 @@ pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTar
     let dst = result_vreg(sel, mir, inst);
     // Thread-local globals: load the initial-exec GOT thread-pointer
     // offset and add this thread's pointer (`mrs tpidr_el0`).
-    if let SymTarget::Global(g) = target {
-        if sel.module.globals[g.index()].tls {
-            let offset = sel.alloc_vreg();
-            let mem = crate::machine::MemOperand {
-                base: None,
-                index: None,
-                scale: 0,
-                disp: 0,
-                sym: Some(SymOperand { target, reloc: crate::machine::RelocKind::TlsIePage, addend: 0 }),
-            };
-            sel.emit(MInst::new(op_id(Op::LeaTlsIe), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(offset)), Operand::Mem(mem)]));
-            let tp = sel.alloc_vreg();
-            sel.emit(MInst::new(op_id(Op::MrsTp), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tp))]));
-            sel.emit(MInst::new(
-                op_id(Op::AddRR),
-                Width::W64,
-                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(offset)), Operand::Reg(Reg::V(tp))],
-            ));
-            return;
-        }
+    if let SymTarget::Global(g) = target
+        && sel.module.globals[g.index()].tls
+    {
+        let offset = sel.alloc_vreg();
+        let mem = crate::machine::MemOperand {
+            base: None,
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: Some(SymOperand {
+                target,
+                reloc: crate::machine::RelocKind::TlsIePage,
+                addend: 0,
+            }),
+        };
+        sel.emit(MInst::new(
+            op_id(Op::LeaTlsIe),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(offset)), Operand::Mem(mem)],
+        ));
+        let tp = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::MrsTp), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tp))]));
+        sel.emit(MInst::new(
+            op_id(Op::AddRR),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(offset)), Operand::Reg(Reg::V(tp))],
+        ));
+        return;
     }
     let preemptible = match target {
         SymTarget::Global(g) => sel.module.globals[g.index()].external,
@@ -45,7 +53,11 @@ pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTar
         index: None,
         scale: 0,
         disp: 0,
-        sym: Some(SymOperand { target, reloc: crate::machine::RelocKind::PcRel32, addend: 0 }),
+        sym: Some(SymOperand {
+            target,
+            reloc: crate::machine::RelocKind::PcRel32,
+            addend: 0,
+        }),
     };
     let op = if preemptible { Op::LeaGot } else { Op::Lea };
     sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
@@ -56,7 +68,9 @@ pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTar
 /// size is a power of two, multiplied into a temp otherwise). GEP
 /// indexes arrive 64-bit-clean from lowering.
 pub(super) fn gep(sel: &mut FuncSel, mir: &Function, inst: Inst) {
-    let InstKind::GetElementPtr { base, indices } = mir.insts[inst].kind.clone() else { unreachable!() };
+    let InstKind::GetElementPtr { base, indices } = mir.insts[inst].kind.clone() else {
+        unreachable!()
+    };
     let (disp, dyn_terms) = gep_layout(mir, base, &indices);
     let dst = result_vreg(sel, mir, inst);
     let base_reg = match sel.value_loc(mir, base) {
@@ -120,7 +134,11 @@ pub(super) fn mem_intrinsic(sel: &mut FuncSel, mir: &Function, inst: Inst, name:
     if let Some(res) = mir.insts[inst].result {
         ops.push(Operand::FixedReg(Reg::V(sel.value_vreg(mir, res)), sel.isa.abi().ret_reg()));
     }
-    ops.push(Operand::Sym(SymOperand { target: SymTarget::Named(name), reloc: crate::machine::RelocKind::Plt32, addend: 0 }));
+    ops.push(Operand::Sym(SymOperand {
+        target: SymTarget::Named(name),
+        reloc: crate::machine::RelocKind::Plt32,
+        addend: 0,
+    }));
 
     let mut pregs: smallvec::SmallVec<[PReg; 8]> = smallvec::SmallVec::new();
     for (i, arg) in args.iter().enumerate() {
@@ -148,7 +166,7 @@ pub(super) fn mem_intrinsic(sel: &mut FuncSel, mir: &Function, inst: Inst, name:
 /// narrower of the two sides' natural alignment (packed aggregates
 /// force byte chunks).
 pub(super) fn copy_bytes(sel: &mut FuncSel, dst: &crate::machine::MemOperand, src: &crate::machine::MemOperand, len: u64, align: u64) {
-    let unit = align.min(8).max(1);
+    let unit = align.clamp(1, 8);
     let mut off = 0i64;
     while (off as u64) < len {
         let width = match unit {
@@ -161,12 +179,24 @@ pub(super) fn copy_bytes(sel: &mut FuncSel, dst: &crate::machine::MemOperand, sr
         sel.emit(MInst::new(
             op_id(Op::Load),
             width,
-            smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: src.disp + off, ..src.clone() })],
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(tmp)),
+                Operand::Mem(crate::machine::MemOperand {
+                    disp: src.disp + off,
+                    ..src.clone()
+                })
+            ],
         ));
         sel.emit(MInst::new(
             op_id(Op::Store),
             width,
-            smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: dst.disp + off, ..dst.clone() })],
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(tmp)),
+                Operand::Mem(crate::machine::MemOperand {
+                    disp: dst.disp + off,
+                    ..dst.clone()
+                })
+            ],
         ));
         off += unit as i64;
     }

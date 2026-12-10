@@ -1527,10 +1527,17 @@ fn inlines_callee_with_shuffle_min_max_and_wide_muls() {
         callee.blocks[centry].params.push(p);
         params.push(p);
     }
-    let [vec_arg, ia, ib] = params[..] else {
-        unreachable!()
-    };
-    let shuf = push(&mut callee, centry, InstKind::ShuffleVector { lhs: vec_arg, rhs: vec_arg, lanes: smallvec::smallvec![0, 1, 2, 3] }, v4.clone());
+    let [vec_arg, ia, ib] = params[..] else { unreachable!() };
+    let shuf = push(
+        &mut callee,
+        centry,
+        InstKind::ShuffleVector {
+            lhs: vec_arg,
+            rhs: vec_arg,
+            lanes: smallvec::smallvec![0, 1, 2, 3],
+        },
+        v4.clone(),
+    );
     let lo = push(&mut callee, centry, InstKind::Min { a: shuf, b: shuf }, v4.clone());
     let hi = push(&mut callee, centry, InstKind::Max { a: lo, b: shuf }, v4.clone());
     push(&mut callee, centry, InstKind::Umulh(ia, ib), i32t.clone());
@@ -1540,7 +1547,10 @@ fn inlines_callee_with_shuffle_min_max_and_wide_muls() {
 
     let caller_sig = Signature::new(vec![], v4.clone());
     let (mut caller, entry) = Function::new("caller", caller_sig);
-    let one = caller.push_const(Const::Float { kind: FloatKind::F32, bits: 0x3F80_0000 });
+    let one = caller.push_const(Const::Float {
+        kind: FloatKind::F32,
+        bits: 0x3F80_0000,
+    });
     let splat = push(&mut caller, entry, InstKind::Splat(one), v4.clone());
     let seven = caller.push_const(Const::Int { bits: 32, value: 7 });
     let three = caller.push_const(Const::Int { bits: 32, value: 3 });
@@ -1550,7 +1560,10 @@ fn inlines_callee_with_shuffle_min_max_and_wide_muls() {
     });
     let call = caller.insts.push(crate::ir::InstData {
         block: entry,
-        kind: InstKind::Call { callee: callee_id, args: [splat, seven, three].into_iter().collect() },
+        kind: InstKind::Call {
+            callee: callee_id,
+            args: [splat, seven, three].into_iter().collect(),
+        },
         result: Some(call_val),
         loc: None,
     });

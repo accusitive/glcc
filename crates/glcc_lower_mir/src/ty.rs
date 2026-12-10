@@ -82,10 +82,7 @@ pub fn lower_ty(ty: &fe::parse::Ty, sema: &fe::sema::Sema, interner: &fe::lexer:
             // `float4` and their integer kin): SPIR-V models vec2/vec3/
             // vec4 natively and the shader ISAs pack them into 4-wide
             // registers. Plain C keeps the 128-bit-only rule.
-            if sema.lang.prism
-                && matches!(elem_size * (*len as u64), 8 | 12 | 16)
-                && matches!(elem_mir, mir::Ty::Float(_) | mir::Ty::Int { bits: 32 })
-            {
+            if sema.lang.prism && matches!(elem_size * (*len as u64), 8 | 12 | 16) && matches!(elem_mir, mir::Ty::Float(_) | mir::Ty::Int { bits: 32 }) {
                 return mir::Ty::vector_shape(elem_mir, *len);
             }
             // Half-precision vectors (`__m128h` and friends) are only

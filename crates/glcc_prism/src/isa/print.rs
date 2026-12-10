@@ -27,11 +27,7 @@ pub fn print(program: &Program) -> String {
             .leaves
             .iter()
             .map(|leaf| {
-                let lane = if leaf.ty.lanes() == 1 {
-                    format!(".{}", lane_char(leaf.lane))
-                } else {
-                    String::new()
-                };
+                let lane = if leaf.ty.lanes() == 1 { format!(".{}", lane_char(leaf.lane)) } else { String::new() };
                 format!("c{}{}={}", leaf.creg, lane, ty_text(&leaf.ty))
             })
             .collect::<Vec<_>>()
@@ -65,14 +61,7 @@ fn print_stmt(stmt: &Stmt, depth: usize, program: &Program, out: &mut String) {
                 Lod::Implicit => String::new(),
                 Lod::Explicit(level) => format!(", lod({level})"),
             };
-            out.push_str(&format!(
-                "%{} : {} = sample s{}, {}{}\n",
-                tex.dst.0,
-                ty_text(&ty),
-                tex.sampler,
-                src_text(&tex.coord),
-                lod
-            ));
+            out.push_str(&format!("%{} : {} = sample s{}, {}{}\n", tex.dst.0, ty_text(&ty), tex.sampler, src_text(&tex.coord), lod));
         }
         Stmt::Setp(setp) => {
             indent(depth, out);
@@ -102,16 +91,14 @@ fn print_stmt(stmt: &Stmt, depth: usize, program: &Program, out: &mut String) {
             for (join, then_v, else_v) in results {
                 indent(depth, out);
                 let ty = program.reg_ty(*join);
-                out.push_str(&format!(
-                    "%{} : {} = phi [%{}, then], [%{}, else]\n",
-                    join.0,
-                    ty_text(&ty),
-                    then_v.0,
-                    else_v.0
-                ));
+                out.push_str(&format!("%{} : {} = phi [%{}, then], [%{}, else]\n", join.0, ty_text(&ty), then_v.0, else_v.0));
             }
         }
-        Stmt::Loop { carried, body: loop_body, results } => {
+        Stmt::Loop {
+            carried,
+            body: loop_body,
+            results,
+        } => {
             indent(depth, out);
             let exits = results.iter().map(|v| format!("%{}", v.0)).collect::<Vec<_>>().join(", ");
             out.push_str(&format!("loop ->{} {{\n", if exits.is_empty() { String::new() } else { format!(" {exits}") }));
@@ -197,16 +184,18 @@ fn src_text(src: &Src) -> String {
         Src::ConstI32(value) => (false, value.to_string()),
         Src::Undef => (false, "undef".to_string()),
         Src::Input { input, swizzle, negate } => (*negate, reg_swizzle(&format!("v{input}"), swizzle.as_ref())),
-        Src::Uniform { object, reg, swizzle, negate, rel } => {
+        Src::Uniform {
+            object,
+            reg,
+            swizzle,
+            negate,
+            rel,
+        } => {
             let rel = rel.map(|v| format!("[c{}]", v.0)).unwrap_or_default();
             (*negate, format!("u{object}.c{reg}{rel}{}", swizzle_suffix(swizzle.as_ref())))
         }
     };
-    if negate {
-        format!("-{body}")
-    } else {
-        body
-    }
+    if negate { format!("-{body}") } else { body }
 }
 
 fn reg_swizzle(reg: &str, swizzle: Option<&Swizzle>) -> String {

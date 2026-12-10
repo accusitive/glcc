@@ -3,15 +3,15 @@
 //! signed variants differ only in the Clif opcode (and in the x86-64
 //! `sdiv` fault-preserving expansion).
 
-use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::Value as ClifValue;
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Endianness, InstBuilder, MemFlagsData};
 use cranelift_frontend::FunctionBuilder;
 
 use glcc_mir as mir;
 
-use crate::abi::Arch;
 use super::super::*;
+use crate::abi::Arch;
 
 #[derive(Clone, Copy)]
 pub(super) enum IntBinOp {

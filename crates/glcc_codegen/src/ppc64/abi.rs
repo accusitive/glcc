@@ -13,7 +13,10 @@ use crate::isa::{AbiImpl, ParamLoc, RetLoc};
 use crate::machine::{MFunction, MInst, Operand, PReg, Reg, Width};
 
 use super::regs;
-use super::{Flavor, tables::{Op, op_id}};
+use super::{
+    Flavor,
+    tables::{Op, op_id},
+};
 
 pub struct Ppc64Abi {
     pub(crate) flavor: Flavor,
@@ -40,11 +43,7 @@ impl AbiImpl for Ppc64Abi {
             // of up to 8 bytes in r3 (verified against `cl.exe`
             // probes: sizes 1/2/4/8 in-register, 3/5/6/9+ through a
             // hidden pointer).
-            Ty::Struct { .. } | Ty::Array { .. } | Ty::WideInt { .. }
-                if self.flavor == Flavor::Xenon && matches!(ty.size_bytes(), 1 | 2 | 4 | 8) =>
-            {
-                RetLoc::Reg(PReg::gpr(3))
-            }
+            Ty::Struct { .. } | Ty::Array { .. } | Ty::WideInt { .. } if self.flavor == Flavor::Xenon && matches!(ty.size_bytes(), 1 | 2 | 4 | 8) => RetLoc::Reg(PReg::gpr(3)),
             // ELFv1 returns every aggregate (including homogeneous
             // float aggregates) through a caller-provided buffer.
             Ty::Struct { .. } | Ty::Array { .. } | Ty::WideInt { .. } => RetLoc::Memory,
@@ -108,20 +107,14 @@ impl AbiImpl for Ppc64Abi {
                 // Xenon's small power-of-two aggregates ride in one
                 // GP register (right-justified), like scalars.
                 if self.flavor == Flavor::Xenon && matches!(ty.size_bytes(), 1 | 2 | 4 | 8) {
-                    return if avail == 0 {
-                        ParamLoc::Stack
-                    } else {
-                        ParamLoc::Regs([regs::ARG_REGS[gp_used]; 8], 1)
-                    };
+                    return if avail == 0 { ParamLoc::Stack } else { ParamLoc::Regs([regs::ARG_REGS[gp_used]; 8], 1) };
                 }
                 if avail == 0 {
                     ParamLoc::Stack
                 } else {
                     let n = chunks.min(avail);
                     let mut pregs = [regs::ARG_REGS[0]; 8];
-                    for i in 0..n {
-                        pregs[i] = regs::ARG_REGS[gp_used + i];
-                    }
+                    pregs[..n].copy_from_slice(&regs::ARG_REGS[gp_used..(n + gp_used)]);
                     ParamLoc::Regs(pregs, n as u8)
                 }
             }
@@ -161,15 +154,16 @@ impl AbiImpl for Ppc64Abi {
         // below it. Sixteen extra bytes at the bottom hold the back
         // chain and keep the SP 16-byte aligned.
         let total = f.frame.frame_size as i64 + 16;
-        let mut pre = Vec::new();
-        pre.push(MInst::new(op_id(Op::MfLr), Width::W64, vec![Operand::Reg(Reg::P(PReg::gpr(regs::R0)))]));
-        pre.push(MInst::new(
-            crate::machine::OpId::MOVE,
-            Width::W64,
-            vec![Operand::Reg(Reg::P(PReg::gpr(regs::CALL_SCRATCH))), Operand::Reg(Reg::P(fp))],
-        ));
-        pre.push(MInst::new(crate::machine::OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::P(fp)), Operand::Reg(Reg::P(sp))]));
-        pre.push(add_i(sp, sp, -total));
+        let mut pre = vec![
+            MInst::new(op_id(Op::MfLr), Width::W64, vec![Operand::Reg(Reg::P(PReg::gpr(regs::R0)))]),
+            MInst::new(
+                crate::machine::OpId::MOVE,
+                Width::W64,
+                vec![Operand::Reg(Reg::P(PReg::gpr(regs::CALL_SCRATCH))), Operand::Reg(Reg::P(fp))],
+            ),
+            MInst::new(crate::machine::OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::P(fp)), Operand::Reg(Reg::P(sp))]),
+            add_i(sp, sp, -total),
+        ];
         // ELFv1: the caller's linkage area is at fp+0..fp+47, so LR
         // is saved at fp+16. Xenon (MSVC): LR is saved at fp-8,
         // before the frame allocation, and the old frame pointer

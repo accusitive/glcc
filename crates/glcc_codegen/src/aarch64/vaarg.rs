@@ -28,7 +28,13 @@ pub(super) fn va_start(sel: &mut FuncSel, mir: &Function, ap: Value) {
         Width::W64,
         smallvec::smallvec![
             Operand::Reg(Reg::V(ovf)),
-            Operand::Mem(crate::machine::MemOperand { base: Some(Reg::P(PReg::gpr(regs::X29))), index: None, scale: 0, disp: sel.va_overflow_disp, sym: None }),
+            Operand::Mem(crate::machine::MemOperand {
+                base: Some(Reg::P(PReg::gpr(regs::X29))),
+                index: None,
+                scale: 0,
+                disp: sel.va_overflow_disp,
+                sym: None
+            }),
         ],
     ));
     field(sel, ovf, 0, Width::W64);
@@ -38,7 +44,13 @@ pub(super) fn va_start(sel: &mut FuncSel, mir: &Function, ap: Value) {
         Width::W64,
         smallvec::smallvec![
             Operand::Reg(Reg::V(gr_top)),
-            Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(save_slot)), index: None, scale: 0, disp: 64, sym: None }),
+            Operand::Mem(crate::machine::MemOperand {
+                base: Some(Reg::FI(save_slot)),
+                index: None,
+                scale: 0,
+                disp: 64,
+                sym: None
+            }),
         ],
     ));
     field(sel, gr_top, 8, Width::W64);
@@ -48,15 +60,29 @@ pub(super) fn va_start(sel: &mut FuncSel, mir: &Function, ap: Value) {
         Width::W64,
         smallvec::smallvec![
             Operand::Reg(Reg::V(vr_top)),
-            Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(save_slot)), index: None, scale: 0, disp: 192, sym: None }),
+            Operand::Mem(crate::machine::MemOperand {
+                base: Some(Reg::FI(save_slot)),
+                index: None,
+                scale: 0,
+                disp: 192,
+                sym: None
+            }),
         ],
     ));
     field(sel, vr_top, 16, Width::W64);
     let goff = sel.alloc_vreg();
-    sel.emit(MInst::new(sel.isa.const_move_op(sel.va_gp_off), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(goff)), Operand::Imm(sel.va_gp_off)]));
+    sel.emit(MInst::new(
+        sel.isa.const_move_op(sel.va_gp_off),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(goff)), Operand::Imm(sel.va_gp_off)],
+    ));
     field(sel, goff, 24, Width::W32);
     let voff = sel.alloc_vreg();
-    sel.emit(MInst::new(sel.isa.const_move_op(sel.va_fp_off), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(voff)), Operand::Imm(sel.va_fp_off)]));
+    sel.emit(MInst::new(
+        sel.isa.const_move_op(sel.va_fp_off),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(voff)), Operand::Imm(sel.va_fp_off)],
+    ));
     field(sel, voff, 28, Width::W32);
 }
 
@@ -71,7 +97,16 @@ fn va_scalar_path(sel: &mut FuncSel, mir: &Function, ap: Value, off_field: i64, 
         sel.emit(MInst::new(
             op_id(op),
             width,
-            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(crate::machine::MemOperand { base: Some(base), index: None, scale: 0, disp, sym: None })],
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(base),
+                    index: None,
+                    scale: 0,
+                    disp,
+                    sym: None
+                })
+            ],
         ));
     };
     let offs = sel.alloc_vreg();
@@ -81,15 +116,19 @@ fn va_scalar_path(sel: &mut FuncSel, mir: &Function, ap: Value, off_field: i64, 
     let stack = sel.alloc_vreg();
     load(sel, Reg::V(ap_addr), 0, Width::W64, stack, false);
     // in_reg = offs < 0 (signed).
-    sel.emit(MInst::new(
-        op_id(Op::CmpI),
-        Width::W32,
-        smallvec::smallvec![Operand::Reg(Reg::V(offs)), Operand::Imm(0)],
-    ));
+    sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(offs)), Operand::Imm(0)]));
     let in_reg = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(in_reg)), Operand::Imm(enc::cc::LT as i64)]));
+    sel.emit(MInst::new(
+        op_id(Op::Cset),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(in_reg)), Operand::Imm(enc::cc::LT as i64)],
+    ));
     let offs_wide = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Sxtw), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(offs_wide)), Operand::Reg(Reg::V(offs))]));
+    sel.emit(MInst::new(
+        op_id(Op::Sxtw),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(offs_wide)), Operand::Reg(Reg::V(offs))],
+    ));
     let reg_addr = sel.alloc_vreg();
     sel.emit(MInst::new(
         op_id(Op::AddRR),
@@ -100,7 +139,12 @@ fn va_scalar_path(sel: &mut FuncSel, mir: &Function, ap: Value, off_field: i64, 
     sel.emit(MInst::new(
         op_id(Op::Csel),
         Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Reg(Reg::V(reg_addr)), Operand::Reg(Reg::V(stack)), Operand::Imm(enc::cc::NE as i64)],
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(addr)),
+            Operand::Reg(Reg::V(reg_addr)),
+            Operand::Reg(Reg::V(stack)),
+            Operand::Imm(enc::cc::NE as i64)
+        ],
     ));
     load(sel, Reg::V(addr), 0, width, dst, float);
     // Advance the cursor (registers) and the stack pointer (stack path).
@@ -114,11 +158,20 @@ fn va_scalar_path(sel: &mut FuncSel, mir: &Function, ap: Value, off_field: i64, 
     sel.emit(MInst::new(
         op_id(Op::Csel),
         Width::W32,
-        smallvec::smallvec![Operand::Reg(Reg::V(new_offs)), Operand::Reg(Reg::V(bumped)), Operand::Reg(Reg::V(offs)), Operand::Imm(enc::cc::NE as i64)],
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(new_offs)),
+            Operand::Reg(Reg::V(bumped)),
+            Operand::Reg(Reg::V(offs)),
+            Operand::Imm(enc::cc::NE as i64)
+        ],
     ));
     let mut off_m = sel.mem_of(mir, ap);
     off_m.disp += off_field;
-    sel.emit(MInst::new(op_id(Op::Store), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(new_offs)), Operand::Mem(off_m)]));
+    sel.emit(MInst::new(
+        op_id(Op::Store),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(new_offs)), Operand::Mem(off_m)],
+    ));
     let stack8 = sel.alloc_vreg();
     let stack_step = if width == Width::W128 { 16 } else { 8 };
     sel.emit(MInst::new(
@@ -130,10 +183,19 @@ fn va_scalar_path(sel: &mut FuncSel, mir: &Function, ap: Value, off_field: i64, 
     sel.emit(MInst::new(
         op_id(Op::Csel),
         Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(new_stack)), Operand::Reg(Reg::V(stack)), Operand::Reg(Reg::V(stack8)), Operand::Imm(enc::cc::NE as i64)],
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(new_stack)),
+            Operand::Reg(Reg::V(stack)),
+            Operand::Reg(Reg::V(stack8)),
+            Operand::Imm(enc::cc::NE as i64)
+        ],
     ));
     let stack_m = sel.mem_of(mir, ap);
-    sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(new_stack)), Operand::Mem(stack_m)]));
+    sel.emit(MInst::new(
+        op_id(Op::Store),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(new_stack)), Operand::Mem(stack_m)],
+    ));
 }
 
 /// Round a 16-byte-aligned composite's GP cursor toward zero to an even
@@ -144,15 +206,24 @@ fn va_gp_align16(sel: &mut FuncSel, mir: &Function, ap: Value) {
     sel.emit(MInst::new(
         op_id(Op::Load),
         Width::W32,
-        smallvec::smallvec![Operand::Reg(Reg::V(offs)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(ap_addr)), index: None, scale: 0, disp: 24, sym: None })],
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(offs)),
+            Operand::Mem(crate::machine::MemOperand {
+                base: Some(Reg::V(ap_addr)),
+                index: None,
+                scale: 0,
+                disp: 24,
+                sym: None
+            })
+        ],
     ));
-    sel.emit(MInst::new(
-        op_id(Op::CmpI),
-        Width::W32,
-        smallvec::smallvec![Operand::Reg(Reg::V(offs)), Operand::Imm(0)],
-    ));
+    sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(offs)), Operand::Imm(0)]));
     let in_regs = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(in_regs)), Operand::Imm(enc::cc::LT as i64)]));
+    sel.emit(MInst::new(
+        op_id(Op::Cset),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(in_regs)), Operand::Imm(enc::cc::LT as i64)],
+    ));
     // (offs + 15) & -16 rounds -56 up to -48 in place.
     let plus = sel.alloc_vreg();
     sel.emit(MInst::new(
@@ -176,11 +247,20 @@ fn va_gp_align16(sel: &mut FuncSel, mir: &Function, ap: Value) {
     sel.emit(MInst::new(
         op_id(Op::Csel),
         Width::W32,
-        smallvec::smallvec![Operand::Reg(Reg::V(new_offs)), Operand::Reg(Reg::V(rounded)), Operand::Reg(Reg::V(offs)), Operand::Imm(enc::cc::NE as i64)],
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(new_offs)),
+            Operand::Reg(Reg::V(rounded)),
+            Operand::Reg(Reg::V(offs)),
+            Operand::Imm(enc::cc::NE as i64)
+        ],
     ));
     let mut off_m = sel.mem_of(mir, ap);
     off_m.disp += 24;
-    sel.emit(MInst::new(op_id(Op::Store), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(new_offs)), Operand::Mem(off_m)]));
+    sel.emit(MInst::new(
+        op_id(Op::Store),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(new_offs)), Operand::Mem(off_m)],
+    ));
 }
 
 /// Read the next variadic argument. Scalars read through one
@@ -221,8 +301,20 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
         va_scalar_path(sel, mir, ap, 24, 8, 8, ptr, Width::W64, false);
         let slot = sel.slot(size.max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
         sel.set_slot(res, slot);
-        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
-        let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
+        let dst = crate::machine::MemOperand {
+            base: Some(Reg::FI(slot)),
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: None,
+        };
+        let src = crate::machine::MemOperand {
+            base: Some(Reg::V(ptr)),
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: None,
+        };
         copy_bytes(sel, &dst, &src, size, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
         return true;
     }
@@ -235,7 +327,14 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
     let pieces: Vec<(u64, bool, u64)> = match hfa {
         Some(widths) => {
             let mut off = 0u64;
-            widths.iter().map(|&w| { let p = (off, true, w); off += w; p }).collect()
+            widths
+                .iter()
+                .map(|&w| {
+                    let p = (off, true, w);
+                    off += w;
+                    p
+                })
+                .collect()
         }
         None => {
             let chunks = size.div_ceil(8);
@@ -255,12 +354,14 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
         let tmp = sel.alloc_vreg_class(if float { crate::machine::RegClass::Vec } else { crate::machine::RegClass::Gpr });
         let (off_field, top_field, step) = if float { (28i64, 16i64, 16i64) } else { (24, 8, 8) };
         va_scalar_path(sel, mir, ap, off_field, top_field, step, tmp, piece_width(width), float);
-        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: off as i64, sym: None };
-        let (op, w) = if float {
-            (Op::FStore, piece_width(width))
-        } else {
-            (Op::Store, Width::W64)
+        let dst = crate::machine::MemOperand {
+            base: Some(Reg::FI(slot)),
+            index: None,
+            scale: 0,
+            disp: off as i64,
+            sym: None,
         };
+        let (op, w) = if float { (Op::FStore, piece_width(width)) } else { (Op::Store, Width::W64) };
         sel.emit(MInst::new(op_id(op), w, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(dst)]));
         return true;
     }
@@ -270,14 +371,32 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
         sel.emit(MInst::new(
             op_id(Op::Load),
             Width::W32,
-            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(ap_addr)), index: None, scale: 0, disp, sym: None })],
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::V(ap_addr)),
+                    index: None,
+                    scale: 0,
+                    disp,
+                    sym: None
+                })
+            ],
         ));
     };
     let load64 = |sel: &mut FuncSel, disp: i64, dst: crate::machine::VReg| {
         sel.emit(MInst::new(
             op_id(Op::Load),
             Width::W64,
-            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(ap_addr)), index: None, scale: 0, disp, sym: None })],
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::V(ap_addr)),
+                    index: None,
+                    scale: 0,
+                    disp,
+                    sym: None
+                })
+            ],
         ));
     };
     let gp_cur = sel.alloc_vreg();
@@ -306,10 +425,18 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
     ));
     sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(gp_end)), Operand::Imm(0)]));
     let gp_ok = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(gp_ok)), Operand::Imm(enc::cc::LE as i64)]));
+    sel.emit(MInst::new(
+        op_id(Op::Cset),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(gp_ok)), Operand::Imm(enc::cc::LE as i64)],
+    ));
     sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(fp_end)), Operand::Imm(0)]));
     let fp_ok = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(fp_ok)), Operand::Imm(enc::cc::LE as i64)]));
+    sel.emit(MInst::new(
+        op_id(Op::Cset),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(fp_ok)), Operand::Imm(enc::cc::LE as i64)],
+    ));
     let in_regs = sel.alloc_vreg();
     sel.emit(MInst::new(
         op_id(Op::AndRR),
@@ -334,7 +461,11 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
             (gp_cur, gp_base, at)
         };
         let cur_wide = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::Sxtw), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(cur_wide)), Operand::Reg(Reg::V(cur))]));
+        sel.emit(MInst::new(
+            op_id(Op::Sxtw),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(cur_wide)), Operand::Reg(Reg::V(cur))],
+        ));
         let reg_base = sel.alloc_vreg();
         sel.emit(MInst::new(
             op_id(Op::AddRR),
@@ -365,25 +496,37 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
         sel.emit(MInst::new(
             op_id(Op::Csel),
             Width::W64,
-            smallvec::smallvec![Operand::Reg(Reg::V(addr)), Operand::Reg(Reg::V(reg_addr)), Operand::Reg(Reg::V(stack_addr)), Operand::Imm(enc::cc::NE as i64)],
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(addr)),
+                Operand::Reg(Reg::V(reg_addr)),
+                Operand::Reg(Reg::V(stack_addr)),
+                Operand::Imm(enc::cc::NE as i64)
+            ],
         ));
         let tmp = sel.alloc_vreg_class(if *float { crate::machine::RegClass::Vec } else { crate::machine::RegClass::Gpr });
-        let (lop, lw) = if *float {
-            (Op::FLoad, piece_width(*width))
-        } else {
-            (Op::Load, Width::W64)
-        };
+        let (lop, lw) = if *float { (Op::FLoad, piece_width(*width)) } else { (Op::Load, Width::W64) };
         sel.emit(MInst::new(
             op_id(lop),
             lw,
-            smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::V(addr)), index: None, scale: 0, disp: 0, sym: None })],
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(tmp)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::V(addr)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None
+                })
+            ],
         ));
-        let (sop, sw) = if *float {
-            (Op::FStore, piece_width(*width))
-        } else {
-            (Op::Store, Width::W64)
+        let (sop, sw) = if *float { (Op::FStore, piece_width(*width)) } else { (Op::Store, Width::W64) };
+        let dst = crate::machine::MemOperand {
+            base: Some(Reg::FI(slot)),
+            index: None,
+            scale: 0,
+            disp: *off as i64,
+            sym: None,
         };
-        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: *off as i64, sym: None };
         sel.emit(MInst::new(op_id(sop), sw, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(dst)]));
     }
     // Cursor updates: register paths move by their byte counts, the
@@ -392,20 +535,38 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
     sel.emit(MInst::new(
         op_id(Op::Csel),
         Width::W32,
-        smallvec::smallvec![Operand::Reg(Reg::V(new_gp)), Operand::Reg(Reg::V(gp_end)), Operand::Reg(Reg::V(gp_cur)), Operand::Imm(enc::cc::NE as i64)],
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(new_gp)),
+            Operand::Reg(Reg::V(gp_end)),
+            Operand::Reg(Reg::V(gp_cur)),
+            Operand::Imm(enc::cc::NE as i64)
+        ],
     ));
     let mut gm = sel.mem_of(mir, ap);
     gm.disp += 24;
-    sel.emit(MInst::new(op_id(Op::Store), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(new_gp)), Operand::Mem(gm)]));
+    sel.emit(MInst::new(
+        op_id(Op::Store),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(new_gp)), Operand::Mem(gm)],
+    ));
     let new_fp = sel.alloc_vreg();
     sel.emit(MInst::new(
         op_id(Op::Csel),
         Width::W32,
-        smallvec::smallvec![Operand::Reg(Reg::V(new_fp)), Operand::Reg(Reg::V(fp_end)), Operand::Reg(Reg::V(fp_cur)), Operand::Imm(enc::cc::NE as i64)],
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(new_fp)),
+            Operand::Reg(Reg::V(fp_end)),
+            Operand::Reg(Reg::V(fp_cur)),
+            Operand::Imm(enc::cc::NE as i64)
+        ],
     ));
     let mut fm = sel.mem_of(mir, ap);
     fm.disp += 28;
-    sel.emit(MInst::new(op_id(Op::Store), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(new_fp)), Operand::Mem(fm)]));
+    sel.emit(MInst::new(
+        op_id(Op::Store),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(new_fp)), Operand::Mem(fm)],
+    ));
     let stack_step = size.next_multiple_of(8) as i64;
     let stack8 = sel.alloc_vreg();
     sel.emit(MInst::new(
@@ -417,9 +578,18 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
     sel.emit(MInst::new(
         op_id(Op::Csel),
         Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(new_stack)), Operand::Reg(Reg::V(stack)), Operand::Reg(Reg::V(stack8)), Operand::Imm(enc::cc::NE as i64)],
+        smallvec::smallvec![
+            Operand::Reg(Reg::V(new_stack)),
+            Operand::Reg(Reg::V(stack)),
+            Operand::Reg(Reg::V(stack8)),
+            Operand::Imm(enc::cc::NE as i64)
+        ],
     ));
     let sm = sel.mem_of(mir, ap);
-    sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(new_stack)), Operand::Mem(sm)]));
+    sel.emit(MInst::new(
+        op_id(Op::Store),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(new_stack)), Operand::Mem(sm)],
+    ));
     true
 }

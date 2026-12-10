@@ -6,13 +6,12 @@ use super::LexMode;
 use super::cursor::{GToks, eval_expr_toks, numeric_ref_name};
 use super::directive::parse_directive;
 use super::labels::NumLabels;
-use super::lexer::{lex_line, split_statements};
+use super::lexer::lex_line;
 use super::x86::{is_far_mnemonic, parse_ljmp};
 use crate::arch::Arch;
 use crate::expr::Expr;
 use crate::insn::{DataItem, Stmt};
 use crate::parse::Tok;
-use crate::regs;
 
 /// `.set name, %reg` register aliases (GAS lets an aliased name stand
 /// in for the register in any operand position).
@@ -22,7 +21,20 @@ pub type RegAliases = std::collections::HashMap<String, i32>;
 /// Intel-mode constant immediates and bracket expansions.
 pub type EquDefs = std::collections::HashMap<String, Expr>;
 
-pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &NumLabels, arch: Arch, aliases: &RegAliases, equ_defs: &EquDefs, intel: bool, noprefix: bool, arch_name: &str, bits: u8, gcc16: bool) -> Result<Vec<Stmt>, String> {
+pub(crate) fn parse_line(
+    line: &str,
+    line_no: u32,
+    lineno: usize,
+    numlabels: &NumLabels,
+    arch: Arch,
+    aliases: &RegAliases,
+    equ_defs: &EquDefs,
+    intel: bool,
+    noprefix: bool,
+    arch_name: &str,
+    bits: u8,
+    gcc16: bool,
+) -> Result<Vec<Stmt>, String> {
     let g = lex_line(line, LexMode::for_arch(arch))?;
     let mut i = 0;
     let mut out = Vec::new();
@@ -51,7 +63,11 @@ pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &Nu
     if let (Some(GTok::Ident(name)), Some(GTok::Punct("="))) = (g.get(i), g.get(i + 1)) {
         let mut t = GToks { g: &g, pos: i + 2 };
         let value = t.expr(lineno, numlabels)?;
-        out.push(Stmt::Set { name: name.clone(), value, line: line_no });
+        out.push(Stmt::Set {
+            name: name.clone(),
+            value,
+            line: line_no,
+        });
         return Ok(out);
     }
 
@@ -66,7 +82,18 @@ pub(crate) fn parse_line(line: &str, line_no: u32, lineno: usize, numlabels: &Nu
             if intel && arch == Arch::X86_64 {
                 out.push(super::parse_intel_insn(&g[i..], line_no, lineno, numlabels, aliases, equ_defs, bits, gcc16, arch_name)?);
             } else {
-                out.push(crate::arch::parse_gas_insn(arch, &g[i..], line_no, lineno, numlabels, aliases, noprefix, arch_name, bits, equ_defs)?);
+                out.push(crate::arch::parse_gas_insn(
+                    arch,
+                    &g[i..],
+                    line_no,
+                    lineno,
+                    numlabels,
+                    aliases,
+                    noprefix,
+                    arch_name,
+                    bits,
+                    equ_defs,
+                )?);
             }
         }
     }

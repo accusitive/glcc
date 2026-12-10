@@ -289,5 +289,4 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         self.store(func, frame, slot, base, false);
         frame.vla_extents.insert(id, extents);
     }
-
 }

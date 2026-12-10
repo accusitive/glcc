@@ -218,9 +218,10 @@ fn plan_scalarization(func: &Function, root: Value, alloca: Inst, pointee: &Ty, 
                 }
                 for index in indices.iter() {
                     if let GepIndex::Index(value) = index
-                        && derived.contains_key(value) {
-                            return None;
-                        }
+                        && derived.contains_key(value)
+                    {
+                        return None;
+                    }
                 }
             }
             InstKind::Bitcast(inner) => {
@@ -319,7 +320,11 @@ fn plan_scalarization(func: &Function, root: Value, alloca: Inst, pointee: &Ty, 
             let index = *leaf_index.get(&(offset, &ty))?;
             mapped.push((index, path));
         }
-        resolved.push(AggAccess { inst: *inst, is_store: *is_store, pieces: mapped });
+        resolved.push(AggAccess {
+            inst: *inst,
+            is_store: *is_store,
+            pieces: mapped,
+        });
     }
 
     Some(Plan {
@@ -332,13 +337,16 @@ fn plan_scalarization(func: &Function, root: Value, alloca: Inst, pointee: &Ty, 
     })
 }
 
+/// One decomposed leaf span: (offset, ty, path).
+type DecomposedPiece = (u64, Ty, Vec<u32>);
+
 /// Decompose every aggregate access into leaf spans and merge them
 /// with the direct leaf accesses. Spans must tile each aggregate
 /// exactly and must not partially overlap each other or any direct
 /// leaf: a mismatch means the accesses do not share one field layout
 /// (punning), which cannot be rewritten. Returns, per aggregate, its
 /// `(offset, ty, path)` decomposition in offset order.
-fn resolve_aggregates(leaves: &mut BTreeMap<u64, Leaf>, aggs: &[(Inst, u64, Ty, bool)]) -> Option<Vec<Vec<(u64, Ty, Vec<u32>)>>> {
+fn resolve_aggregates(leaves: &mut BTreeMap<u64, Leaf>, aggs: &[(Inst, u64, Ty, bool)]) -> Option<Vec<Vec<DecomposedPiece>>> {
     let mut decompositions = Vec::with_capacity(aggs.len());
     for (_, base, ty, _) in aggs {
         let mut pieces = Vec::new();
@@ -352,12 +360,11 @@ fn resolve_aggregates(leaves: &mut BTreeMap<u64, Leaf>, aggs: &[(Inst, u64, Ty, 
     let mut previous: Option<&Piece> = None;
     for piece in &all {
         let end = piece.offset.checked_add(piece.ty.size_bytes())?;
-        if let Some(prev) = previous {
-            if piece.offset < previous_end
-                && (piece.offset != prev.offset || end != previous_end || piece.ty != prev.ty)
-            {
-                return None;
-            }
+        if let Some(prev) = previous
+            && piece.offset < previous_end
+            && (piece.offset != prev.offset || end != previous_end || piece.ty != prev.ty)
+        {
+            return None;
         }
         previous = Some(piece);
         previous_end = end;
@@ -376,7 +383,10 @@ fn resolve_aggregates(leaves: &mut BTreeMap<u64, Leaf>, aggs: &[(Inst, u64, Ty, 
     for piece in &all {
         match leaves.entry(piece.offset) {
             Entry::Vacant(entry) => {
-                entry.insert(Leaf { ty: piece.ty.clone(), accesses: Vec::new() });
+                entry.insert(Leaf {
+                    ty: piece.ty.clone(),
+                    accesses: Vec::new(),
+                });
             }
             Entry::Occupied(entry) => {
                 if entry.get().ty != piece.ty {
@@ -401,7 +411,11 @@ fn decompose_ty(ty: &Ty, offset: u64, path: &mut Vec<u32>, out: &mut Vec<Piece>,
         if ty.size_bytes() == 0 {
             return None;
         }
-        out.push(Piece { offset, ty: ty.clone(), path: path.clone() });
+        out.push(Piece {
+            offset,
+            ty: ty.clone(),
+            path: path.clone(),
+        });
         return Some(());
     }
     if depth >= MAX_DEPTH {
@@ -489,7 +503,10 @@ fn apply(func: &mut Function, plans: Vec<Plan>) {
             });
             let alloc = func.insts.push(InstData {
                 block: plan.block,
-                kind: InstKind::Alloca { pointee: leaf.ty.clone(), count: 1 },
+                kind: InstKind::Alloca {
+                    pointee: leaf.ty.clone(),
+                    count: 1,
+                },
                 result: Some(value),
                 loc: plan.loc,
             });
@@ -573,7 +590,11 @@ fn rewrite_aggregate(func: &mut Function, block: Block, out: &mut Vec<Inst>, agg
             let extracted = emit_extract_chain(func, block, out, stored, path, loc);
             let inst = func.insts.push(InstData {
                 block,
-                kind: InstKind::Store { addr: *slot, val: extracted, flags: agg.flags },
+                kind: InstKind::Store {
+                    addr: *slot,
+                    val: extracted,
+                    flags: agg.flags,
+                },
                 result: None,
                 loc,
             });
@@ -618,7 +639,16 @@ fn emit_extract_chain(func: &mut Function, block: Block, out: &mut Vec<Inst>, ag
 /// Grow the reassembly chain with one leaf at `path`. The chain starts
 /// at an `undef` of the aggregate type (when `chain` is `None`) or at
 /// the previous piece's chain, which the path digs into and rewrites.
-fn insert_leaf(func: &mut Function, block: Block, out: &mut Vec<Inst>, chain: Option<Value>, leaf: Value, path: &[u32], root_ty: &Ty, loc: Option<crate::debug::Location>) -> Value {
+fn insert_leaf(
+    func: &mut Function,
+    block: Block,
+    out: &mut Vec<Inst>,
+    chain: Option<Value>,
+    leaf: Value,
+    path: &[u32],
+    root_ty: &Ty,
+    loc: Option<crate::debug::Location>,
+) -> Value {
     let cur = match chain {
         Some(v) => v,
         None => push_undef(func, root_ty),

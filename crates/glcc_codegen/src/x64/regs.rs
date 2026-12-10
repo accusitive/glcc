@@ -65,8 +65,16 @@ pub const CALLER_SAVED: &[PReg] = &[
 ];
 
 /// SysV floating-point argument registers, in order.
-pub const VEC_ARG_REGS: &[PReg] =
-    &[PReg::vec(0), PReg::vec(1), PReg::vec(2), PReg::vec(3), PReg::vec(4), PReg::vec(5), PReg::vec(6), PReg::vec(7)];
+pub const VEC_ARG_REGS: &[PReg] = &[
+    PReg::vec(0),
+    PReg::vec(1),
+    PReg::vec(2),
+    PReg::vec(3),
+    PReg::vec(4),
+    PReg::vec(5),
+    PReg::vec(6),
+    PReg::vec(7),
+];
 
 /// All XMM registers: caller-saved on SysV (no FP callee-saved set).
 pub const VEC_CALLER_SAVED: &[PReg] = &[

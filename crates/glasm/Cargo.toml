@@ -39,3 +39,6 @@ object = { version = "0.40.0", default-features = false, features = ["write", "s
 [dev-dependencies]
 # Read-back of emitted objects in tests.
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "coff", "pe", "std"] }
+
+[lints]
+workspace = true

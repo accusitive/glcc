@@ -419,10 +419,7 @@ fn predefines_windows_gnu_match_mingw() {
     assert!(get("_MSC_VER").is_none(), "mingw mode must not claim MSVC");
     // _mingw.h only keeps __MINGW_IMPORT when the compiler spells
     // __declspec as an attribute; time.h fails to parse without it.
-    let o = PpOptions {
-        predefined: defs,
-        ..opts()
-    };
+    let o = PpOptions { predefined: defs, ..opts() };
     let source = "#define __MINGW_IMPORT __declspec(dllimport)\n__MINGW_IMPORT int _daylight;\n";
     let out = preprocess(source, "t.c", &o).expect("preprocesses");
     assert!(out.contains("__attribute__((dllimport)) int _daylight"), "{out}");
@@ -473,7 +470,7 @@ fn predefines_track_the_target_architecture() {
     assert_eq!(get("__LDBL_MANT_DIG__").as_deref(), Some("113"));
     let riscv = predefines(&Target::RISCV64, None);
     assert!(riscv.iter().any(|(k, v)| k == "__riscv_xlen" && v == "64"));
-    assert!(riscv.iter().any(|(k, v)| k == "__CHAR_UNSIGNED__"));
+    assert!(riscv.iter().any(|(k, _v)| k == "__CHAR_UNSIGNED__"));
     let ppc = predefines(&Target::PPC64, None);
     let get = |n: &str| ppc.iter().find(|(k, _)| k == n).map(|(_, v)| v.clone());
     assert_eq!(get("__powerpc64__").as_deref(), Some("1"));
@@ -942,7 +939,11 @@ fn assembler_mode_linemarkers_still_remap() {
     write_file(&inc, "int from_inc;\n");
     let main = dir.join("m.S");
     write_file(&main, "# a comment\n#include \"sub.S\"\n# 5 \"foo.S\" 1\nint y;\n");
-    let o = PpOptions { linemarkers: true, assembler: true, ..opts() };
+    let o = PpOptions {
+        linemarkers: true,
+        assembler: true,
+        ..opts()
+    };
     let got = preprocess(&std::fs::read_to_string(&main).unwrap(), &main.display().to_string(), &o).unwrap();
     let main_d = main.display().to_string();
     assert!(got.starts_with(&marker(1, &main_d)), "was:\n{got}");
@@ -980,7 +981,10 @@ fn deps_collect_resolved_headers_in_order() {
     write_file(&dir.join("a.h"), "#include \"b.h\"\n");
     write_file(&dir.join("sys.h"), "#define SYS 1\n");
     let src = "#include \"a.h\"\n#include <sys.h>\nint v = B;\n";
-    let o = PpOptions { include_paths: vec![dir.clone()], ..opts() };
+    let o = PpOptions {
+        include_paths: vec![dir.clone()],
+        ..opts()
+    };
     let (_, _, deps) = preprocess_with_all(src, "t.c", &o).unwrap();
     let names: Vec<String> = deps.iter().map(|d| d.file_name().unwrap().to_string_lossy().into_owned()).collect();
     // Main file first, then headers in resolution order (with repeats,

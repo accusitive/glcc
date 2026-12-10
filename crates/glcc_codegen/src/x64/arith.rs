@@ -107,10 +107,6 @@ fn divide_operand(sel: &mut FuncSel, mir: &Function, v: Value, signed: bool) -> 
         (false, b) if b <= 16 => (Op::Movzx16, Width::W64),
         (false, _) => (Op::MovRR, Width::W32),
     };
-    sel.emit(MInst::new(
-        op_id(op),
-        width,
-        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))],
-    ));
+    sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
     dst
 }

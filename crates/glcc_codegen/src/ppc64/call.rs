@@ -175,10 +175,8 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
 
     if sig.variadic {
         let mut slot = sret as usize;
-        let mut idx = 0usize;
-        for arg in args.iter() {
+        for (idx, arg) in args.iter().enumerate() {
             let ty = sig.params.get(idx).cloned().unwrap_or_else(|| mir.values[*arg].ty.clone());
-            idx += 1;
             check_no_quad(&ty);
             slot = abi::param_slot_pad(slot, &ty);
             if super::vmx::is_vector(&ty) {
@@ -272,11 +270,9 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             slot += 1;
         }
     } else {
-        let mut idx = 0usize;
         let mut slot = sret as usize;
-        for arg in args.iter() {
+        for (idx, arg) in args.iter().enumerate() {
             let ty = sig.params.get(idx).cloned().unwrap_or_else(|| mir.values[*arg].ty.clone());
-            idx += 1;
             check_no_quad(&ty);
             slot = abi::param_slot_pad(slot, &ty);
             // GP registers are assigned by unified slot (r3+slot),
@@ -452,7 +448,13 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             Width::W64,
             smallvec::smallvec![
                 Operand::Reg(Reg::V(src)),
-                Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None }),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::FI(slot)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None
+                }),
             ],
         ));
     }

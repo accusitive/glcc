@@ -206,7 +206,15 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// division follows the component's signedness; float parts
     /// (including `long double`, whose MIR ops lower through the
     /// runtime helpers) round once per component operation.
-    pub(crate) fn complex_binop(&self, func: &mut mir::Function, frame: &mut Frame, op: &fe::parse::BinaryOp, lhs: mir::Value, rhs: mir::Value, fe_ty: &fe::parse::Ty) -> mir::Value {
+    pub(crate) fn complex_binop(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        op: &fe::parse::BinaryOp,
+        lhs: mir::Value,
+        rhs: mir::Value,
+        fe_ty: &fe::parse::Ty,
+    ) -> mir::Value {
         let comp_fe = complex_component(fe_ty);
         let comp_mir = lower_ty(&comp_fe, self.sema, self.interner);
         let a = self.complex_extract(func, frame, lhs, fe_ty, 0);
@@ -355,5 +363,4 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         };
         self.convert_bool(func, frame, r, res_mir)
     }
-
 }

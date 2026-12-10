@@ -57,31 +57,16 @@ impl FnBuilder<'_> {
     /// Walk one structured region starting at `block`, entered with
     /// `entry_args`. Returns the statements built and the stops the
     /// subtree reached.
-    pub(super) fn walk(
-        &mut self,
-        start: Block,
-        start_args: &[Value],
-        env: &mut HashMap<Value, PVal>,
-        stops: &HashMap<Block, StopKind>,
-    ) -> Result<Walked, String> {
+    pub(super) fn walk(&mut self, start: Block, start_args: &[Value], env: &mut HashMap<Value, PVal>, stops: &HashMap<Block, StopKind>) -> Result<Walked, String> {
         self.walk_inner(start, start_args, env, stops, false)
     }
 
     /// Region entries (`entering`) skip the stop check: a loop's body
     /// walk starts at its own header, which is the `continue` target.
-    fn walk_inner(
-        &mut self,
-        start: Block,
-        start_args: &[Value],
-        env: &mut HashMap<Value, PVal>,
-        stops: &HashMap<Block, StopKind>,
-        entering: bool,
-    ) -> Result<Walked, String> {
+    fn walk_inner(&mut self, start: Block, start_args: &[Value], env: &mut HashMap<Value, PVal>, stops: &HashMap<Block, StopKind>, entering: bool) -> Result<Walked, String> {
         // An edge straight into a stop: record it (or emit its
         // statement) without entering the block.
-        if !entering
-            && let Some(kind) = stops.get(&start)
-        {
+        if !entering && let Some(kind) = stops.get(&start) {
             let mut body = Body::new();
             let args = self.edge_args(start_args, env, &mut body)?;
             return self.finish_stop(*kind, start, args, body, HashMap::new());
@@ -119,7 +104,7 @@ impl FnBuilder<'_> {
             };
             match term {
                 Terminator::Return { val } => {
-                    let outputs: Vec<RegTy> = self.interface.outputs.iter().map(|leaf| leaf.ty.clone()).collect();
+                    let outputs: Vec<RegTy> = self.interface.outputs.iter().map(|leaf| leaf.ty).collect();
                     let val = match val {
                         Some(v) => self.pval_of(v, env)?,
                         None => {
@@ -145,7 +130,13 @@ impl FnBuilder<'_> {
                         entry_args = args.to_vec();
                     }
                 },
-                Terminator::CondBr { cond, then_block, else_block, then_args, else_args } => {
+                Terminator::CondBr {
+                    cond,
+                    then_block,
+                    else_block,
+                    then_args,
+                    else_args,
+                } => {
                     if then_block == else_block {
                         // Degenerate branch: one continuation.
                         match stops.get(&then_block) {
@@ -183,7 +174,12 @@ impl FnBuilder<'_> {
                         // stop (or never reconverge): their statements
                         // (including breaks and returns) still belong
                         // under this if.
-                        body.stmts.push(Stmt::If { pred, then: then_body, els: els_body, results: Vec::new() });
+                        body.stmts.push(Stmt::If {
+                            pred,
+                            then: then_body,
+                            els: els_body,
+                            results: Vec::new(),
+                        });
                         merge_exits(&mut exits, then_exits);
                         merge_exits(&mut exits, else_exits);
                         return Ok(Walked { body, exits });
@@ -202,11 +198,16 @@ impl FnBuilder<'_> {
                         results.push((join_reg, then_entry[index], else_entry[index]));
                         env.insert(*param, PVal::V(join_reg));
                     }
-                    body.stmts.push(Stmt::If { pred, then: then_body, els: els_body, results });
+                    body.stmts.push(Stmt::If {
+                        pred,
+                        then: then_body,
+                        els: els_body,
+                        results,
+                    });
                     merge_exits(&mut exits, then_exits);
                     merge_exits(&mut exits, else_exits);
                     block = join;
-                    entry_args = Vec::new();
+                    entry_args.clear();
                 }
                 Terminator::Switch { scrutinee, cases, default } => {
                     if cases.is_empty() {
@@ -220,11 +221,7 @@ impl FnBuilder<'_> {
                             exits: walked.exits,
                         });
                     }
-                    let join = self.branch_join(
-                        block,
-                        &cases.iter().map(|(_, b)| *b).chain([default]).collect::<Vec<_>>(),
-                        stops,
-                    );
+                    let join = self.branch_join(block, &cases.iter().map(|(_, b)| *b).chain([default]).collect::<Vec<_>>(), stops);
                     let mut arm_stops = stops.clone();
                     let mut join_is_new = false;
                     if let Some(join) = join
@@ -256,7 +253,7 @@ impl FnBuilder<'_> {
                     }
                     merge_exits(&mut exits, chain.exits);
                     block = join;
-                    entry_args = Vec::new();
+                    entry_args.clear();
                 }
                 Terminator::Invoke { .. } | Terminator::Resume { .. } => {
                     return Err("prism: exception control flow in a shader".to_string());
@@ -316,7 +313,11 @@ impl FnBuilder<'_> {
                 }
                 None => None,
             };
-            return Ok(ChainOut { body: walk.body, join_entry, exits });
+            return Ok(ChainOut {
+                body: walk.body,
+                join_entry,
+                exits,
+            });
         };
         let mut own_stops = arm_stops.clone();
         own_stops.remove(target);
@@ -361,9 +362,18 @@ impl FnBuilder<'_> {
             }
             chain.join_entry = Some(level_regs.into_iter().collect());
         }
-        body.stmts.push(Stmt::If { pred, then: then_walk.body, els: chain.body, results });
+        body.stmts.push(Stmt::If {
+            pred,
+            then: then_walk.body,
+            els: chain.body,
+            results,
+        });
         merge_exits(&mut chain.exits, then_exits);
-        Ok(ChainOut { body, join_entry: chain.join_entry, exits: chain.exits })
+        Ok(ChainOut {
+            body,
+            join_entry: chain.join_entry,
+            exits: chain.exits,
+        })
     }
 
     /// The join block of a multi-way branch: the first block both arm
@@ -387,10 +397,7 @@ impl FnBuilder<'_> {
         for (i, &b) in rpo.iter().enumerate() {
             rpo_index[b.index()] = i;
         }
-        let mut candidates: Vec<Block> = common
-            .into_iter()
-            .filter(|b| !stops.contains_key(b) && *b != branch)
-            .collect();
+        let mut candidates: Vec<Block> = common.into_iter().filter(|b| !stops.contains_key(b) && *b != branch).collect();
         candidates.sort_by_key(|b| rpo_index[b.index()]);
         // The join is the earliest candidate the other candidates all
         // flow into (the innermost convergence of nested joins).
@@ -450,14 +457,7 @@ impl FnBuilder<'_> {
         set
     }
 
-    fn build_loop(
-        &mut self,
-        header: Block,
-        entry_args: &[Value],
-        natural: Vec<Block>,
-        env: &mut HashMap<Value, PVal>,
-        stops: &HashMap<Block, StopKind>,
-    ) -> Result<Walked, String> {
+    fn build_loop(&mut self, header: Block, entry_args: &[Value], natural: Vec<Block>, env: &mut HashMap<Value, PVal>, stops: &HashMap<Block, StopKind>) -> Result<Walked, String> {
         let loop_set: HashSet<Block> = natural.into_iter().collect();
         let mut exit_targets: Vec<Block> = Vec::new();
         for block in &loop_set {
@@ -518,7 +518,11 @@ impl FnBuilder<'_> {
         let results: Vec<VReg> = exit
             .map(|exit| self.func.blocks[exit].params.iter().map(|param| self.push_reg(self.reg_ty(*param))).collect())
             .unwrap_or_default();
-        body.stmts.push(Stmt::Loop { carried, body: body_walk.body, results: results.clone() });
+        body.stmts.push(Stmt::Loop {
+            carried,
+            body: body_walk.body,
+            results: results.clone(),
+        });
 
         if let Some(exit) = exit {
             if stops.contains_key(&exit) {

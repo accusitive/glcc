@@ -129,10 +129,7 @@ fn memcpy_extern(module: &mut Module) -> Extern {
     if let Some((id, _)) = module.externs.iter_enumerated().find(|(_, e)| e.name == "memcpy" || e.name == "__memcpy") {
         return id;
     }
-    let sig = Signature::new(
-        vec![Ty::ptr(Ty::int(8)), Ty::ptr(Ty::int(8)), Ty::int(64)],
-        Ty::ptr(Ty::int(8)),
-    );
+    let sig = Signature::new(vec![Ty::ptr(Ty::int(8)), Ty::ptr(Ty::int(8)), Ty::int(64)], Ty::ptr(Ty::int(8)));
     module.push_extern("memcpy", sig)
 }
 
@@ -160,7 +157,13 @@ fn root_object(func: &Function, header: Block, entries: &[Block], v: Value) -> O
 fn edge_arg(func: &Function, pred: Block, header: Block, idx: usize) -> Option<Value> {
     match &func.blocks[pred].term {
         Some(Terminator::Br { dest, args }) if *dest == header => args.get(idx).copied(),
-        Some(Terminator::CondBr { then_block, else_block, then_args, else_args, .. }) => {
+        Some(Terminator::CondBr {
+            then_block,
+            else_block,
+            then_args,
+            else_args,
+            ..
+        }) => {
             let then_arg = (*then_block == header).then(|| then_args.get(idx).copied()).flatten();
             let else_arg = (*else_block == header).then(|| else_args.get(idx).copied()).flatten();
             match (then_arg, else_arg) {
@@ -270,7 +273,14 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     if func.blocks[header].insts.iter().any(|&i| !func.insts[i].kind.is_pure()) {
         return None;
     }
-    let Terminator::CondBr { cond, then_block, else_block, then_args, else_args } = func.blocks[header].term.clone().unwrap_or(Terminator::Unreachable) else {
+    let Terminator::CondBr {
+        cond,
+        then_block,
+        else_block,
+        then_args,
+        else_args,
+    } = func.blocks[header].term.clone().unwrap_or(Terminator::Unreachable)
+    else {
         return None;
     };
     let Def::Inst(cond_inst) = func.values[cond].def else { return None };
@@ -380,11 +390,9 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     // Global address materializations are loop-invariant even when
     // the frontend emits them inside the body (LICM would hoist
     // them later); affine analysis must see through them.
-    let in_loop = |v: Value| {
-        matches!(value_block(func, v), Some(b) if set.contains(&b)) && !is_global_materialization(func, v)
-    };
-    let src = affine_of_with_inv(func, src_addr, iv, &in_loop);
-    let dst = affine_of_with_inv(func, dst_addr, iv, &in_loop);
+    let in_loop = |v: Value| matches!(value_block(func, v), Some(b) if set.contains(&b)) && !is_global_materialization(func, v);
+    let src = affine_of_with_inv(func, src_addr, iv, in_loop);
+    let dst = affine_of_with_inv(func, dst_addr, iv, in_loop);
     let src = src?;
     let dst = dst?;
     for aff in [&src, &dst] {
@@ -493,7 +501,11 @@ fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
         let guard = push_inst(
             func,
             pred,
-            InstKind::Icmp { pred: plan.pred, lhs: init, rhs: plan.bound },
+            InstKind::Icmp {
+                pred: plan.pred,
+                lhs: init,
+                rhs: plan.bound,
+            },
             Ty::Bool,
         );
 
@@ -512,7 +524,10 @@ fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
         });
         func.values[call_result].def = Def::Inst(call_inst);
         func.blocks[do_call].insts.push(call_inst);
-        func.blocks[do_call].term = Some(Terminator::Br { dest: plan.exit, args: map_args(&edge_args, plan.bound) });
+        func.blocks[do_call].term = Some(Terminator::Br {
+            dest: plan.exit,
+            args: map_args(&edge_args, plan.bound),
+        });
         func.blocks[pred].term = Some(Terminator::CondBr {
             cond: guard,
             then_block: do_call,
@@ -529,24 +544,14 @@ fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
 /// iteration), where the rewrite orphans it — so rebuild it here:
 /// through the entry edge's argument for header params, a fresh
 /// `GlobalAddr` for globals, or the (dominating) value as-is.
-fn base_int_in_entry(
-    func: &mut Function,
-    block: Block,
-    header_params: &[Value],
-    edge_args: &[Value],
-    aff: &Affine,
-) -> Value {
+fn base_int_in_entry(func: &mut Function, block: Block, header_params: &[Value], edge_args: &[Value], aff: &Affine) -> Value {
     let (root_val, want_int) = match aff.root_int {
         Some(v) => (v, true),
         None => (aff.root.expect("analyze checked"), false),
     };
     if let Some(j) = header_params.iter().position(|&p| p == root_val) {
         let p = edge_args[j];
-        return if want_int {
-            p
-        } else {
-            push_inst(func, block, InstKind::PtrToInt(p), Ty::int(64))
-        };
+        return if want_int { p } else { push_inst(func, block, InstKind::PtrToInt(p), Ty::int(64)) };
     }
     if let Some((global, gty)) = global_addr_of(func, root_val) {
         let ga = push_inst(func, block, InstKind::GlobalAddr { global }, gty);

@@ -17,9 +17,7 @@ const REX_W: u32 = 0x08;
 const REX_L: u32 = 0x20;
 const REX_P: u32 = 0x40;
 const REX_H: u32 = 0x80;
-const REX_V: u32 = 0x0100;
 const REX_NH: u32 = 0x0200;
-const REX_EV: u32 = 0x0400;
 const REX_B1: u32 = 0x1000;
 const REX_X1: u32 = 0x2000;
 const REX_R1: u32 = 0x4000;
@@ -104,7 +102,7 @@ const PFE_ERR: i32 = -2;
 const PFE_WHAT: i32 = -3;
 const PFE_MULTI: i32 = -4;
 
-fn prefix_byte(pfx: i32, bits: u8, gcc16: bool) -> i32 {
+fn prefix_byte(pfx: i32, bits: u8, _gcc16: bool) -> i32 {
     match pfx {
         P_WAIT => 0x9b,
         P_LOCK => 0xf0,
@@ -219,7 +217,7 @@ impl Val {
         }
     }
 
-    fn to_rvalue(&self) -> RValue {
+    fn to_rvalue(self) -> RValue {
         if self.diff {
             if let Some(sym) = self.extern_sym {
                 return RValue::RelDiffExtern { sym, off: self.value };
@@ -231,7 +229,11 @@ impl Val {
         if let Some(sym) = self.extern_sym {
             RValue::ExternRef { sym, off: self.value }
         } else if let Some(sect) = self.segment {
-            RValue::SectVal { sect, off: self.value, sym: self.sym }
+            RValue::SectVal {
+                sect,
+                off: self.value,
+                sym: self.sym,
+            }
         } else {
             RValue::Const(self.value)
         }
@@ -308,22 +310,40 @@ impl VexState {
         let w = self.w(rex) as u32;
         let ll = ((self.p[2] >> 5) & 3) as u32;
         match self.tuple {
-            1 => if bcast { 2 + w } else { ll + 4 },       // fv
-            2 => if bcast { 2 + w } else { ll + 3 },       // hv
-            3 => ll + 4,                                   // fvm
-            4 => 0,                                        // t1s8
-            5 => 1,                                        // t1s16
-            7 => 2,                                        // t1f32
-            8 => 3,                                        // t1f64
-            15 => 4,                                       // m128
-            6 => 2 + w,                                    // t1s
-            9 => 3 + w,                                    // t2
-            10 => 4 + w,                                   // t4
-            11 => 5 + w,                                   // t8
-            12 => ll + 3,                                  // hvm
-            13 => ll + 2,                                  // qvm
-            14 => ll + 1,                                  // ovm
-            16 => if ll == 0 { 3 } else { ll + 4 },        // dup
+            1 => {
+                if bcast {
+                    2 + w
+                } else {
+                    ll + 4
+                }
+            } // fv
+            2 => {
+                if bcast {
+                    2 + w
+                } else {
+                    ll + 3
+                }
+            } // hv
+            3 => ll + 4,  // fvm
+            4 => 0,       // t1s8
+            5 => 1,       // t1s16
+            7 => 2,       // t1f32
+            8 => 3,       // t1f64
+            15 => 4,      // m128
+            6 => 2 + w,   // t1s
+            9 => 3 + w,   // t2
+            10 => 4 + w,  // t4
+            11 => 5 + w,  // t8
+            12 => ll + 3, // hvm
+            13 => ll + 2, // qvm
+            14 => ll + 1, // ovm
+            16 => {
+                if ll == 0 {
+                    3
+                } else {
+                    ll + 4
+                }
+            } // dup
             _ => 0,
         }
     }
@@ -603,12 +623,12 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
             let ss = if input.scale == 0 { 0 } else { input.scale.trailing_zeros() };
             ea.sib = ((ss as u8) << 6) | (4 << 3) | 5;
             ea.bytes = 4;
-            ea.modrm = (0 << 6) | ((rfield as u8 & 7) << 3) | 4;
+            ea.modrm = ((rfield as u8 & 7) << 3) | 4;
             ea.rip = false;
         } else {
             ea.sib_present = false;
             ea.bytes = 4;
-            ea.modrm = (0 << 6) | ((rfield as u8 & 7) << 3) | 5;
+            ea.modrm = ((rfield as u8 & 7) << 3) | 5;
             ea.rip = ins.bits == 64 && (ins.addr_size == 64 || input.eaflags & eaf::REL != 0);
         }
         return Ok(());
@@ -674,7 +694,17 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
             _ => return Err("invalid effective address: bad 16-bit register combination".into()),
         };
         let bp_alone = rm == 6;
-        let mod_ = memory_mod(input.eaflags, o, known, !bp_alone, ea, shift, true, ins.prefixes[PPS_NF] == P_NF, ins.prefixes[PPS_ZU] == P_ZU);
+        let mod_ = memory_mod(
+            input.eaflags,
+            o,
+            known,
+            !bp_alone,
+            ea,
+            shift,
+            true,
+            ins.prefixes[PPS_NF] == P_NF,
+            ins.prefixes[PPS_ZU] == P_ZU,
+        );
         ea.sib_present = false;
         ea.bytes = match mod_ {
             0 => 0,
@@ -728,7 +758,17 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
     if it == -1 && bt != -1 && (bt & 7) != 4 && input.eaflags & eaf::SIB == 0 {
         // No SIB needed.
         let rm = bt & 7;
-        let mod_ = memory_mod(input.eaflags, o, known, rm != 5, ea, shift, ins.addr_size == 16, ins.prefixes[PPS_NF] == P_NF, ins.prefixes[PPS_ZU] == P_ZU);
+        let mod_ = memory_mod(
+            input.eaflags,
+            o,
+            known,
+            rm != 5,
+            ea,
+            shift,
+            ins.addr_size == 16,
+            ins.prefixes[PPS_NF] == P_NF,
+            ins.prefixes[PPS_ZU] == P_ZU,
+        );
         ea.sib_present = false;
         ea.bytes = if mod_ == 2 { 4 } else { mod_ as u32 };
         ea.modrm = (mod_ << 6) | ((rfield as u8 & 7) << 3) | rm as u8;
@@ -758,7 +798,17 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
             (5u8, 0u8)
         } else {
             let base = (bt & 7) as u8;
-            let mod_ = memory_mod(input.eaflags, o, known, base != 5, ea, shift, ins.addr_size == 16, ins.prefixes[PPS_NF] == P_NF, ins.prefixes[PPS_ZU] == P_ZU);
+            let mod_ = memory_mod(
+                input.eaflags,
+                o,
+                known,
+                base != 5,
+                ea,
+                shift,
+                ins.addr_size == 16,
+                ins.prefixes[PPS_NF] == P_NF,
+                ins.prefixes[PPS_ZU] == P_ZU,
+            );
             (base, mod_)
         };
         ea.sib_present = true;
@@ -784,8 +834,7 @@ fn memory_mod(eaflags: u32, o: i64, known: bool, zerook: bool, ea: &mut Ea, shif
     } else {
         (o as i32 as i64, o == (o as i32) as u32 as i64)
     };
-    ea.disp8_ok = known && (((ea.disp8 as i64) << shift) == o
-        || (shift == 0 && trunc == ea.disp8 as i64 && (o == trunc || zero_ext)));
+    ea.disp8_ok = known && (((ea.disp8 as i64) << shift) == o || (shift == 0 && trunc == ea.disp8 as i64 && (o == trunc || zero_ext)));
     if eaflags & eaf::WORDOFFS != 0 {
         return 2;
     }
@@ -824,9 +873,6 @@ struct Encoder {
 impl Encoder {
     fn raw(&mut self, b: u8) {
         self.bytes.push(b);
-    }
-    fn field(&mut self, val: &Val, size: u8, pcrel: bool) {
-        self.field_layout(val, size, pcrel, crate::encoding::FieldLayout::Flat, 0);
     }
     fn field_layout(&mut self, val: &Val, size: u8, pcrel: bool, layout: crate::encoding::FieldLayout, field_kind: u8) {
         // x86 PC-relative displacements are relative to max(field end,
@@ -1009,11 +1055,10 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
     // APX: a legacy encoding with a register 16..31 synthesizes a
     // REX2 prefix (the NASM templates carry no REX2 bytecode).
     if template_enc(temp) == 0
-        && ins.ops.iter().any(|o| {
-            [o.basereg, o.indexreg]
-                .iter()
-                .any(|&r| r >= 0 && crate::insns_gen::REGS[r as usize].val >= 16)
-        })
+        && ins
+            .ops
+            .iter()
+            .any(|o| [o.basereg, o.indexreg].iter().any(|&r| r >= 0 && crate::insns_gen::REGS[r as usize].val >= 16))
     {
         ins.rex2 = true;
     }
@@ -1396,7 +1441,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
                 };
             }
             // \334: rex.l (ignored in 64-bit mode); \335-\337: no-ops.
-            0xdc | 0xdd | 0xde | 0xdf => {
+            0xdc..=0xdf => {
                 if c == 0xdc {
                     ins.rex |= REX_L;
                 }
@@ -1730,9 +1775,7 @@ fn jmp_match(ins: &InsState, temp: &Template, mnemonic: &str) -> i32 {
     }
     // Extern / cross-section targets need a 32-bit displacement
     // (rel8/rel16 cannot take a PC32 relocation).
-    let cross = (ins.bits != 16 || mnemonic == "call")
-        && (op0.off.extern_sym.is_some()
-            || (op0.off.segment.is_some() && op0.off.segment != Some(ins.loc_sect)));
+    let cross = (ins.bits != 16 || mnemonic == "call") && (op0.off.extern_sym.is_some() || (op0.off.segment.is_some() && op0.off.segment != Some(ins.loc_sect)));
     if cross {
         let tsize = temp.opd[0] & op::SIZE_MASK & !(op::NEAR | op::FAR | op::SHORT | op::ABS);
         if is_short || (tsize != op::BITS32 && tsize != op::BITS64) {
@@ -1789,30 +1832,6 @@ fn jmp_match(ins: &InsState, temp: &Template, mnemonic: &str) -> i32 {
         }
     }
     MOK_GOOD
-}
-
-/// Whether the template's bytecode requests a REX2 prefix
-/// (`\350`/`\351` bytecodes).
-fn template_has_rex2(temp: &Template) -> bool {
-    let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
-    let mut pos = 0usize;
-    while pos < codes.len() {
-        let c = codes[pos];
-        pos += 1;
-        match c {
-            0 => break,
-            1..=4 => pos += c as usize,
-            5..=7 => {}
-            8..=11 => pos += 1,
-            0xa0..=0xa3 | 0xa8 => pos += 4,
-            0xb0..=0xb3 | 0xb8 => pos += 2,
-            0xc4..=0xc7 => pos += 2,
-            0o171..=0o173 => pos += 1,
-            0xe8 | 0xe9 => return true,
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Whether the template's bytecode contains an unconditional
@@ -1890,8 +1909,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     let cross_branch = (ins.bits != 16 || mnemonic == "call")
         && oprs >= 1
         && ins.ops[0].ty & op::IMMEDIATE != 0
-        && (ins.ops[0].off.extern_sym.is_some()
-            || (ins.ops[0].off.segment.is_some() && ins.ops[0].off.segment != Some(ins.loc_sect)));
+        && (ins.ops[0].off.extern_sym.is_some() || (ins.ops[0].off.segment.is_some() && ins.ops[0].off.segment != Some(ins.loc_sect)));
     if cross_branch {
         let t0 = temp.opd[0];
         if t0 & (op::NEAR | op::SHORT) != 0 {
@@ -1936,7 +1954,12 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         // (RN_L16 templates have no encoding for registers 16..31;
         // other legacy templates synthesize REX2 in walk()).
         if ttype & op::RN_L16 != 0 {
-            let hi = [o.basereg, o.indexreg].iter().filter(|&&r| r >= 0).map(|&r| insns_gen::REGS[r as usize].val).max().unwrap_or(0);
+            let hi = [o.basereg, o.indexreg]
+                .iter()
+                .filter(|&&r| r >= 0)
+                .map(|&r| insns_gen::REGS[r as usize].val)
+                .max()
+                .unwrap_or(0);
             if hi >= 16 {
                 return MERR_REGSET;
             }
@@ -1970,15 +1993,9 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     // displacement cannot fit the 8-bit field (the finalizer would
     // otherwise error instead of widening).
     {
-        if oprs >= 1
-            && temp.opd[0] & msize_mask == op::BITS8
-            && temp.opd[0] & (op::NEAR | op::SHORT | op::ABS) != 0
-        {
+        if oprs >= 1 && temp.opd[0] & msize_mask == op::BITS8 && temp.opd[0] & (op::NEAR | op::SHORT | op::ABS) != 0 {
             let op0 = &ins.ops[0];
-            if op0.off.known
-                && op0.off.extern_sym.is_none()
-                && (op0.off.segment.is_none() || op0.off.segment == Some(ins.loc_sect))
-            {
+            if op0.off.known && op0.off.extern_sym.is_none() && (op0.off.segment.is_none() || op0.off.segment == Some(ins.loc_sect)) {
                 let mut delta = op0.off.value - ins.loc_off;
                 if !(-128 + 2..=127 + 15).contains(&delta) {
                     return MERR_INVALOP;
@@ -1998,11 +2015,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     let mut op_size = ins.op_size;
     // Far-pointer sizes come from the template (o32/o64), not the
     // natural word size.
-    if ins.bits == 64
-        && itemp_has(temp, if_::NWSIZE)
-        && op_size == 32
-        && temp.opd.iter().all(|t| t & op::FAR == 0)
-    {
+    if ins.bits == 64 && itemp_has(temp, if_::NWSIZE) && op_size == 32 && temp.opd.iter().all(|t| t & op::FAR == 0) {
         op_size = 64;
     }
     let opsize = mode_to_op(op_size);
@@ -2057,13 +2070,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         // A register operand likewise fills a plain-MEMORY r/m
         // slot on a directional template (some generated
         // templates type the slot MEMORY without register classes).
-        let mem_bit_ok = if i > 0
-            && template_enc(temp) == 0
-            && itype[i] & op::REGISTER != 0
-            && template_uses_rm(temp, i)
-            && template_dir(temp) != 0
-            && ttype & 0x3FF00 == 0
-        {
+        let mem_bit_ok = if i > 0 && template_enc(temp) == 0 && itype[i] & op::REGISTER != 0 && template_uses_rm(temp, i) && template_dir(temp) != 0 && ttype & 0x3FF00 == 0 {
             8
         } else {
             0
@@ -2124,25 +2131,22 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         .find_map(|o| {
             // A shift-count %cl (always 8-bit) does not size the
             // memory operand; the mode size does.
-            let is_cl = o.basereg >= 0
-                && o.ty & op::REGISTER != 0
-                && o.ty & msize_mask == op::BITS8
-                && crate::insns_gen::REGS[o.basereg as usize].val == 1;
-            (!is_cl
-                && o.ty & op::REG_CLASS_GPR != 0
-                && o.ty & op::REG_CLASS_VECTOR == 0
-                && o.ty & op::REGISTER != 0
-                && o.ty & msize_mask != 0)
-            .then(|| o.ty & msize_mask)
+            let is_cl = o.basereg >= 0 && o.ty & op::REGISTER != 0 && o.ty & msize_mask == op::BITS8 && crate::insns_gen::REGS[o.basereg as usize].val == 1;
+            (!is_cl && o.ty & op::REG_CLASS_GPR != 0 && o.ty & op::REG_CLASS_VECTOR == 0 && o.ty & op::REGISTER != 0 && o.ty & msize_mask != 0).then_some(o.ty & msize_mask)
         })
         .filter(|s| s.is_power_of_two())
-        .unwrap_or(if matches!(mnemonic, "fiadd" | "fisub" | "fisubr" | "fimul" | "ficom" | "ficomp" | "fidiv" | "fidivr" | "fild" | "fist" | "fistp" | "fisttp") {
-            // GAS defaults unsuffixed x87 integer memory operands
-            // to word size.
-            op::BITS16
-        } else {
-            opsize
-        });
+        .unwrap_or(
+            if matches!(
+                mnemonic,
+                "fiadd" | "fisub" | "fisubr" | "fimul" | "ficom" | "ficomp" | "fidiv" | "fidivr" | "fild" | "fist" | "fistp" | "fisttp"
+            ) {
+                // GAS defaults unsuffixed x87 integer memory operands
+                // to word size.
+                op::BITS16
+            } else {
+                opsize
+            },
+        );
     let _ = any_sized;
 
     for i in 0..oprs {
@@ -2191,19 +2195,13 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
                     // Cross-section/extern branch targets accept the
                     // 32-bit displacement template regardless of the
                     // addressing-mode size fill above.
-                    let cross_branch_ok = cross_branch
-                        && i == 0
-                        && temp.opd[i] & (op::NEAR | op::SHORT) != 0
-                        && matches!(tsize, x if x == op::BITS32 || x == op::BITS64);
-                    let gcc16_branch_ok = ins.gcc16
-                        && i == 0
-                        && temp.opd[i] & (op::NEAR | op::SHORT) != 0
-                        && tsize == op::BITS16;
+                    let cross_branch_ok = cross_branch && i == 0 && temp.opd[i] & (op::NEAR | op::SHORT) != 0 && matches!(tsize, x if x == op::BITS32 || x == op::BITS64);
+                    let gcc16_branch_ok = ins.gcc16 && i == 0 && temp.opd[i] & (op::NEAR | op::SHORT) != 0 && tsize == op::BITS16;
                     // A GPR register operand may fill a vector-sized
                     // r/m slot (vmovw/movd family).
-                    let gpr_vec_ok = cross_branch_ok || gcc16_branch_ok || is_reg
-                        && type_ & op::REG_CLASS_GPR != 0
-                        && matches!(tsize, x if x == op::BITS128 || x == op::BITS256 || x == op::BITS512);
+                    let gpr_vec_ok = cross_branch_ok
+                        || gcc16_branch_ok
+                        || is_reg && type_ & op::REG_CLASS_GPR != 0 && matches!(tsize, x if x == op::BITS128 || x == op::BITS256 || x == op::BITS512);
                     // An unsized memory operand whose template size
                     // matches the expected size is accepted here
                     // despite an arsize-mask mismatch (RAO-INT).
@@ -2241,13 +2239,25 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     let enc = template_enc(temp);
     let result = match ins.prefixes[PPS_REX] {
         p if p == P_EVEX => {
-            if enc == 2 { MOK_GOOD } else { MERR_ENCMISMATCH }
+            if enc == 2 {
+                MOK_GOOD
+            } else {
+                MERR_ENCMISMATCH
+            }
         }
         p if p == P_VEX || p == P_VEX2 || p == P_VEX3 => {
-            if enc == 1 { MOK_GOOD } else { MERR_ENCMISMATCH }
+            if enc == 1 {
+                MOK_GOOD
+            } else {
+                MERR_ENCMISMATCH
+            }
         }
         p if p == P_REX => {
-            if enc == 0 { MOK_GOOD } else { MERR_ENCMISMATCH }
+            if enc == 0 {
+                MOK_GOOD
+            } else {
+                MERR_ENCMISMATCH
+            }
         }
         _ => match (want_evex, enc) {
             (true, 2) => MOK_GOOD,
@@ -2277,8 +2287,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
             let byteext = t & (op::SBYTEWORD | op::SBYTEDWORD) & !op::IMMEDIATE;
             let dwoext = t & (op::SDWORD | op::UDWORD) & !op::IMMEDIATE;
             byteext != 0 && dwoext == 0
-        })
-    {
+        }) {
         result - 1
     } else {
         result
@@ -2304,7 +2313,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         && ins.ops[0].off.known
         && ins.ops[0].off.extern_sym.is_none()
         && (ins.ops[0].off.segment.is_none() || ins.ops[0].off.segment == Some(ins.loc_sect))
-        && !( -128 + 2..=127 + 15).contains(&(ins.ops[0].off.value - ins.loc_off))
+        && !(-128 + 2..=127 + 15).contains(&(ins.ops[0].off.value - ins.loc_off))
     {
         result - 1
     } else {
@@ -2319,9 +2328,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
         let demote = branchy
             && ((ins.gcc16 && mnemonic == "call" && tsize == op::BITS16)
                 || (!(ins.gcc16 && mnemonic == "call") && tsize == op::BITS32)
-                || (tsize == op::BITS8
-                    && ins.ops[0].off.segment.is_some()
-                    && ins.ops[0].off.segment != Some(ins.loc_sect)));
+                || (tsize == op::BITS8 && ins.ops[0].off.segment.is_some() && ins.ops[0].off.segment != Some(ins.loc_sect)));
         if demote { result - 1 } else { result }
     } else {
         result
@@ -2337,12 +2344,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     // is a register, GAS uses the third operand as r/m, not the
     // fourth (the fourth packs into imm8); demote templates that
     // take r/m from operand 3 in that case.
-    let result = if ins.gnu_pref
-        && result >= MOK_FIRST
-        && oprs >= 4
-        && ins.ops[3].ty & op::REGISTER != 0
-        && template_uses_rm(temp, 3)
-    {
+    let result = if ins.gnu_pref && result >= MOK_FIRST && oprs >= 4 && ins.ops[3].ty & op::REGISTER != 0 && template_uses_rm(temp, 3) {
         result - 1
     } else {
         result
@@ -2394,11 +2396,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
     // direction of bidirectional forms without forbidding the other.
     let result = if ins.force_dir.abs() == 1 && result >= MOK_FIRST {
         let dir = template_dir(temp);
-        if dir != 0 && dir != ins.force_dir {
-            result - 1
-        } else {
-            result
-        }
+        if dir != 0 && dir != ins.force_dir { result - 1 } else { result }
     } else {
         result
     };
@@ -2494,35 +2492,6 @@ fn template_evex_p2_bit(temp: &Template, mask: u8) -> bool {
     template_evex_preset_p2(temp).is_some_and(|p| p & mask != 0)
 }
 
-/// The operand index supplying the ModRM reg field, if the
-/// template's first ModRM bytecode takes it from an operand
-/// (digit forms return None).
-fn template_regfield_op(temp: &Template) -> Option<usize> {
-    let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
-    let mut pos = 0usize;
-    let mut opex = 0u8;
-    while pos < codes.len() {
-        let c = codes[pos];
-        pos += 1;
-        let op1 = ((c & 3) as usize) + (((opex & 1) as usize) << 2);
-        opex = 0;
-        match c {
-            0 => break,
-            1..=4 => pos += c as usize,
-            5..=7 => opex = c,
-            8..=11 => pos += 1,
-            0xa0..=0xa3 | 0xa8 => pos += 4,
-            0xb0..=0xb3 | 0xb8 => pos += 2,
-            0xc4..=0xc7 => pos += 2,
-            0o171..=0o173 => pos += 1,
-            0x40..=0x7f => return Some(op1),
-            0x80..=0x9f => return None,
-            _ => {}
-        }
-    }
-    None
-}
-
 fn template_dir(temp: &Template) -> i8 {
     let codes = &insns_gen::BYTECODES[temp.code_off as usize..];
     let mut pos = 0usize;
@@ -2606,7 +2575,10 @@ fn gnu_demote(temp: &Template, ins: &InsState) -> bool {
     }
     if b8_iq {
         // A relocatable immediate takes C7 imm32 in GNU as, not movabs.
-        return ins.ops.iter().any(|o| o.ty & op::IMMEDIATE != 0 && (o.off.unknown || o.off.extern_sym.is_some() || o.off.segment.is_some()));
+        return ins
+            .ops
+            .iter()
+            .any(|o| o.ty & op::IMMEDIATE != 0 && (o.off.unknown || o.off.extern_sym.is_some() || o.off.segment.is_some()));
     }
     matches!(first_lit, Some(0x98) | Some(0x99)) && !saw_modrm
 }
@@ -2676,9 +2648,7 @@ fn find_match(ins: &InsState, opcode: usize, allow_relaxed: bool) -> Option<&'st
                 // Under an AVX10 `.arch`, GAS prefers the newest
                 // (EVEX) encoding; otherwise the oldest.
                 Some((ci, br, bl)) if ins.prefer_evex => {
-                    template_enc(temp) > template_enc(&list[ci])
-                        || (template_enc(temp) == template_enc(&list[ci])
-                            && (level > bl || (level == bl && m > br)))
+                    template_enc(temp) > template_enc(&list[ci]) || (template_enc(temp) == template_enc(&list[ci]) && (level > bl || (level == bl && m > br)))
                 }
                 Some((_, br, bl)) => level < bl || (level == bl && m > br),
             };
@@ -2894,12 +2864,10 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
                                 promoted_evex = true;
                                 t
                             }
-                            None => {
-                                match find_match(&ins, insn.opcode, true).or_else(|| retry.and_then(|bi| find_match(&ins, bi, true))) {
-                                    Some(t) => t,
-                                    None => return Err(format!("no valid encoding for `{}` with these operands", insns_gen::MNEMONICS[insn.opcode])),
-                                }
-                            }
+                            None => match find_match(&ins, insn.opcode, true).or_else(|| retry.and_then(|bi| find_match(&ins, bi, true))) {
+                                Some(t) => t,
+                                None => return Err(format!("no valid encoding for `{}` with these operands", insns_gen::MNEMONICS[insn.opcode])),
+                            },
                         }
                     } else {
                         match find_match(&ins, insn.opcode, true).or_else(|| retry.and_then(|bi| find_match(&ins, bi, true))) {
@@ -2915,7 +2883,10 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
     // Size the instruction first (computes rex, prefixes, EA).
     let mut sized = ins.clone_state();
     if promoted_evex {
-        let dest_reg = ins.ops.first().is_some_and(|o| o.ty & op::REGISTER != 0 && is_register(o.basereg) && o.indexreg < 0 && o.ty & !op::REGMEM & op::MEMORY == 0);
+        let dest_reg = ins
+            .ops
+            .first()
+            .is_some_and(|o| o.ty & op::REGISTER != 0 && is_register(o.basereg) && o.indexreg < 0 && o.ty & !op::REGMEM & op::MEMORY == 0);
         // Promoted cmp/test encode DFV-style (empty DFV field,
         // SCC preset in P2) instead of NDD.
         let cmp_test = matches!(insns_gen::MNEMONICS[insn.opcode], "cmp" | "test");
@@ -2927,21 +2898,23 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
             p: [
                 0xf0 | promoted_map(temp),
                 if dest_reg && !cmp_test { 0x7c } else { 0x04 },
-                if cmp_test { 0x0a } else if apx_nf { 0x0c } else { 0x08 },
+                if cmp_test {
+                    0x0a
+                } else if apx_nf {
+                    0x0c
+                } else {
+                    0x08
+                },
             ],
             tuple: 0,
             ww: true,
         });
     }
     let inslen = walk(&mut sized, temp, None)?;
-    if apx_nf
-        && let Some(v) = &mut sized.vex
-    {
+    if apx_nf && let Some(v) = &mut sized.vex {
         v.p[2] |= 0x04;
     }
-    if apx_zu
-        && let Some(v) = &mut sized.vex
-    {
+    if apx_zu && let Some(v) = &mut sized.vex {
         v.p[2] |= 0x10;
     }
     if promoted_evex {
@@ -2977,9 +2950,7 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
         && sized.prefixes[PPS_OSIZE] == P_O32
         && sized.user_osize == P_NONE
         && insns_gen::MNEMONICS[insn.opcode] != "ret"
-        && ((temp.opd[0] & op::FAR != 0
-            && insn.operands.iter().any(|o| o.basereg >= 0 || o.indexreg >= 0))
-            || !template_has_o32(temp))
+        && ((temp.opd[0] & op::FAR != 0 && insn.operands.iter().any(|o| o.basereg >= 0 || o.indexreg >= 0)) || !template_has_o32(temp))
     {
         sized.prefixes[PPS_OSIZE] = P_NONE;
         sized.need_pfx[PPS_OSIZE] = 0;

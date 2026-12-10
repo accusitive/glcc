@@ -36,11 +36,11 @@ fn resolve_frame_refs(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     for block in &mut f.blocks {
         for inst in &mut block.insts {
             for op in inst.ops.iter_mut() {
-                if let crate::machine::Operand::Mem(m) = op {
-                    if let Some(Reg::FI(slot)) = m.base {
-                        m.base = Some(Reg::P(fp));
-                        m.disp -= slots[slot as usize].offset as i64;
-                    }
+                if let crate::machine::Operand::Mem(m) = op
+                    && let Some(Reg::FI(slot)) = m.base
+                {
+                    m.base = Some(Reg::P(fp));
+                    m.disp -= slots[slot as usize].offset as i64;
                 }
             }
         }
@@ -72,11 +72,7 @@ pub fn expand(f: &mut MFunction, isa: &'static dyn TargetIsa) {
 /// save). Inline asm and unwinding are excluded because both describe
 /// the frame in terms the backend cannot rewrite.
 fn frameless(f: &MFunction, isa: &'static dyn TargetIsa) -> bool {
-    if !f.frame.slots.is_empty()
-        || f.frame.outgoing_args != 0
-        || f.personality.is_some()
-        || !isa.abi().frameless_leaf()
-    {
+    if !f.frame.slots.is_empty() || f.frame.outgoing_args != 0 || f.personality.is_some() || !isa.abi().frameless_leaf() {
         return false;
     }
     let frame_ptr = isa.reginfo().frame_ptr;
@@ -93,10 +89,8 @@ fn frameless(f: &MFunction, isa: &'static dyn TargetIsa) -> bool {
                             return false;
                         }
                     }
-                    crate::machine::Operand::Mem(m) => {
-                        if m.base.as_ref().is_some_and(touches) || m.index.as_ref().is_some_and(touches) {
-                            return false;
-                        }
+                    crate::machine::Operand::Mem(m) if (m.base.as_ref().is_some_and(touches) || m.index.as_ref().is_some_and(touches)) => {
+                        return false;
                     }
                     _ => {}
                 }
@@ -134,10 +128,10 @@ pub fn used_callee_saved(f: &MFunction, isa: &'static dyn TargetIsa) -> u32 {
                     }
                     crate::machine::Operand::Mem(m) => {
                         for r in [m.base, m.index] {
-                            if let Some(Reg::P(p)) = r {
-                                if reginfo.info(p).callee_saved {
-                                    used.insert((p.hw, p.class as u8));
-                                }
+                            if let Some(Reg::P(p)) = r
+                                && reginfo.info(p).callee_saved
+                            {
+                                used.insert((p.hw, p.class as u8));
                             }
                         }
                     }

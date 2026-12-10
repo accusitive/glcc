@@ -76,7 +76,9 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         Op::Lea => {
             let d = ops_reg(inst, 0);
-            let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: lea without a memory operand") };
+            let Operand::Mem(m) = &inst.ops[1] else {
+                panic!("glcc native backend: lea without a memory operand")
+            };
             if let Some(sym) = &m.sym {
                 // adrp dst, :pg:sym+A ; add dst, dst, :lo12:sym+A —
                 // both relocations carry the full addend, so their sum
@@ -85,10 +87,24 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 word(out, 0x91000000 | (d as u32) << 5 | d as u32);
                 let mut page = sym.clone();
                 page.reloc = RelocKind::PagePc;
-                out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: m.disp, local: None, sym: page });
+                out.relocs.push(RelocReq {
+                    at: 0,
+                    size: 4,
+                    pcrel: true,
+                    addend: m.disp,
+                    local: None,
+                    sym: page,
+                });
                 let mut lo12 = sym.clone();
                 lo12.reloc = RelocKind::Lo12;
-                out.relocs.push(RelocReq { at: 4, size: 4, pcrel: false, addend: m.disp, local: None, sym: lo12 });
+                out.relocs.push(RelocReq {
+                    at: 4,
+                    size: 4,
+                    pcrel: false,
+                    addend: m.disp,
+                    local: None,
+                    sym: lo12,
+                });
                 return;
             }
             let base = match m.base {
@@ -105,7 +121,10 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 None => lea_disp(inst, out, d, base, m.disp),
                 Some(ix) => {
                     // add dst, base, ix, lsl #scale; then the disp.
-                    word(out, log_shift(0x0B000000, inst.width) | (ix as u32) << 16 | (m.scale.min(3) as u32) << 10 | (base as u32) << 5 | d as u32);
+                    word(
+                        out,
+                        log_shift(0x0B000000, inst.width) | (ix as u32) << 16 | (m.scale.min(3) as u32) << 10 | (base as u32) << 5 | d as u32,
+                    );
                     if m.disp != 0 {
                         lea_disp(inst, out, d, d, m.disp);
                     }
@@ -114,7 +133,9 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         Op::LeaGot => {
             let d = ops_reg(inst, 0);
-            let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: lea.got without a memory operand") };
+            let Operand::Mem(m) = &inst.ops[1] else {
+                panic!("glcc native backend: lea.got without a memory operand")
+            };
             let Some(sym) = &m.sym else { panic!("glcc native backend: lea.got without a symbol") };
             // adrp dst, :got:sym+A ; ldr dst, [dst, :got_lo12:sym+A].
             // The load's zero displacement is patched by the linker; the
@@ -124,24 +145,54 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             word(out, ldr);
             let mut page = sym.clone();
             page.reloc = RelocKind::GotPage;
-            out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: m.disp, local: None, sym: page });
+            out.relocs.push(RelocReq {
+                at: 0,
+                size: 4,
+                pcrel: true,
+                addend: m.disp,
+                local: None,
+                sym: page,
+            });
             let mut lo12 = sym.clone();
             lo12.reloc = RelocKind::GotLo12;
-            out.relocs.push(RelocReq { at: 4, size: 4, pcrel: false, addend: m.disp, local: None, sym: lo12 });
+            out.relocs.push(RelocReq {
+                at: 4,
+                size: 4,
+                pcrel: false,
+                addend: m.disp,
+                local: None,
+                sym: lo12,
+            });
         }
         Op::LeaTlsIe => {
             let d = ops_reg(inst, 0);
-            let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: lea.tlsie without a memory operand") };
+            let Operand::Mem(m) = &inst.ops[1] else {
+                panic!("glcc native backend: lea.tlsie without a memory operand")
+            };
             let Some(sym) = &m.sym else { panic!("glcc native backend: lea.tlsie without a symbol") };
             word(out, 0x90000000 | d as u32);
             let ldr = (3 << 30) | 0b111 << 27 | 0b01 << 24 | 0b01 << 22 | ((d as u32) << 5) | d as u32;
             word(out, ldr);
             let mut page = sym.clone();
             page.reloc = RelocKind::TlsIePage;
-            out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: m.disp, local: None, sym: page });
+            out.relocs.push(RelocReq {
+                at: 0,
+                size: 4,
+                pcrel: true,
+                addend: m.disp,
+                local: None,
+                sym: page,
+            });
             let mut lo12 = sym.clone();
             lo12.reloc = RelocKind::TlsIeLo12;
-            out.relocs.push(RelocReq { at: 4, size: 4, pcrel: false, addend: m.disp, local: None, sym: lo12 });
+            out.relocs.push(RelocReq {
+                at: 4,
+                size: 4,
+                pcrel: false,
+                addend: m.disp,
+                local: None,
+                sym: lo12,
+            });
         }
         Op::MrsTp => {
             word(out, 0xD53BD040 | ops_reg(inst, 0) as u32);
@@ -156,7 +207,9 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             let d = ops_reg(inst, 0);
             let expected = ops_reg(inst, 1);
             let replacement = ops_reg(inst, 2);
-            let Operand::Mem(m) = &inst.ops[3] else { panic!("glcc native backend: cas without a memory operand") };
+            let Operand::Mem(m) = &inst.ops[3] else {
+                panic!("glcc native backend: cas without a memory operand")
+            };
             if m.index.is_some() || m.disp != 0 || m.sym.is_some() {
                 panic!("glcc native backend: cas memory operand must be a plain register base");
             }
@@ -179,19 +232,25 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         Op::Load | Op::FLoad => {
             let rt = ops_reg(inst, 0);
-            let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: load without a memory operand") };
+            let Operand::Mem(m) = &inst.ops[1] else {
+                panic!("glcc native backend: load without a memory operand")
+            };
             load_store(inst, out, rt, m, false, op_of(inst.op) == Op::FLoad);
         }
         Op::FLoadQ => {
             let rt = ops_reg(inst, 0);
-            let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: load without a memory operand") };
+            let Operand::Mem(m) = &inst.ops[1] else {
+                panic!("glcc native backend: load without a memory operand")
+            };
             let mut q = inst.clone();
             q.width = Width::W128;
             load_store(&q, out, rt, m, false, true);
         }
         Op::Store | Op::FStore => {
             let rt = ops_reg(inst, 0);
-            let Operand::Mem(m) = &inst.ops[1] else { panic!("glcc native backend: store without a memory operand") };
+            let Operand::Mem(m) = &inst.ops[1] else {
+                panic!("glcc native backend: store without a memory operand")
+            };
             load_store(inst, out, rt, m, true, op_of(inst.op) == Op::FStore);
         }
         Op::AddRR => alu3(inst, out, 0x0B000000),
@@ -220,7 +279,10 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
             let div_op = if signed { 0x1AC00C00 } else { 0x1AC00800 };
             word(out, log_shift(div_op, inst.width) | (b as u32) << 16 | (a as u32) << 5 | regs::IP0 as u32);
-            word(out, log_shift(0x1B008000, inst.width) | (regs::IP0 as u32) << 16 | (a as u32) << 10 | (b as u32) << 5 | d as u32);
+            word(
+                out,
+                log_shift(0x1B008000, inst.width) | (regs::IP0 as u32) << 16 | (a as u32) << 10 | (b as u32) << 5 | d as u32,
+            );
         }
         Op::Neg => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
@@ -235,9 +297,9 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             // `rev`'s operand is Rn, not Rm: source in bits [9:5].
             let encoded = match inst.width {
                 Width::W8 => 0x2A000000 | (s as u32) << 16 | 31 << 5 | d as u32, // orr d, xzr, s
-                Width::W16 => 0x5AC00400 | (s as u32) << 5 | d as u32,          // rev16 w
-                Width::W32 => 0x5AC00800 | (s as u32) << 5 | d as u32,          // rev w
-                Width::W64 => 0xDAC00C00 | (s as u32) << 5 | d as u32,          // rev x
+                Width::W16 => 0x5AC00400 | (s as u32) << 5 | d as u32,           // rev16 w
+                Width::W32 => 0x5AC00800 | (s as u32) << 5 | d as u32,           // rev w
+                Width::W64 => 0xDAC00C00 | (s as u32) << 5 | d as u32,           // rev x
                 Width::W128 => panic!("glcc native backend: bswap at width W128"),
             };
             word(out, encoded);
@@ -332,7 +394,14 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             word(out, 0x94000000);
             let mut s = sym;
             s.reloc = RelocKind::Call26;
-            out.relocs.push(RelocReq { at: 0, size: 4, pcrel: true, addend: 0, local: None, sym: s });
+            out.relocs.push(RelocReq {
+                at: 0,
+                size: 4,
+                pcrel: true,
+                addend: 0,
+                local: None,
+                sym: s,
+            });
         }
         Op::Blr => {
             // Call operands are dynamic (result/argument pins around
@@ -412,7 +481,9 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         Op::StpI => {
             let (a, b) = (ops_reg(inst, 0), ops_reg(inst, 1));
-            let Operand::Mem(m) = &inst.ops[2] else { panic!("glcc native backend: stp without a memory operand") };
+            let Operand::Mem(m) = &inst.ops[2] else {
+                panic!("glcc native backend: stp without a memory operand")
+            };
             let base = mem_base(m);
             assert!(m.disp >= 0 && m.disp % 8 == 0 && m.disp / 8 < 64, "glcc native backend: stp displacement {}", m.disp);
             let imm7 = (m.disp / 8) as u32;
@@ -421,7 +492,9 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         Op::JmpTable => encode_jmp_table(inst, out),
         Op::LdpI | Op::LdpPost => {
             let (a, b) = (ops_reg(inst, 0), ops_reg(inst, 1));
-            let Operand::Mem(m) = &inst.ops[2] else { panic!("glcc native backend: ldp without a memory operand") };
+            let Operand::Mem(m) = &inst.ops[2] else {
+                panic!("glcc native backend: ldp without a memory operand")
+            };
             let base = mem_base(m);
             if op_of(inst.op) == Op::LdpI {
                 assert!(m.disp >= 0 && m.disp % 8 == 0 && m.disp / 8 < 64, "glcc native backend: ldp displacement {}", m.disp);
@@ -438,19 +511,11 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
 }
 
 fn f_type(width: Width) -> u32 {
-    if width == Width::W32 {
-        0
-    } else {
-        0b01 << 22
-    }
+    if width == Width::W32 { 0 } else { 0b01 << 22 }
 }
 
 fn f_base(width: Width, single: u32, double: u32) -> u32 {
-    if width == Width::W32 {
-        single
-    } else {
-        double
-    }
+    if width == Width::W32 { single } else { double }
 }
 
 fn mem_base(m: &crate::machine::MemOperand) -> u8 {
@@ -485,19 +550,11 @@ fn shift_i(inst: &MInst, out: &mut EncOut, kind: ShiftImm) {
 }
 
 fn ubfm_base(sf: bool) -> u32 {
-    if sf {
-        0xD3400000
-    } else {
-        0x53000000
-    }
+    if sf { 0xD3400000 } else { 0x53000000 }
 }
 
 fn sbfm_base(sf: bool) -> u32 {
-    if sf {
-        0x93400000
-    } else {
-        0x13000000
-    }
+    if sf { 0x93400000 } else { 0x13000000 }
 }
 
 /// Three-operand float op: `op dst, a, b`. No sf bit — the s/d forms
@@ -536,11 +593,7 @@ fn cvt(inst: &MInst, out: &mut EncOut, base: u32) {
 
 /// The sf bit: 64-bit operations set bit 31.
 fn log_shift(base: u32, width: Width) -> u32 {
-    if width == Width::W64 {
-        base | 1 << 31
-    } else {
-        base
-    }
+    if width == Width::W64 { base | 1 << 31 } else { base }
 }
 
 fn word(out: &mut EncOut, w: u32) {
@@ -650,14 +703,7 @@ fn encode_jmp_table(inst: &MInst, out: &mut EncOut) {
 /// load/store differ by opc. Displacement forms: unsigned offset
 /// (scaled imm12), unscaled (ldur/stur, -256..255), or scratch
 /// materialization for deep frames.
-fn load_store(
-    inst: &MInst,
-    out: &mut EncOut,
-    rt: u8,
-    m: &crate::machine::MemOperand,
-    is_store: bool,
-    is_float: bool,
-) {
+fn load_store(inst: &MInst, out: &mut EncOut, rt: u8, m: &crate::machine::MemOperand, is_store: bool, is_float: bool) {
     assert!(m.index.is_none(), "glcc native backend: indexed load/store not supported");
     assert!(m.sym.is_none(), "glcc native backend: symbolic load/store not supported");
     let base = mem_base(m);
@@ -677,14 +723,12 @@ fn load_store(
     // 128-bit transfers encode size as 00 with bit 23 set; the
     // shifted-out size bit would otherwise vanish.
     let qbit = if size_log2 == 4 { 1 << 23 } else { 0 };
-    let unsigned_word = |imm12: u32, base: u8| {
-        (size_log2 << 30) | qbit | 0b111 << 27 | (v << 26) | 0b01 << 24 | opc << 22 | (imm12 & 0xFFF) << 10 | (base as u32) << 5 | rt as u32
-    };
+    let unsigned_word = |imm12: u32, base: u8| (size_log2 << 30) | qbit | 0b111 << 27 | (v << 26) | 0b01 << 24 | opc << 22 | (imm12 & 0xFFF) << 10 | (base as u32) << 5 | rt as u32;
     let unscaled_word = |imm9: i64, base: u8| {
         assert!((-256..=255).contains(&imm9));
-        (size_log2 << 30) | qbit | 0b111 << 27 | (v << 26) | 0b00 << 24 | opc << 22 | ((imm9 & 0x1FF) as u32) << 12 | (base as u32) << 5 | rt as u32
+        ((size_log2 << 30) | qbit | 0b111 << 27 | (v << 26)) | opc << 22 | ((imm9 & 0x1FF) as u32) << 12 | (base as u32) << 5 | rt as u32
     };
-    if disp >= 0 && (disp as u32) % size == 0 && (disp as u32) / size < 4096 {
+    if disp >= 0 && (disp as u32).is_multiple_of(size) && (disp as u32) / size < 4096 {
         word(out, unsigned_word((disp as u32) / size, base));
     } else if (-256..=255).contains(&disp) {
         word(out, unscaled_word(disp, base));
@@ -747,7 +791,13 @@ fn spill_move(f: &MFunction, inst: &MInst, out: &mut EncOut, slot: u32, hw: u8, 
 
 fn fp_spill(f: &MFunction, slot: u32) -> crate::machine::MemOperand {
     let off = spill_disp(f, slot);
-    crate::machine::MemOperand { base: Some(Reg::P(PReg::gpr(regs::X29))), index: None, scale: 0, disp: off, sym: None }
+    crate::machine::MemOperand {
+        base: Some(Reg::P(PReg::gpr(regs::X29))),
+        index: None,
+        scale: 0,
+        disp: off,
+        sym: None,
+    }
 }
 
 fn spill_disp(f: &MFunction, slot: u32) -> i64 {
@@ -759,10 +809,10 @@ fn spill_disp(f: &MFunction, slot: u32) -> i64 {
 mod tests {
     use super::*;
     use crate::aarch64::A64;
-    use crate::machine::OpId;
-    use crate::aarch64::tables::op_id as opid;
     use crate::aarch64::enc::cc;
+    use crate::aarch64::tables::op_id as opid;
     use crate::isa::TargetIsa;
+    use crate::machine::OpId;
     use crate::machine::{BranchInfo, MFunction, PReg, Reg, SymOperand, SymTarget};
 
     fn f() -> MFunction {
@@ -803,14 +853,20 @@ mod tests {
     }
 
     fn mem(base: u8, disp: i64) -> Operand {
-        Operand::Mem(crate::machine::MemOperand { base: Some(Reg::P(PReg::gpr(base))), index: None, scale: 0, disp, sym: None })
+        Operand::Mem(crate::machine::MemOperand {
+            base: Some(Reg::P(PReg::gpr(base))),
+            index: None,
+            scale: 0,
+            disp,
+            sym: None,
+        })
     }
 
     fn enc1(inst: MInst) -> Vec<u32> {
         let f = f();
         let mut out = EncOut::new();
         encode(&f, &inst, &mut out);
-        out.bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect()
+        out.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
     }
 
     fn expect(words: &[u32], expected: &[u32]) {
@@ -828,8 +884,19 @@ mod tests {
         expect(&enc1(m(Op::Const64, Width::W64, vec![g(0), imm(0x1234)])), &[0xD282_4680]);
         expect(&enc1(m(Op::Const64, Width::W32, vec![g(0), imm(0x1234)])), &[0x5282_4680]);
         // 0x0000567812340000: movz hw0=0, movk hw2=0x5678
-        expect(&enc1(m(Op::Const64, Width::W64, vec![g(0), imm(0x5678_1234_0000)])), &[0xD280_0000, 0xF2A2_4680, 0xF2CA_CF00]);
-        expect(&enc1(m(Op::Const64, Width::W64, vec![g(0), imm(-1)])), &[0xD282_0000 | 0xFFFF << 5, 0xF282_0000 | 1 << 21 | 0xFFFF << 5, 0xF282_0000 | 2 << 21 | 0xFFFF << 5, 0xF282_0000 | 3 << 21 | 0xFFFF << 5]);
+        expect(
+            &enc1(m(Op::Const64, Width::W64, vec![g(0), imm(0x5678_1234_0000)])),
+            &[0xD280_0000, 0xF2A2_4680, 0xF2CA_CF00],
+        );
+        expect(
+            &enc1(m(Op::Const64, Width::W64, vec![g(0), imm(-1)])),
+            &[
+                0xD282_0000 | 0xFFFF << 5,
+                0xF282_0000 | 1 << 21 | 0xFFFF << 5,
+                0xF282_0000 | 2 << 21 | 0xFFFF << 5,
+                0xF282_0000 | 3 << 21 | 0xFFFF << 5,
+            ],
+        );
     }
 
     #[test]
@@ -916,7 +983,7 @@ mod tests {
         encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::Spill(0)), g(0)]), &mut out);
         encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![v(0), Operand::Reg(Reg::Spill(0))]), &mut out);
         encode(&func, &MInst::new(OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::Spill(0)), v(0)]), &mut out);
-        let words: Vec<u32> = out.bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let words: Vec<u32> = out.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         // ldur/stur x0, [x29, #-16]; ldur/stur q0, [x29, #-24]
         // (Vec spills span the two-slot pair at slot 0..1).
         expect(&words, &[0xF85F_03A0, 0xF81F_03A0, 0x3CDE_83A0, 0x3C9E_83A0]);
@@ -992,7 +1059,10 @@ mod tests {
         expect(&enc1(m(Op::LdpPost, Width::W64, vec![g(29), g(30), mem(31, 16)])), &[0xA8C1_7BFD]);
         // bcond: b.!cond skip(+2 words); b targets[0]; b targets[1].
         let mut b = m(Op::BCond, Width::W64, vec![imm(cc::NE as i64)]);
-        b.branch = Some(BranchInfo { targets: smallvec::smallvec![1, 2], args: vec![smallvec::smallvec![], smallvec::smallvec![]] });
+        b.branch = Some(BranchInfo {
+            targets: smallvec::smallvec![1, 2],
+            args: vec![smallvec::smallvec![], smallvec::smallvec![]],
+        });
         expect(&enc1(b), &[0x5400_0040, 0x1400_0000, 0x1400_0000]);
     }
 
@@ -1010,24 +1080,36 @@ mod tests {
                     index: None,
                     scale: 0,
                     disp: 42,
-                    sym: Some(SymOperand { target: SymTarget::Named("x"), reloc: crate::machine::RelocKind::PcRel32, addend: 0 }),
+                    sym: Some(SymOperand {
+                        target: SymTarget::Named("x"),
+                        reloc: crate::machine::RelocKind::PcRel32,
+                        addend: 0,
+                    }),
                 }),
             ],
         );
         let f = f();
         let mut out = EncOut::new();
         encode(&f, &inst, &mut out);
-        let words: Vec<u32> = out.bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let words: Vec<u32> = out.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         expect(&words, &[0x9000_0000, 0x9100_0000]);
         assert_eq!(out.relocs.len(), 2);
         assert_eq!(out.relocs[0].addend, 42);
         assert!(out.relocs[0].pcrel);
         assert!(!out.relocs[1].pcrel);
         // bl with a symbol: one Call26 reloc.
-        inst = MInst::new(opid(Op::Bl), Width::W64, vec![Operand::Sym(SymOperand { target: SymTarget::Named("memcpy"), reloc: crate::machine::RelocKind::Plt32, addend: 0 })]);
+        inst = MInst::new(
+            opid(Op::Bl),
+            Width::W64,
+            vec![Operand::Sym(SymOperand {
+                target: SymTarget::Named("memcpy"),
+                reloc: crate::machine::RelocKind::Plt32,
+                addend: 0,
+            })],
+        );
         let mut out = EncOut::new();
         encode(&f, &inst, &mut out);
-        let words: Vec<u32> = out.bytes.chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        let words: Vec<u32> = out.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect();
         expect(&words, &[0x9400_0000]);
         assert_eq!(out.relocs.len(), 1);
     }
@@ -1066,7 +1148,16 @@ mod tests {
             &enc1(m(
                 Op::Lea,
                 Width::W64,
-                vec![g(0), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::P(PReg::gpr(1))), index: Some(Reg::P(PReg::gpr(2))), scale: 3, disp: 0, sym: None })],
+                vec![
+                    g(0),
+                    Operand::Mem(crate::machine::MemOperand {
+                        base: Some(Reg::P(PReg::gpr(1))),
+                        index: Some(Reg::P(PReg::gpr(2))),
+                        scale: 3,
+                        disp: 0,
+                        sym: None,
+                    }),
+                ],
             )),
             &[0x8B02_0C20],
         );

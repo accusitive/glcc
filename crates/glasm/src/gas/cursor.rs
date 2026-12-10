@@ -38,7 +38,11 @@ impl GToks<'_> {
 /// Name of the numeric label `digit` refers to from `lineno` in the
 /// chosen direction (`1b` backwards, `1f` forwards).
 pub(crate) fn numeric_ref_name(numlabels: &NumLabels, lineno: usize, digit: u32, forward: bool) -> Result<String, String> {
-    let found = if forward { numlabels.next_at(lineno + 1, digit) } else { numlabels.last_before(lineno, digit) };
+    let found = if forward {
+        numlabels.next_at(lineno + 1, digit)
+    } else {
+        numlabels.last_before(lineno, digit)
+    };
     found.ok_or_else(|| format!("no `{digit}' label defined in that direction"))
 }
 

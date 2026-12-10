@@ -2,12 +2,11 @@
 //! pipeline (parse + profile check → MIR → prep → PrismIR), the ISA
 //! round trip, the fusion peepholes, and the interface tables.
 
+use std::path::PathBuf;
 use std::string::String;
 use std::vec::Vec;
-use std::path::PathBuf;
 
 use glcc_frontend as fe;
-use glcc_mir as mir;
 
 use crate::ir::{Alu, Program, Stmt};
 use crate::spirv::opcodes;
@@ -31,11 +30,7 @@ fn compile(src: &str) -> (String, Program) {
     let _ = &mut module;
     let prepared = crate::prep::prepare(&module).expect("prep");
     let interface = crate::interface::build(&sema, &interner).expect("interface");
-    let func = prepared
-        .funcs
-        .iter()
-        .find(|f| f.name == interface.entry)
-        .expect("entry lowered");
+    let func = prepared.funcs.iter().find(|f| f.name == interface.entry).expect("entry lowered");
     let program = crate::build::build(&interface, &prepared, func).expect("build");
     crate::validate::validate(&program).expect("validate");
     let text = crate::isa::print(&program);
@@ -95,10 +90,7 @@ struct VSOut vs_main(struct VSIn i) {
 "#;
 
 fn strip_comments(text: &str) -> String {
-    text.lines()
-        .filter(|line| !line.trim_start().starts_with(';'))
-        .collect::<Vec<_>>()
-        .join("\n")
+    text.lines().filter(|line| !line.trim_start().starts_with(';')).collect::<Vec<_>>().join("\n")
 }
 
 /// print → parse → print is the identity (the golden format must
@@ -332,7 +324,18 @@ struct VSOut vs_main(struct VSIn i) {
     assert_eq!(creg("b"), Some((2, 1)), "b takes c2 (vectors never share)");
     assert_eq!(creg("u"), Some((3, 1)), "u starts a fresh scalar register after b");
     assert_eq!(creg("m"), Some((4, 4)), "m takes c4..c7");
-    assert_eq!(interface.uniforms.iter().find(|u| u.name == "m").unwrap().leaves.iter().map(|leaf| leaf.creg).collect::<Vec<_>>(), vec![4, 5, 6, 7]);
+    assert_eq!(
+        interface
+            .uniforms
+            .iter()
+            .find(|u| u.name == "m")
+            .unwrap()
+            .leaves
+            .iter()
+            .map(|leaf| leaf.creg)
+            .collect::<Vec<_>>(),
+        vec![4, 5, 6, 7]
+    );
 }
 
 /// std140 sizes for SPIR-V's UBO form: vec3 strides 16, arrays round
@@ -377,9 +380,7 @@ fn goldens() {
         }
         // Git may check the committed golden out with CRLF on Windows;
         // compare the logical text, not the checkout's line endings.
-        let expected = std::fs::read_to_string(&golden)
-            .expect("golden file")
-            .replace("\r\n", "\n");
+        let expected = std::fs::read_to_string(&golden).expect("golden file").replace("\r\n", "\n");
         assert_eq!(text, expected, "golden drift for {name}");
     }
 }
@@ -488,13 +489,22 @@ fn structurizer_counts_nested_controls() {
 
     let mut then = Body::new();
     then.stmts.push(Stmt::Break(vec![VReg(0)].into()));
-    then.stmts.push(Stmt::Loop { carried: vec![], body: inner, results: vec![] });
+    then.stmts.push(Stmt::Loop {
+        carried: vec![],
+        body: inner,
+        results: vec![],
+    });
 
     let mut els = Body::new();
     els.stmts.push(Stmt::Continue(vec![VReg(1)].into()));
 
     let mut outer = Body::new();
-    outer.stmts.push(Stmt::If { pred: VReg(3), then, els, results: vec![] });
+    outer.stmts.push(Stmt::If {
+        pred: VReg(3),
+        then,
+        els,
+        results: vec![],
+    });
     outer.stmts.push(Stmt::Break(vec![VReg(4)].into()));
 
     assert_eq!(crate::build::test_controls(&outer), (2, 2));
@@ -504,7 +514,7 @@ fn structurizer_counts_nested_controls() {
 // SPIR-V
 
 fn spirv_words(bytes: &[u8]) -> Vec<u32> {
-    bytes.chunks_exact(4).map(|chunk| u32::from_le_bytes(chunk.try_into().expect("four bytes"))).collect()
+    bytes.as_chunks::<4>().0.iter().map(|chunk| u32::from_le_bytes(*chunk)).collect()
 }
 
 /// Byte offsets (in words) of every instruction with `opcode`.

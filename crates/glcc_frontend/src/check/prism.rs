@@ -39,8 +39,8 @@ const SAMPLER2D_TAG: &str = "__prism_sampler2d";
 /// (declared by `prism.h`, lowered by name in `glcc_lower_mir`):
 /// never real calls out of the shader.
 const PRISM_SCALAR_BUILTINS: &[&str] = &[
-    "min", "max", "sqrt", "sqrtf", "floor", "floorf", "ceil", "ceilf", "fabs", "fabsf",
-    "splat2", "splat3", "splat4", "min2", "min3", "min4", "max2", "max3", "max4", "abs2", "abs3", "abs4", "mul4x4",
+    "min", "max", "sqrt", "sqrtf", "floor", "floorf", "ceil", "ceilf", "fabs", "fabsf", "splat2", "splat3", "splat4", "min2", "min3", "min4", "max2", "max3", "max4", "abs2",
+    "abs3", "abs4", "mul4x4",
 ];
 
 /// Parse a swizzle spelling (`.xyzw` / `.rgba` aliases, 1-4 lanes).
@@ -77,12 +77,18 @@ impl<'a> Sema<'a> {
         let ty = if lanes.len() == 1 {
             elem
         } else {
-            Ty::Vector { elem: Box::new(elem), len: lanes.len() as u32 }
+            Ty::Vector {
+                elem: Box::new(elem),
+                len: lanes.len() as u32,
+            }
         };
         Ok(CheckedExpr {
             ty,
             span,
-            kind: CheckedExprKind::Swizzle { base: self.alloc(base), lanes: self.alloc_slice(lanes.to_vec()) },
+            kind: CheckedExprKind::Swizzle {
+                base: self.alloc(base),
+                lanes: self.alloc_slice(lanes.to_vec()),
+            },
         })
     }
 
@@ -102,10 +108,7 @@ impl<'a> Sema<'a> {
         swizzle: &CheckedExpr<'a>,
     ) -> Result<CheckedExpr<'a>, CompileError> {
         if op != AssignOp::Assign {
-            return Err(CompileError::new(
-                "compound assignment to a swizzle is not supported; write `v.xy = v.xy + e`",
-                span,
-            ));
+            return Err(CompileError::new("compound assignment to a swizzle is not supported; write `v.xy = v.xy + e`", span));
         }
         if !self.is_lvalue(base) {
             return Err(CompileError::new("assignment to a non-lvalue", base.span));
@@ -168,9 +171,15 @@ impl<'a> Sema<'a> {
             }
         }
         Ok(CheckedExpr {
-            ty: Ty::Vector { elem: Box::new(Ty::Float), len: 4 },
+            ty: Ty::Vector {
+                elem: Box::new(Ty::Float),
+                len: 4,
+            },
             span,
-            kind: CheckedExprKind::PrismSample { global: id, coord: self.alloc(coord) },
+            kind: CheckedExprKind::PrismSample {
+                global: id,
+                coord: self.alloc(coord),
+            },
         })
     }
 
@@ -205,9 +214,7 @@ impl Sema<'_> {
     /// type as host-bound resources.
     pub fn is_prism_sampler_ty(&self, ty: &Ty, interner: &Interner) -> bool {
         let Ty::Struct(id) = ty.unqualified() else { return false };
-        self.structs[id.0 as usize]
-            .tag
-            .is_some_and(|tag| interner.resolve(tag) == Some(SAMPLER2D_TAG))
+        self.structs[id.0 as usize].tag.is_some_and(|tag| interner.resolve(tag) == Some(SAMPLER2D_TAG))
     }
 }
 
@@ -294,7 +301,15 @@ impl PrismCheck<'_, '_> {
     /// value positions, so function-pointer parameters are rejected
     /// here; variadic prototypes have no shader meaning.
     fn check_fn(&mut self, ty: &Ty, span: Span) {
-        let Ty::Func { ret, params, variadic, prototyped: _ } = ty.unqualified() else { return };
+        let Ty::Func {
+            ret,
+            params,
+            variadic,
+            prototyped: _,
+        } = ty.unqualified()
+        else {
+            return;
+        };
         if *variadic {
             self.err("variadic functions are not allowed in prism shaders", span);
         }
@@ -330,7 +345,7 @@ impl PrismCheck<'_, '_> {
             Ty::Complex(_) => {
                 self.err(format!("`_Complex` is not allowed in prism shaders ({what})"), span);
             }
-            Ty::BuiltinVaList { .. } => {
+            Ty::BuiltinVaList => {
                 self.err(format!("`va_list` is not allowed in prism shaders ({what})"), span);
             }
             Ty::Long | Ty::UnsignedLong | Ty::LongLong | Ty::UnsignedLongLong | Ty::Int128 | Ty::UnsignedInt128 => {
@@ -348,8 +363,20 @@ impl PrismCheck<'_, '_> {
             }
             // Unreachable through `unqualified()`, kept for exhaustiveness.
             Ty::Qualified { inner, .. } => self.check_value_ty(inner, span, what),
-            Ty::Void | Ty::Bool | Ty::Char | Ty::SignedChar | Ty::UnsignedChar | Ty::Short | Ty::UnsignedShort
-            | Ty::Int | Ty::UnsignedInt | Ty::BitInt { .. } | Ty::Nullptr | Ty::Float | Ty::Struct(_) | Ty::Enum(_) => {}
+            Ty::Void
+            | Ty::Bool
+            | Ty::Char
+            | Ty::SignedChar
+            | Ty::UnsignedChar
+            | Ty::Short
+            | Ty::UnsignedShort
+            | Ty::Int
+            | Ty::UnsignedInt
+            | Ty::BitInt { .. }
+            | Ty::Nullptr
+            | Ty::Float
+            | Ty::Struct(_)
+            | Ty::Enum(_) => {}
         }
     }
 
@@ -563,9 +590,7 @@ impl PrismCheck<'_, '_> {
             | CheckedExprKind::CountofTy(_)
             | CheckedExprKind::AlignofTy(_)
             | CheckedExprKind::GenericTy { .. } => {}
-            CheckedExprKind::SizeofExpr(inner)
-            | CheckedExprKind::CountofExpr(inner)
-            | CheckedExprKind::AlignofExpr(inner) => self.walk_expr(inner),
+            CheckedExprKind::SizeofExpr(inner) | CheckedExprKind::CountofExpr(inner) | CheckedExprKind::AlignofExpr(inner) => self.walk_expr(inner),
             CheckedExprKind::Shuffle { args } | CheckedExprKind::ShuffleVector { args, .. } => {
                 for arg in args.iter() {
                     self.walk_expr(arg);
@@ -655,13 +680,9 @@ impl PrismCheck<'_, '_> {
             // operations or fold at check time, never to calls out of
             // the shader. `prism.h`'s scalar builtins (`min`, `sqrtf`,
             // ...) ride the same path in prism mode.
-            let allowed = name.starts_with("__builtin_")
-                || (self.sema.lang.prism && PRISM_SCALAR_BUILTINS.contains(&name));
+            let allowed = name.starts_with("__builtin_") || (self.sema.lang.prism && PRISM_SCALAR_BUILTINS.contains(&name));
             if !allowed {
-                self.err(
-                    format!("call to unsupported function '{name}': prism shaders cannot call external code"),
-                    span,
-                );
+                self.err(format!("call to unsupported function '{name}': prism shaders cannot call external code"), span);
             }
             return;
         }
@@ -716,10 +737,7 @@ impl PrismCheck<'_, '_> {
             }
         }
         if stages.is_empty() {
-            self.err(
-                "no prism entry point: mark one with [[prism::vertex]] or [[prism::fragment]]",
-                tu_span,
-            );
+            self.err("no prism entry point: mark one with [[prism::vertex]] or [[prism::fragment]]", tu_span);
             return;
         }
         for (id, _stage, span) in stages {

@@ -88,7 +88,13 @@ fn scalar_affine(func: &Function, value: Value, iv: Value, in_loop: &impl Fn(Val
     }
     // The induction variable: one unit per iteration.
     if value == iv {
-        return Some(Affine { root: None, root_int: None, inv: None, base_off: 0, iv_coeff: 1 });
+        return Some(Affine {
+            root: None,
+            root_int: None,
+            inv: None,
+            base_off: 0,
+            iv_coeff: 1,
+        });
     }
     // Loop-invariant values contribute constants or pointer roots.
     if !in_loop(value) {
@@ -99,14 +105,26 @@ fn scalar_affine(func: &Function, value: Value, iv: Value, in_loop: &impl Fn(Val
         // invariant index): the value itself is the base when it is a
         // 64-bit address whose object `resolve` can name.
         if matches!(func.values[value].ty, Ty::Int { bits: 64 }) && crate::passes::alias::resolve(func, value).is_some() {
-            return Some(Affine { root: None, root_int: Some(value), inv: None, base_off: 0, iv_coeff: 0 });
+            return Some(Affine {
+                root: None,
+                root_int: Some(value),
+                inv: None,
+                base_off: 0,
+                iv_coeff: 0,
+            });
         }
         // Any other invariant i64 value can still serve as one
         // additive term (`j * 8`, a hoisted row computation, ...).
         // Width-changing casts above it are rejected below, so the
         // term reaches the address at its own width.
         if allow_inv && matches!(func.values[value].ty, Ty::Int { bits: 64 }) {
-            return Some(Affine { root: None, root_int: None, inv: Some(value), base_off: 0, iv_coeff: 0 });
+            return Some(Affine {
+                root: None,
+                root_int: None,
+                inv: Some(value),
+                base_off: 0,
+                iv_coeff: 0,
+            });
         }
         return None;
     }
@@ -179,7 +197,16 @@ fn scalar_affine(func: &Function, value: Value, iv: Value, in_loop: &impl Fn(Val
             if b.iv_coeff != 0 || b.inv.is_some() || b.root.is_some() || !(0..64).contains(&b.base_off) {
                 return None;
             }
-            scale(a, Affine { root: None, root_int: None, inv: None, base_off: 1i64 << b.base_off, iv_coeff: 0 })
+            scale(
+                a,
+                Affine {
+                    root: None,
+                    root_int: None,
+                    inv: None,
+                    base_off: 1i64 << b.base_off,
+                    iv_coeff: 0,
+                },
+            )
         }
         _ => None,
     }
@@ -220,7 +247,13 @@ fn step_of(ty: &Ty) -> Option<(u64, Ty)> {
 /// everything else fails.
 fn invariant_affine(func: &Function, value: Value) -> Option<Affine> {
     if matches!(func.values[value].ty, Ty::Ptr { .. }) {
-        return Some(Affine { root: Some(value), root_int: None, inv: None, base_off: 0, iv_coeff: 0 });
+        return Some(Affine {
+            root: Some(value),
+            root_int: None,
+            inv: None,
+            base_off: 0,
+            iv_coeff: 0,
+        });
     }
     match &func.values[value].def {
         Def::Inst(inst) => match &func.insts[*inst].kind {

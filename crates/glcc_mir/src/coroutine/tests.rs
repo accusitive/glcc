@@ -248,12 +248,12 @@ fn moves_stack_slots_into_the_frame() {
         for &i in &b.insts {
             match &resume.insts[i].kind {
                 InstKind::Store { addr, .. } | InstKind::Load { addr, .. } => {
-                    if let Def::Inst(def) = resume.values[*addr].def {
-                        if let InstKind::GetElementPtr { base, indices } = &resume.insts[def].kind {
-                            if matches!(indices.as_slice(), [GepIndex::Field(_), GepIndex::ConstIndex(0)]) && resume.values[*base].def == Def::Param(resume.entry, 0) {
-                                addrs.push(*addr);
-                            }
-                        }
+                    if let Def::Inst(def) = resume.values[*addr].def
+                        && let InstKind::GetElementPtr { base, indices } = &resume.insts[def].kind
+                        && matches!(indices.as_slice(), [GepIndex::Field(_), GepIndex::ConstIndex(0)])
+                        && resume.values[*base].def == Def::Param(resume.entry, 0)
+                    {
+                        addrs.push(*addr);
                     }
                 }
                 _ => {}

@@ -28,10 +28,15 @@ use crate::common::{err_op, expect_ops, fits_signed};
 use crate::encoding::{Encoded, FieldLayout, FixupReq};
 use crate::expr::{EvalCtx, Expr, ModKind, RValue};
 #[cfg(feature = "text-asm")]
-use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
-#[cfg(feature = "text-asm")]
 use crate::gas::GTok;
-use object::elf::{R_PPC64_ADDR16, R_PPC64_ADDR16_DS, R_PPC64_ADDR16_HA, R_PPC64_ADDR16_HI, R_PPC64_ADDR16_LO, R_PPC64_ADDR16_LO_DS, R_PPC64_ADDR32, R_PPC64_ADDR64, R_PPC64_DTPREL16, R_PPC64_DTPREL16_DS, R_PPC64_DTPREL16_HA, R_PPC64_DTPREL16_LO, R_PPC64_DTPREL16_LO_DS, R_PPC64_GOT16, R_PPC64_GOT16_DS, R_PPC64_GOT16_HA, R_PPC64_GOT16_LO, R_PPC64_GOT16_LO_DS, R_PPC64_GOT_TPREL16_DS, R_PPC64_REL14, R_PPC64_REL16, R_PPC64_REL24, R_PPC64_REL32, R_PPC64_REL64, R_PPC64_TOC16, R_PPC64_TOC16_DS, R_PPC64_TOC16_HA, R_PPC64_TOC16_LO, R_PPC64_TOC16_LO_DS, R_PPC64_TPREL16, R_PPC64_TPREL16_DS, R_PPC64_TPREL16_HA, R_PPC64_TPREL16_LO, R_PPC64_TPREL16_LO_DS};
+#[cfg(feature = "text-asm")]
+use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
+use object::elf::{
+    R_PPC64_ADDR16, R_PPC64_ADDR16_DS, R_PPC64_ADDR16_HA, R_PPC64_ADDR16_HI, R_PPC64_ADDR16_LO, R_PPC64_ADDR16_LO_DS, R_PPC64_ADDR32, R_PPC64_ADDR64, R_PPC64_DTPREL16,
+    R_PPC64_DTPREL16_DS, R_PPC64_DTPREL16_HA, R_PPC64_DTPREL16_LO, R_PPC64_DTPREL16_LO_DS, R_PPC64_GOT_TPREL16_DS, R_PPC64_GOT16, R_PPC64_GOT16_DS, R_PPC64_GOT16_HA,
+    R_PPC64_GOT16_LO, R_PPC64_GOT16_LO_DS, R_PPC64_REL14, R_PPC64_REL16, R_PPC64_REL24, R_PPC64_REL32, R_PPC64_REL64, R_PPC64_TOC16, R_PPC64_TOC16_DS, R_PPC64_TOC16_HA,
+    R_PPC64_TOC16_LO, R_PPC64_TOC16_LO_DS, R_PPC64_TPREL16, R_PPC64_TPREL16_DS, R_PPC64_TPREL16_HA, R_PPC64_TPREL16_LO, R_PPC64_TPREL16_LO_DS,
+};
 use object::{Architecture, Endianness};
 
 // ---------------------------------------------------------------------
@@ -55,7 +60,10 @@ pub enum Operand {
     Reg(u8),
     Imm(Expr),
     /// `disp(rA)`.
-    Mem { base: u8, disp: Expr },
+    Mem {
+        base: u8,
+        disp: Expr,
+    },
 }
 
 /// Register numbers from GAS spellings: `rN`/`fN`/`vN`/`crN`, `sp`
@@ -168,7 +176,10 @@ fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels
         if !t.eat_punct(")") {
             return Err("expected `)' after relocation modifier".into());
         }
-        return Ok(Operand::Imm(Expr::Mod { kind: kind.expect("modifier"), inner: Box::new(inner) }));
+        return Ok(Operand::Imm(Expr::Mod {
+            kind: kind.expect("modifier"),
+            inner: Box::new(inner),
+        }));
     }
     // A bare register name that ends the operand.
     if let Some(GTok::Ident(name)) = t.peek()
@@ -309,7 +320,16 @@ impl Enc {
         self.bytes.extend_from_slice(&word.to_be_bytes());
     }
     fn fixup(&mut self, val: RValue, pcrel: bool, layout: FieldLayout) {
-        self.fixups.push(FixupReq { at: 0, size: 4, val, pcrel, field_kind: 0, rel32s: false, rel_base: 0, layout });
+        self.fixups.push(FixupReq {
+            at: 0,
+            size: 4,
+            val,
+            pcrel,
+            field_kind: 0,
+            rel32s: false,
+            rel_base: 0,
+            layout,
+        });
     }
 }
 
@@ -434,7 +454,7 @@ fn branch_word(enc: &mut Enc, mut word: u32, expr: &Expr, ctx: &EvalCtx, mn: &st
 /// MB[4:0] at [10:6] with MB[5] at bit 5, XO at [4:1], Rc at [0].
 fn md_form(enc: &mut Enc, xo: u32, s: u8, d: u8, sh: u32, mb: u32, rc: bool) {
     let xo_eff = xo | ((sh >> 5) & 1);
-    enc.push((30 << 26) | ((s as u32) << 21) | ((d as u32) << 16) | ((sh & 31) << 11) | (((mb & 31) as u32) << 6) | (((mb >> 5) & 1) << 5) | ((xo_eff as u32) << 1) | (rc as u32));
+    enc.push((30 << 26) | ((s as u32) << 21) | ((d as u32) << 16) | ((sh & 31) << 11) | ((mb & 31) << 6) | (((mb >> 5) & 1) << 5) | (xo_eff << 1) | (rc as u32));
 }
 
 fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
@@ -576,7 +596,8 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
             branch_word(enc, (16 << 26) | (bo << 21) | (bi << 16), expr_of(&ops[1], full)?, ctx, full, 14, FieldLayout::PpcRel14);
             return Ok(());
         }
-        "beq" | "bne" | "blt" | "bge" | "bgt" | "ble" | "bso" | "bns" | "bun" | "bnu" | "bdnz" | "bdz" | "beql" | "bnel" | "bltl" | "bgel" | "bgtl" | "blel" | "bsol" | "bnsl" | "bunl" | "bnul" | "bdnzl" | "bdzl" => {
+        "beq" | "bne" | "blt" | "bge" | "bgt" | "ble" | "bso" | "bns" | "bun" | "bnu" | "bdnz" | "bdz" | "beql" | "bnel" | "bltl" | "bgel" | "bgtl" | "blel" | "bsol" | "bnsl"
+        | "bunl" | "bnul" | "bdnzl" | "bdzl" => {
             // A trailing `l` is the branch-likely (LK) hint.
             let (base_mn, lk) = match mn.strip_suffix('l') {
                 Some(b) if matches!(b, "beq" | "bne" | "blt" | "bge" | "bgt" | "ble" | "bso" | "bns" | "bun" | "bnu" | "bdnz" | "bdz") => (b, true),
@@ -601,7 +622,15 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
                 _ => return Err(err_op(full)),
             };
             let bi = (cr as u32) * 4 + bit as u32;
-            branch_word(enc, (16 << 26) | (bo << 21) | (bi << 16) | (lk as u32), expr_of(target, full)?, ctx, full, 14, FieldLayout::PpcRel14);
+            branch_word(
+                enc,
+                (16 << 26) | (bo << 21) | (bi << 16) | (lk as u32),
+                expr_of(target, full)?,
+                ctx,
+                full,
+                14,
+                FieldLayout::PpcRel14,
+            );
             return Ok(());
         }
         "mfcr" => {
@@ -643,7 +672,8 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
 
     // SPR aliases and generic spr moves.
     // SPR field split: spr[4:0] at [20:16], spr[9:5] at [15:11].
-    let spr_word = |r: u8, spr: u32, is_mt: bool| (31 << 26) | ((r as u32) << 21) | (((spr & 31) as u32) << 16) | ((((spr >> 5) & 31) as u32) << 11) | (((if is_mt { 467 } else { 339 }) as u32) << 1);
+    let spr_word =
+        |r: u8, spr: u32, is_mt: bool| (31 << 26) | ((r as u32) << 21) | ((spr & 31) << 16) | (((spr >> 5) & 31) << 11) | (((if is_mt { 467 } else { 339 }) as u32) << 1);
     if let Some(spr) = spr_alias(mn) {
         let is_mt = mn.starts_with("mt");
         expect_ops(ops, 1, full)?;
@@ -742,7 +772,8 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
             enc.push((31 << 26) | ((cr as u32) << 23) | ((wide as u32) << 21) | ((ra as u32) << 16) | ((rb as u32) << 11) | (xo << 1));
         }
         // ---- X-form arithmetic (dest in RT field) ----
-        "add" | "subf" | "addc" | "subfc" | "adde" | "subfe" | "mullw" | "mulld" | "divw" | "divwu" | "divd" | "divdu" | "mulhw" | "mulhwu" | "mulhd" | "mulhdu" | "addco" | "addeo" | "subfco" | "subfeo" => {
+        "add" | "subf" | "addc" | "subfc" | "adde" | "subfe" | "mullw" | "mulld" | "divw" | "divwu" | "divd" | "divdu" | "mulhw" | "mulhwu" | "mulhd" | "mulhdu" | "addco"
+        | "addeo" | "subfco" | "subfeo" => {
             expect_ops(ops, 3, full)?;
             let d = reg_of(&ops[0], full)?;
             let a = reg_of(&ops[1], full)?;
@@ -926,7 +957,8 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
             enc.push(x_form(xo, s, d, sh as u8, rc));
         }
         // ---- Loads/stores, D-form ----
-        "lbz" | "lbzu" | "lhz" | "lhzu" | "lha" | "lhau" | "lwz" | "lwzu" | "stb" | "stbu" | "sth" | "sthu" | "stw" | "stwu" | "lfs" | "lfsu" | "lfd" | "lfdu" | "stfs" | "stfsu" | "stfd" | "stfdu" => {
+        "lbz" | "lbzu" | "lhz" | "lhzu" | "lha" | "lhau" | "lwz" | "lwzu" | "stb" | "stbu" | "sth" | "sthu" | "stw" | "stwu" | "lfs" | "lfsu" | "lfd" | "lfdu" | "stfs"
+        | "stfsu" | "stfd" | "stfdu" => {
             expect_ops(ops, 2, full)?;
             let rt = reg_of(&ops[0], full)?;
             let Operand::Mem { base, disp } = &ops[1] else {
@@ -977,7 +1009,8 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
             enc.push(d_form(op, rt, *base, (f | sub) & 0xffff));
         }
         // ---- Loads/stores, X-form (indexed) ----
-        "lbzx" | "lbzux" | "lhzx" | "lhzux" | "lhax" | "lhaux" | "lwzx" | "lwzux" | "lwax" | "lwaux" | "ldx" | "ldux" | "stbx" | "stbux" | "sthx" | "sthux" | "stwx" | "stwux" | "stdx" | "stdux" | "lfsx" | "lfsux" | "lfdx" | "lfdux" | "stfsx" | "stfsux" | "stfdx" | "stfdux" | "lwarx" | "ldarx" | "stwcx" | "stdcx" => {
+        "lbzx" | "lbzux" | "lhzx" | "lhzux" | "lhax" | "lhaux" | "lwzx" | "lwzux" | "lwax" | "lwaux" | "ldx" | "ldux" | "stbx" | "stbux" | "sthx" | "sthux" | "stwx" | "stwux"
+        | "stdx" | "stdux" | "lfsx" | "lfsux" | "lfdx" | "lfdux" | "stfsx" | "stfsux" | "stfdx" | "stfdux" | "lwarx" | "ldarx" | "stwcx" | "stdcx" => {
             expect_ops(ops, 3, full)?;
             let rt = reg_of(&ops[0], full)?;
             let ra = reg_of(&ops[1], full)?;
@@ -1313,9 +1346,15 @@ impl Backend for Ppc64Backend {
         let crate::arch::Insn::Ppc64(p) = insn else {
             return Err("not a PowerPC64 instruction".into());
         };
-        let mut enc = Enc { bytes: Vec::new(), fixups: Vec::new() };
+        let mut enc = Enc {
+            bytes: Vec::new(),
+            fixups: Vec::new(),
+        };
         encode_one(&mut enc, p, ctx)?;
-        Ok(Encoded { bytes: enc.bytes, fixups: enc.fixups })
+        Ok(Encoded {
+            bytes: enc.bytes,
+            fixups: enc.fixups,
+        })
     }
 
     fn finalize_all(&self, sections: &mut [Section], symbols: &mut Vec<Symbol>, fixups: Vec<Fixup>, relocs: &mut Vec<Reloc>) -> Result<(), Vec<String>> {
@@ -1385,7 +1424,6 @@ impl Backend for Ppc64Ps3Backend {
         &[0x60, 0x00, 0x00, 0x00]
     }
 }
-
 
 // ---------------------------------------------------------------------
 // VMX/VSX table (generated from binutils 2.47 opcodes/ppc-opc.c
@@ -2171,7 +2209,7 @@ fn finalize_fixup(data: &mut [u8], f: &Fixup, symbols: &[Symbol], relocs: &mut V
                     // Same-section local targets resolve in place.
                     if let RValue::SectVal { sect, off, sym } = v
                         && *sect == f.section
-                        && sym.map_or(true, |si| !(symbols[si].global || symbols[si].extern_))
+                        && sym.is_none_or(|si| !(symbols[si].global || symbols[si].extern_))
                     {
                         let delta = *off - f.pcrel_base();
                         if delta & 3 != 0 || !fits_signed(delta >> 2, bits) {

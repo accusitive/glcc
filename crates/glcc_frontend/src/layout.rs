@@ -334,13 +334,7 @@ impl<'a> Sema<'a> {
                             continue;
                         }
                         let (unit, at) = match run {
-                            Some(open)
-                                if open.type_bits == type_bits
-                                    && open.align_bits == align_bits
-                                    && open.used + w <= type_bits =>
-                            {
-                                (open.start, open.start + open.used)
-                            }
+                            Some(open) if open.type_bits == type_bits && open.align_bits == align_bits && open.used + w <= type_bits => (open.start, open.start + open.used),
                             open => {
                                 let base = match open {
                                     Some(open) => open.start + open.type_bits,
@@ -350,7 +344,12 @@ impl<'a> Sema<'a> {
                                 (unit, unit)
                             }
                         };
-                        run = Some(BitFieldRun { start: unit, used: at - unit + w, type_bits, align_bits });
+                        run = Some(BitFieldRun {
+                            start: unit,
+                            used: at - unit + w,
+                            type_bits,
+                            align_bits,
+                        });
                         // Only named widths get an entry; unnamed ones just
                         // consume space. Every slot records its unit offset
                         // for designator walks.

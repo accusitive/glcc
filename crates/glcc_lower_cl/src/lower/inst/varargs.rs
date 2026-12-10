@@ -7,8 +7,8 @@ use cranelift_frontend::FunctionBuilder;
 
 use glcc_mir as mir;
 
-use crate::abi::{self, Arch};
 use super::super::*;
+use crate::abi::{self, Arch};
 
 impl<'m> Body<'m> {
     pub(super) fn emit_va_start(&mut self, builder: &mut FunctionBuilder, ap: mir::Value) {

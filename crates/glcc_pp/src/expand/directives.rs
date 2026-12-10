@@ -9,6 +9,10 @@ use glcc_frontend::lexer::Lexer;
 
 use super::*;
 
+/// `#pragma` handler result: leftover tokens plus the end-of-line
+/// location when the handler did not consume it.
+type PragmaOutcome = (Vec<Tok>, Option<(u64, u64)>);
+
 impl<'a, 'b> Expander<'a, 'b> {
     pub(super) fn handle_control(&mut self, control: ControlLine) -> Result<(), PpError> {
         match control {
@@ -130,7 +134,7 @@ impl<'a, 'b> Expander<'a, 'b> {
     /// `PrintPreprocessedOutput.cpp`. Returns tokens the handler left in
     /// the stream (printed like ordinary source) and the directive's
     /// end-of-line location when the handler did not consume it.
-    fn handle_pragma_line(&mut self, toks: &[Tok], line: u64) -> Result<(Vec<Tok>, Option<(u64, u64)>), PpError> {
+    fn handle_pragma_line(&mut self, toks: &[Tok], line: u64) -> Result<PragmaOutcome, PpError> {
         let mut leftovers = Vec::new();
         let mut eod = None;
         let echo = self.emit_inline && self.files.opts.linemarkers;
@@ -817,7 +821,10 @@ impl<'a, 'b> Expander<'a, 'b> {
         if self.files.once.contains(&canon) {
             return Ok(false);
         }
-        let text = self.files.read_header(path).map_err(|_| err(format!("{}: cannot read '{}'", self.display(), path.display())))?;
+        let text = self
+            .files
+            .read_header(path)
+            .map_err(|_| err(format!("{}: cannot read '{}'", self.display(), path.display())))?;
         let text = crate::translate_source(&text, &self.files.opts);
         let display = self.interner.get_or_intern(path.display().to_string());
         if self.files.opts.linemarkers {

@@ -124,10 +124,10 @@ fn xenon_is_ilp32_on_64bit_registers() {
 fn char_signedness_matches_clang() {
     // `(char)-1 < 0` holds only on x86-64; the other targets
     // define `__CHAR_UNSIGNED__`.
-    assert!(Target::X86_64.char_signed);
-    assert!(!Target::AARCH64.char_signed);
-    assert!(!Target::RISCV64.char_signed);
-    assert!(!Target::PPC64.char_signed);
+    const { assert!(Target::X86_64.char_signed) };
+    const { assert!(!Target::AARCH64.char_signed) };
+    const { assert!(!Target::RISCV64.char_signed) };
+    const { assert!(!Target::PPC64.char_signed) };
 }
 
 #[test]

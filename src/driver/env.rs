@@ -21,9 +21,10 @@ pub(crate) fn preprocessor() -> OsString {
 /// crt files and default libraries, so linking looks like gcc's.
 pub(crate) fn link_driver(target: &Target) -> OsString {
     if let Some(cc) = std::env::var_os("GLCC_CC")
-        && !cc.is_empty() {
-            return cc;
-        }
+        && !cc.is_empty()
+    {
+        return cc;
+    }
     if matches!(target.os, Os::Windows) && target.env == Env::Gnu {
         // Prefer the discovered install's absolute path: a native MSYS2
         // toolchain is rarely on `PATH`, and Windows DLL resolution for
@@ -60,9 +61,7 @@ pub(crate) fn link_driver_implies_target(target: &Target) -> bool {
     // cross driver (`GLCC_CC=x86_64-linux-gnu-gcc` for
     // `--target=x86_64-unknown-linux-gnu`):
     // its name selects the target, and GCC has no `--target=` flag.
-    std::env::var_os("GLCC_CC").is_some_and(|cc| {
-        cc.to_string_lossy().starts_with(&format!("{}-", target.triple()))
-    })
+    std::env::var_os("GLCC_CC").is_some_and(|cc| cc.to_string_lossy().starts_with(&format!("{}-", target.triple())))
 }
 
 /// Whether the final link drives MSVC's `link.exe`: an MSVC-flavor
@@ -137,9 +136,10 @@ fn msvc_tool(name: &str) -> OsString {
 pub(crate) fn glcc_runtime_candidates(name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(rt) = std::env::var_os("GLCC_RT")
-        && !rt.is_empty() {
-            out.push(PathBuf::from(rt));
-        }
+        && !rt.is_empty()
+    {
+        out.push(PathBuf::from(rt));
+    }
     if let Some(home) = home_dir() {
         out.push(home.join(".local/lib/glcc").join(name));
     }
@@ -153,9 +153,10 @@ pub(crate) fn glcc_runtime_candidates(name: &str) -> Vec<PathBuf> {
 fn glcc_include_candidates() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(dir) = std::env::var_os("GLCC_INCLUDE")
-        && !dir.is_empty() {
-            out.push(PathBuf::from(dir));
-        }
+        && !dir.is_empty()
+    {
+        out.push(PathBuf::from(dir));
+    }
     if let Some(home) = home_dir() {
         out.push(home.join(".local/lib/glcc/include"));
     }
@@ -173,9 +174,10 @@ pub(crate) fn find_glcc_include_dir() -> Option<PathBuf> {
 pub(crate) fn home_dir() -> Option<PathBuf> {
     for key in ["HOME", "USERPROFILE"] {
         if let Some(v) = std::env::var_os(key)
-            && !v.is_empty() {
-                return Some(PathBuf::from(v));
-            }
+            && !v.is_empty()
+        {
+            return Some(PathBuf::from(v));
+        }
     }
     None
 }
@@ -216,4 +218,3 @@ pub(crate) fn tool_available(name: &str) -> bool {
 pub(crate) fn mold_available() -> bool {
     tool_available("mold")
 }
-

@@ -49,9 +49,10 @@ pub fn verify_func(func: &Function) -> Vec<String> {
                 }
             }
             if let Some(result) = data.result
-                && result.index() >= func.values.len() {
-                    errors.push(format!("{}: inst {inst:?} bad result", func.name));
-                }
+                && result.index() >= func.values.len()
+            {
+                errors.push(format!("{}: inst {inst:?} bad result", func.name));
+            }
             check_inst_types(func, *inst, &data.kind, &mut errors);
         }
         if let Some(term) = &block.term {
@@ -102,32 +103,29 @@ fn check_eh(func: &Function, errors: &mut Vec<String>) {
         }
     }
     for (id, _) in func.blocks.iter_enumerated() {
-        if normal_succs.contains(&id) {
-            if func.blocks[id].lpad.is_some() {
-                errors.push(format!(
-                    "{}: landing pad block {id:?} is targeted by a normal edge; only unwind edges may reach it",
-                    func.name
-                ));
-            }
+        if normal_succs.contains(&id) && func.blocks[id].lpad.is_some() {
+            errors.push(format!(
+                "{}: landing pad block {id:?} is targeted by a normal edge; only unwind edges may reach it",
+                func.name
+            ));
         }
     }
-    let has_eh = func.blocks.iter().any(|b| b.lpad.is_some() || matches!(b.term, Some(Terminator::Invoke { .. }) | Some(Terminator::Resume { .. })))
+    let has_eh = func
+        .blocks
+        .iter()
+        .any(|b| b.lpad.is_some() || matches!(b.term, Some(Terminator::Invoke { .. }) | Some(Terminator::Resume { .. })))
         || func.insts.iter().any(|i| matches!(i.kind, InstKind::EhTypeId { .. }));
     if has_eh && func.personality.is_none() {
-        errors.push(format!(
-            "{}: function has EH constructs but no personality",
-            func.name
-        ));
+        errors.push(format!("{}: function has EH constructs but no personality", func.name));
     }
     for (inst, data) in func.insts.iter_enumerated() {
         let InstKind::EhTypeId { typeinfo } = data.kind else {
             continue;
         };
-        let known = func.blocks.iter().any(|b| {
-            b.lpad
-                .as_ref()
-                .is_some_and(|cs| cs.iter().any(|c| matches!(c, LpadClause::Catch(g) if *g == typeinfo)))
-        });
+        let known = func
+            .blocks
+            .iter()
+            .any(|b| b.lpad.as_ref().is_some_and(|cs| cs.iter().any(|c| matches!(c, LpadClause::Catch(g) if *g == typeinfo))));
         if !known {
             errors.push(format!(
                 "{}: eh.typeid at inst {inst:?} names a typeinfo absent from every landing pad's clause list",
@@ -230,7 +228,14 @@ fn check_term(func: &Function, term: &Terminator, errors: &mut Vec<String>) {
                 errors.push(format!("{}: return arity mismatch", func.name));
             }
         }
-        Terminator::Invoke { args: _, sig, normal, normal_args, unwind, .. } => {
+        Terminator::Invoke {
+            args: _,
+            sig,
+            normal,
+            normal_args,
+            unwind,
+            ..
+        } => {
             // The normal edge passes the call's results first, then the
             // extra branch arguments.
             let returns = usize::from(!sig.ret.is_void());
@@ -244,11 +249,7 @@ fn check_term(func: &Function, term: &Terminator, errors: &mut Vec<String>) {
                 ));
             }
             if func.blocks[*unwind].lpad.is_none() {
-                errors.push(format!(
-                    "{}: invoke unwind target b{} is not a landing pad",
-                    func.name,
-                    unwind.index()
-                ));
+                errors.push(format!("{}: invoke unwind target b{} is not a landing pad", func.name, unwind.index()));
             }
         }
         Terminator::Switch { .. } | Terminator::Resume { .. } | Terminator::Unreachable => {}
@@ -283,4 +284,3 @@ pub fn verify_module(module: &Module) -> Vec<String> {
 
 #[cfg(test)]
 mod tests;
-

@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::isa::{SlotKind, TargetIsa};
-use crate::machine::{AddrExpr, BlockId, MFunction, MemOperand, MInst, Operand, Reg, VReg, Width};
+use crate::machine::{AddrExpr, BlockId, MFunction, MInst, MemOperand, Operand, Reg, VReg, Width};
 
 /// One place a virtual register is read: `f.blocks[block].insts[inst]`
 /// operand `opnd`, a memory operand whose base is the register.
@@ -185,25 +185,25 @@ pub fn drop_redundant_vec_copies(f: &mut MFunction, isa: &'static dyn TargetIsa)
             next_id
         };
         block.insts.retain(|inst| {
-            if inst.op == crate::machine::OpId::MOVE || inst.op == crate::machine::OpId::RELOAD {
-                if let [Operand::Reg(Reg::P(dst)), Operand::Reg(Reg::P(src))] = &inst.ops[..] {
-                    if dst.class == crate::machine::RegClass::Vec && src.class == crate::machine::RegClass::Vec {
-                        let (d, s) = (dst.hw, src.hw);
-                        let equal = matches!((vals.get(&d), vals.get(&s)), (Some(a), Some(b)) if a == b);
-                        // Registers past the seeded range (aarch64
-                        // v16..v31) start unknown, like at block entry.
-                        let from = match vals.get(&s) {
-                            Some(&from) => from,
-                            None => {
-                                let f = fresh();
-                                vals.insert(s, f);
-                                f
-                            }
-                        };
-                        vals.insert(d, from);
-                        return !equal;
+            if (inst.op == crate::machine::OpId::MOVE || inst.op == crate::machine::OpId::RELOAD)
+                && let [Operand::Reg(Reg::P(dst)), Operand::Reg(Reg::P(src))] = &inst.ops[..]
+                && dst.class == crate::machine::RegClass::Vec
+                && src.class == crate::machine::RegClass::Vec
+            {
+                let (d, s) = (dst.hw, src.hw);
+                let equal = matches!((vals.get(&d), vals.get(&s)), (Some(a), Some(b)) if a == b);
+                // Registers past the seeded range (aarch64
+                // v16..v31) start unknown, like at block entry.
+                let from = match vals.get(&s) {
+                    Some(&from) => from,
+                    None => {
+                        let f = fresh();
+                        vals.insert(s, f);
+                        f
                     }
-                }
+                };
+                vals.insert(d, from);
+                return !equal;
             }
             // Any other instruction writes its def slots (and, for a
             // call, every volatile register it lists).
@@ -259,8 +259,7 @@ pub fn drop_dead_moves(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         b.insts.iter().any(|i| {
             i.asm.is_some()
                 || i.ops.iter().any(|op| matches!(op, Operand::Reg(Reg::V(_)) | Operand::FixedReg(Reg::V(_), _)))
-                || (i.op.is_pseudo()
-                    && !matches!(i.op, OpId::MOVE | OpId::SPILL | OpId::RELOAD | OpId::RET | OpId::JMP | OpId::NOP | OpId::UNREACHABLE))
+                || (i.op.is_pseudo() && !matches!(i.op, OpId::MOVE | OpId::SPILL | OpId::RELOAD | OpId::RET | OpId::JMP | OpId::NOP | OpId::UNREACHABLE))
         })
     });
     if bail {
@@ -344,8 +343,7 @@ pub fn drop_dead_moves(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                 && inst.call_args.is_none()
                 && inst.eh_unwind.is_none()
                 && inst.jump_table.is_none();
-            let dead = candidate
-                && matches!(&inst.ops[..], [Operand::Reg(Reg::P(p)), ..] if *p != frame_ptr && *p != stack_ptr && !live[idx(*p)]);
+            let dead = candidate && matches!(&inst.ops[..], [Operand::Reg(Reg::P(p)), ..] if *p != frame_ptr && *p != stack_ptr && !live[idx(*p)]);
             if dead {
                 keep[ii] = false;
                 continue;
@@ -446,7 +444,10 @@ fn foldable_copy(f: &MFunction, isa: &'static dyn TargetIsa, bi: usize, i: usize
             // physical use, but renaming it to the copy's source
             // would leave the return value in the wrong register.
             if inst.op == crate::machine::OpId::RET
-                && inst.ops.iter().any(|op| matches!(op, Operand::Reg(Reg::P(p)) | Operand::FixedReg(Reg::P(p), _) if *p == dst))
+                && inst
+                    .ops
+                    .iter()
+                    .any(|op| matches!(op, Operand::Reg(Reg::P(p)) | Operand::FixedReg(Reg::P(p), _) if *p == dst))
             {
                 return None;
             }
@@ -536,9 +537,9 @@ pub fn drop_self_tests(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     for block in &mut f.blocks {
         let mut i = 1;
         while i < block.insts.len() {
-            let redundant = isa.self_test_reg(&block.insts[i]).is_some_and(|reg| {
-                block.insts[i].width == block.insts[i - 1].width && isa.self_test_flags(&block.insts[i - 1]) == Some(reg)
-            });
+            let redundant = isa
+                .self_test_reg(&block.insts[i])
+                .is_some_and(|reg| block.insts[i].width == block.insts[i - 1].width && isa.self_test_flags(&block.insts[i - 1]) == Some(reg));
             if redundant {
                 block.insts.remove(i);
             } else {
@@ -712,9 +713,7 @@ pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
             let consumer = &mut block.insts[i + 1];
             let slot = isa.memory_source_slot(consumer);
             let source_width = isa.memory_source_width(consumer);
-            let foldable = slot.is_some_and(|slot| {
-                source_width == width && matches!(consumer.ops.get(slot), Some(Operand::Reg(Reg::V(v))) if *v == result)
-            });
+            let foldable = slot.is_some_and(|slot| source_width == width && matches!(consumer.ops.get(slot), Some(Operand::Reg(Reg::V(v))) if *v == result));
             if !foldable {
                 i += 1;
                 continue;
@@ -824,7 +823,15 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
                         ok = false;
                         break;
                     };
-                    Rewrite { at: (ubi, uii), dst, base, index: source, scale, disp: 0, scale_at: (bi, ii) }
+                    Rewrite {
+                        at: (ubi, uii),
+                        dst,
+                        base,
+                        index: source,
+                        scale,
+                        disp: 0,
+                        scale_at: (bi, ii),
+                    }
                 } else if site.width == Width::W64 {
                     // Selection already emits some adds as a `lea`
                     // (`base + scaled`): absorb the scaling into that
@@ -843,7 +850,15 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
                             break;
                         }
                     };
-                    Rewrite { at: (ubi, uii), dst: expr.dst, base, index, scale, disp: expr.disp, scale_at: (bi, ii) }
+                    Rewrite {
+                        at: (ubi, uii),
+                        dst: expr.dst,
+                        base,
+                        index,
+                        scale,
+                        disp: expr.disp,
+                        scale_at: (bi, ii),
+                    }
                 } else {
                     ok = false;
                     break;
@@ -890,11 +905,18 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
     true
 }
 
+/// Every use of a virtual register: `None` when a use cannot become
+/// part of a memory operand, otherwise all of its memory-base sites.
+type VRegUses = HashMap<VReg, Option<Vec<MemUse>>>;
+
+/// A pure address computation at its `(block, inst)` site.
+type AddrCandidate = ((usize, usize), AddrExpr);
+
 /// Every use of every virtual register, plus the instructions that are
 /// pure address computations. A `None` entry records a use that cannot
 /// become part of a memory operand (a branch argument, a call argument,
 /// a symbol-based memory reference, ...).
-fn collect(f: &MFunction, isa: &'static dyn TargetIsa) -> (HashMap<VReg, Option<Vec<MemUse>>>, Vec<((usize, usize), AddrExpr)>) {
+fn collect(f: &MFunction, isa: &'static dyn TargetIsa) -> (VRegUses, Vec<AddrCandidate>) {
     let mut uses: HashMap<VReg, Option<Vec<MemUse>>> = HashMap::new();
     let mut candidates = Vec::new();
 
@@ -912,8 +934,7 @@ fn collect(f: &MFunction, isa: &'static dyn TargetIsa) -> (HashMap<VReg, Option<
                     }
                     Operand::Mem(m) => {
                         if let Some(Reg::V(v)) = m.base {
-                            let site = (m.sym.is_none() && m.index != Some(Reg::V(v)))
-                                .then_some(MemUse { block: bi, inst: ii, opnd: oi });
+                            let site = (m.sym.is_none() && m.index != Some(Reg::V(v))).then_some(MemUse { block: bi, inst: ii, opnd: oi });
                             note_use(&mut uses, v, site);
                         }
                         if let Some(Reg::V(v)) = m.index {

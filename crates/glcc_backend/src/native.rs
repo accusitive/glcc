@@ -92,7 +92,17 @@ impl MirBackend for NativeBackend {
         // so object::emit skips building it. GLCC_NATIVE_DUMP still
         // works: object::emit upgrades want_asm when that env var is
         // set, and the listing is printed below.
-        let output = glcc_codegen::emit_module_with_asm_text(module, arch, options.debug, options.kernel_code_model, options.pic, false, &options.asm_text, options.opt_level).map_err(|error| format!("code generation failed: {error}"))?;
+        let output = glcc_codegen::emit_module_with_asm_text(
+            module,
+            arch,
+            options.debug,
+            options.kernel_code_model,
+            options.pic,
+            false,
+            &options.asm_text,
+            options.opt_level,
+        )
+        .map_err(|error| format!("code generation failed: {error}"))?;
         // `CodegenOutput::asm` is the printer's disassembly listing for
         // humans, not GAS text: it is not assembled or appended to the
         // translation unit. `GLCC_NATIVE_DUMP` asks to see it on stderr.

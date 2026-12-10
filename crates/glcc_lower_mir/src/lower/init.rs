@@ -44,7 +44,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     // shape lowers to an i64, so the FE type decides).
                     (fe::parse::Ty::Vector { elem, len }, _) => {
                         items.len() as u64 == u64::from(*len)
-                            && items.iter().all(|item| matches!(item.init, fe::parse::Initializer::Expr(_)) && self.initializer_covers_object(elem, &lower_ty(elem, self.sema, self.interner), item.init))
+                            && items.iter().all(|item| {
+                                matches!(item.init, fe::parse::Initializer::Expr(_)) && self.initializer_covers_object(elem, &lower_ty(elem, self.sema, self.interner), item.init)
+                            })
                     }
                     (fe::parse::Ty::Struct(id), mir::Ty::Struct { fields, .. }) => {
                         let def = &self.sema.structs[id.0 as usize];
@@ -596,7 +598,6 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         }
         next
     }
-
 }
 
 /// Peel implicit-conversion wrappers from an expression.

@@ -165,7 +165,7 @@ fn tokenize(s: &str) -> Vec<Tok> {
             toks.push(Tok::Id(b[start..i].iter().collect()));
             continue;
         }
-        let two = format!("{}{}", c, b.get(i + 1).map(|x| *x).unwrap_or(' '));
+        let two = format!("{}{}", c, b.get(i + 1).copied().unwrap_or(' '));
         let (op, len): (&'static str, usize) = match two.as_str() {
             "<< " => ("<<", 2),
             ">> " => (">>", 2),
@@ -237,8 +237,7 @@ fn prec_of(op: &str) -> Option<u8> {
 
 fn eval_binary(t: &[Tok], pos: &mut usize, d: &Defines, min_prec: u8) -> Result<u64, String> {
     let mut lhs = eval_unary(t, pos, d)?;
-    loop {
-        let Some(Tok::Op(op)) = t.get(*pos) else { break };
+    while let Some(Tok::Op(op)) = t.get(*pos) {
         let Some(prec) = prec_of(op) else { break };
         if prec < min_prec {
             break;
@@ -341,7 +340,7 @@ fn strip_comments(text: &str) -> String {
             continue;
         }
         if c == '/' && chars.peek() == Some(&'/') {
-            while let Some(c) = chars.next() {
+            for c in chars.by_ref() {
                 if c == '\n' {
                     out.push('\n');
                     break;
@@ -520,7 +519,7 @@ fn read_insnsa(root: &Path, d: &Defines) -> (Vec<Vec<Template>>, Vec<String>) {
             // deco: the token after the opd closing brace
             let after = entry[opd_end + 1..].trim_start_matches(',');
             let after = after.trim_start();
-            let deco_end = after.find(|c: char| c == ',').unwrap_or(after.len());
+            let deco_end = after.find(',').unwrap_or(after.len());
             let deco_str = after[..deco_end].trim();
             let mut deco = [0u64; 5];
             if deco_str != "NO_DECORATOR" && !deco_str.is_empty() {

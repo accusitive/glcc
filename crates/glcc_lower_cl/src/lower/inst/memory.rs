@@ -6,18 +6,18 @@
 //! the layout baked into the MIR type. Volatile accesses go through the
 //! fenced/atomic paths in [`super::super::mem`].
 
+use cranelift_codegen::ir::InstBuilder;
+use cranelift_codegen::ir::Value as ClifValue;
 use cranelift_codegen::ir::immediates::Offset32;
 use cranelift_codegen::ir::types;
-use cranelift_codegen::ir::Value as ClifValue;
-use cranelift_codegen::ir::InstBuilder;
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Module};
 
 use glcc_mir as mir;
 
+use super::super::*;
 use crate::memflags;
 use crate::ty::clif_ty;
-use super::super::*;
 
 /// Byte offset and element type of one aggregate position: struct field
 /// or array element by index.
@@ -43,13 +43,7 @@ pub(crate) fn field_offset(ty: &mir::Ty, index: u32) -> (u64, mir::Ty) {
 }
 
 impl<'m> Body<'m> {
-    pub(super) fn emit_alloca(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        pointee: &mir::Ty,
-        count: u64,
-        result: Option<mir::Value>,
-    ) -> ClifValue {
+    pub(super) fn emit_alloca(&mut self, builder: &mut FunctionBuilder, pointee: &mir::Ty, count: u64, result: Option<mir::Value>) -> ClifValue {
         let size = pointee.size_bytes().checked_mul(count).expect("alloca size overflow");
         let slot = stack_slot(
             builder,
@@ -64,13 +58,7 @@ impl<'m> Body<'m> {
         builder.ins().stack_addr(types::I64, slot, 0)
     }
 
-    pub(super) fn emit_load(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        addr: mir::Value,
-        flags: &mir::MemFlags,
-        result_ty: &Option<mir::Ty>,
-    ) -> ClifValue {
+    pub(super) fn emit_load(&mut self, builder: &mut FunctionBuilder, addr: mir::Value, flags: &mir::MemFlags, result_ty: &Option<mir::Ty>) -> ClifValue {
         // This Cranelift has no volatile memory flag: a plain Clif load is
         // fair game for alias analysis (RLE, forwarding). Volatile MIR
         // accesses lower to atomic ops instead, which the analysis never
@@ -91,13 +79,7 @@ impl<'m> Body<'m> {
         }
     }
 
-    pub(super) fn emit_store(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        addr: mir::Value,
-        val: mir::Value,
-        flags: &mir::MemFlags,
-    ) {
+    pub(super) fn emit_store(&mut self, builder: &mut FunctionBuilder, addr: mir::Value, val: mir::Value, flags: &mir::MemFlags) {
         let dst = self.addr_operand(builder, addr);
         let src = self.operand(builder, val);
         let mir_ty = self.func.values[val].ty.clone();
@@ -113,13 +95,7 @@ impl<'m> Body<'m> {
         }
     }
 
-    pub(super) fn emit_gep(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        base: mir::Value,
-        indices: &[mir::GepIndex],
-        result_ty: &Option<mir::Ty>,
-    ) -> ClifValue {
+    pub(super) fn emit_gep(&mut self, builder: &mut FunctionBuilder, base: mir::Value, indices: &[mir::GepIndex], result_ty: &Option<mir::Ty>) -> ClifValue {
         let base_addr = self.addr_operand(builder, base);
         let mir::Ty::Ptr { pointee, .. } = self.func.values[base].ty.clone() else {
             panic!("gep base is not a pointer");
@@ -133,13 +109,7 @@ impl<'m> Body<'m> {
 
     /// Address arithmetic for one GEP: constant steps fold to one
     /// displacement, dynamic array indices scale and accumulate.
-    pub(crate) fn gep_addr(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        base: ClifValue,
-        pointee: &mir::Ty,
-        indices: &[mir::GepIndex],
-    ) -> ClifValue {
+    pub(crate) fn gep_addr(&mut self, builder: &mut FunctionBuilder, base: ClifValue, pointee: &mir::Ty, indices: &[mir::GepIndex]) -> ClifValue {
         let mut ty = pointee.clone();
         let mut fixed: i64 = 0;
         let mut dynamic: Vec<ClifValue> = Vec::new();
@@ -213,7 +183,13 @@ impl<'m> Body<'m> {
                 atomic_load_value(builder, ty, addr)
             }
             // Nested aggregates address into the base slot.
-            None => if off == 0 { addr } else { builder.ins().iadd_imm_u(addr, off as i64) },
+            None => {
+                if off == 0 {
+                    addr
+                } else {
+                    builder.ins().iadd_imm_u(addr, off as i64)
+                }
+            }
         }
     }
 

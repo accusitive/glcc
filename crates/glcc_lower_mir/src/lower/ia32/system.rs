@@ -25,13 +25,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::Ia32Op::Rdtscp => {
                 let ptr = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
                 let aux_slot = self.alloca(func, frame, mir::Ty::int(32));
-                let out = self.asm_result_in_rax(
-                    func,
-                    frame,
-                    "rdtscp",
-                    vec![asm_operand(aux_slot, "=c", mir::Ty::int(32))],
-                    vec![],
-                );
+                let out = self.asm_result_in_rax(func, frame, "rdtscp", vec![asm_operand(aux_slot, "=c", mir::Ty::int(32))], vec![]);
                 let aux = self.load(func, frame, aux_slot, mir::Ty::int(32), false);
                 self.store(func, frame, ptr, aux, false);
                 self.convert(func, frame, out, &fe::parse::Ty::UnsignedLongLong, fe_ty)
@@ -49,13 +43,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             }
             fe::check::Ia32Op::Xgetbv => {
                 let xcr = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                let out = self.asm_result_in_rax(
-                    func,
-                    frame,
-                    "xgetbv",
-                    vec![],
-                    vec![asm_operand(xcr, "c", lower_ty(&args[0].ty, self.sema, self.interner))],
-                );
+                let out = self.asm_result_in_rax(func, frame, "xgetbv", vec![], vec![asm_operand(xcr, "c", lower_ty(&args[0].ty, self.sema, self.interner))]);
                 self.convert(func, frame, out, &fe::parse::Ty::UnsignedLongLong, fe_ty)
             }
             // `crc32 %1, %0` accumulates the operand into the checksum
@@ -96,14 +84,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             // `clzero`: the cache line at the address in `rax`.
             fe::check::Ia32Op::Clzero => {
                 let ptr = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                self.asm(
-                    func,
-                    frame,
-                    "clzero",
-                    0,
-                    vec![asm_operand(ptr, "a", mir::Ty::ptr(mir::Ty::Void))],
-                    true,
-                );
+                self.asm(func, frame, "clzero", 0, vec![asm_operand(ptr, "a", mir::Ty::ptr(mir::Ty::Void))], true);
                 self.iconst(func, 32, 0)
             }
             // `movdiri`: the value goes to the memory operand.
@@ -115,10 +96,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     frame,
                     "movdiri %1, %0",
                     0,
-                    vec![
-                        asm_operand(ptr, "m", mir::Ty::ptr(mir::Ty::Void)),
-                        asm_operand(v, "r", mir::Ty::int(u32::from(*width) * 8)),
-                    ],
+                    vec![asm_operand(ptr, "m", mir::Ty::ptr(mir::Ty::Void)), asm_operand(v, "r", mir::Ty::int(u32::from(*width) * 8))],
                     true,
                 );
                 self.iconst(func, 32, 0)
@@ -131,10 +109,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     frame,
                     "movdir64b %1, %0",
                     0,
-                    vec![
-                        asm_operand(dst, "m", mir::Ty::ptr(mir::Ty::Void)),
-                        asm_operand(src, "r", mir::Ty::ptr(mir::Ty::Void)),
-                    ],
+                    vec![asm_operand(dst, "m", mir::Ty::ptr(mir::Ty::Void)), asm_operand(src, "r", mir::Ty::ptr(mir::Ty::Void))],
                     true,
                 );
                 self.iconst(func, 32, 0)
@@ -194,14 +169,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             }
             fe::check::Ia32Op::Senduipi => {
                 let target = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                self.asm(
-                    func,
-                    frame,
-                    "senduipi %0",
-                    0,
-                    vec![asm_operand(target, "r", mir::Ty::int(64))],
-                    true,
-                );
+                self.asm(func, frame, "senduipi %0", 0, vec![asm_operand(target, "r", mir::Ty::int(64))], true);
                 self.iconst(func, 32, 0)
             }
             fe::check::Ia32Op::Xtest => {
@@ -224,38 +192,17 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 };
                 if !*write {
                     let slot = self.alloca(func, frame, mir::Ty::int(bits));
-                    self.asm(
-                        func,
-                        frame,
-                        &format!("{mnemonic} %0"),
-                        1,
-                        vec![asm_operand(slot, "=r", mir::Ty::int(bits))],
-                        true,
-                    );
+                    self.asm(func, frame, &format!("{mnemonic} %0"), 1, vec![asm_operand(slot, "=r", mir::Ty::int(bits))], true);
                     let out = self.load(func, frame, slot, mir::Ty::int(bits), false);
                     return self.convert(func, frame, out, &self.args_ty_of_width(*width), fe_ty);
                 }
                 let v = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                self.asm(
-                    func,
-                    frame,
-                    &format!("{mnemonic} %0"),
-                    0,
-                    vec![asm_operand(v, "r", mir::Ty::int(bits))],
-                    true,
-                );
+                self.asm(func, frame, &format!("{mnemonic} %0"), 0, vec![asm_operand(v, "r", mir::Ty::int(bits))], true);
                 self.iconst(func, 32, 0)
             }
             fe::check::Ia32Op::Hreset => {
                 let select = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                self.asm(
-                    func,
-                    frame,
-                    "hreset %0",
-                    0,
-                    vec![asm_operand(select, "e", mir::Ty::int(32))],
-                    true,
-                );
+                self.asm(func, frame, "hreset %0", 0, vec![asm_operand(select, "e", mir::Ty::int(32))], true);
                 self.iconst(func, 32, 0)
             }
             // `urdmsr` puts the MSR value in `edx:eax`; the two halves
@@ -306,14 +253,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             }
             fe::check::Ia32Op::PtWrite { width } => {
                 let v = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                self.asm(
-                    func,
-                    frame,
-                    "ptwrite %0",
-                    0,
-                    vec![asm_operand(v, "r", mir::Ty::int(u32::from(*width) * 8))],
-                    true,
-                );
+                self.asm(func, frame, "ptwrite %0", 0, vec![asm_operand(v, "r", mir::Ty::int(u32::from(*width) * 8))], true);
                 self.iconst(func, 32, 0)
             }
             _ => unreachable!("system ia32 operation routed to the wrong family"),

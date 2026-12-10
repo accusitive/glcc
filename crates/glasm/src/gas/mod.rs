@@ -27,9 +27,9 @@ pub use x86::{gas_reg_number, is_rex_prefix, parse_intel_insn, parse_x86_insn};
 use crate::arch::Arch;
 use crate::assemble::{self, AsmError};
 use crate::expr::Expr;
-use crate::regs;
 use crate::insn::Stmt;
 use crate::parse::ParseError;
+use crate::regs;
 use lexer::split_statements;
 use preproc::Preproc;
 use stmt::parse_line;
@@ -148,10 +148,7 @@ pub fn parse_module_with_defs(src: &str, arch: Arch, defs: &[(String, i64)]) -> 
     for (name, value) in defs {
         pp.define(name, *value);
     }
-    let expanded = match pp.run(&raw) {
-        Ok(lines) => lines,
-        Err(errors) => return Err(errors),
-    };
+    let expanded = pp.run(&raw)?;
     let expanded = if std::env::var_os("GLCC_NO_PREPROC").is_some() {
         raw.iter().enumerate().map(|(i, s)| (s.to_string(), (i + 1) as u32)).collect::<Vec<_>>()
     } else {

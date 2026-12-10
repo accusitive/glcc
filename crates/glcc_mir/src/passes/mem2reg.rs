@@ -5,7 +5,7 @@ use crate::pass::FunctionPass;
 use crate::ty::Ty;
 
 use super::memory::escaping_addresses_with;
-use super::{collapse_chains, reverse_postorder, undef_value, DomInfo};
+use super::{DomInfo, collapse_chains, reverse_postorder, undef_value};
 
 /// Promote scalar stack slots to SSA values across the whole CFG.
 ///
@@ -302,13 +302,9 @@ fn promote_batch(
 
     let mut current: Vec<Value> = Vec::with_capacity(slots.len());
     for (index, slot) in slots.iter().enumerate() {
-        current.push(if accepted[index] {
-            undef_value(func, &slot.pointee, undef_cache)
-        } else {
-            slot.addr
-        });
+        current.push(if accepted[index] { undef_value(func, &slot.pointee, undef_cache) } else { slot.addr });
     }
-    rename_slots(func, dom, &slot_of_addr, &phi_index, &mut current, replace);
+    rename_slots(func, dom, slot_of_addr, &phi_index, &mut current, replace);
 
     for (index, slot) in slots.iter().enumerate() {
         if !accepted[index] {
@@ -329,14 +325,7 @@ fn promote_batch(
 /// of the slot gets a phi only when the slot is live-in there. Returns
 /// `None` when a phi would land somewhere unsupported (the entry block
 /// or a `Switch` target), leaving the caller to keep the slot in memory.
-fn place_phis(
-    func: &Function,
-    dom: &DomInfo,
-    store_blocks: &[Block],
-    switch_targets: &std::collections::HashSet<Block>,
-    live_in: &BitMatrix,
-    slot: usize,
-) -> Option<Vec<Block>> {
+fn place_phis(func: &Function, dom: &DomInfo, store_blocks: &[Block], switch_targets: &std::collections::HashSet<Block>, live_in: &BitMatrix, slot: usize) -> Option<Vec<Block>> {
     let mut placed: std::collections::HashSet<Block> = std::collections::HashSet::new();
     let mut work: Vec<Block> = store_blocks.to_vec();
     let mut phis = Vec::new();

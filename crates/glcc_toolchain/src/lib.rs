@@ -186,8 +186,7 @@ fn find_program(name: &str) -> Option<PathBuf> {
     // A `ucrt64`/`clang64` install puts its own `gcc.exe` on `PATH` but
     // keeps the triple-prefixed driver beside it.
     let host_path = std::env::var_os("PATH")?;
-    let dirs = std::env::split_paths(&host_path)
-        .filter(|dir| dir.join("gcc.exe").is_file() || dir.join("cc.exe").is_file());
+    let dirs = std::env::split_paths(&host_path).filter(|dir| dir.join("gcc.exe").is_file() || dir.join("cc.exe").is_file());
     let mut candidates: Vec<PathBuf> = dirs.collect();
     candidates.extend(mingw_prefixes().into_iter().map(|prefix| prefix.join("bin")));
     candidates.into_iter().map(|dir| dir.join(&exe)).find(|candidate| candidate.is_file())
@@ -198,10 +197,11 @@ fn find_program(name: &str) -> Option<PathBuf> {
 fn mingw_prefixes() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(bin) = std::env::var_os("GLCC_MINGW_BIN")
-        && !bin.is_empty() {
-            let bin = PathBuf::from(bin);
-            out.push(bin.parent().map_or_else(|| bin.clone(), Path::to_path_buf));
-        }
+        && !bin.is_empty()
+    {
+        let bin = PathBuf::from(bin);
+        out.push(bin.parent().map_or_else(|| bin.clone(), Path::to_path_buf));
+    }
     let drive = std::env::var_os("SystemDrive").map_or_else(|| String::from("C:"), |v| v.to_string_lossy().into_owned());
     let root = PathBuf::from(format!("{drive}\\"));
     for name in ["mingw64", "ucrt64", "clang64", "clangarm64"] {
@@ -343,10 +343,10 @@ fn msvc_dirs_from(vc_tools: Option<&Path>, sdk: Option<&WindowsSdk>, host_arch: 
 /// install roots.
 #[cfg(any(windows, test))]
 fn find_vc_tools(env: &Env) -> Option<PathBuf> {
-    if let Some(dir) = env.path("VCToolsInstallDir") {
-        if dir.is_dir() {
-            return Some(dir);
-        }
+    if let Some(dir) = env.path("VCToolsInstallDir")
+        && dir.is_dir()
+    {
+        return Some(dir);
     }
     let roots = visual_studio_roots(env).into_iter().map(|vs| vs.join(r"VC\Tools\MSVC"));
     newest_version_dir(roots, |_| true)
@@ -362,15 +362,15 @@ struct WindowsSdk {
 
 #[cfg(any(windows, test))]
 fn find_windows_sdk(env: &Env) -> Option<WindowsSdk> {
-    if let Some(dir) = env.path("WindowsSdkDir") {
-        if let Some(version) = env.get("WindowsSDKVersion") {
-            let version = version.to_string_lossy();
-            let version = version.trim_end_matches('\\');
-            let includes = dir.join("Include").join(version);
-            let libs = dir.join("Lib").join(version);
-            if includes.is_dir() && libs.is_dir() {
-                return Some(WindowsSdk { includes, libs });
-            }
+    if let Some(dir) = env.path("WindowsSdkDir")
+        && let Some(version) = env.get("WindowsSDKVersion")
+    {
+        let version = version.to_string_lossy();
+        let version = version.trim_end_matches('\\');
+        let includes = dir.join("Include").join(version);
+        let libs = dir.join("Lib").join(version);
+        if includes.is_dir() && libs.is_dir() {
+            return Some(WindowsSdk { includes, libs });
         }
     }
     for root in ["ProgramFiles(x86)", "ProgramFiles"] {

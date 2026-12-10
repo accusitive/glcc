@@ -104,14 +104,14 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
             b'/' if b.get(i + 1) == Some(&b'/') => break,
             b'$' => {
                 if mode != LexMode::X86 {
-                    return Err(format!("unexpected character `$'"));
+                    return Err("unexpected character `$'".to_string());
                 }
                 out.push(GTok::Imm);
                 i += 1;
             }
             b'%' => {
                 if mode == LexMode::A64 {
-                    return Err(format!("unexpected character `%'"));
+                    return Err("unexpected character `%'".to_string());
                 }
                 i += 1;
                 // GAS skips whitespace between `%` and the register name
@@ -180,13 +180,13 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                 }
                 // `1b`/`1f` (and `42b`/`42f`) numeric local label
                 // references; GNU as allows any number of digits.
-                if let Some(rest) = text.strip_suffix(['b', 'f']) {
-                    if !rest.is_empty() && rest.bytes().all(|c| c.is_ascii_digit()) {
-                        if let Ok(digit) = rest.parse::<u32>() {
-                            out.push(GTok::NumRef(digit, text.ends_with('f')));
-                            continue;
-                        }
-                    }
+                if let Some(rest) = text.strip_suffix(['b', 'f'])
+                    && !rest.is_empty()
+                    && rest.bytes().all(|c| c.is_ascii_digit())
+                    && let Ok(digit) = rest.parse::<u32>()
+                {
+                    out.push(GTok::NumRef(digit, text.ends_with('f')));
+                    continue;
                 }
                 if text.starts_with("1to") && text.len() > 3 && text[3..].bytes().all(|b| b.is_ascii_digit()) {
                     out.push(GTok::Ident(text.to_string()));

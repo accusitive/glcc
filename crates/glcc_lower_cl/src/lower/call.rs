@@ -1,21 +1,18 @@
 use std::collections::HashMap;
 
+use cranelift_codegen::ir::Value as ClifValue;
 use cranelift_codegen::ir::immediates::Offset32;
 use cranelift_codegen::ir::types::{self, Type};
-use cranelift_codegen::ir::{
-    AbiParam, ArgumentExtension, ArgumentPurpose, FuncRef, InstBuilder, MemFlagsData, Signature, StackSlotData,
-    StackSlotKind,
-};
-use cranelift_codegen::ir::Value as ClifValue;
+use cranelift_codegen::ir::{AbiParam, ArgumentExtension, ArgumentPurpose, FuncRef, InstBuilder, MemFlagsData, Signature, StackSlotData, StackSlotKind};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Module};
 
 use glcc_mir as mir;
 
+use super::*;
 use crate::abi::{self, Arch, Os, SigLayout, Target};
 use crate::memflags;
 use crate::ty::clif_ty;
-use super::*;
 
 /// Which function a call targets: a known module function, a foreign
 /// import, or a runtime code address for an indirect call.
@@ -255,7 +252,6 @@ pub(crate) fn emit_call<M: Module>(
     // the runtime trampoline with the callee's own signature. Win64 has
     // no such register and calls its variadics directly.
     if foreign && variadic && body.target.arch == Arch::X86_64 && body.target.os != Os::Windows {
-        let rt = rt;
         let va_target = rt.va_target.expect("va_target not declared");
         let jmp_va = rt.jmp_va.expect("jmp_va not declared");
         let gv = clif.declare_data_in_func(va_target, builder.func);
@@ -297,12 +293,7 @@ pub(crate) struct TryTargets {
 }
 
 impl<'m> Body<'m> {
-    fn exception_table(
-        &self,
-        builder: &mut FunctionBuilder,
-        sigref: cranelift_codegen::ir::SigRef,
-        targets: TryTargets,
-    ) -> cranelift_codegen::ir::ExceptionTable {
+    fn exception_table(&self, builder: &mut FunctionBuilder, sigref: cranelift_codegen::ir::SigRef, targets: TryTargets) -> cranelift_codegen::ir::ExceptionTable {
         use cranelift_codegen::ir::{ExceptionTableData, ExceptionTableItem};
         builder
             .func
@@ -329,13 +320,11 @@ pub(crate) fn foreign_f80_result<M: Module>(builder: &mut FunctionBuilder, clif:
 /// One named argument piece for a call: scalars pass directly (the
 /// checker made actual and formal widths agree); aggregate pieces load
 /// from the argument slot.
-
 /// Variadic tail emission: each actual classified with counters
 /// continuing past the named prefix. Scalars cross directly
 /// (RISC-V unnamed floats as integer bits); aggregates follow fixed
 /// rules, with one pad-and-chunk group per stack-bound aggregate.
 #[allow(clippy::too_many_arguments)]
-
 /// Unnamed floating-point values that cross as integer bits: RISC-V's
 /// variadic convention, and Win64's GP mirror of every unnamed
 /// argument position.
@@ -426,7 +415,14 @@ pub(crate) fn tail_classify(target: Target, mir_ty: &mir::Ty, counters: &mut abi
 }
 
 /// Pad both register files to full with zero dummies.
-pub(crate) fn pad_to_full(target: Target, builder: &mut FunctionBuilder, gp: &mut usize, fp: &mut usize, clif_args: &mut Vec<ClifValue>, sig_tys: &mut Vec<(Type, ArgumentPurpose)>) {
+pub(crate) fn pad_to_full(
+    target: Target,
+    builder: &mut FunctionBuilder,
+    gp: &mut usize,
+    fp: &mut usize,
+    clif_args: &mut Vec<ClifValue>,
+    sig_tys: &mut Vec<(Type, ArgumentPurpose)>,
+) {
     while *gp < target.gp_regs() {
         *gp += 1;
         let zero = builder.ins().iconst(types::I64, 0);
@@ -468,233 +464,232 @@ pub(crate) fn split_value(builder: &mut FunctionBuilder, v: ClifValue, from_ty: 
     vec![lo, hi]
 }
 
-
 impl<'m> Body<'m> {
-pub(crate) fn call_piece(&mut self, builder: &mut FunctionBuilder, arg: mir::Value, offset: u64, slot_ty: Type) -> ClifValue {
-    let mir_ty = self.func.values[arg].ty.clone();
-    if mir_ty.is_aggregate() {
-        let base = self.operand(builder, arg);
-        return builder.ins().load(slot_ty, memflags::notrap(), base, Offset32::new(offset as i32));
-    }
-    let v = self.operand(builder, arg);
-    if builder.func.dfg.value_type(v) == slot_ty {
-        return v;
-    }
-    // Width drift between actual and formal (unprototyped edges):
-    // resize integers, bitcast floats of equal size.
-    let from = builder.func.dfg.value_type(v);
-    if !from.is_float() && !slot_ty.is_float() {
-        return resize_int(builder, v, from, slot_ty);
-    }
-    if from.bytes() == slot_ty.bytes() {
-        return builder.ins().bitcast(slot_ty, MemFlagsData::new(), v);
-    }
-    panic!("call argument type mismatch");
-}
-pub(crate) fn emit_call_tail(
-    &mut self,
-    builder: &mut FunctionBuilder,
-    callee_layout: &SigLayout,
-    args: &[mir::Value],
-    arg_idx: &mut usize,
-    clif_args: &mut Vec<ClifValue>,
-    sig_tys: &mut Vec<(Type, ArgumentPurpose)>,
-) {
-    let target = self.target;
-    // Reseed counters from the named prefix both sides share.
-    let mut counters = abi::Counters {
-        gp: callee_layout.named_gp,
-        fp: callee_layout.named_fp,
-    };
-    let mut padded = false;
-    while *arg_idx < args.len() {
-        let arg = args[*arg_idx];
-        *arg_idx += 1;
+    pub(crate) fn call_piece(&mut self, builder: &mut FunctionBuilder, arg: mir::Value, offset: u64, slot_ty: Type) -> ClifValue {
         let mir_ty = self.func.values[arg].ty.clone();
-        // C promotes sub-int and float varargs; the checker inserts
-        // those conversions for C sources (documented precondition for
-        // hand-built MIR: pre-promoted actuals).
-        if unnamed_fp_in_int_regs(target, &mir_ty) {
-            // Unnamed FP travels in integer registers on RISC-V: one
-            // for float/double bits, two for quad. Win64 mirrors every
-            // unnamed argument into its position's GP register, so the
-            // bits ride there too (the XMM copy is never read back).
-            let v = self.operand(builder, arg);
-            if mir_ty.size_bytes() > 8 {
-                // 16-byte values start at an even register (conformant
-                // writers pad odd positions; our reader skips the same
-                // way, and so does musl): pad the odd slot so positions
-                // line up instead of shifting everything after by one.
-                if counters.gp % 2 == 1 {
-                    counters.gp += 1;
-                    let zero = builder.ins().iconst(types::I64, 0);
-                    clif_args.push(zero);
+        if mir_ty.is_aggregate() {
+            let base = self.operand(builder, arg);
+            return builder.ins().load(slot_ty, memflags::notrap(), base, Offset32::new(offset as i32));
+        }
+        let v = self.operand(builder, arg);
+        if builder.func.dfg.value_type(v) == slot_ty {
+            return v;
+        }
+        // Width drift between actual and formal (unprototyped edges):
+        // resize integers, bitcast floats of equal size.
+        let from = builder.func.dfg.value_type(v);
+        if !from.is_float() && !slot_ty.is_float() {
+            return resize_int(builder, v, from, slot_ty);
+        }
+        if from.bytes() == slot_ty.bytes() {
+            return builder.ins().bitcast(slot_ty, MemFlagsData::new(), v);
+        }
+        panic!("call argument type mismatch");
+    }
+    pub(crate) fn emit_call_tail(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        callee_layout: &SigLayout,
+        args: &[mir::Value],
+        arg_idx: &mut usize,
+        clif_args: &mut Vec<ClifValue>,
+        sig_tys: &mut Vec<(Type, ArgumentPurpose)>,
+    ) {
+        let target = self.target;
+        // Reseed counters from the named prefix both sides share.
+        let mut counters = abi::Counters {
+            gp: callee_layout.named_gp,
+            fp: callee_layout.named_fp,
+        };
+        let mut padded = false;
+        while *arg_idx < args.len() {
+            let arg = args[*arg_idx];
+            *arg_idx += 1;
+            let mir_ty = self.func.values[arg].ty.clone();
+            // C promotes sub-int and float varargs; the checker inserts
+            // those conversions for C sources (documented precondition for
+            // hand-built MIR: pre-promoted actuals).
+            if unnamed_fp_in_int_regs(target, &mir_ty) {
+                // Unnamed FP travels in integer registers on RISC-V: one
+                // for float/double bits, two for quad. Win64 mirrors every
+                // unnamed argument into its position's GP register, so the
+                // bits ride there too (the XMM copy is never read back).
+                let v = self.operand(builder, arg);
+                if mir_ty.size_bytes() > 8 {
+                    // 16-byte values start at an even register (conformant
+                    // writers pad odd positions; our reader skips the same
+                    // way, and so does musl): pad the odd slot so positions
+                    // line up instead of shifting everything after by one.
+                    if counters.gp % 2 == 1 {
+                        counters.gp += 1;
+                        let zero = builder.ins().iconst(types::I64, 0);
+                        clif_args.push(zero);
+                        sig_tys.push((types::I64, ArgumentPurpose::Normal));
+                    }
+                    let wide = builder.ins().bitcast(types::I128, MemFlagsData::new(), v);
+                    let (lo, hi) = builder.ins().isplit(wide);
+                    counters.gp += 2;
+                    clif_args.push(lo);
+                    clif_args.push(hi);
                     sig_tys.push((types::I64, ArgumentPurpose::Normal));
+                    sig_tys.push((types::I64, ArgumentPurpose::Normal));
+                    continue;
                 }
-                let wide = builder.ins().bitcast(types::I128, MemFlagsData::new(), v);
-                let (lo, hi) = builder.ins().isplit(wide);
-                counters.gp += 2;
-                clif_args.push(lo);
-                clif_args.push(hi);
-                sig_tys.push((types::I64, ArgumentPurpose::Normal));
+                let bits = float_bits_to_int(builder, v, &mir_ty);
+                counters.gp += 1;
+                clif_args.push(bits);
                 sig_tys.push((types::I64, ArgumentPurpose::Normal));
                 continue;
             }
-            let bits = float_bits_to_int(builder, v, &mir_ty);
-            counters.gp += 1;
-            clif_args.push(bits);
-            sig_tys.push((types::I64, ArgumentPurpose::Normal));
-            continue;
-        }
-        let (even_pad, loc) = tail_classify(target, &mir_ty, &mut counters);
-        if even_pad {
-            // 16-aligned composite at an odd GP slot: consume the
-            // skipped register with a dummy so the actual layout
-            // matches the counters (the callee rounds its cursor the
-            // same way).
-            let zero = builder.ins().iconst(types::I64, 0);
-            clif_args.push(zero);
-            sig_tys.push((types::I64, ArgumentPurpose::Normal));
-        }
-        match loc {
-            TailLoc::Scalar(ty) => {
-                let mut v = self.operand(builder, arg);
-                // Sub-int actuals widen to int for the register file.
-                let from = builder.func.dfg.value_type(v);
-                if !from.is_float() && from.bytes() < 4 && ty.bytes() == 4 {
-                    v = builder.ins().uextend(ty, v);
+            let (even_pad, loc) = tail_classify(target, &mir_ty, &mut counters);
+            if even_pad {
+                // 16-aligned composite at an odd GP slot: consume the
+                // skipped register with a dummy so the actual layout
+                // matches the counters (the callee rounds its cursor the
+                // same way).
+                let zero = builder.ins().iconst(types::I64, 0);
+                clif_args.push(zero);
+                sig_tys.push((types::I64, ArgumentPurpose::Normal));
+            }
+            match loc {
+                TailLoc::Scalar(ty) => {
+                    let mut v = self.operand(builder, arg);
+                    // Sub-int actuals widen to int for the register file.
+                    let from = builder.func.dfg.value_type(v);
+                    if !from.is_float() && from.bytes() < 4 && ty.bytes() == 4 {
+                        v = builder.ins().uextend(ty, v);
+                    }
+                    clif_args.push(v);
+                    sig_tys.push((ty, ArgumentPurpose::Normal));
                 }
-                clif_args.push(v);
-                sig_tys.push((ty, ArgumentPurpose::Normal));
-            }
-            TailLoc::Pieces(pieces) => {
-                push_pieces(target, self, builder, arg, &pieces, clif_args, sig_tys);
-            }
-            TailLoc::StackPieces(pieces) => {
-                if !padded {
-                    pad_to_full(target, builder, &mut counters.gp, &mut counters.fp, clif_args, sig_tys);
-                    padded = true;
+                TailLoc::Pieces(pieces) => {
+                    push_pieces(target, self, builder, arg, &pieces, clif_args, sig_tys);
                 }
-                push_pieces(target, self, builder, arg, &pieces, clif_args, sig_tys);
-            }
-            TailLoc::Stack { bytes } => {
-                if target.arch == Arch::X86_64 {
-                    // Stack-bound scalars (x86-64 `long double`) spill
-                    // to a temp: `StructArgument` takes the address,
-                    // like the named path. Aggregates already are
-                    // addresses.
-                    let base = if mir_ty.is_aggregate() {
-                        self.operand(builder, arg)
-                    } else {
-                        let v = self.operand(builder, arg);
-                        spill_scalar(builder, &mir_ty, v)
-                    };
-                    clif_args.push(base);
-                    sig_tys.push((types::I64, ArgumentPurpose::StructArgument(bytes as u32)));
-                } else {
+                TailLoc::StackPieces(pieces) => {
                     if !padded {
                         pad_to_full(target, builder, &mut counters.gp, &mut counters.fp, clif_args, sig_tys);
                         padded = true;
                     }
-                    let base = self.operand(builder, arg);
-                    for k in 0..bytes.div_ceil(8) {
-                        let v = builder.ins().load(types::I64, memflags::notrap(), base, Offset32::new((k * 8) as i32));
-                        clif_args.push(v);
-                        sig_tys.push((types::I64, ArgumentPurpose::Normal));
+                    push_pieces(target, self, builder, arg, &pieces, clif_args, sig_tys);
+                }
+                TailLoc::Stack { bytes } => {
+                    if target.arch == Arch::X86_64 {
+                        // Stack-bound scalars (x86-64 `long double`) spill
+                        // to a temp: `StructArgument` takes the address,
+                        // like the named path. Aggregates already are
+                        // addresses.
+                        let base = if mir_ty.is_aggregate() {
+                            self.operand(builder, arg)
+                        } else {
+                            let v = self.operand(builder, arg);
+                            spill_scalar(builder, &mir_ty, v)
+                        };
+                        clif_args.push(base);
+                        sig_tys.push((types::I64, ArgumentPurpose::StructArgument(bytes as u32)));
+                    } else {
+                        if !padded {
+                            pad_to_full(target, builder, &mut counters.gp, &mut counters.fp, clif_args, sig_tys);
+                            padded = true;
+                        }
+                        let base = self.operand(builder, arg);
+                        for k in 0..bytes.div_ceil(8) {
+                            let v = builder.ins().load(types::I64, memflags::notrap(), base, Offset32::new((k * 8) as i32));
+                            clif_args.push(v);
+                            sig_tys.push((types::I64, ArgumentPurpose::Normal));
+                        }
                     }
                 }
-            }
-            TailLoc::Pointer => {
-                let base = self.operand(builder, arg);
-                clif_args.push(base);
-                sig_tys.push((types::I64, ArgumentPurpose::Normal));
-            }
-        }
-    }
-}
-
-/// Map call results back: scalars directly, register aggregates
-/// reassembled into a fresh slot, sret through its temp slot.
-pub(crate) fn map_call_results(
-    &mut self,
-    builder: &mut FunctionBuilder,
-    inst: cranelift_codegen::ir::Inst,
-    ret: &abi::RetLoc,
-    sret_temp: Option<ClifValue>,
-    result_val: Option<mir::Value>,
-) -> Option<ClifValue> {
-    let results = builder.inst_results(inst).to_vec();
-    self.map_call_results_values(builder, results, ret, sret_temp, result_val)
-}
-
-/// The value-mapping core of [`map_call_results`], also used by
-/// `invoke` trampolines: a `try_call`'s normal edge delivers the raw
-/// ABI return pieces as block parameters, not as instruction results.
-pub(crate) fn map_call_results_values(
-    &mut self,
-    builder: &mut FunctionBuilder,
-    results: Vec<ClifValue>,
-    ret: &abi::RetLoc,
-    sret_temp: Option<ClifValue>,
-    result_val: Option<mir::Value>,
-) -> Option<ClifValue> {
-    match ret {
-        abi::RetLoc::Void => {
-            // A zero-sized aggregate result still exists as a MIR value
-            // (its uses are 0-byte copies and address math); hand out a
-            // fresh dummy address. Void calls carry no result.
-            let size = result_val.map(|v| self.func.values[v].ty.size_bytes())?;
-            if size != 0 {
-                return None;
-            }
-            let slot = stack_slot(builder, &mir::Ty::int(8));
-            Some(builder.ins().stack_addr(types::I64, slot, 0))
-        }
-        abi::RetLoc::Sret => sret_temp,
-        abi::RetLoc::Regs(pieces) => {
-            // Aggregates are addresses everywhere in MIR: a register
-            // result reassembles into a fresh slot, even when it fits
-            // one piece (a bare small-struct call result stored to a
-            // local segfaulted before this). Only true scalars return
-            // the value itself.
-            let scalar = result_val.map(|v| !self.func.values[v].ty.is_aggregate()).unwrap_or(false);
-            if pieces.len() == 1 && scalar {
-                let v = results.into_iter().next()?;
-                // The callee widened the result to its slot width
-                // (`Return`); hand the self back a declared-width value,
-                // like entry params get on arrival.
-                let mir_val = result_val.expect("scalar result carries a MIR value");
-                let mir_ty = self.func.values[mir_val].ty.clone();
-                return Some(narrow_to_declared(builder, v, &mir_ty));
-            }
-            if scalar {
-                // Multi-piece scalar (128-bit pair) rejoins to one value.
-                assert_eq!(results.len(), 2);
-                let wide = builder.ins().iconcat(results[0], results[1]);
-                let dst = result_val
-                    .map(|v| clif_ty(&self.func.values[v].ty))
-                    .unwrap_or(None)
-                    .expect("scalar result needs a Clif type");
-                if dst == types::I128 {
-                    return Some(wide);
+                TailLoc::Pointer => {
+                    let base = self.operand(builder, arg);
+                    clif_args.push(base);
+                    sig_tys.push((types::I64, ArgumentPurpose::Normal));
                 }
-                return Some(builder.ins().bitcast(dst, MemFlagsData::new(), wide));
             }
-            let size = pieces.iter().map(|(off, ty)| off + ty.bytes() as u64).max().unwrap_or(0);
-            let slot = stack_slot(
-                builder,
-                &mir::Ty::Array {
-                    elem: Box::new(mir::Ty::int(8)),
-                    len: size,
-                },
-            );
-            let addr = builder.ins().stack_addr(types::I64, slot, 0);
-            for ((off, _ty), v) in pieces.iter().zip(results) {
-                builder.ins().stack_store(types::I64, v, slot, *off as i32);
-            }
-            let _ = result_val;
-            Some(addr)
         }
     }
-}
+
+    /// Map call results back: scalars directly, register aggregates
+    /// reassembled into a fresh slot, sret through its temp slot.
+    pub(crate) fn map_call_results(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        inst: cranelift_codegen::ir::Inst,
+        ret: &abi::RetLoc,
+        sret_temp: Option<ClifValue>,
+        result_val: Option<mir::Value>,
+    ) -> Option<ClifValue> {
+        let results = builder.inst_results(inst).to_vec();
+        self.map_call_results_values(builder, results, ret, sret_temp, result_val)
+    }
+
+    /// The value-mapping core of [`map_call_results`], also used by
+    /// `invoke` trampolines: a `try_call`'s normal edge delivers the raw
+    /// ABI return pieces as block parameters, not as instruction results.
+    pub(crate) fn map_call_results_values(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        results: Vec<ClifValue>,
+        ret: &abi::RetLoc,
+        sret_temp: Option<ClifValue>,
+        result_val: Option<mir::Value>,
+    ) -> Option<ClifValue> {
+        match ret {
+            abi::RetLoc::Void => {
+                // A zero-sized aggregate result still exists as a MIR value
+                // (its uses are 0-byte copies and address math); hand out a
+                // fresh dummy address. Void calls carry no result.
+                let size = result_val.map(|v| self.func.values[v].ty.size_bytes())?;
+                if size != 0 {
+                    return None;
+                }
+                let slot = stack_slot(builder, &mir::Ty::int(8));
+                Some(builder.ins().stack_addr(types::I64, slot, 0))
+            }
+            abi::RetLoc::Sret => sret_temp,
+            abi::RetLoc::Regs(pieces) => {
+                // Aggregates are addresses everywhere in MIR: a register
+                // result reassembles into a fresh slot, even when it fits
+                // one piece (a bare small-struct call result stored to a
+                // local segfaulted before this). Only true scalars return
+                // the value itself.
+                let scalar = result_val.map(|v| !self.func.values[v].ty.is_aggregate()).unwrap_or(false);
+                if pieces.len() == 1 && scalar {
+                    let v = results.into_iter().next()?;
+                    // The callee widened the result to its slot width
+                    // (`Return`); hand the self back a declared-width value,
+                    // like entry params get on arrival.
+                    let mir_val = result_val.expect("scalar result carries a MIR value");
+                    let mir_ty = self.func.values[mir_val].ty.clone();
+                    return Some(narrow_to_declared(builder, v, &mir_ty));
+                }
+                if scalar {
+                    // Multi-piece scalar (128-bit pair) rejoins to one value.
+                    assert_eq!(results.len(), 2);
+                    let wide = builder.ins().iconcat(results[0], results[1]);
+                    let dst = result_val
+                        .map(|v| clif_ty(&self.func.values[v].ty))
+                        .unwrap_or(None)
+                        .expect("scalar result needs a Clif type");
+                    if dst == types::I128 {
+                        return Some(wide);
+                    }
+                    return Some(builder.ins().bitcast(dst, MemFlagsData::new(), wide));
+                }
+                let size = pieces.iter().map(|(off, ty)| off + ty.bytes() as u64).max().unwrap_or(0);
+                let slot = stack_slot(
+                    builder,
+                    &mir::Ty::Array {
+                        elem: Box::new(mir::Ty::int(8)),
+                        len: size,
+                    },
+                );
+                let addr = builder.ins().stack_addr(types::I64, slot, 0);
+                for ((off, _ty), v) in pieces.iter().zip(results) {
+                    builder.ins().stack_store(types::I64, v, slot, *off as i32);
+                }
+                let _ = result_val;
+                Some(addr)
+            }
+        }
+    }
 }

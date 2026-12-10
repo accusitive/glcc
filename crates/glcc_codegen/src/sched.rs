@@ -145,10 +145,10 @@ fn schedule_segment(segment: &mut Vec<MInst>, isa: &'static dyn TargetIsa, frame
                     }
                 }
             }
-            if let Some(&w) = last_writer.get(d) {
-                if w != i {
-                    add_edge(&mut edges, w, i, 0);
-                }
+            if let Some(&w) = last_writer.get(d)
+                && w != i
+            {
+                add_edge(&mut edges, w, i, 0);
             }
         }
         // Memory ops keep their relative order.
@@ -175,8 +175,8 @@ fn schedule_segment(segment: &mut Vec<MInst>, isa: &'static dyn TargetIsa, frame
         }
     }
     let mut succ_count: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for i in 0..n {
-        for &(succ, _) in &edges[i] {
+    for (i, succs) in edges.iter().enumerate() {
+        for &(succ, _) in succs {
             succ_count[succ].push(i);
         }
     }
@@ -223,8 +223,8 @@ fn schedule_segment(segment: &mut Vec<MInst>, isa: &'static dyn TargetIsa, frame
 mod tests {
     use super::*;
     use crate::machine::{MemOperand, Operand, Reg, RegClass, Width};
-    use crate::x64::tables::{Op, op_id};
     use crate::x64::X64_ISA;
+    use crate::x64::tables::{Op, op_id};
 
     fn pregpr(hw: u8) -> PReg {
         PReg { hw, class: RegClass::Gpr }
@@ -233,15 +233,20 @@ mod tests {
         PReg { hw, class: RegClass::Vec }
     }
     fn mem(base: PReg) -> Operand {
-        Operand::Mem(MemOperand { base: Some(Reg::P(base)), index: None, scale: 1, disp: 0, sym: None })
+        Operand::Mem(MemOperand {
+            base: Some(Reg::P(base)),
+            index: None,
+            scale: 1,
+            disp: 0,
+            sym: None,
+        })
     }
     fn reg(p: PReg) -> Operand {
         Operand::Reg(Reg::P(p))
     }
 
     fn one_block(insts: Vec<MInst>) -> MFunction {
-        let mut block = crate::machine::MBlock::default();
-        block.insts = insts;
+        let block = crate::machine::MBlock { insts, ..Default::default() };
         MFunction {
             name: "t".into(),
             local: true,
@@ -274,10 +279,7 @@ mod tests {
         schedule(&mut f, &X64_ISA);
         let ops: Vec<OpId> = f.blocks[0].insts.iter().map(|i| i.op).collect();
         let pos = |op: OpId| ops.iter().position(|&o| o == op).expect("op present");
-        assert!(
-            pos(op_id(Op::MovsdS)) < pos(op_id(Op::MulSD)),
-            "store must stay before the folded-memory mulsd: {ops:?}"
-        );
+        assert!(pos(op_id(Op::MovsdS)) < pos(op_id(Op::MulSD)), "store must stay before the folded-memory mulsd: {ops:?}");
         // And the dependent adds stay after the multiply.
         assert_eq!(ops, vec![op_id(Op::MovsdS), op_id(Op::MulSD), op_id(Op::AddSD), op_id(Op::AddSD)]);
     }
@@ -304,7 +306,7 @@ mod tests {
         let use3 = mov(reg(rsi), reg(rdx));
         let mut f = one_block(vec![def_zero, spill, kill, reload, use1, use2, use3]);
         schedule(&mut f, &X64_ISA);
-        let pos = |pred: &dyn Fn(&MInst) -> bool| f.blocks[0].insts.iter().position(|i| pred(i)).expect("inst present");
+        let pos = |pred: &dyn Fn(&MInst) -> bool| f.blocks[0].insts.iter().position(pred).expect("inst present");
         let spill_pos = pos(&|i: &MInst| matches!(&i.ops[..], [Operand::Reg(Reg::Spill(_)), _]));
         let reload_pos = pos(&|i: &MInst| i.ops.first() == Some(&reg(rbx)));
         assert!(

@@ -9,8 +9,8 @@ use cranelift_frontend::FunctionBuilder;
 
 use glcc_mir as mir;
 
-use crate::ty::clif_ty;
 use super::super::*;
+use crate::ty::clif_ty;
 
 fn atomic_rmw_op(op: mir::AtomicRmwOp) -> AtomicRmwOp {
     match op {
@@ -54,14 +54,7 @@ impl<'m> Body<'m> {
         }
     }
 
-    pub(super) fn emit_atomic_rmw(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        op: mir::AtomicRmwOp,
-        addr: mir::Value,
-        val: mir::Value,
-        result_ty: &Option<mir::Ty>,
-    ) -> ClifValue {
+    pub(super) fn emit_atomic_rmw(&mut self, builder: &mut FunctionBuilder, op: mir::AtomicRmwOp, addr: mir::Value, val: mir::Value, result_ty: &Option<mir::Ty>) -> ClifValue {
         let ty = result_clif(result_ty);
         let a = self.addr_operand(builder, addr);
         let v = self.operand(builder, val);

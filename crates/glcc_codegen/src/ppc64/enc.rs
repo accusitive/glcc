@@ -49,8 +49,21 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, flavor: Flavor) {
                         other => panic!("glcc native backend: asm operand {other:?} was not allocated"),
                     }
                 }
-                let (bytes, relocs, sides, text_symbols) = crate::asm::blob_ppc64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i), match flavor { Flavor::Linux => glasm::Arch::Ppc64, Flavor::Ps3 => glasm::Arch::Ppc64Ps3, Flavor::Xenon => glasm::Arch::Ppc64Xenon })
-                    .unwrap_or_else(|reason| panic!("glcc native backend: inline asm encoding failed: {reason}"));
+                let (bytes, relocs, sides, text_symbols) = crate::asm::blob_ppc64(
+                    &blob.template,
+                    &blob.slots,
+                    &blob.labels,
+                    blob.is_basic,
+                    blob.is_goto,
+                    blob.unique,
+                    &|i: usize| preg_of(blob, inst, i),
+                    match flavor {
+                        Flavor::Linux => glasm::Arch::Ppc64,
+                        Flavor::Ps3 => glasm::Arch::Ppc64Ps3,
+                        Flavor::Xenon => glasm::Arch::Ppc64Xenon,
+                    },
+                )
+                .unwrap_or_else(|reason| panic!("glcc native backend: inline asm encoding failed: {reason}"));
                 out.bytes.extend_from_slice(&bytes);
                 // The probe at selection time used stand-in registers,
                 // whose identities do not change PPC64 encodings, but
@@ -568,12 +581,12 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, flavor: Flavor) {
             let addr = scratch_addr(f, out, flavor);
             if inst.width == Width::W32 {
                 let base = if unsigned { 0xFC00_011E } else { 0xFC00_001E }; // fctiwuz/fctiwz
-                word(out, base | (0u32) << 21 | (s as u32) << 11); // f0 = int
-                word(out, 0x7C00_07AE | (0u32) << 21 | (addr as u32) << 11); // stfiwx f0,0,r11
+                word(out, base | (s as u32) << 11); // f0 = int
+                word(out, 0x7C00_07AE | (addr as u32) << 11); // stfiwx f0,0,r11
                 load_disp(out, 0x8000_0000, d, addr, 0); // lwz d,0(r11)
             } else {
                 let base = if unsigned { 0xFC00_075E } else { 0xFC00_065E }; // fctiduz/fctidz
-                word(out, base | (0u32) << 21 | (s as u32) << 11);
+                word(out, base | (s as u32) << 11);
                 store_disp(out, 0xD800_0000, 0, addr, 0); // stfd f0,0(r11)
                 load_disp(out, 0xE800_0000, d, addr, 0); // ld d,0(r11)
             }
@@ -774,11 +787,6 @@ fn or_rr(out: &mut EncOut, d: u8, a: u8, b: u8) {
 
 fn add_rr(out: &mut EncOut, d: u8, a: u8, b: u8) {
     word(out, 0x7C00_0214 | (d as u32) << 21 | (a as u32) << 16 | (b as u32) << 11);
-}
-
-fn alu3(inst: &MInst, out: &mut EncOut, base: u32) {
-    let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
-    word(out, base | (d as u32) << 21 | (a as u32) << 16 | (b as u32) << 11);
 }
 
 /// X-form shift: `sld RA,RS,RB` (value in RS, destination in RA).
@@ -1097,7 +1105,7 @@ mod tests {
         let f = f();
         let mut out = EncOut::new();
         encode(&f, &inst, &mut out, Flavor::Linux);
-        out.bytes.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect()
+        out.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).collect()
     }
     fn expect(words: &[u32], expected: &[u32]) {
         assert_eq!(words, expected, "encoding mismatch");
@@ -1203,14 +1211,17 @@ mod tests {
         let f = f();
         let mut out = EncOut::new();
         encode(&f, &inst, &mut out, Flavor::Ps3);
-        out.bytes.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect()
+        out.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).collect()
     }
 
     #[test]
     fn ps3_indirect_call_words() {
         // std r2,40(r1); mr r11,r9; lwz r12,0(r11); mtctr r12; bctrl;
         // ld r2,40(r1)
-        expect(&enc1_ps3(m(Op::Blr, Width::W64, vec![g(9)])), &[0xF841_0028, 0x7D2B_4B78, 0x818B_0000, 0x7D89_03A6, 0x4E80_0421, 0xE841_0028]);
+        expect(
+            &enc1_ps3(m(Op::Blr, Width::W64, vec![g(9)])),
+            &[0xF841_0028, 0x7D2B_4B78, 0x818B_0000, 0x7D89_03A6, 0x4E80_0421, 0xE841_0028],
+        );
         // Linux ELFv1: std r2,40(r1); mr r11,r9; ld r12,0(r11);
         // ld r2,8(r11); ld r11,16(r11); mtctr r12; bctrl; ld r2,40(r1)
         expect(
@@ -1223,7 +1234,7 @@ mod tests {
         let f = f();
         let mut out = EncOut::new();
         encode(&f, &inst, &mut out, Flavor::Xenon);
-        out.bytes.chunks_exact(4).map(|c| u32::from_be_bytes(c.try_into().unwrap())).collect()
+        out.bytes.as_chunks::<4>().0.iter().map(|c| u32::from_be_bytes(*c)).collect()
     }
 
     #[test]

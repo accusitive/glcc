@@ -189,7 +189,14 @@ fn integer_families(d: &mut Vec<(String, String)>, t: &Target) {
         (8, "signed char", "unsigned char", "", "", "hh"),
         (16, "short int", "short unsigned int", "", "", "h"),
         (32, "int", "unsigned int", "", "U", ""),
-        (64, if lp64 { "long int" } else { "long long int" }, if lp64 { "long unsigned int" } else { "long long unsigned int" }, l, ul, fmt64),
+        (
+            64,
+            if lp64 { "long int" } else { "long long int" },
+            if lp64 { "long unsigned int" } else { "long long unsigned int" },
+            l,
+            ul,
+            fmt64,
+        ),
     ];
     let max_signed: [(u32, &str); 4] = [
         (8, "127"),
@@ -214,12 +221,12 @@ fn integer_families(d: &mut Vec<(String, String)>, t: &Target) {
         def(d, &format!("__UINT{n}_C_SUFFIX__"), ucsuf);
         def(d, &format!("__INT{n}_WIDTH__"), &n);
         def(d, &format!("__UINT{n}_WIDTH__"), &n);
-        def(d, &format!("__INT{n}_FMTd__"), &format!("\"{fmt}d\""));
-        def(d, &format!("__INT{n}_FMTi__"), &format!("\"{fmt}i\""));
-        def(d, &format!("__UINT{n}_FMTo__"), &format!("\"{fmt}o\""));
-        def(d, &format!("__UINT{n}_FMTu__"), &format!("\"{fmt}u\""));
-        def(d, &format!("__UINT{n}_FMTx__"), &format!("\"{fmt}x\""));
-        def(d, &format!("__UINT{n}_FMTX__"), &format!("\"{fmt}X\""));
+        def(d, &format!("__INT{n}_FMTd__"), format!("\"{fmt}d\""));
+        def(d, &format!("__INT{n}_FMTi__"), format!("\"{fmt}i\""));
+        def(d, &format!("__UINT{n}_FMTo__"), format!("\"{fmt}o\""));
+        def(d, &format!("__UINT{n}_FMTu__"), format!("\"{fmt}u\""));
+        def(d, &format!("__UINT{n}_FMTx__"), format!("\"{fmt}x\""));
+        def(d, &format!("__UINT{n}_FMTX__"), format!("\"{fmt}X\""));
         let paste = |suf: &str| if suf.is_empty() { "c".to_string() } else { format!("c##{suf}") };
         def(d, &format!("__INT{n}_C(c)"), paste(csuf));
         def(d, &format!("__UINT{n}_C(c)"), paste(ucsuf));
@@ -234,18 +241,33 @@ fn integer_families(d: &mut Vec<(String, String)>, t: &Target) {
         def(d, &format!("__INT_LEAST{n}_MAX__"), max_signed.iter().find(|(b, _)| *b == bits).unwrap().1);
         def(d, &format!("__UINT_LEAST{n}_MAX__"), max_unsigned.iter().find(|(b, _)| *b == bits).unwrap().1);
         def(d, &format!("__INT_LEAST{n}_WIDTH__"), &n);
-        def(d, &format!("__INT_LEAST{n}_FMTd__"), &format!("\"{fmt}d\""));
-        def(d, &format!("__INT_LEAST{n}_FMTi__"), &format!("\"{fmt}i\""));
-        def(d, &format!("__UINT_LEAST{n}_FMTo__"), &format!("\"{fmt}o\""));
-        def(d, &format!("__UINT_LEAST{n}_FMTu__"), &format!("\"{fmt}u\""));
-        def(d, &format!("__UINT_LEAST{n}_FMTx__"), &format!("\"{fmt}x\""));
-        def(d, &format!("__UINT_LEAST{n}_FMTX__"), &format!("\"{fmt}X\""));
+        def(d, &format!("__INT_LEAST{n}_FMTd__"), format!("\"{fmt}d\""));
+        def(d, &format!("__INT_LEAST{n}_FMTi__"), format!("\"{fmt}i\""));
+        def(d, &format!("__UINT_LEAST{n}_FMTo__"), format!("\"{fmt}o\""));
+        def(d, &format!("__UINT_LEAST{n}_FMTu__"), format!("\"{fmt}u\""));
+        def(d, &format!("__UINT_LEAST{n}_FMTx__"), format!("\"{fmt}x\""));
+        def(d, &format!("__UINT_LEAST{n}_FMTX__"), format!("\"{fmt}X\""));
     }
     let fast: [(u32, &str, &str, &str); 4] = [
         (8, "signed char", "unsigned char", "hh"),
-        (16, if lp64 { "long int" } else { "long long int" }, if lp64 { "long unsigned int" } else { "long long unsigned int" }, fmt64),
-        (32, if lp64 { "long int" } else { "long long int" }, if lp64 { "long unsigned int" } else { "long long unsigned int" }, fmt64),
-        (64, if lp64 { "long int" } else { "long long int" }, if lp64 { "long unsigned int" } else { "long long unsigned int" }, fmt64),
+        (
+            16,
+            if lp64 { "long int" } else { "long long int" },
+            if lp64 { "long unsigned int" } else { "long long unsigned int" },
+            fmt64,
+        ),
+        (
+            32,
+            if lp64 { "long int" } else { "long long int" },
+            if lp64 { "long unsigned int" } else { "long long unsigned int" },
+            fmt64,
+        ),
+        (
+            64,
+            if lp64 { "long int" } else { "long long int" },
+            if lp64 { "long unsigned int" } else { "long long unsigned int" },
+            fmt64,
+        ),
     ];
     for (bits, signed_t, unsigned_t, fmt) in fast {
         let n = bits.to_string();
@@ -254,36 +276,36 @@ fn integer_families(d: &mut Vec<(String, String)>, t: &Target) {
         def(d, &format!("__INT_FAST{n}_MAX__"), max_signed.iter().find(|(b, _)| *b == bits).unwrap().1);
         def(d, &format!("__UINT_FAST{n}_MAX__"), max_unsigned.iter().find(|(b, _)| *b == bits).unwrap().1);
         def(d, &format!("__INT_FAST{n}_WIDTH__"), (if bits == 8 { 8 } else { 64 }).to_string());
-        def(d, &format!("__INT_FAST{n}_FMTd__"), &format!("\"{fmt}d\""));
-        def(d, &format!("__INT_FAST{n}_FMTi__"), &format!("\"{fmt}i\""));
-        def(d, &format!("__UINT_FAST{n}_FMTo__"), &format!("\"{fmt}o\""));
-        def(d, &format!("__UINT_FAST{n}_FMTu__"), &format!("\"{fmt}u\""));
-        def(d, &format!("__UINT_FAST{n}_FMTx__"), &format!("\"{fmt}x\""));
-        def(d, &format!("__UINT_FAST{n}_FMTX__"), &format!("\"{fmt}X\""));
+        def(d, &format!("__INT_FAST{n}_FMTd__"), format!("\"{fmt}d\""));
+        def(d, &format!("__INT_FAST{n}_FMTi__"), format!("\"{fmt}i\""));
+        def(d, &format!("__UINT_FAST{n}_FMTo__"), format!("\"{fmt}o\""));
+        def(d, &format!("__UINT_FAST{n}_FMTu__"), format!("\"{fmt}u\""));
+        def(d, &format!("__UINT_FAST{n}_FMTx__"), format!("\"{fmt}x\""));
+        def(d, &format!("__UINT_FAST{n}_FMTX__"), format!("\"{fmt}X\""));
     }
 
     def(d, "__INTMAX_C_SUFFIX__", l);
     def(d, "__UINTMAX_C_SUFFIX__", ul);
     def(d, "__INTMAX_C(c)", format!("c##{l}"));
     def(d, "__UINTMAX_C(c)", format!("c##{ul}"));
-    def(d, "__INTMAX_FMTd__", &format!("\"{fmt64}d\""));
-    def(d, "__INTMAX_FMTi__", &format!("\"{fmt64}i\""));
-    def(d, "__UINTMAX_FMTo__", &format!("\"{fmt64}o\""));
-    def(d, "__UINTMAX_FMTu__", &format!("\"{fmt64}u\""));
-    def(d, "__UINTMAX_FMTx__", &format!("\"{fmt64}x\""));
-    def(d, "__UINTMAX_FMTX__", &format!("\"{fmt64}X\""));
-    def(d, "__INTPTR_FMTd__", &format!("\"{fmt64}d\""));
-    def(d, "__INTPTR_FMTi__", &format!("\"{fmt64}i\""));
-    def(d, "__UINTPTR_FMTo__", &format!("\"{fmt64}o\""));
-    def(d, "__UINTPTR_FMTu__", &format!("\"{fmt64}u\""));
-    def(d, "__UINTPTR_FMTx__", &format!("\"{fmt64}x\""));
-    def(d, "__UINTPTR_FMTX__", &format!("\"{fmt64}X\""));
-    def(d, "__SIZE_FMTo__", &format!("\"{fmt64}o\""));
-    def(d, "__SIZE_FMTu__", &format!("\"{fmt64}u\""));
-    def(d, "__SIZE_FMTx__", &format!("\"{fmt64}x\""));
-    def(d, "__SIZE_FMTX__", &format!("\"{fmt64}X\""));
-    def(d, "__PTRDIFF_FMTd__", &format!("\"{fmt64}d\""));
-    def(d, "__PTRDIFF_FMTi__", &format!("\"{fmt64}i\""));
+    def(d, "__INTMAX_FMTd__", format!("\"{fmt64}d\""));
+    def(d, "__INTMAX_FMTi__", format!("\"{fmt64}i\""));
+    def(d, "__UINTMAX_FMTo__", format!("\"{fmt64}o\""));
+    def(d, "__UINTMAX_FMTu__", format!("\"{fmt64}u\""));
+    def(d, "__UINTMAX_FMTx__", format!("\"{fmt64}x\""));
+    def(d, "__UINTMAX_FMTX__", format!("\"{fmt64}X\""));
+    def(d, "__INTPTR_FMTd__", format!("\"{fmt64}d\""));
+    def(d, "__INTPTR_FMTi__", format!("\"{fmt64}i\""));
+    def(d, "__UINTPTR_FMTo__", format!("\"{fmt64}o\""));
+    def(d, "__UINTPTR_FMTu__", format!("\"{fmt64}u\""));
+    def(d, "__UINTPTR_FMTx__", format!("\"{fmt64}x\""));
+    def(d, "__UINTPTR_FMTX__", format!("\"{fmt64}X\""));
+    def(d, "__SIZE_FMTo__", format!("\"{fmt64}o\""));
+    def(d, "__SIZE_FMTu__", format!("\"{fmt64}u\""));
+    def(d, "__SIZE_FMTx__", format!("\"{fmt64}x\""));
+    def(d, "__SIZE_FMTX__", format!("\"{fmt64}X\""));
+    def(d, "__PTRDIFF_FMTd__", format!("\"{fmt64}d\""));
+    def(d, "__PTRDIFF_FMTi__", format!("\"{fmt64}i\""));
 }
 
 fn wchar_wint(d: &mut Vec<(String, String)>, t: &Target) {
@@ -343,7 +365,12 @@ fn floats(d: &mut Vec<(String, String)>, t: &Target) {
             d,
             "LDBL",
             (64, 18, 21, -16381, 16384, -4931, 4932),
-            ("1.18973149535723176502e+4932L", "3.36210314311209350626e-4932L", "1.08420217248550443401e-19L", "3.64519953188247460253e-4951L"),
+            (
+                "1.18973149535723176502e+4932L",
+                "3.36210314311209350626e-4932L",
+                "1.08420217248550443401e-19L",
+                "3.64519953188247460253e-4951L",
+            ),
         ),
         LongDoubleKind::F128 => float_family(
             d,
@@ -360,7 +387,12 @@ fn floats(d: &mut Vec<(String, String)>, t: &Target) {
             d,
             "LDBL",
             (53, 15, 17, -1021, 1024, -307, 308),
-            ("1.7976931348623157e+308L", "2.2250738585072014e-308L", "2.2204460492503131e-16L", "4.9406564584124654e-324L"),
+            (
+                "1.7976931348623157e+308L",
+                "2.2250738585072014e-308L",
+                "2.2204460492503131e-16L",
+                "4.9406564584124654e-324L",
+            ),
         ),
     }
     def(d, "__DECIMAL_DIG__", "__LDBL_DECIMAL_DIG__");

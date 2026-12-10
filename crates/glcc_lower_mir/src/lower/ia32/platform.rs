@@ -20,14 +20,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         match op {
             fe::check::Ia32Op::UMonitor => {
                 let ptr = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                self.asm(
-                    func,
-                    frame,
-                    "umonitor %0",
-                    0,
-                    vec![asm_operand(ptr, "r", mir::Ty::ptr(mir::Ty::Void))],
-                    true,
-                );
+                self.asm(func, frame, "umonitor %0", 0, vec![asm_operand(ptr, "r", mir::Ty::ptr(mir::Ty::Void))], true);
                 self.iconst(func, 32, 0)
             }
             // `umwait`/`tpause` take the control word in `ecx` and the
@@ -57,30 +50,15 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             // EFLAGS round-trips through the stack: `pushf` spills
             // the flags, `popf` restores them.
             fe::check::Ia32Op::ReadFlags { width } => {
-                let (bits, push, pop) = if *width == 4 {
-                    (32, "pushfd", "popl %0")
-                } else {
-                    (64, "pushfq", "popq %0")
-                };
+                let (bits, push, pop) = if *width == 4 { (32, "pushfd", "popl %0") } else { (64, "pushfq", "popq %0") };
                 let slot = self.alloca(func, frame, mir::Ty::int(bits));
-                self.asm(
-                    func,
-                    frame,
-                    &format!("{push}\n\t{pop}"),
-                    1,
-                    vec![asm_operand(slot, "=r", mir::Ty::int(bits))],
-                    true,
-                );
+                self.asm(func, frame, &format!("{push}\n\t{pop}"), 1, vec![asm_operand(slot, "=r", mir::Ty::int(bits))], true);
                 let out = self.load(func, frame, slot, mir::Ty::int(bits), false);
                 self.convert(func, frame, out, &self.args_ty_of_width(*width), fe_ty)
             }
             fe::check::Ia32Op::WriteFlags { width } => {
                 let v = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                let (push, pop) = if *width == 4 {
-                    ("pushl %0", "popfd")
-                } else {
-                    ("pushq %0", "popfq")
-                };
+                let (push, pop) = if *width == 4 { ("pushl %0", "popfd") } else { ("pushq %0", "popfq") };
                 self.asm(
                     func,
                     frame,
@@ -96,14 +74,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let bits = u32::from(*width) * 8;
                 let slot = self.alloca(func, frame, mir::Ty::int(bits));
                 let mnemonic = if *width == 4 { "rdsspd" } else { "rdsspq" };
-                self.asm(
-                    func,
-                    frame,
-                    mnemonic,
-                    1,
-                    vec![asm_operand(slot, "=a", mir::Ty::int(bits))],
-                    true,
-                );
+                self.asm(func, frame, mnemonic, 1, vec![asm_operand(slot, "=a", mir::Ty::int(bits))], true);
                 let out = self.load(func, frame, slot, mir::Ty::int(bits), false);
                 self.convert(func, frame, out, &self.args_ty_of_width(*width), fe_ty)
             }
@@ -127,14 +98,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::Ia32Op::RstorSsp | fe::check::Ia32Op::ClrSsbsy => {
                 let ptr = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
                 let mnemonic = if matches!(op, fe::check::Ia32Op::RstorSsp) { "rstorssp" } else { "clrssbsy" };
-                self.asm(
-                    func,
-                    frame,
-                    &format!("{mnemonic} (%0)"),
-                    0,
-                    vec![asm_operand(ptr, "m", mir::Ty::ptr(mir::Ty::Void))],
-                    true,
-                );
+                self.asm(func, frame, &format!("{mnemonic} (%0)"), 0, vec![asm_operand(ptr, "m", mir::Ty::ptr(mir::Ty::Void))], true);
                 self.iconst(func, 32, 0)
             }
             fe::check::Ia32Op::Wrss { uss, width } => {
@@ -151,10 +115,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     frame,
                     &format!("{mnemonic} %0, (%1)"),
                     0,
-                    vec![
-                        asm_operand(v, "r", mir::Ty::int(u32::from(*width) * 8)),
-                        asm_operand(ptr, "m", mir::Ty::ptr(mir::Ty::Void)),
-                    ],
+                    vec![asm_operand(v, "r", mir::Ty::int(u32::from(*width) * 8)), asm_operand(ptr, "m", mir::Ty::ptr(mir::Ty::Void))],
                     true,
                 );
                 self.iconst(func, 32, 0)
@@ -163,14 +124,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             // memory operand, no result.
             fe::check::Ia32Op::CacheOp { mnemonic } => {
                 let ptr = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                self.asm(
-                    func,
-                    frame,
-                    &format!("{mnemonic} (%0)"),
-                    0,
-                    vec![asm_operand(ptr, "m", mir::Ty::ptr(mir::Ty::Void))],
-                    true,
-                );
+                self.asm(func, frame, &format!("{mnemonic} (%0)"), 0, vec![asm_operand(ptr, "m", mir::Ty::ptr(mir::Ty::Void))], true);
                 self.iconst(func, 32, 0)
             }
             // `enqcmd`/`enqcmds` enqueue the 64-byte store from the
@@ -184,23 +138,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     frame,
                     if *ordered { "enqcmds (%1), %2" } else { "enqcmd (%1), %2" },
                     vec![],
-                    vec![
-                        asm_operand(dst, "m", mir::Ty::ptr(mir::Ty::Void)),
-                        asm_operand(src, "r", mir::Ty::ptr(mir::Ty::Void)),
-                    ],
+                    vec![asm_operand(dst, "m", mir::Ty::ptr(mir::Ty::Void)), asm_operand(src, "r", mir::Ty::ptr(mir::Ty::Void))],
                 );
                 self.convert(func, frame, out, &fe::parse::Ty::Int, fe_ty)
             }
             fe::check::Ia32Op::Llwpcb => {
                 let ptr = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                self.asm(
-                    func,
-                    frame,
-                    "llwpcb %0",
-                    0,
-                    vec![asm_operand(ptr, "r", mir::Ty::ptr(mir::Ty::Void))],
-                    true,
-                );
+                self.asm(func, frame, "llwpcb %0", 0, vec![asm_operand(ptr, "r", mir::Ty::ptr(mir::Ty::Void))], true);
                 self.iconst(func, 32, 0)
             }
             fe::check::Ia32Op::Slwpcb => {
@@ -231,10 +175,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::Ia32Op::Mwait { extended } => {
                 let extensions = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
                 let hints = self.expr_value(module, func, frame, funcs, externs, globals, &args[1]);
-                let mut operands = vec![
-                    asm_operand(extensions, "c", mir::Ty::int(32)),
-                    asm_operand(hints, "a", mir::Ty::int(32)),
-                ];
+                let mut operands = vec![asm_operand(extensions, "c", mir::Ty::int(32)), asm_operand(hints, "a", mir::Ty::int(32))];
                 if *extended {
                     let timer = self.expr_value(module, func, frame, funcs, externs, globals, &args[2]);
                     operands.push(asm_operand(timer, "b", mir::Ty::int(32)));
@@ -252,10 +193,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     frame,
                     "rdpkru",
                     vec![],
-                    vec![
-                        asm_operand(zero, "c", mir::Ty::int(32)),
-                        asm_operand(edx_zero, "d", mir::Ty::int(32)),
-                    ],
+                    vec![asm_operand(zero, "c", mir::Ty::int(32)), asm_operand(edx_zero, "d", mir::Ty::int(32))],
                 );
                 self.convert(func, frame, out, &fe::parse::Ty::UnsignedInt, fe_ty)
             }
@@ -272,10 +210,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     frame,
                     &format!("{} %1\n\tsetc %%al", if *rand { "rdrand" } else { "rdseed" }),
                     2,
-                    vec![
-                        asm_operand(ok_slot, "=a", mir::Ty::int(64)),
-                        asm_operand(val_slot, "=r", mir::Ty::int(bits)),
-                    ],
+                    vec![asm_operand(ok_slot, "=a", mir::Ty::int(64)), asm_operand(val_slot, "=r", mir::Ty::int(bits))],
                     true,
                 );
                 let value = self.load(func, frame, val_slot, mir::Ty::int(bits), false);

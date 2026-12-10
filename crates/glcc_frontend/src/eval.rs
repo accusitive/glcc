@@ -951,7 +951,6 @@ fn unsigned_width(arg: &CheckedExpr, sema: &Sema, v: &Value) -> Option<(i128, i1
     Some((*v, width))
 }
 
-
 enum BitCount {
     Clz,
     Ctz,
@@ -1147,7 +1146,7 @@ fn eval_const_in(expr: &CheckedExpr, sema: &Sema, interner: &Interner, addr_cond
             let Some(Value::Int(value)) = eval_const(arg, sema, interner) else {
                 return None;
             };
-            let mask = low_mask(u32::from(*bits));
+            let mask = low_mask(*bits);
             let mut value = (value as u128) & mask;
             let mut swapped = 0u128;
             for _ in 0..*bits / 8 {
@@ -1415,15 +1414,33 @@ fn eval_cast(ty: &Ty, operand: &CheckedExpr, sema: &Sema, interner: &Interner, a
     // to a value — the qualified-`void *` composite rules and static
     // initializers depend on that.
     let v = match &operand.kind {
-        CheckedExprKind::Cast { expr, ty: inner } | CheckedExprKind::Convert { expr, ty: inner }
-            if matches!(inner.unqualified(), Ty::Pointer { .. }) =>
-        {
+        CheckedExprKind::Cast { expr, ty: inner } | CheckedExprKind::Convert { expr, ty: inner } if matches!(inner.unqualified(), Ty::Pointer { .. }) => {
             match eval_const_in(expr, sema, interner, addr_conds) {
                 // An integer behind a pointer cast survives a further
                 // cast back to an integer (`(unsigned long)SEND_SIG_PRIV`
                 // switch labels; GCC folds the round trip). The pointer
                 // cast itself still never folds.
-                Some(v @ Value::Int(_)) if matches!(ty.unqualified(), Ty::Int | Ty::UnsignedInt | Ty::Long | Ty::UnsignedLong | Ty::LongLong | Ty::UnsignedLongLong | Ty::Int128 | Ty::UnsignedInt128 | Ty::Short | Ty::UnsignedShort | Ty::Char | Ty::SignedChar | Ty::UnsignedChar | Ty::Bool) => v,
+                Some(v @ Value::Int(_))
+                    if matches!(
+                        ty.unqualified(),
+                        Ty::Int
+                            | Ty::UnsignedInt
+                            | Ty::Long
+                            | Ty::UnsignedLong
+                            | Ty::LongLong
+                            | Ty::UnsignedLongLong
+                            | Ty::Int128
+                            | Ty::UnsignedInt128
+                            | Ty::Short
+                            | Ty::UnsignedShort
+                            | Ty::Char
+                            | Ty::SignedChar
+                            | Ty::UnsignedChar
+                            | Ty::Bool
+                    ) =>
+                {
+                    v
+                }
                 _ => eval_const_in(operand, sema, interner, addr_conds)?,
             }
         }

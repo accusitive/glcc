@@ -15,3 +15,6 @@ glcc_lower_mir = { path = "../glcc_lower_mir" }
 glcc_mir = { path = "../glcc_mir" }
 glcc_frontend = { path = "../glcc_frontend" }
 smallvec = "1"
+
+[lints]
+workspace = true

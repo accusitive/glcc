@@ -61,4 +61,3 @@ impl FunctionPass for ConstMerge {
 
 #[cfg(test)]
 mod tests;
-

@@ -34,8 +34,8 @@ impl AbiImpl for Aapcs64 {
             Ty::Struct { .. } if ty.size_bytes() <= 16 => {
                 let n = ty.size_bytes().div_ceil(8) as usize;
                 let mut pregs = [PReg::gpr(0); 8];
-                for i in 0..n {
-                    pregs[i] = PReg::gpr(i as u8);
+                for (i, preg) in pregs.iter_mut().enumerate().take(n) {
+                    *preg = PReg::gpr(i as u8);
                 }
                 RetLoc::Regs(pregs, n as u8)
             }
@@ -78,9 +78,7 @@ impl AbiImpl for Aapcs64 {
                     return ParamLoc::Stack;
                 }
                 let mut pregs = [regs::VEC_ARG_REGS[0]; 8];
-                for i in 0..pieces.len() {
-                    pregs[i] = regs::VEC_ARG_REGS[fp_used + i];
-                }
+                pregs[..pieces.len()].copy_from_slice(&regs::VEC_ARG_REGS[fp_used..(pieces.len() + fp_used)]);
                 ParamLoc::Regs(pregs, pieces.len() as u8)
             }
             Ty::Struct { .. } if ty.size_bytes() <= 16 => {
@@ -98,9 +96,7 @@ impl AbiImpl for Aapcs64 {
                     return ParamLoc::Stack;
                 }
                 let mut pregs = [regs::ARG_REGS[0]; 8];
-                for i in 0..chunks {
-                    pregs[i] = regs::ARG_REGS[start + i];
-                }
+                pregs[..chunks].copy_from_slice(&regs::ARG_REGS[start..(chunks + start)]);
                 ParamLoc::Regs(pregs, chunks as u8)
             }
             // Larger composites cross by reference: one GP slot holds
@@ -167,11 +163,7 @@ impl AbiImpl for Aapcs64 {
                 sym: None,
             };
             let op = if preg.class == crate::machine::RegClass::Vec { Op::FStore } else { Op::Store };
-            pre.push(MInst::new(
-                op_id(op),
-                crate::machine::Width::W64,
-                vec![Operand::Reg(Reg::P(*preg)), Operand::Mem(mem)],
-            ));
+            pre.push(MInst::new(op_id(op), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(*preg)), Operand::Mem(mem)]));
         }
         entry.insts.splice(0..0, pre);
     }
@@ -195,11 +187,7 @@ impl AbiImpl for Aapcs64 {
                         sym: None,
                     };
                     let op = if preg.class == crate::machine::RegClass::Vec { Op::FLoad } else { Op::Load };
-                    restore.push(MInst::new(
-                        op_id(op),
-                        crate::machine::Width::W64,
-                        vec![Operand::Reg(Reg::P(*preg)), Operand::Mem(mem)],
-                    ));
+                    restore.push(MInst::new(op_id(op), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(*preg)), Operand::Mem(mem)]));
                 }
                 // mov sp, x29; ldp x29, x30, [sp], #16 — the pair is
                 // read from x29's slot while sp still points at it.
@@ -228,11 +216,7 @@ pub(crate) fn sp_adjust(insts: &mut Vec<MInst>, d: PReg, a: PReg, imm: i64) {
     let hi = (amount / 4096) * 4096;
     let lo = amount % 4096;
     let adj = |d2: PReg, base: PReg, v: i64| {
-        if add {
-            add_i(d2, base, v)
-        } else {
-            sub_i(d2, base, v)
-        }
+        if add { add_i(d2, base, v) } else { sub_i(d2, base, v) }
     };
     if lo == 0 {
         insts.push(adj(d, a, hi));
@@ -259,7 +243,13 @@ fn add_i(d: PReg, a: PReg, imm: i64) -> MInst {
 }
 
 fn sp_mem(disp: i64) -> crate::machine::MemOperand {
-    crate::machine::MemOperand { base: Some(Reg::P(PReg::gpr(regs::SP))), index: None, scale: 0, disp, sym: None }
+    crate::machine::MemOperand {
+        base: Some(Reg::P(PReg::gpr(regs::SP))),
+        index: None,
+        scale: 0,
+        disp,
+        sym: None,
+    }
 }
 
 /// The callee-saved registers this (post-RA) function actually uses, in
@@ -278,10 +268,10 @@ fn used_callee_saved(f: &MFunction) -> Vec<PReg> {
                     }
                     Operand::Mem(m) => {
                         for r in [m.base, m.index] {
-                            if let Some(Reg::P(p)) = r {
-                                if super::tables::REGINFO.info(p).callee_saved {
-                                    used.insert((p.hw, p.class as u8));
-                                }
+                            if let Some(Reg::P(p)) = r
+                                && super::tables::REGINFO.info(p).callee_saved
+                            {
+                                used.insert((p.hw, p.class as u8));
                             }
                         }
                     }
@@ -339,7 +329,11 @@ fn leaves_of(ty: &Ty, base: u64, out: &mut Vec<(u64, u64, bool)>) {
                 leaves_of(elem, base + i * stride, out);
             }
         }
-        t => out.push((base, t.size_bytes(), matches!(t, Ty::Float(glcc_mir::FloatKind::F32 | glcc_mir::FloatKind::F64 | glcc_mir::FloatKind::F128)))),
+        t => out.push((
+            base,
+            t.size_bytes(),
+            matches!(t, Ty::Float(glcc_mir::FloatKind::F32 | glcc_mir::FloatKind::F64 | glcc_mir::FloatKind::F128)),
+        )),
     }
 }
 
@@ -379,11 +373,35 @@ mod tests {
         assert_eq!(hfa_pieces(&two), Some(vec![16, 16]));
         assert_eq!(
             Aapcs64.param_loc(1, 0, &two),
-            ParamLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0)], 2)
+            ParamLoc::Regs(
+                [
+                    PReg::vec(0),
+                    PReg::vec(1),
+                    PReg::vec(0),
+                    PReg::vec(0),
+                    PReg::vec(0),
+                    PReg::vec(0),
+                    PReg::vec(0),
+                    PReg::vec(0)
+                ],
+                2
+            )
         );
         assert_eq!(
             Aapcs64.ret_loc(&two),
-            RetLoc::Regs([PReg::vec(0), PReg::vec(1), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0), PReg::vec(0)], 2)
+            RetLoc::Regs(
+                [
+                    PReg::vec(0),
+                    PReg::vec(1),
+                    PReg::vec(0),
+                    PReg::vec(0),
+                    PReg::vec(0),
+                    PReg::vec(0),
+                    PReg::vec(0),
+                    PReg::vec(0)
+                ],
+                2
+            )
         );
         let five = strukt(vec![quad(), quad(), quad(), quad(), quad()], vec![0, 16, 32, 48, 64], 80);
         assert_eq!(hfa_pieces(&five), None);

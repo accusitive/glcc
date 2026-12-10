@@ -31,10 +31,7 @@ impl Object {
     /// this base are relative to it.
     pub(crate) fn base_value(self) -> Value {
         match self {
-            Object::Known(MemoryObject::Stack(v))
-            | Object::Known(MemoryObject::Global(v))
-            | Object::Known(MemoryObject::Heap(v))
-            | Object::Opaque(v) => v,
+            Object::Known(MemoryObject::Stack(v)) | Object::Known(MemoryObject::Global(v)) | Object::Known(MemoryObject::Heap(v)) | Object::Opaque(v) => v,
         }
     }
 }

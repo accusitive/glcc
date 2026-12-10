@@ -42,8 +42,20 @@ fn rotates_top_tested_loop() {
     let body = func.push_block(vec![Ty::int(32)]);
     let exit = func.push_block(vec![Ty::int(32)]);
     let zero = func.push_const(Const::Int { bits: 32, value: 0 });
-    func.blocks[entry].term = Some(Terminator::Br { dest: header, args: [zero].into_iter().collect() });
-    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: n }, Ty::Bool);
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: [zero].into_iter().collect(),
+    });
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: n,
+        },
+        Ty::Bool,
+    );
     func.blocks[header].term = Some(Terminator::CondBr {
         cond,
         then_block: body,
@@ -55,7 +67,10 @@ fn rotates_top_tested_loop() {
     let bparam = func.blocks[body].params[0];
     let one = func.push_const(Const::Int { bits: 32, value: 1 });
     let next = emit(&mut func, body, InstKind::Add(bparam, one), Ty::int(32));
-    func.blocks[body].term = Some(Terminator::Br { dest: header, args: [next].into_iter().collect() });
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: [next].into_iter().collect(),
+    });
     let eparam = func.blocks[exit].params[0];
     func.blocks[exit].term = Some(Terminator::Return { val: Some(eparam) });
 
@@ -100,8 +115,20 @@ fn rotates_body_using_header_param_directly() {
     let body = func.push_block(vec![]);
     let exit = func.push_block(vec![Ty::int(32)]);
     let zero = func.push_const(Const::Int { bits: 32, value: 0 });
-    func.blocks[entry].term = Some(Terminator::Br { dest: header, args: [zero].into_iter().collect() });
-    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: n }, Ty::Bool);
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: [zero].into_iter().collect(),
+    });
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: n,
+        },
+        Ty::Bool,
+    );
     func.blocks[header].term = Some(Terminator::CondBr {
         cond,
         then_block: body,
@@ -112,7 +139,10 @@ fn rotates_body_using_header_param_directly() {
     // Body reads the header param directly.
     let one = func.push_const(Const::Int { bits: 32, value: 1 });
     let bumped = emit(&mut func, body, InstKind::Add(iv, one), Ty::int(32));
-    func.blocks[body].term = Some(Terminator::Br { dest: header, args: [bumped].into_iter().collect() });
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: [bumped].into_iter().collect(),
+    });
     let eparam = func.blocks[exit].params[0];
     func.blocks[exit].term = Some(Terminator::Return { val: Some(eparam) });
 
@@ -140,8 +170,20 @@ fn rotates_exit_using_header_param_directly() {
     let body = func.push_block(vec![Ty::int(32)]);
     let exit = func.push_block(vec![]);
     let zero = func.push_const(Const::Int { bits: 32, value: 0 });
-    func.blocks[entry].term = Some(Terminator::Br { dest: header, args: [zero].into_iter().collect() });
-    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: n }, Ty::Bool);
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: [zero].into_iter().collect(),
+    });
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: n,
+        },
+        Ty::Bool,
+    );
     func.blocks[header].term = Some(Terminator::CondBr {
         cond,
         then_block: body,
@@ -152,7 +194,10 @@ fn rotates_exit_using_header_param_directly() {
     let bparam = func.blocks[body].params[0];
     let one = func.push_const(Const::Int { bits: 32, value: 1 });
     let bumped = emit(&mut func, body, InstKind::Add(bparam, one), Ty::int(32));
-    func.blocks[body].term = Some(Terminator::Br { dest: header, args: [bumped].into_iter().collect() });
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: [bumped].into_iter().collect(),
+    });
     // Exit reads the header parameter directly.
     let two = func.push_const(Const::Int { bits: 32, value: 2 });
     let doubled = emit(&mut func, exit, InstKind::Mul(iv, two), Ty::int(32));
@@ -190,7 +235,16 @@ fn rotates_with_synthesized_body_and_exit_params() {
         dest: header,
         args: [zero, zero].into_iter().collect(),
     });
-    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: n }, Ty::Bool);
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: n,
+        },
+        Ty::Bool,
+    );
     func.blocks[header].term = Some(Terminator::CondBr {
         cond,
         then_block: body,
@@ -238,7 +292,16 @@ fn sinks_exit_only_branch_arg() {
     let one = func.push_const(Const::Int { bits: 32, value: 1 });
     let next_t = emit(&mut func, body, InstKind::Add(t, one), Ty::int(32));
     let ten = func.push_const(Const::Int { bits: 32, value: 10 });
-    let cond = emit(&mut func, body, InstKind::Icmp { pred: IcmpPred::Slt, lhs: t, rhs: ten }, Ty::Bool);
+    let cond = emit(
+        &mut func,
+        body,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: t,
+            rhs: ten,
+        },
+        Ty::Bool,
+    );
     func.blocks[body].term = Some(Terminator::CondBr {
         cond,
         then_block: body,
@@ -246,7 +309,9 @@ fn sinks_exit_only_branch_arg() {
         then_args: [acc, next_t].into_iter().collect(),
         else_args: [sunk].into_iter().collect(),
     });
-    func.blocks[exit].term = Some(Terminator::Return { val: Some(func.blocks[exit].params[0]) });
+    func.blocks[exit].term = Some(Terminator::Return {
+        val: Some(func.blocks[exit].params[0]),
+    });
 
     let mut pass = SinkBranchArgs;
     assert!(pass.run(&mut func));
@@ -282,10 +347,25 @@ fn preserves_dedicated_preheaders() {
     let header = func.push_block(vec![]);
     let body = func.push_block(vec![]);
     let exit = func.push_block(vec![]);
-    func.blocks[entry].term = Some(Terminator::Br { dest: preheader, args: Default::default() });
-    func.blocks[preheader].term = Some(Terminator::Br { dest: header, args: Default::default() });
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: preheader,
+        args: Default::default(),
+    });
+    func.blocks[preheader].term = Some(Terminator::Br {
+        dest: header,
+        args: Default::default(),
+    });
     let zero = func.push_const(Const::Int { bits: 32, value: 0 });
-    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: zero, rhs: n }, Ty::Bool);
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: zero,
+            rhs: n,
+        },
+        Ty::Bool,
+    );
     func.blocks[header].term = Some(Terminator::CondBr {
         cond,
         then_block: body,
@@ -293,7 +373,10 @@ fn preserves_dedicated_preheaders() {
         then_args: Default::default(),
         else_args: Default::default(),
     });
-    func.blocks[body].term = Some(Terminator::Br { dest: header, args: Default::default() });
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: Default::default(),
+    });
     func.blocks[exit].term = Some(Terminator::Return { val: None });
 
     let mut pass = SimplifyCfg;
@@ -315,11 +398,26 @@ fn preserves_dedicated_preheaders() {
     let body = func.push_block(vec![Ty::int(32)]);
     let exit = func.push_block(vec![]);
     let zero = func.push_const(Const::Int { bits: 32, value: 0 });
-    func.blocks[entry].term = Some(Terminator::Br { dest: preheader, args: [zero].into_iter().collect() });
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: preheader,
+        args: [zero].into_iter().collect(),
+    });
     let pre_iv = func.blocks[preheader].params[0];
-    func.blocks[preheader].term = Some(Terminator::Br { dest: header, args: [pre_iv].into_iter().collect() });
+    func.blocks[preheader].term = Some(Terminator::Br {
+        dest: header,
+        args: [pre_iv].into_iter().collect(),
+    });
     let iv = func.blocks[header].params[0];
-    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: n }, Ty::Bool);
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: n,
+        },
+        Ty::Bool,
+    );
     func.blocks[header].term = Some(Terminator::CondBr {
         cond,
         then_block: body,
@@ -330,7 +428,10 @@ fn preserves_dedicated_preheaders() {
     let bparam = func.blocks[body].params[0];
     let one = func.push_const(Const::Int { bits: 32, value: 1 });
     let next = emit(&mut func, body, InstKind::Add(bparam, one), Ty::int(32));
-    func.blocks[body].term = Some(Terminator::Br { dest: header, args: [next].into_iter().collect() });
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: [next].into_iter().collect(),
+    });
     func.blocks[exit].term = Some(Terminator::Return { val: None });
 
     let mut pass = SimplifyCfg;

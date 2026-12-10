@@ -103,14 +103,26 @@ impl TargetIsa for A64 {
             Op::Lea => {
                 let [Operand::Reg(Reg::V(dst)), Operand::Mem(m)] = &inst.ops[..] else { return None };
                 let base = m.base.filter(|_| m.sym.is_none() && m.index.is_none())?;
-                Some(AddrExpr { dst: *dst, base, index: None, scale: 0, disp: m.disp })
+                Some(AddrExpr {
+                    dst: *dst,
+                    base,
+                    index: None,
+                    scale: 0,
+                    disp: m.disp,
+                })
             }
             Op::AddI | Op::SubI if inst.width == Width::W64 => {
                 let [Operand::Reg(Reg::V(dst)), Operand::Reg(base), Operand::Imm(imm)] = &inst.ops[..] else {
                     return None;
                 };
                 let disp = if op_of(inst.op) == Op::AddI { *imm } else { -*imm };
-                Some(AddrExpr { dst: *dst, base: *base, index: None, scale: 0, disp })
+                Some(AddrExpr {
+                    dst: *dst,
+                    base: *base,
+                    index: None,
+                    scale: 0,
+                    disp,
+                })
             }
             _ => None,
         }

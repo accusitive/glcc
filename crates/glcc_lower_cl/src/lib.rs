@@ -35,9 +35,11 @@ pub mod quad;
 pub mod ty;
 
 pub use abi::{Arch, Env, Os, Target};
-pub use ehframe::{emit_unwind, FuncEh};
+pub use ehframe::{FuncEh, emit_unwind};
 pub use initarray::{InitTable, emit_init_table};
-pub use lower::{NarrowReloc, NarrowTarget, WinUnwindEntry, lower_module, lower_module_collecting, lower_module_collecting_with_ids, lower_module_selected, lower_module_with_debug};
+pub use lower::{
+    NarrowReloc, NarrowTarget, WinUnwindEntry, lower_module, lower_module_collecting, lower_module_collecting_with_ids, lower_module_selected, lower_module_with_debug,
+};
 pub use ty::{LoweredSig, clif_ty, lower_sig};
 
 /// Cranelift settings every embedder of this backend should start
@@ -52,8 +54,5 @@ pub use ty::{LoweredSig, clif_ty, lower_sig};
 /// survives the same code only because the kernel grows the stack
 /// VMA for in-frame faults.
 pub fn codegen_flags() -> Vec<(&'static str, &'static str)> {
-    vec![
-        ("enable_probestack", "true"),
-        ("probestack_strategy", "inline"),
-    ]
+    vec![("enable_probestack", "true"), ("probestack_strategy", "inline")]
 }

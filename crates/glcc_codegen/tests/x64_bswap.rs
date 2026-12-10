@@ -31,9 +31,7 @@ b0:
 #[test]
 fn bswap32_and_64_still_use_bswap() {
     for (ty, name) in [("i32", "b32"), ("i64", "b64")] {
-        let asm = listing(&format!(
-            ".func @{name} sig=({ty}) -> {ty}\n.params %0:{ty}\nb0:\n  %1:{ty} = bswap %0\n  ret %1\n"
-        ));
+        let asm = listing(&format!(".func @{name} sig=({ty}) -> {ty}\n.params %0:{ty}\nb0:\n  %1:{ty} = bswap %0\n  ret %1\n"));
         assert!(asm.contains("bswap"), "{ty} swap keeps BSWAP:\n{asm}");
         assert!(!asm.contains("rol"), "{ty} swap needs no rotate:\n{asm}");
     }

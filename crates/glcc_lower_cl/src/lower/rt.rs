@@ -1,14 +1,11 @@
-
 use cranelift_codegen::ir::types::{self, Type};
-use cranelift_codegen::ir::{
-    AbiParam, ArgumentExtension, ArgumentPurpose, Signature,
-};
+use cranelift_codegen::ir::{AbiParam, ArgumentExtension, ArgumentPurpose, Signature};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use glcc_mir as mir;
 
-use crate::abi::{Arch, Os, Target};
 use super::*;
+use crate::abi::{Arch, Os, Target};
 
 /// Lazily declared runtime imports: the x86-64 foreign-variadic
 /// pair (the callee address goes into TLS `__glccrt_va_target` and the
@@ -295,4 +292,3 @@ impl Rt {
         rt
     }
 }
-

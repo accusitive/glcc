@@ -788,9 +788,10 @@ impl<'a> Sema<'a> {
         // declaration with no linkage" and "redeclared as different
         // kind of symbol".
         if let Some(current) = self.lookup_symbol_in_current_scope(name)
-            && self.decls[current.0 as usize].linkage == Linkage::NoLinkage {
-                return Err(CompileError::new("conflicting redeclaration", binding.span).with_secondary(self.decls[current.0 as usize].span, "previously declared here"));
-            }
+            && self.decls[current.0 as usize].linkage == Linkage::NoLinkage
+        {
+            return Err(CompileError::new("conflicting redeclaration", binding.span).with_secondary(self.decls[current.0 as usize].span, "previously declared here"));
+        }
         if let Some(existing) = self.lookup_visible_with_linkage(name) {
             let prev = &self.decls[existing.0 as usize];
             if prev.kind != binding.kind {
@@ -928,11 +929,9 @@ impl<'a> Sema<'a> {
     /// first. May repeat a spelling when an inner scope shadows an
     /// outer one; used only for "did you mean" suggestions.
     pub fn visible_symbols(&self) -> impl Iterator<Item = SymbolU32> + '_ {
-        self.scopes.ordinary.keys().copied().chain(self.scopes.archived.iter().map(
-            |a| match a {
-                Archived::Ordinary(name, _) | Archived::Tag(name) | Archived::EnumTag(name) => *name,
-            },
-        ))
+        self.scopes.ordinary.keys().copied().chain(self.scopes.archived.iter().map(|a| match a {
+            Archived::Ordinary(name, _) | Archived::Tag(name) | Archived::EnumTag(name) => *name,
+        }))
     }
     /// An ordinary binding of `sym` that only exists in scopes which
     /// have already closed (the archive), for suggestions pointing

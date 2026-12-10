@@ -65,14 +65,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let stage_in = "movd %k2, %%mm0\n\tmovd %k3, %%mm1\n\tpunpckldq %%mm1, %%mm0";
                 let stage_out = "movd %%mm0, %k0\n\tpunpckhdq %%mm0, %%mm0\n\tmovd %%mm0, %k1";
                 let (template, count_operands) = if *imm {
-                    (format!("{stage_in}\n\t{mnemonic} %4, %%mm0\n\t{stage_out}"), vec![asm_operand(count, "e", mir::Ty::int(64))])
+                    (
+                        format!("{stage_in}\n\t{mnemonic} %4, %%mm0\n\t{stage_out}"),
+                        vec![asm_operand(count, "e", mir::Ty::int(64))],
+                    )
                 } else {
                     (
                         format!("{stage_in}\n\tmovd %k4, %%mm2\n\tmovd %k5, %%mm3\n\tpunpckldq %%mm3, %%mm2\n\t{mnemonic} %%mm2, %%mm0\n\t{stage_out}"),
-                        vec![
-                            asm_operand(count_lo, "r", mir::Ty::int(32)),
-                            asm_operand(count_hi, "r", mir::Ty::int(32)),
-                        ],
+                        vec![asm_operand(count_lo, "r", mir::Ty::int(32)), asm_operand(count_hi, "r", mir::Ty::int(32))],
                     )
                 };
                 self.asm_with_clobbers(

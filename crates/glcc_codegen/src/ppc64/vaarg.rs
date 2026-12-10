@@ -19,11 +19,7 @@ pub(super) fn ap_width(mir: &Function, ap: Value) -> Width {
         Ty::Ptr { pointee, .. } => pointee.size_bytes(),
         ty => ty.size_bytes(),
     };
-    if size <= 4 {
-        Width::W32
-    } else {
-        Width::W64
-    }
+    if size <= 4 { Width::W32 } else { Width::W64 }
 }
 
 pub(super) fn va_start(sel: &mut FuncSel, mir: &Function, ap: Value) {
@@ -43,19 +39,31 @@ pub(super) fn va_start(sel: &mut FuncSel, mir: &Function, ap: Value) {
         ],
     ));
     let m = sel.mem_of(mir, ap);
-    sel.emit(MInst::new(op_id(Op::Store), ap_width(mir, ap), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(m)]));
+    sel.emit(MInst::new(
+        op_id(Op::Store),
+        ap_width(mir, ap),
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(m)],
+    ));
 }
 
 fn load_cur(sel: &mut FuncSel, mir: &Function, ap: Value) -> crate::machine::VReg {
     let cur = sel.alloc_vreg();
     let m = sel.mem_of(mir, ap);
-    sel.emit(MInst::new(op_id(Op::Load), ap_width(mir, ap), smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Mem(m)]));
+    sel.emit(MInst::new(
+        op_id(Op::Load),
+        ap_width(mir, ap),
+        smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Mem(m)],
+    ));
     cur
 }
 
 fn store_cur(sel: &mut FuncSel, mir: &Function, ap: Value, cur: crate::machine::VReg) {
     let m = sel.mem_of(mir, ap);
-    sel.emit(MInst::new(op_id(Op::Store), ap_width(mir, ap), smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Mem(m)]));
+    sel.emit(MInst::new(
+        op_id(Op::Store),
+        ap_width(mir, ap),
+        smallvec::smallvec![Operand::Reg(Reg::V(cur)), Operand::Mem(m)],
+    ));
 }
 
 fn add_const(sel: &mut FuncSel, src: crate::machine::VReg, imm: i64) -> crate::machine::VReg {
@@ -125,7 +133,11 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             // Vector results live in VMX registers, not slots (the
             // slot is only the copy staging area).
             let vdst = result_vreg(sel, mir, inst);
-            sel.emit(MInst::new(op_id(Op::VLoad), Width::W128, smallvec::smallvec![Operand::Reg(Reg::V(vdst)), Operand::Mem(dst)]));
+            sel.emit(MInst::new(
+                op_id(Op::VLoad),
+                Width::W128,
+                smallvec::smallvec![Operand::Reg(Reg::V(vdst)), Operand::Mem(dst)],
+            ));
         }
         let next = add_const(sel, ptr, ty.size_bytes().next_multiple_of(8) as i64);
         store_cur(sel, mir, ap, next);

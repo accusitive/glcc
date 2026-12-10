@@ -26,7 +26,7 @@ pub enum Arch {
 }
 
 impl Arch {
-    pub fn from_str(name: &str) -> Option<Arch> {
+    pub fn from_name(name: &str) -> Option<Arch> {
         match name {
             "x86_64" | "x86-64" | "amd64" => Some(Arch::X86_64),
             "riscv32" | "riscv" => Some(Arch::Riscv32),

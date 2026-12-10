@@ -196,12 +196,15 @@ fn preheader_of(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Blo
     Some(preheader)
 }
 
+/// `(body block, its edge args, exit block, its edge args, continue-is-true)`.
+type HeaderEdges = (Block, SmallVec<[Value; 4]>, Block, SmallVec<[Value; 4]>, bool);
+
 /// The header's conditional branch split into its in-loop successor
 /// (the body) and its out-of-loop successor (the exit), with the edge
 /// arguments belonging to each. The final flag reports whether the
 /// branch condition is true when control continues into the body; it is
 /// false for a loop whose header condition is the exit test.
-fn header_edges(func: &Function, header: Block, set: &HashSet<Block>) -> Option<(Block, SmallVec<[Value; 4]>, Block, SmallVec<[Value; 4]>, bool)> {
+fn header_edges(func: &Function, header: Block, set: &HashSet<Block>) -> Option<HeaderEdges> {
     let Terminator::CondBr {
         then_block,
         else_block,
@@ -383,9 +386,10 @@ fn unroll(func: &mut Function, counted: &CountedLoop) {
     }
     for &inst in &original[&counted.header].insts {
         if let Some(result) = func.insts[inst].result
-            && let Some(new) = tail_values.get(&result) {
-                external.insert(result, *new);
-            }
+            && let Some(new) = tail_values.get(&result)
+        {
+            external.insert(result, *new);
+        }
     }
     if let Some(values) = value_maps.last() {
         for &block in &counted.loop_blocks {
@@ -399,9 +403,10 @@ fn unroll(func: &mut Function, counted: &CountedLoop) {
             }
             for &inst in &original[&block].insts {
                 if let Some(result) = func.insts[inst].result
-                    && let Some(new) = values.get(&result) {
-                        external.insert(result, *new);
-                    }
+                    && let Some(new) = values.get(&result)
+                {
+                    external.insert(result, *new);
+                }
             }
         }
     }
@@ -470,7 +475,14 @@ fn clone_term(term: &Terminator, blocks: &HashMap<Block, Block>, values: &HashMa
             cases: cases.iter().map(|(case, dest)| (*case, block(*dest))).collect(),
             default: block(*default),
         },
-        Terminator::Invoke { callee, args, sig, normal, normal_args, unwind } => Terminator::Invoke {
+        Terminator::Invoke {
+            callee,
+            args,
+            sig,
+            normal,
+            normal_args,
+            unwind,
+        } => Terminator::Invoke {
             callee: match callee {
                 crate::ir::InvokeCallee::Func(f) => crate::ir::InvokeCallee::Func(*f),
                 crate::ir::InvokeCallee::Extern(e) => crate::ir::InvokeCallee::Extern(*e),
@@ -494,4 +506,3 @@ fn map_values(values: &[Value], map: &HashMap<Value, Value>) -> SmallVec<[Value;
 
 #[cfg(test)]
 mod tests;
-

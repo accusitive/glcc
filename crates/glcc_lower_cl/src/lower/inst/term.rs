@@ -8,20 +8,22 @@
 
 use std::collections::HashMap;
 
+use cranelift_codegen::ir::Value as ClifValue;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::immediates::Offset32;
 use cranelift_codegen::ir::types;
-use cranelift_codegen::ir::Value as ClifValue;
 use cranelift_codegen::ir::{Block as ClifBlock, BlockArg, BlockCall, FuncRef, InstBuilder, TrapCode};
 use cranelift_frontend::{FunctionBuilder, Switch};
 use cranelift_module::{FuncId, Linkage, Module};
 
 use glcc_mir as mir;
 
+use super::super::*;
 use crate::abi::{self, SigLayout};
 use crate::memflags;
 use crate::ty::clif_ty;
-use super::super::*;
+
+type InvokeTrampoline = (ClifBlock, Vec<ClifValue>, Option<mir::Value>, Vec<ClifValue>);
 
 /// Whether a switch table is dense enough that filling its holes with
 /// the default target is cheaper than letting the switch helper split
@@ -141,9 +143,9 @@ impl<'m> Body<'m> {
                     tests.push(builder.create_block());
                 }
                 builder.ins().jump(tests[0], &[]);
-                self.switch_to( &mut *builder, tests[0]);
+                self.switch_to(&mut *builder, tests[0]);
                 for (i, (value, dest)) in cases.into_iter().enumerate() {
-                    self.switch_to( &mut *builder, tests[i]);
+                    self.switch_to(&mut *builder, tests[i]);
                     let target = self.blocks[&dest];
                     let probe = builder.ins().iconst(width, value as i64);
                     let same = builder.ins().icmp(IntCC::Equal, scrut, probe);
@@ -172,9 +174,15 @@ impl<'m> Body<'m> {
                 builder.ins().call(funcref, &[exn_clif]);
                 builder.ins().trap(TrapCode::user(1).expect("nonzero trap code"));
                 self.current = None;
-                return;
             }
-            mir::Terminator::Invoke { callee, args, sig, normal, normal_args, unwind } => {
+            mir::Terminator::Invoke {
+                callee,
+                args,
+                sig,
+                normal,
+                normal_args,
+                unwind,
+            } => {
                 let normal_target = self.blocks[&normal];
                 let unwind_target = self.blocks[&unwind];
                 let (target, callee_layout) = match callee {
@@ -190,13 +198,8 @@ impl<'m> Body<'m> {
                 // extra branch arguments.
                 let mir_ret = if sig.ret.is_void() { None } else { Some(sig.ret.clone()) };
                 let returns = usize::from(mir_ret.is_some());
-                assert_eq!(
-                    self.func.blocks[normal].params.len(),
-                    returns + normal_args.len(),
-                    "invoke normal edge arity mismatch"
-                );
-                let extra_args: Vec<ClifValue> =
-                    normal_args.iter().map(|a| self.operand(builder, *a)).collect();
+                assert_eq!(self.func.blocks[normal].params.len(), returns + normal_args.len(), "invoke normal edge arity mismatch");
+                let extra_args: Vec<ClifValue> = normal_args.iter().map(|a| self.operand(builder, *a)).collect();
                 let result_val = mir_ret.as_ref().map(|_| self.func.blocks[normal].params[0]);
                 if !self.target.call_conv().supports_exceptions() {
                     // This calling convention (Windows fastcall) has no
@@ -239,7 +242,7 @@ impl<'m> Body<'m> {
                 // everything else goes through a small trampoline that maps
                 // the pieces exactly like an ordinary call result.
                 let mut sret_override: Option<ClifValue> = None;
-                let mut trampoline: Option<(ClifBlock, Vec<ClifValue>, Option<mir::Value>, Vec<ClifValue>)> = None;
+                let mut trampoline: Option<InvokeTrampoline> = None;
                 let (normal_call_target, edge_args) = match &callee_layout.ret {
                     abi::RetLoc::Sret => {
                         let size = sig.ret.size_bytes();
@@ -271,11 +274,7 @@ impl<'m> Body<'m> {
                     }
                     abi::RetLoc::Regs(pieces) => {
                         let direct = match &mir_ret {
-                            Some(ty) => {
-                                !ty.is_aggregate()
-                                    && pieces.len() == 1
-                                    && clif_ty(ty) == Some(pieces[0].1)
-                            }
+                            Some(ty) => !ty.is_aggregate() && pieces.len() == 1 && clif_ty(ty) == Some(pieces[0].1),
                             None => false,
                         };
                         if direct {
@@ -288,23 +287,20 @@ impl<'m> Body<'m> {
                             for (_, ty) in pieces {
                                 raw_params.push(builder.append_block_param(raw_block, *ty));
                             }
-                            let edge = (0..raw_params.len() as u32)
-                                .map(BlockArg::TryCallRet)
-                                .collect();
+                            let edge = (0..raw_params.len() as u32).map(BlockArg::TryCallRet).collect();
                             trampoline = Some((raw_block, raw_params, result_val, extra_args));
                             (raw_block, edge)
                         }
                     }
                 };
-                let payload = self
-                    .target
-                    .call_conv()
-                    .exception_payload_types(types::I64)
-                    .len();
-                let exn_args: Vec<BlockArg> = (0..payload as u32).map(|i| BlockArg::TryCallExn(i)).collect();
+                let payload = self.target.call_conv().exception_payload_types(types::I64).len();
+                let exn_args: Vec<BlockArg> = (0..payload as u32).map(BlockArg::TryCallExn).collect();
                 let normal_call = BlockCall::new(normal_call_target, edge_args, &mut builder.func.dfg.value_lists);
                 let unwind_call = BlockCall::new(unwind_target, exn_args, &mut builder.func.dfg.value_lists);
-                let try_targets = Some(super::super::call::TryTargets { normal: normal_call, unwind: unwind_call });
+                let try_targets = Some(super::super::call::TryTargets {
+                    normal: normal_call,
+                    unwind: unwind_call,
+                });
                 let ret_ty = sig.ret.clone();
                 emit_call(
                     self,
@@ -326,13 +322,7 @@ impl<'m> Body<'m> {
                 );
                 if let Some((raw_block, raw_params, result_val, extra)) = trampoline {
                     builder.switch_to_block(raw_block);
-                    let mapped = self.map_call_results_values(
-                        builder,
-                        raw_params,
-                        &callee_layout.ret,
-                        None,
-                        result_val,
-                    );
+                    let mapped = self.map_call_results_values(builder, raw_params, &callee_layout.ret, None, result_val);
                     let mut jump_args = Vec::with_capacity(1 + extra.len());
                     if result_val.is_some()
                         && let Some(v) = mapped
@@ -345,7 +335,6 @@ impl<'m> Body<'m> {
                 // try_call is a terminator: the next source block must force
                 // a block switch.
                 self.current = None;
-                return;
             }
             mir::Terminator::Return { val } => {
                 // Clone the piece list first: loading the value below

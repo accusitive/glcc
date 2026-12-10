@@ -19,7 +19,9 @@ use std::collections::{HashMap, HashSet};
 use index_vec::IndexVec;
 
 use crate::debug::{FunctionDebug, ScopeDebug, VarHome};
-use crate::ir::{Block, Const, DataReloc, Def, Func, Function, Global, GlobalData, Inst, InstData, InstKind, InvokeCallee, LpadClause, MemFlags, Module, Terminator, Value, ValueData};
+use crate::ir::{
+    Block, Const, DataReloc, Def, Func, Function, Global, GlobalData, Inst, InstData, InstKind, InvokeCallee, LpadClause, MemFlags, Module, Terminator, Value, ValueData,
+};
 use crate::pass::ModulePass;
 use crate::ty::{GepIndex, Ty};
 
@@ -61,9 +63,10 @@ impl ModulePass for GlobalConstProp {
                 match &inst.kind {
                     InstKind::Load { addr, flags } => {
                         if !flags.volatile
-                            && let Some((global, offset)) = global_at(func, *addr, &addresses) {
-                                sites.push((func_id, inst_id, global, offset));
-                            }
+                            && let Some((global, offset)) = global_at(func, *addr, &addresses)
+                        {
+                            sites.push((func_id, inst_id, global, offset));
+                        }
                     }
                     InstKind::Store { addr, val, .. } => {
                         if let Some(global) = global_root(func, *addr, &addresses) {
@@ -204,11 +207,7 @@ enum Folded {
 /// scalars, so no backend ever sees an aggregate constant value.
 fn rebuild_const_aggregate(func: &mut Function, block: Block, load: Inst, leaves: &[(Vec<GepIndex>, Ty, Const)]) -> Value {
     let root_ty = func.values[func.insts[load].result.expect("folded load has a result")].ty.clone();
-    let pos = func.blocks[block]
-        .insts
-        .iter()
-        .position(|&inst| inst == load)
-        .expect("folded load is resident");
+    let pos = func.blocks[block].insts.iter().position(|&inst| inst == load).expect("folded load is resident");
     let mut chain: Option<Value> = None;
     let mut emitted: Vec<Inst> = Vec::new();
     for (path, leaf_ty, init) in leaves {
@@ -577,7 +576,11 @@ impl ModulePass for DeadModuleItems {
                 }
             }
             for block in &func.blocks {
-                if let Some(Terminator::Invoke { callee: InvokeCallee::Func(target), .. }) = &block.term {
+                if let Some(Terminator::Invoke {
+                    callee: InvokeCallee::Func(target),
+                    ..
+                }) = &block.term
+                {
                     func_calls[id].push(*target);
                 }
                 for clause in block.lpad.iter().flatten() {
@@ -605,24 +608,14 @@ impl ModulePass for DeadModuleItems {
             }
         }
 
-        let mut live_funcs: Vec<bool> = module
-            .funcs
-            .iter()
-            .map(|func| !func.local || func.weak || module.asm_roots.contains(&func.name))
-            .collect();
+        let mut live_funcs: Vec<bool> = module.funcs.iter().map(|func| !func.local || func.weak || module.asm_roots.contains(&func.name)).collect();
         // A local object in an explicit section can be referenced by a
         // linker-script-collected table (`.initcall*.init`, jump tables,
         // alternative metadata), so it is a root even without a MIR use.
         let mut live_globals: Vec<bool> = module
             .globals
             .iter()
-            .map(|global| {
-                !global.local
-                    || global.external
-                    || global.weak
-                    || global.section.is_some()
-                    || module.asm_roots.contains(&global.name)
-            })
+            .map(|global| !global.local || global.external || global.weak || global.section.is_some() || module.asm_roots.contains(&global.name))
             .collect();
         // Constructors run from `.init_array` without any MIR-level
         // reference: they are roots.
@@ -722,9 +715,10 @@ fn global_addresses(func: &Function, resident: &[bool]) -> HashMap<Value, Global
             continue;
         }
         if let InstKind::GlobalAddr { global } = inst.kind
-            && let Some(result) = inst.result {
-                addresses.insert(result, global);
-            }
+            && let Some(result) = inst.result
+        {
+            addresses.insert(result, global);
+        }
     }
     addresses
 }
@@ -845,7 +839,11 @@ fn remap_function(func: &mut Function, funcs: &[Option<Func>], globals: &[Option
         }
     }
     for block in func.blocks.iter_mut() {
-        if let Some(Terminator::Invoke { callee: InvokeCallee::Func(target), .. }) = &mut block.term {
+        if let Some(Terminator::Invoke {
+            callee: InvokeCallee::Func(target),
+            ..
+        }) = &mut block.term
+        {
             *target = funcs[target.index()].expect("live caller invokes a live function");
         }
         if let Some(clauses) = &mut block.lpad {
@@ -925,4 +923,3 @@ fn remap_home(home: &mut VarHome, globals: &[Option<Global>]) {
 
 #[cfg(test)]
 mod tests;
-

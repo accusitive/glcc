@@ -921,7 +921,6 @@ pub(crate) fn try_parse_constraint(table: &Table, constraint: &str) -> Result<Co
     let mut high = false;
     let mut reg_alt = false;
     let mut mem_alt = false;
-    let mut rest = rest;
     while let Some(first) = rest.chars().next() {
         let len = if first == 'U' {
             // `U` plus its lowercase suffix (`Ump`, `Ush`, ...).
@@ -950,9 +949,7 @@ pub(crate) fn try_parse_constraint(table: &Table, constraint: &str) -> Result<Co
                 (Some(Kind::Mem), None)
             }
             Some(LetterClass::Imm) => (Some(Kind::Imm), None),
-            Some(LetterClass::Unsupported(what)) => {
-                return Err(format!("asm constraint '{letter}' selects {what}, which is not supported"))
-            }
+            Some(LetterClass::Unsupported(what)) => return Err(format!("asm constraint '{letter}' selects {what}, which is not supported")),
             None => return Err(format!("unsupported asm constraint '{letter}'")),
         };
         if let Some(n) = n {
@@ -963,9 +960,7 @@ pub(crate) fn try_parse_constraint(table: &Table, constraint: &str) -> Result<Co
         }
         // A named register letter is the most constrained alternative;
         // register classes beat memory, memory beats immediates.
-        if k == Some(Kind::Reg) && kind != Some(Kind::Imm) {
-            kind = k;
-        } else if k.is_some() && kind.is_none() {
+        if (k == Some(Kind::Reg) && kind != Some(Kind::Imm)) || (k.is_some() && kind.is_none()) {
             kind = k;
         }
     }
@@ -1198,14 +1193,14 @@ pub fn build(block: &mir::AsmBlock, func: &mir::Function, target: Target) -> Sit
     // Area layout: one 8-byte slot per operand that crosses the call as
     // a value or an address; tied inputs share their target's slot.
     let mut offset = 0u64;
-    for i in 0..operands.len() {
-        let needs_slot = operands[i].tie.is_none() && operands[i].kind != Kind::Imm;
+    for operand in &mut operands {
+        let needs_slot = operand.tie.is_none() && operand.kind != Kind::Imm;
         if !needs_slot {
             continue;
         }
-        operands[i].slot = Some(Slot {
+        operand.slot = Some(Slot {
             offset,
-            addr: operands[i].kind == Kind::Mem,
+            addr: operand.kind == Kind::Mem,
         });
         offset += 8;
     }
@@ -1669,4 +1664,3 @@ fn expand(operand: &Operand, modifier: Option<char>, table: &Table, arch: Arch) 
 
 #[cfg(test)]
 mod tests;
-

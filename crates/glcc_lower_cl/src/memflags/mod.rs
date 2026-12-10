@@ -15,4 +15,3 @@ pub(crate) const fn notrap() -> MemFlagsData {
 
 #[cfg(test)]
 mod tests;
-

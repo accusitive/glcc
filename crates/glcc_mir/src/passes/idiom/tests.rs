@@ -21,7 +21,12 @@ fn emit(func: &mut Function, block: Block, kind: InstKind, ty: Ty) -> Value {
 }
 
 fn emit_unit(func: &mut Function, block: Block, kind: InstKind) {
-    let inst = func.insts.push(InstData { block, kind, result: None, loc: None });
+    let inst = func.insts.push(InstData {
+        block,
+        kind,
+        result: None,
+        loc: None,
+    });
     func.blocks[block].insts.push(inst);
 }
 
@@ -35,32 +40,29 @@ fn module_with_copy_loop(same: bool) -> (Module, crate::ir::Func) {
     let mut module = Module::new();
     let sig = Signature::new(vec![], Ty::Void);
     let (mut func, entry) = Function::new("f", sig);
-    let dst = emit(
-        &mut func,
-        entry,
-        InstKind::Alloca { pointee: Ty::int(8), count: 1 },
-        Ty::ptr(Ty::int(8)),
-    );
+    let dst = emit(&mut func, entry, InstKind::Alloca { pointee: Ty::int(8), count: 1 }, Ty::ptr(Ty::int(8)));
     let src = if same {
         dst
     } else {
-        emit(
-            &mut func,
-            entry,
-            InstKind::Alloca { pointee: Ty::int(8), count: 1 },
-            Ty::ptr(Ty::int(8)),
-        )
+        emit(&mut func, entry, InstKind::Alloca { pointee: Ty::int(8), count: 1 }, Ty::ptr(Ty::int(8)))
     };
     let header = func.push_block(vec![Ty::int(32)]);
     let iv = func.blocks[header].params[0];
-    func.blocks[entry].term = Some(Terminator::Br { dest: header, args: smallvec![iconst(&mut func, 32, 0)] });
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![iconst(&mut func, 32, 0)],
+    });
     let body = func.push_block(vec![]);
     let exit = func.push_block(vec![Ty::int(32)]);
     let bound = iconst(&mut func, 32, 65536);
     let cond = emit(
         &mut func,
         header,
-        InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: bound },
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: bound,
+        },
         Ty::Bool,
     );
     func.blocks[header].term = Some(Terminator::CondBr {
@@ -80,18 +82,28 @@ fn module_with_copy_loop(same: bool) -> (Module, crate::ir::Func) {
     let loaded = emit(
         &mut func,
         body,
-        InstKind::Load { addr: saddr, flags: MemFlags::plain() },
+        InstKind::Load {
+            addr: saddr,
+            flags: MemFlags::plain(),
+        },
         Ty::int(8),
     );
     let daddr = addr_of(&mut func, dst);
     emit_unit(
         &mut func,
         body,
-        InstKind::Store { addr: daddr, val: loaded, flags: MemFlags::plain() },
+        InstKind::Store {
+            addr: daddr,
+            val: loaded,
+            flags: MemFlags::plain(),
+        },
     );
     let one = iconst(&mut func, 32, 1);
     let next = emit(&mut func, body, InstKind::Add(iv, one), Ty::int(32));
-    func.blocks[body].term = Some(Terminator::Br { dest: header, args: smallvec![next] });
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![next],
+    });
     func.blocks[exit].term = Some(Terminator::Return { val: None });
     let id = module.funcs.push(func);
     (module, id)
@@ -132,18 +144,8 @@ fn nested_copy_loop_becomes_memcpy_call() {
     let mut module = Module::new();
     let sig = Signature::new(vec![], Ty::Void);
     let (mut func, entry) = Function::new("f", sig);
-    let dst = emit(
-        &mut func,
-        entry,
-        InstKind::Alloca { pointee: Ty::int(8), count: 1 },
-        Ty::ptr(Ty::int(8)),
-    );
-    let src = emit(
-        &mut func,
-        entry,
-        InstKind::Alloca { pointee: Ty::int(8), count: 1 },
-        Ty::ptr(Ty::int(8)),
-    );
+    let dst = emit(&mut func, entry, InstKind::Alloca { pointee: Ty::int(8), count: 1 }, Ty::ptr(Ty::int(8)));
+    let src = emit(&mut func, entry, InstKind::Alloca { pointee: Ty::int(8), count: 1 }, Ty::ptr(Ty::int(8)));
     let outer = func.push_block(vec![Ty::int(32)]); // [r]
     let pre_inner = func.push_block(vec![]);
     let inner = func.push_block(vec![Ty::int(32)]); // [iv]
@@ -153,12 +155,19 @@ fn nested_copy_loop_becomes_memcpy_call() {
     let exit = func.push_block(vec![]);
     let r = func.blocks[outer].params[0];
     let iv = func.blocks[inner].params[0];
-    func.blocks[entry].term = Some(Terminator::Br { dest: outer, args: smallvec![iconst(&mut func, 32, 0)] });
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: outer,
+        args: smallvec![iconst(&mut func, 32, 0)],
+    });
     let outer_bound = iconst(&mut func, 32, 30000);
     let ocond = emit(
         &mut func,
         outer,
-        InstKind::Icmp { pred: IcmpPred::Slt, lhs: r, rhs: outer_bound },
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: r,
+            rhs: outer_bound,
+        },
         Ty::Bool,
     );
     func.blocks[outer].term = Some(Terminator::CondBr {
@@ -168,12 +177,19 @@ fn nested_copy_loop_becomes_memcpy_call() {
         then_args: smallvec![],
         else_args: smallvec![],
     });
-    func.blocks[pre_inner].term = Some(Terminator::Br { dest: inner, args: smallvec![iconst(&mut func, 32, 0)] });
+    func.blocks[pre_inner].term = Some(Terminator::Br {
+        dest: inner,
+        args: smallvec![iconst(&mut func, 32, 0)],
+    });
     let bound = iconst(&mut func, 32, 65536);
     let cond = emit(
         &mut func,
         inner,
-        InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: bound },
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: bound,
+        },
         Ty::Bool,
     );
     func.blocks[inner].term = Some(Terminator::CondBr {
@@ -193,22 +209,38 @@ fn nested_copy_loop_becomes_memcpy_call() {
     let loaded = emit(
         &mut func,
         body,
-        InstKind::Load { addr: saddr, flags: MemFlags::plain() },
+        InstKind::Load {
+            addr: saddr,
+            flags: MemFlags::plain(),
+        },
         Ty::int(8),
     );
     let daddr = addr_of(&mut func, dst);
     emit_unit(
         &mut func,
         body,
-        InstKind::Store { addr: daddr, val: loaded, flags: MemFlags::plain() },
+        InstKind::Store {
+            addr: daddr,
+            val: loaded,
+            flags: MemFlags::plain(),
+        },
     );
-    func.blocks[body].term = Some(Terminator::Br { dest: inner_latch, args: smallvec![] });
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: inner_latch,
+        args: smallvec![],
+    });
     let one = iconst(&mut func, 32, 1);
     let next = emit(&mut func, inner_latch, InstKind::Add(iv, one), Ty::int(32));
-    func.blocks[inner_latch].term = Some(Terminator::Br { dest: inner, args: smallvec![next] });
+    func.blocks[inner_latch].term = Some(Terminator::Br {
+        dest: inner,
+        args: smallvec![next],
+    });
     let r_threaded = func.blocks[outer_latch].params[0];
     let rnext = emit(&mut func, outer_latch, InstKind::Add(r_threaded, one), Ty::int(32));
-    func.blocks[outer_latch].term = Some(Terminator::Br { dest: outer, args: smallvec![rnext] });
+    func.blocks[outer_latch].term = Some(Terminator::Br {
+        dest: outer,
+        args: smallvec![rnext],
+    });
     func.blocks[exit].term = Some(Terminator::Return { val: None });
     let id = module.funcs.push(func);
 

@@ -15,13 +15,14 @@ use glcc_frontend::target::Target;
 use glcc_mir::OptLevel;
 
 use super::asm::{assemble_asm_text, assemble_cmd, assemble_in_process, integrated_as_ok, merge_objects};
-use super::backend::{emit_object, Backend};
-use super::edg::{edg_backend, fe_translate, EdgBackend};
-use super::job::{has_compilable, language, warn_unused_link_inputs, Action, ErrorFormat, Flavor, Input, Job, Lang, OrderItem};
+use super::backend::{Backend, emit_object};
+use super::edg::{EdgBackend, edg_backend, fe_translate};
+use super::job::{Action, ErrorFormat, Flavor, Input, Job, Lang, OrderItem, has_compilable, language, warn_unused_link_inputs};
 use super::preprocess::{preprocess_cmd, run_preprocess};
-use super::process::{
-    emit_output, emit_stdout, fail, fmt_cmd, run_cmd, save_temp_file, stem_of, temps_dir, Ctx, Fail, Outcome, TempDir,
-};
+use super::process::{Ctx, Fail, Outcome, TempDir, emit_output, emit_stdout, fail, fmt_cmd, run_cmd, save_temp_file, stem_of, temps_dir};
+
+/// `do_compile` results: (source, object) pairs and any side outputs.
+type CompileOutputs = (Vec<(OsString, PathBuf)>, Vec<PathBuf>);
 
 /// Frontend and optimization pipeline: preprocessed C in, verified
 /// MIR plus the per-TU assembler text out. Frontend diagnostics are
@@ -122,9 +123,7 @@ pub(crate) fn lower_source_to_mir(
     // lowers vectors; the other native targets still reject them, and
     // Cranelift carries vectors and `i128` natively.
     let mut config = match backend {
-        Backend::Native if target.arch == glcc_frontend::target::Arch::X86_64 => {
-            glcc_mir::OptConfig::native_with_vectors()
-        }
+        Backend::Native if target.arch == glcc_frontend::target::Arch::X86_64 => glcc_mir::OptConfig::native_with_vectors(),
         Backend::Native => glcc_mir::OptConfig::native(),
         _ => glcc_mir::OptConfig::default(),
     };
@@ -217,7 +216,18 @@ pub(crate) fn dump_mir_source(
     full: bool,
 ) -> std::result::Result<String, ()> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (module, _) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend, true, std::env::var_os("GLCC_NO_SSE").is_some_and(|v| v == "1"))?;
+        let (module, _) = lower_source_to_mir(
+            src,
+            flavor,
+            target,
+            opt_level,
+            async_enabled,
+            lang,
+            error_format,
+            backend,
+            true,
+            std::env::var_os("GLCC_NO_SSE").is_some_and(|v| v == "1"),
+        )?;
         Ok::<String, ()>(if full {
             glcc_mir::display::dump_module_full(&module)
         } else {
@@ -295,7 +305,11 @@ fn emit_shader_source(
         glcc_mir::optimize_with(
             &mut mir_module,
             opt_level,
-            glcc_mir::OptConfig { vectorize: false, memcpy_idiom: false, ..Default::default() },
+            glcc_mir::OptConfig {
+                vectorize: false,
+                memcpy_idiom: false,
+                ..Default::default()
+            },
         );
         let errors = glcc_mir::verify::verify_module(&mir_module);
         if !errors.is_empty() {
@@ -621,7 +635,18 @@ pub(crate) fn do_emit_mir(ctx: &Ctx, job: &Job, full: bool) -> Outcome<()> {
                 if ctx.dry_run {
                     continue;
                 }
-                dump_mir_source(&text, job.flavor, job.target, job.opt_level, job.async_enabled, language(job), job.error_format, job.backend, full).map_err(|()| {
+                dump_mir_source(
+                    &text,
+                    job.flavor,
+                    job.target,
+                    job.opt_level,
+                    job.async_enabled,
+                    language(job),
+                    job.error_format,
+                    job.backend,
+                    full,
+                )
+                .map_err(|()| {
                     take_diagnostic_emitted();
                     Fail::Quiet
                 })?
@@ -664,7 +689,7 @@ fn shader_outputs(job: &Job, target: glcc_prism::ShaderTarget) -> std::result::R
         .iter()
         .map(|i| {
             let mut stem = stem_of(&job.inputs[*i].path);
-            stem.push(&format!(".{ext}"));
+            stem.push(format!(".{ext}"));
             PathBuf::from(stem)
         })
         .collect())
@@ -724,7 +749,7 @@ pub(crate) fn do_emit_shader(ctx: &Ctx, job: &Job, target: glcc_prism::ShaderTar
 /// Compile every input, pairing each with its object path: the
 /// `-c` outputs for `Compile`, temp objects (or temp assembled
 /// objects) otherwise. Returns `(source, object)` pairs in order.
-pub(crate) fn do_compile(ctx: &Ctx, job: &Job, scratch: Option<&TempDir>) -> Outcome<(Vec<(OsString, PathBuf)>, Vec<PathBuf>)> {
+pub(crate) fn do_compile(ctx: &Ctx, job: &Job, scratch: Option<&TempDir>) -> Outcome<CompileOutputs> {
     // `-c` has no persistent scratch of its own: create one when a
     // compiled input may need space for its assembler text (EDG always
     // does; C does when file-scope asm is present).
@@ -764,9 +789,10 @@ pub(crate) fn do_compile(ctx: &Ctx, job: &Job, scratch: Option<&TempDir>) -> Out
             };
             pairs.push((input.path.clone(), out));
         } else if let OrderItem::LinkArg(a) = item
-            && job.action == Action::Compile {
-                eprintln!("glcc: warning: '{}': linker input file unused because linking not done", Path::new(a).display());
-            }
+            && job.action == Action::Compile
+        {
+            eprintln!("glcc: warning: '{}': linker input file unused because linking not done", Path::new(a).display());
+        }
     }
     if ctx.dry_run {
         for item in &job.order {
@@ -816,19 +842,24 @@ pub(crate) fn do_compile(ctx: &Ctx, job: &Job, scratch: Option<&TempDir>) -> Out
                         } else {
                             (PathBuf::from(&input.path), None)
                         };
-                        assemble_in_process(asm_path.as_os_str(), &out, job.target).inspect_err(|_| {
-                            if std::env::var_os("GLCC_DUMP_FAILED_ASM").is_some() {
-                                let _ = std::fs::copy(&asm_path, "/tmp/glcc-failed.s");
-                            }
-                        }).map_err(|e| {
-                            let context = std::fs::read_to_string(&asm_path).ok().and_then(|text| {
-                                e.split_once("line ").and_then(|(_, rest)| rest.split_once(':')).and_then(|(n, _)| n.trim().parse::<usize>().ok()).and_then(|n| text.lines().nth(n.saturating_sub(1)).map(|l| format!("| {l}")))
-                            }).unwrap_or_default();
-                            fail(format!(
-                                "assembling '{}' failed:\n{e}\n{context}",
-                                Path::new(&input.path).display()
-                            ))
-                        })?;
+                        assemble_in_process(asm_path.as_os_str(), &out, job.target)
+                            .inspect_err(|_| {
+                                if std::env::var_os("GLCC_DUMP_FAILED_ASM").is_some() {
+                                    let _ = std::fs::copy(&asm_path, "/tmp/glcc-failed.s");
+                                }
+                            })
+                            .map_err(|e| {
+                                let context = std::fs::read_to_string(&asm_path)
+                                    .ok()
+                                    .and_then(|text| {
+                                        e.split_once("line ")
+                                            .and_then(|(_, rest)| rest.split_once(':'))
+                                            .and_then(|(n, _)| n.trim().parse::<usize>().ok())
+                                            .and_then(|n| text.lines().nth(n.saturating_sub(1)).map(|l| format!("| {l}")))
+                                    })
+                                    .unwrap_or_default();
+                                fail(format!("assembling '{}' failed:\n{e}\n{context}", Path::new(&input.path).display()))
+                            })?;
                         drop(temp);
                         produced.push((input.path.clone(), out));
                         continue;
@@ -883,4 +914,3 @@ pub(crate) fn do_compile(ctx: &Ctx, job: &Job, scratch: Option<&TempDir>) -> Out
     }
     Ok((produced, asm_objects))
 }
-

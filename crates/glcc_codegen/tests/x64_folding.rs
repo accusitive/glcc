@@ -201,7 +201,7 @@ b0:
 #[test]
 fn rematerializes_symbol_addresses_and_constants_only() {
     use glcc_codegen::isa::TargetIsa;
-    use glcc_codegen::machine::{MemOperand, MInst, Operand, Reg, RelocKind, SymOperand, SymTarget, VReg, Width};
+    use glcc_codegen::machine::{MInst, MemOperand, Operand, Reg, RelocKind, SymOperand, SymTarget, VReg, Width};
     use glcc_codegen::x64::X64_ISA;
     use glcc_codegen::x64::tables::{Op, op_id};
 
@@ -211,7 +211,11 @@ fn rematerializes_symbol_addresses_and_constants_only() {
         index: None,
         scale: 0,
         disp: 0,
-        sym: Some(SymOperand { target: SymTarget::Named("g"), reloc: RelocKind::PcRel32, addend: 0 }),
+        sym: Some(SymOperand {
+            target: SymTarget::Named("g"),
+            reloc: RelocKind::PcRel32,
+            addend: 0,
+        }),
     });
     let address = MInst::new(op_id(Op::Lea), Width::W64, vec![dst.clone(), sym]);
     assert!(X64_ISA.rematerialize(&address).is_some(), "a symbol address recomputes anywhere");
@@ -219,7 +223,13 @@ fn rematerializes_symbol_addresses_and_constants_only() {
     let immediate = MInst::new(op_id(Op::MovRI), Width::W32, vec![dst.clone(), Operand::Imm(7)]);
     assert!(X64_ISA.rematerialize(&immediate).is_some(), "a constant recomputes anywhere");
 
-    let based = Operand::Mem(MemOperand { base: Some(Reg::V(VReg(1))), index: None, scale: 0, disp: 0, sym: None });
+    let based = Operand::Mem(MemOperand {
+        base: Some(Reg::V(VReg(1))),
+        index: None,
+        scale: 0,
+        disp: 0,
+        sym: None,
+    });
     let dependent = MInst::new(op_id(Op::Lea), Width::W64, vec![dst, based]);
     assert!(X64_ISA.rematerialize(&dependent).is_none(), "a register base is not free to recompute");
 }

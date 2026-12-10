@@ -306,11 +306,7 @@ fn lower_ty_debug(
     }
     if let Ty::BitInt { width, signed } = ty {
         let size = fe::layout::bitint_size(*width);
-        let encoding = if *signed {
-            mir::BaseEncoding::Signed
-        } else {
-            mir::BaseEncoding::Unsigned
-        };
+        let encoding = if *signed { mir::BaseEncoding::Signed } else { mir::BaseEncoding::Unsigned };
         // Clang names the DIE after the declared precision, and marks
         // the padding when the storage is wider than that precision.
         let name = format!("{}_BitInt({width})", if *signed { "" } else { "unsigned " });

@@ -50,13 +50,8 @@ impl Backend {
     /// Comma-separated list of compiled-in backends, for diagnostics.
     pub fn enabled_names() -> String {
         let names: Vec<&str> = registry().iter().map(|backend| backend.name()).collect();
-        if names.is_empty() {
-            "none".to_string()
-        } else {
-            names.join(", ")
-        }
+        if names.is_empty() { "none".to_string() } else { names.join(", ") }
     }
-
 }
 
 /// The backends this driver offers.

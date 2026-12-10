@@ -25,9 +25,10 @@ impl FunctionPass for DeadCodeElim {
                 continue;
             }
             if let Some(result) = inst.result
-                && counts.get(result.index()).copied().unwrap_or(0) == 0 {
-                    dead.push(id);
-                }
+                && counts.get(result.index()).copied().unwrap_or(0) == 0
+            {
+                dead.push(id);
+            }
         }
         if dead.is_empty() {
             return false;

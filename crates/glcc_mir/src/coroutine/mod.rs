@@ -249,9 +249,10 @@ fn lower_body(resume: &mut Function, result_ty: &Ty, handle_ty: &Ty, free: Exter
     let mut allocas: Vec<(Inst, Value, Ty, u64)> = Vec::new();
     for (inst, data) in resume.insts.iter_enumerated() {
         if let InstKind::Alloca { pointee, count } = &data.kind
-            && let Some(val) = data.result {
-                allocas.push((inst, val, pointee.clone(), *count));
-            }
+            && let Some(val) = data.result
+        {
+            allocas.push((inst, val, pointee.clone(), *count));
+        }
     }
 
     // Which values must survive each suspension: the live set right
@@ -864,4 +865,3 @@ fn build_start(module: &mut Module, id: Func, resume_id: Func, alloc: Extern, la
 
 #[cfg(test)]
 mod tests;
-

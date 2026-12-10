@@ -100,21 +100,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let from = self.expr_value(module, func, frame, funcs, externs, globals, inner);
                 self.convert(func, frame, from, from_ty, ty)
             }
-            fe::check::CheckedExprKind::Unary(op, inner) => self.lower_unary(
-                module, func, frame, funcs, externs, globals, expr, op, inner, mir_ty,
-            ),
-            fe::check::CheckedExprKind::Binary(op, lhs, rhs) => self.lower_binary(
-                module, func, frame, funcs, externs, globals, expr, op, lhs, rhs, mir_ty,
-            ),
-            fe::check::CheckedExprKind::Assign(fe::parse::AssignOp::Assign, lhs, rhs) => self.lower_assign(
-                module, func, frame, funcs, externs, globals, lhs, rhs,
-            ),
-            fe::check::CheckedExprKind::CompoundAssign { op, lhs, rhs, op_ty, rhs_ty } => self.lower_compound_assign(
-                module, func, frame, funcs, externs, globals, expr, op, lhs, rhs, op_ty, rhs_ty,
-            ),
-            fe::check::CheckedExprKind::Call { func: callee, args } => self.lower_call(
-                module, func, frame, funcs, externs, globals, expr, callee, args, mir_ty,
-            ),
+            fe::check::CheckedExprKind::Unary(op, inner) => self.lower_unary(module, func, frame, funcs, externs, globals, expr, op, inner, mir_ty),
+            fe::check::CheckedExprKind::Binary(op, lhs, rhs) => self.lower_binary(module, func, frame, funcs, externs, globals, expr, op, lhs, rhs, mir_ty),
+            fe::check::CheckedExprKind::Assign(fe::parse::AssignOp::Assign, lhs, rhs) => self.lower_assign(module, func, frame, funcs, externs, globals, lhs, rhs),
+            fe::check::CheckedExprKind::CompoundAssign { op, lhs, rhs, op_ty, rhs_ty } => {
+                self.lower_compound_assign(module, func, frame, funcs, externs, globals, expr, op, lhs, rhs, op_ty, rhs_ty)
+            }
+            fe::check::CheckedExprKind::Call { func: callee, args } => self.lower_call(module, func, frame, funcs, externs, globals, expr, callee, args, mir_ty),
             fe::check::CheckedExprKind::Await(inner) => {
                 // The handle is any expression (typically an async
                 // call, but a stored `_Future(T)` works too); evaluate
@@ -129,12 +121,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     self.emit(func, frame, mir::InstKind::Await { fut }, mir_ty)
                 }
             }
-            fe::check::CheckedExprKind::Ternary { cond, then, els } => self.lower_ternary(
-                module, func, frame, funcs, externs, globals, expr, cond, then, els, mir_ty,
-            ),
-            fe::check::CheckedExprKind::Elvis { cond, els } => self.lower_elvis(
-                module, func, frame, funcs, externs, globals, expr, cond, els, mir_ty,
-            ),
+            fe::check::CheckedExprKind::Ternary { cond, then, els } => self.lower_ternary(module, func, frame, funcs, externs, globals, expr, cond, then, els, mir_ty),
+            fe::check::CheckedExprKind::Elvis { cond, els } => self.lower_elvis(module, func, frame, funcs, externs, globals, expr, cond, els, mir_ty),
             fe::check::CheckedExprKind::Member {
                 bitfield: Some((bit, width)),
                 decl_ty,
@@ -200,15 +188,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let (addr, _) = self.place(module, func, frame, funcs, externs, globals, ap);
                 self.emit(func, frame, mir::InstKind::VaArg { ap: addr }, mir_ty)
             }
-            fe::check::CheckedExprKind::Shuffle { args } => self.lower_shuffle(
-                module, func, frame, funcs, externs, globals, expr, args, mir_ty,
-            ),
-            fe::check::CheckedExprKind::ShuffleVector { args, indices } => self.lower_shuffle_vector(
-                module, func, frame, funcs, externs, globals, args, indices, mir_ty,
-            ),
-            fe::check::CheckedExprKind::Altivec { op, args, aux } => self.lower_altivec(
-                module, func, frame, funcs, externs, globals, *op, args, *aux, mir_ty,
-            ),
+            fe::check::CheckedExprKind::Shuffle { args } => self.lower_shuffle(module, func, frame, funcs, externs, globals, expr, args, mir_ty),
+            fe::check::CheckedExprKind::ShuffleVector { args, indices } => self.lower_shuffle_vector(module, func, frame, funcs, externs, globals, args, indices, mir_ty),
+            fe::check::CheckedExprKind::Altivec { op, args, aux } => self.lower_altivec(module, func, frame, funcs, externs, globals, *op, args, *aux, mir_ty),
             fe::check::CheckedExprKind::StmtExpr { items } => {
                 // GNU statement expression: lower items in order like
                 // a block; the value is the trailing expression
@@ -293,24 +275,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::CheckedExprKind::ConstantP(b) => self.iconst(func, int_bits(&mir_ty), i128::from(*b)),
             fe::check::CheckedExprKind::ObjectSize(types_0_1) => self.iconst(func, int_bits(&mir_ty), if *types_0_1 { -1 } else { 0 }),
             fe::check::CheckedExprKind::ClassifyType(code) => self.iconst(func, int_bits(&mir_ty), i128::from(*code)),
-            fe::check::CheckedExprKind::FpClass { op, arg } => {
-                self.lower_fp_class(module, func, frame, funcs, externs, globals, op, arg, &mir_ty)
-            }
-            fe::check::CheckedExprKind::FpClassify { codes, arg } => {
-                self.lower_fp_classify(module, func, frame, funcs, externs, globals, codes, arg, &mir_ty)
-            }
-            fe::check::CheckedExprKind::Atomic { op, args } => {
-                self.lower_atomic(module, func, frame, funcs, externs, globals, op, args, &expr.ty, &mir_ty)
-            }
-            fe::check::CheckedExprKind::Ia32 { op, args } => {
-                self.lower_ia32(module, func, frame, funcs, externs, globals, op, args, &expr.ty)
-            }
+            fe::check::CheckedExprKind::FpClass { op, arg } => self.lower_fp_class(module, func, frame, funcs, externs, globals, op, arg, &mir_ty),
+            fe::check::CheckedExprKind::FpClassify { codes, arg } => self.lower_fp_classify(module, func, frame, funcs, externs, globals, codes, arg, &mir_ty),
+            fe::check::CheckedExprKind::Atomic { op, args } => self.lower_atomic(module, func, frame, funcs, externs, globals, op, args, &expr.ty, &mir_ty),
+            fe::check::CheckedExprKind::Ia32 { op, args } => self.lower_ia32(module, func, frame, funcs, externs, globals, op, args, &expr.ty),
             fe::check::CheckedExprKind::Overflow { op, lhs, rhs, res, res_ty } => {
                 self.lower_overflow(module, func, frame, funcs, externs, globals, op, lhs, rhs, res, res_ty, &mir_ty)
             }
-            fe::check::CheckedExprKind::Alloca { size } => {
-                self.lower_alloca(module, func, frame, funcs, externs, globals, size)
-            }
+            fe::check::CheckedExprKind::Alloca { size } => self.lower_alloca(module, func, frame, funcs, externs, globals, size),
             fe::check::CheckedExprKind::FrameAddress { level, returns_address } => {
                 // [%rbp] holds the caller's frame pointer and [%rbp + 8]
                 // the return address, so level N walks N links. GCC
@@ -446,7 +418,11 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     self.emit(
                         func,
                         frame,
-                        mir::InstKind::ShuffleVector { lhs: base_val, rhs: base_val, lanes: lanes.iter().copied().collect() },
+                        mir::InstKind::ShuffleVector {
+                            lhs: base_val,
+                            rhs: base_val,
+                            lanes: lanes.iter().copied().collect(),
+                        },
                         mir_ty,
                     )
                 }
@@ -470,7 +446,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                         None => i as u8,
                     })
                     .collect();
-                let combined = self.emit(func, frame, mir::InstKind::ShuffleVector { lhs: old, rhs: rhs_val, lanes: mask }, base_ty.clone());
+                let combined = self.emit(
+                    func,
+                    frame,
+                    mir::InstKind::ShuffleVector {
+                        lhs: old,
+                        rhs: rhs_val,
+                        lanes: mask,
+                    },
+                    base_ty.clone(),
+                );
                 self.store(func, frame, base_addr, combined, access_volatile(base, &self.sema.decls));
                 combined
             }
@@ -489,5 +474,4 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             other => todo!("expression lowering for {other:?}"),
         }
     }
-
 }

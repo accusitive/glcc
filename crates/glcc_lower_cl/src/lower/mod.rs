@@ -114,7 +114,14 @@ pub fn lower_module_selected<M: Module>(
 /// text to `asm_text`. The driver assembles it into the TU's `.s`.
 /// Returns the 32-bit (`__ptr32`) address patches the object driver
 /// must apply itself.
-pub fn lower_module_collecting<M: Module>(mir_module: &mir::Module, clif: &mut M, target: Target, asm_text: &mut String, unwind: &mut Vec<WinUnwindEntry>, eh: &mut Vec<FuncEh>) -> Vec<NarrowReloc> {
+pub fn lower_module_collecting<M: Module>(
+    mir_module: &mir::Module,
+    clif: &mut M,
+    target: Target,
+    asm_text: &mut String,
+    unwind: &mut Vec<WinUnwindEntry>,
+    eh: &mut Vec<FuncEh>,
+) -> Vec<NarrowReloc> {
     lower_module_collecting_with_ids(mir_module, clif, target, asm_text, unwind, eh).1
 }
 
@@ -181,7 +188,9 @@ pub(crate) fn lower_module_impl<M: Module>(
     for (id, func) in mir_module.funcs.iter_enumerated() {
         let sig = abi::clif_signature(&layouts[&id], target.call_conv());
         let linkage = definition_linkage(func.local, func.weak);
-        let clif_id = clif.declare_function(&func.name, linkage, &sig).unwrap_or_else(|e| panic!("cannot declare {}: {e}", func.name));
+        let clif_id = clif
+            .declare_function(&func.name, linkage, &sig)
+            .unwrap_or_else(|e| panic!("cannot declare {}: {e}", func.name));
         ids.insert(id, clif_id);
     }
     // Imports for declared externs use plain named-only signatures;
@@ -233,16 +242,18 @@ pub(crate) fn lower_module_impl<M: Module>(
                 }
             }
             if let Some(mir::Terminator::Invoke { callee, .. }) = &block.term
-                && let mir::InvokeCallee::Extern(target) = callee {
-                    used_externs.insert(*target);
-                }
+                && let mir::InvokeCallee::Extern(target) = callee
+            {
+                used_externs.insert(*target);
+            }
         }
         // The Itanium personality is meaningless where the calling
         // convention has no exceptional return edge (Windows fastcall):
         // referring to it would leave an undefined `__gxx_personality_v0`
         // for the MSVC linker.
         if let Some(personality) = func.personality
-            && target.call_conv().supports_exceptions() {
+            && target.call_conv().supports_exceptions()
+        {
             used_externs.insert(personality);
         }
     }
@@ -295,9 +306,10 @@ pub(crate) fn lower_module_impl<M: Module>(
     let mut narrow = Vec::new();
     for (id, global) in mir_module.globals.iter_enumerated() {
         if let Some(&did) = data_ids.get(&id)
-            && define_data(&global.name) {
-                define_global(global, did, &data_ids, &ids, &extern_ids, clif, &mut narrow);
-            }
+            && define_data(&global.name)
+        {
+            define_global(global, did, &data_ids, &ids, &extern_ids, clif, &mut narrow);
+        }
     }
     if let Some(debug) = debug.as_deref_mut() {
         for (id, global) in mir_module.globals.iter_enumerated() {
@@ -457,4 +469,3 @@ fn uses_f128(mir_module: &mir::Module) -> bool {
 /// one load/store pair per 16 bytes. Smaller copies keep the inline
 /// sequence to avoid call overhead on common small aggregates.
 const LIBC_COPY_THRESHOLD: u64 = 256;
-

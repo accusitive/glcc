@@ -8,7 +8,7 @@ use glcc_frontend::target::{Arch, Os, Target};
 
 use super::env::{link_driver, link_driver_implies_target, tool_available};
 use super::job::Job;
-use super::process::{fail, run_cmd, Ctx, Outcome};
+use super::process::{Ctx, Outcome, fail, run_cmd};
 
 /// Assembles GAS-syntax text with the built-in glasm assembler
 /// (`-fintegrated-as`) into the object format `target` uses: ELF on
@@ -16,8 +16,7 @@ use super::process::{fail, run_cmd, Ctx, Outcome};
 /// can fall back to the external assembler.
 pub(crate) fn assemble_in_process(input: &OsStr, output: &Path, target: Target) -> Result<(), String> {
     let arch = integrated_as_arch(target).ok_or_else(|| format!("glasm has no assembler for {}", target.triple()))?;
-    let src = std::fs::read_to_string(input)
-        .map_err(|e| format!("cannot read '{}': {e}", Path::new(input).display()))?;
+    let src = std::fs::read_to_string(input).map_err(|e| format!("cannot read '{}': {e}", Path::new(input).display()))?;
     #[cfg(feature = "inline-asm")]
     let assembled = if target.os == Os::Windows || target.os == Os::Xenon {
         glasm::gas::assemble_to_coff(&src, arch)
@@ -25,15 +24,12 @@ pub(crate) fn assemble_in_process(input: &OsStr, output: &Path, target: Target) 
         glasm::gas::assemble_to_elf(&src, arch)
     };
     #[cfg(not(feature = "inline-asm"))]
-    let assembled: Result<Vec<u8>, Vec<glasm::AsmError>> = Err(vec![glasm::AsmError { line: 0, msg: "the integrated assembler is disabled in this build (glcc `inline-asm` feature)".to_string() }]);
-    let bytes = assembled.map_err(|errs| {
-        errs.iter()
-            .map(|e| format!("line {}: {}", e.line, e.msg))
-            .collect::<Vec<_>>()
-            .join("\n")
-    })?;
-    std::fs::write(output, bytes)
-        .map_err(|e| format!("cannot write '{}': {e}", output.display()))
+    let assembled: Result<Vec<u8>, Vec<glasm::AsmError>> = Err(vec![glasm::AsmError {
+        line: 0,
+        msg: "the integrated assembler is disabled in this build (glcc `inline-asm` feature)".to_string(),
+    }]);
+    let bytes = assembled.map_err(|errs| errs.iter().map(|e| format!("line {}: {}", e.line, e.msg)).collect::<Vec<_>>().join("\n"))?;
+    std::fs::write(output, bytes).map_err(|e| format!("cannot write '{}': {e}", output.display()))
 }
 
 /// The glasm architecture for a target, if the integrated assembler
@@ -70,9 +66,10 @@ pub(crate) fn integrated_as_ok(job: &Job) -> bool {
 /// preprocessing step needs a full driver).
 fn assembler_for(job: &Job) -> Option<OsString> {
     if let Some(as_) = std::env::var_os("GLCC_AS")
-        && !as_.is_empty() {
-            return Some(as_);
-        }
+        && !as_.is_empty()
+    {
+        return Some(as_);
+    }
     if job.target.is_native() {
         return tool_available("as").then(|| OsString::from("as"));
     }
@@ -89,21 +86,20 @@ pub(crate) fn assemble_cmd(job: &Job, input: &OsStr, output: &Path) -> (OsString
         // fallback keeps the signature honest for diagnostics.
         return (OsString::from("glasm-integrated"), Vec::new());
     }
-    if !preprocessed
-        && let Some(prog) = assembler_for(job) {
-            let mut args = Vec::new();
-            for p in &job.as_args {
-                // `-Wa,a,b` arrives comma-joined; the assembler wants
-                // the options as separate arguments.
-                for flag in p.to_string_lossy().split(',') {
-                    args.push(OsString::from(flag));
-                }
+    if !preprocessed && let Some(prog) = assembler_for(job) {
+        let mut args = Vec::new();
+        for p in &job.as_args {
+            // `-Wa,a,b` arrives comma-joined; the assembler wants
+            // the options as separate arguments.
+            for flag in p.to_string_lossy().split(',') {
+                args.push(OsString::from(flag));
             }
-            args.push(OsString::from("-o"));
-            args.push(output.as_os_str().to_os_string());
-            args.push(input.to_os_string());
-            return (prog, args);
         }
+        args.push(OsString::from("-o"));
+        args.push(output.as_os_str().to_os_string());
+        args.push(input.to_os_string());
+        return (prog, args);
+    }
     let mut args = vec![OsString::from("-c")];
     if !link_driver_implies_target(&job.target) {
         args.extend(job.target_args());
@@ -130,8 +126,7 @@ pub(crate) fn assemble_asm_text(ctx: &Ctx, job: &Job, text: &str, stem: &str, di
     }
     std::fs::write(&s_path, text).map_err(|e| fail(format!("cannot write '{}': {e}", s_path.display())))?;
     if integrated_as_ok(job) {
-        assemble_in_process(s_path.as_os_str(), &o_path, job.target)
-            .map_err(|e| fail(format!("assembling '{}' failed:\n{e}", s_path.display())))?;
+        assemble_in_process(s_path.as_os_str(), &o_path, job.target).map_err(|e| fail(format!("assembling '{}' failed:\n{e}", s_path.display())))?;
         if let Some(dir) = std::env::var_os("GLCC_ASMOBJ_DUMP") {
             let _ = std::fs::copy(&o_path, std::path::Path::new(&dir).join(format!("{stem}.o")));
         }
@@ -157,11 +152,7 @@ pub(crate) fn assemble_asm_text(ctx: &Ctx, job: &Job, text: &str, stem: &str, di
 pub(crate) fn globalize_asm_labels(primary: &[u8], text: &str) -> String {
     use object::{Object, ObjectSymbol};
     let Ok(file) = object::File::parse(primary) else { return text.to_string() };
-    let undefined: std::collections::HashSet<&str> = file
-        .symbols()
-        .filter(|sym| sym.is_undefined())
-        .filter_map(|sym| sym.name().ok())
-        .collect();
+    let undefined: std::collections::HashSet<&str> = file.symbols().filter(|sym| sym.is_undefined()).filter_map(|sym| sym.name().ok()).collect();
     if undefined.is_empty() {
         return text.to_string();
     }
@@ -169,10 +160,7 @@ pub(crate) fn globalize_asm_labels(primary: &[u8], text: &str) -> String {
     for line in text.lines() {
         let line = line.trim();
         let Some(name) = line.strip_suffix(':') else { continue };
-        if !name.is_empty()
-            && undefined.contains(name)
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$'))
-        {
+        if !name.is_empty() && undefined.contains(name) && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '$')) {
             globals.push(name.to_string());
         }
     }
@@ -271,7 +259,7 @@ pub(crate) fn merge_objects(ctx: &Ctx, job: &Job, primary: &Path, extra: &Path) 
             .unwrap();
         if !out.status.success() {
             let _ = std::fs::remove_file(&global_primary);
-        let _ = std::fs::remove_file(&global_extra);
+            let _ = std::fs::remove_file(&global_extra);
             let err = String::from_utf8_lossy(&out.stderr);
             return Err(fail(format!("globalizing asm-referenced symbols failed:\n{}", err.trim_end())));
         }
@@ -323,7 +311,8 @@ pub(crate) fn merge_objects(ctx: &Ctx, job: &Job, primary: &Path, extra: &Path) 
         }
         localize.push(tmp.as_os_str().to_os_string());
         let out = run_cmd(ctx, &target_binutils(&job.target, "objcopy"), &localize)
-            .map_err(|e| fail(format!("cannot run objcopy: {e}")))?.unwrap();
+            .map_err(|e| fail(format!("cannot run objcopy: {e}")))?
+            .unwrap();
         if !out.status.success() {
             let _ = std::fs::remove_file(&tmp);
             let err = String::from_utf8_lossy(&out.stderr);
@@ -340,4 +329,3 @@ pub(crate) fn merge_objects(ctx: &Ctx, job: &Job, primary: &Path, extra: &Path) 
     }
     result
 }
-

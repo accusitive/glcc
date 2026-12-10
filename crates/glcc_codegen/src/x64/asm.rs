@@ -36,7 +36,7 @@ pub(super) fn select_asm(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let is_goto = !block.labels.is_empty();
     let unique = crate::asm::next_site();
 
-    let mut plan = crate::asm::plan_x86_64(block, mir, sel.module);
+    let plan = crate::asm::plan_x86_64(block, mir, sel.module);
 
     // Probe: render the template with stand-in registers (real pregs
     // where a constraint pins one) and let glasm reject anything it
@@ -54,12 +54,10 @@ pub(super) fn select_asm(sel: &mut FuncSel, mir: &Function, inst: Inst) {
                 // with its (section, offset) pair; normalise both to the
                 // latter. A label in `.text` lands inside the enclosing
                 // function, everything else in a side section.
-                let local = rel.local.clone().or_else(|| {
-                    rel.sym
-                        .strip_prefix("<section ")
-                        .and_then(|s| s.strip_suffix('>'))
-                        .map(|s| (s.to_string(), 0))
-                });
+                let local = rel
+                    .local
+                    .clone()
+                    .or_else(|| rel.sym.strip_prefix("<section ").and_then(|s| s.strip_suffix('>')).map(|s| (s.to_string(), 0)));
                 // Local labels are section-relative data, not callable
                 // symbols: use PC32 rather than PLT32 so the linker keeps
                 // them relative to their section.
@@ -72,17 +70,33 @@ pub(super) fn select_asm(sel: &mut FuncSel, mir: &Function, inst: Inst) {
                 };
                 if let Some(local) = local {
                     return (
-                        crate::machine::AsmSymReloc { offset: rel.offset, size: rel.size, pcrel: rel.pcrel, addend: rel.addend, local: Some(local), sym: rel.sym.clone() },
-                        crate::machine::SymOperand { target: crate::machine::SymTarget::Named(FRAG_LOCAL), reloc, addend: 0 },
+                        crate::machine::AsmSymReloc {
+                            offset: rel.offset,
+                            size: rel.size,
+                            pcrel: rel.pcrel,
+                            addend: rel.addend,
+                            local: Some(local),
+                            sym: rel.sym.clone(),
+                        },
+                        crate::machine::SymOperand {
+                            target: crate::machine::SymTarget::Named(FRAG_LOCAL),
+                            reloc,
+                            addend: 0,
+                        },
                     );
                 }
                 // Symbols the module does not declare (GCC asm may
                 // reference undeclared externs) become lazy externs.
-                let target = find_module_sym(sel.module, &rel.sym).unwrap_or_else(|| {
-                    crate::machine::SymTarget::Named(Box::leak(rel.sym.clone().into_boxed_str()))
-                });
+                let target = find_module_sym(sel.module, &rel.sym).unwrap_or_else(|| crate::machine::SymTarget::Named(Box::leak(rel.sym.clone().into_boxed_str())));
                 (
-                    crate::machine::AsmSymReloc { offset: rel.offset, size: rel.size, pcrel: rel.pcrel, addend: rel.addend, local: None, sym: rel.sym.clone() },
+                    crate::machine::AsmSymReloc {
+                        offset: rel.offset,
+                        size: rel.size,
+                        pcrel: rel.pcrel,
+                        addend: rel.addend,
+                        local: None,
+                        sym: rel.sym.clone(),
+                    },
                     crate::machine::SymOperand { target, reloc, addend: 0 },
                 )
             };
@@ -110,13 +124,21 @@ pub(super) fn select_asm(sel: &mut FuncSel, mir: &Function, inst: Inst) {
                 .collect();
             let text_symbols: Vec<crate::machine::AsmSideSymbol> = text_symbols
                 .into_iter()
-                .map(|sym| crate::machine::AsmSideSymbol { name: sym.name, value: sym.value, global: sym.global, weak: sym.weak })
+                .map(|sym| crate::machine::AsmSideSymbol {
+                    name: sym.name,
+                    value: sym.value,
+                    global: sym.global,
+                    weak: sym.weak,
+                })
                 .collect();
             (resolved, sides, text_symbols)
         }
-        Err(reason) => panic!("glcc native backend: inline asm cannot be lowered: {reason}
+        Err(reason) => panic!(
+            "glcc native backend: inline asm cannot be lowered: {reason}
 TEMPLATE:
-{}", block.template),
+{}",
+            block.template
+        ),
     };
 
     let mut ops: smallvec::SmallVec<[Operand; 4]> = smallvec::smallvec![];
@@ -230,7 +252,12 @@ TEMPLATE:
         side_sections,
         text_symbols: text_symbols
             .into_iter()
-            .map(|sym| crate::machine::AsmSideSymbol { name: sym.name, value: sym.value, global: sym.global, weak: sym.weak })
+            .map(|sym| crate::machine::AsmSideSymbol {
+                name: sym.name,
+                value: sym.value,
+                global: sym.global,
+                weak: sym.weak,
+            })
             .collect(),
         func_name: mir.name.clone(),
     }));

@@ -1,9 +1,9 @@
 //! Macro expansion, conditionals, and `.rept`/`.irp` — the textual
 //! preprocessing stage that runs before statement parsing.
 
-use super::lexer::{lex_line, split_statements};
-use super::labels::NumLabels;
 use super::cursor::GToks;
+use super::labels::NumLabels;
+use super::lexer::{lex_line, split_statements};
 use super::{LexMode, gas_reg_number};
 use crate::expr::{EvalCtx, RValue, SymLookup, SymbolVal};
 use crate::parse::ParseError;
@@ -36,6 +36,8 @@ enum PPStop {
 
 type PPResult<T> = Result<T, PPStop>;
 
+type CollectedMacro = (String, Vec<(String, Option<String>)>, bool, Vec<String>, usize);
+
 fn fatal(line: u32, msg: impl Into<String>) -> PPStop {
     PPStop::Fatal(line, msg.into())
 }
@@ -58,7 +60,10 @@ fn fold_here(e: crate::expr::Expr) -> crate::expr::Expr {
     use crate::expr::Expr;
     match e {
         Expr::Here | Expr::SectStart => Expr::Int(0),
-        Expr::Mod { kind, inner } => Expr::Mod { kind, inner: Box::new(fold_here(*inner)) },
+        Expr::Mod { kind, inner } => Expr::Mod {
+            kind,
+            inner: Box::new(fold_here(*inner)),
+        },
         Expr::Add(a, b) => Expr::Add(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
         Expr::Sub(a, b) => Expr::Sub(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
         Expr::Mul(a, b) => Expr::Mul(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
@@ -70,7 +75,11 @@ fn fold_here(e: crate::expr::Expr) -> crate::expr::Expr {
         Expr::Xor(a, b) => Expr::Xor(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
         Expr::Neg(a) => Expr::Neg(Box::new(fold_here(*a))),
         Expr::BitNot(a) => Expr::BitNot(Box::new(fold_here(*a))),
-        Expr::Cmp { op, l, r } => Expr::Cmp { op, l: Box::new(fold_here(*l)), r: Box::new(fold_here(*r)) },
+        Expr::Cmp { op, l, r } => Expr::Cmp {
+            op,
+            l: Box::new(fold_here(*l)),
+            r: Box::new(fold_here(*r)),
+        },
         Expr::LogAnd(a, b) => Expr::LogAnd(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
         Expr::LogOr(a, b) => Expr::LogOr(Box::new(fold_here(*a)), Box::new(fold_here(*b))),
         other => other,
@@ -122,9 +131,14 @@ impl Preproc {
                 if std::env::var_os("GLCC_DUMP_FAILED_ASM").is_some()
                     && let Ok(existing) = std::fs::read_to_string("/tmp/glcc-failed.s")
                 {
-                    let _ = std::fs::write("/tmp/glcc-pp-out.s", format!("{msg}
+                    let _ = std::fs::write(
+                        "/tmp/glcc-pp-out.s",
+                        format!(
+                            "{msg}
 --- at line {line} of:
-{existing}"));
+{existing}"
+                        ),
+                    );
                 }
                 Err(vec![ParseError { line, msg }])
             }
@@ -154,9 +168,10 @@ impl Preproc {
                         let parent_active = conds[..conds.len().saturating_sub(1)].iter().all(|(a, _)| *a);
                         if let Some(frame) = conds.last_mut()
                             && parent_active
-                            && !frame.1 {
-                                *frame = (true, true);
-                            }
+                            && !frame.1
+                        {
+                            *frame = (true, true);
+                        }
                     }
                     Some("elseif" | "elif") => {
                         // Outer frames active and nothing taken yet: the
@@ -166,10 +181,11 @@ impl Preproc {
                         let parent_active = conds[..conds.len().saturating_sub(1)].iter().all(|(a, _)| *a);
                         if parent_active
                             && let Some(frame) = conds.last_mut()
-                            && !frame.1 {
-                                let taken = self.eval_cond("if", code.trim()[word.unwrap().len() + 1..].trim(), line)?;
-                                *frame = (taken, taken);
-                            }
+                            && !frame.1
+                        {
+                            let taken = self.eval_cond("if", code.trim()[word.unwrap().len() + 1..].trim(), line)?;
+                            *frame = (taken, taken);
+                        }
                     }
                     Some("endif") => {
                         conds.pop();
@@ -191,8 +207,13 @@ impl Preproc {
                 continue;
             }
             match word.as_deref() {
-                Some(name) if matches!(name, "if" | "ifdef" | "ifndef" | "ifb" | "ifnb" | "ifc" | "ifnc" | "ifeq" | "ifne" | "iflt" | "ifle" | "ifgt" | "ifge") => {
-                    let taken = self.eval_cond(&name, code.trim()[name.len() + 1..].trim(), line)?;
+                Some(name)
+                    if matches!(
+                        name,
+                        "if" | "ifdef" | "ifndef" | "ifb" | "ifnb" | "ifc" | "ifnc" | "ifeq" | "ifne" | "iflt" | "ifle" | "ifgt" | "ifge"
+                    ) =>
+                {
+                    let taken = self.eval_cond(name, code.trim()[name.len() + 1..].trim(), line)?;
                     conds.push((taken, taken));
                     i += 1;
                 }
@@ -234,8 +255,7 @@ impl Preproc {
                 }
                 Some("include") => {
                     let path = include_path(&code, line)?;
-                    let text = std::fs::read_to_string(&path)
-                        .map_err(|e| fatal(line, format!("cannot read `.include' file `{path}': {e}")))?;
+                    let text = std::fs::read_to_string(&path).map_err(|e| fatal(line, format!("cannot read `.include' file `{path}': {e}")))?;
                     let text = super::lexer::strip_block_comments(&text);
                     let included: Vec<PPLine> = text.lines().map(|l| (l.to_string(), line)).collect();
                     match self.process(included, depth + 1) {
@@ -276,10 +296,7 @@ impl Preproc {
                     let (sym, items) = self.parse_irp(&header, line)?;
                     let mut reps = Vec::new();
                     for item in items {
-                        let rep: Vec<PPLine> = body
-                            .iter()
-                            .map(|(text, l)| (substitute(text, &[(sym.clone(), item.clone())], self.counter), *l))
-                            .collect();
+                        let rep: Vec<PPLine> = body.iter().map(|(text, l)| (substitute(text, &[(sym.clone(), item.clone())], self.counter), *l)).collect();
                         match self.process(rep, depth + 1) {
                             Ok(lines) => reps.extend(lines),
                             Err(PPStop::Exit) => break,
@@ -367,7 +384,7 @@ impl Preproc {
                     // Attach a deferred prefix to this statement.
                     let text = if let Some(prefix) = self.pending_prefix.take()
                         && !rest.starts_with('.')
-                        && self.macros.get(rest.split([' ', '\t', '(']).next().unwrap_or("")).is_none()
+                        && !self.macros.contains_key(rest.split([' ', '\t', '(']).next().unwrap_or(""))
                     {
                         format!("{prefix} {text}")
                     } else {
@@ -421,7 +438,7 @@ impl Preproc {
 
     /// Collect a `.macro` definition: parameters from the header, body
     /// through the matching `.endm`.
-    fn collect_macro(&mut self, lines: &[PPLine], start: usize, line: u32) -> PPResult<(String, Vec<(String, Option<String>)>, bool, Vec<String>, usize)> {
+    fn collect_macro(&mut self, lines: &[PPLine], start: usize, line: u32) -> PPResult<CollectedMacro> {
         let header = strip_line_comment(&lines[start].0, self.mode);
         let header = header.trim()[".macro".len()..].trim();
         let mut parts = header.splitn(2, [' ', '\t']);
@@ -466,11 +483,11 @@ impl Preproc {
         let mut values: Vec<Option<String>> = vec![None; def.params.len()];
         let mut positional = Vec::new();
         for arg in &args {
-            if let Some((name, value)) = arg.split_once('=') {
-                if let Some(slot) = def.params.iter().position(|(p, _)| p == name.trim()) {
-                    values[slot] = Some(value.trim().to_string());
-                    continue;
-                }
+            if let Some((name, value)) = arg.split_once('=')
+                && let Some(slot) = def.params.iter().position(|(p, _)| p == name.trim())
+            {
+                values[slot] = Some(value.trim().to_string());
+                continue;
             }
             positional.push(arg.clone());
         }
@@ -492,9 +509,9 @@ impl Preproc {
             values[nparams - 1] = Some(tail);
         } else {
             let mut pos = positional.into_iter();
-            for slot in 0..fixed {
+            for value in values.iter_mut().take(fixed) {
                 if let Some(arg) = pos.next() {
-                    values[slot] = Some(arg);
+                    *value = Some(arg);
                 }
             }
             let rest: Vec<String> = pos.collect();
@@ -520,11 +537,7 @@ impl Preproc {
             .zip(values)
             .map(|((name, default), value)| (name.clone(), value.or_else(|| default.clone()).unwrap_or_default()))
             .collect();
-        let body: Vec<PPLine> = def
-            .body
-            .iter()
-            .map(|text| (substitute(text, &bindings, self.counter), line))
-            .collect();
+        let body: Vec<PPLine> = def.body.iter().map(|text| (substitute(text, &bindings, self.counter), line)).collect();
         self.process(body, depth + 1)
     }
 
@@ -732,7 +745,7 @@ fn strip_line_comment(line: &str, mode: LexMode) -> String {
 fn include_path(code: &str, line: u32) -> PPResult<String> {
     let mut chars = code.char_indices();
     let start = chars.find(|(_, c)| *c == '"').map(|(i, _)| i + 1);
-    let Some(start) = start else {
+    let Some(_start) = start else {
         return Err(fatal(line, "expected a quoted file name for `.include'"));
     };
     let mut path = String::new();
@@ -905,7 +918,7 @@ fn vararg_remainder(text: &str, fixed: usize) -> String {
                     return rest.strip_prefix(',').unwrap_or(rest).trim_start().to_string();
                 }
             }
-            c if depth == 0 && sep[i] => {
+            _c if depth == 0 && sep[i] => {
                 if cur_nonempty {
                     completed += 1;
                     cur_nonempty = false;
@@ -986,12 +999,12 @@ fn split_args(text: &str) -> Vec<String> {
             }
             ',' if depth == 0 => {
                 args.push(cur.trim().to_string());
-                cur = String::new();
+                cur.clear();
             }
-            c if depth == 0 && sep[i] => {
+            _c if depth == 0 && sep[i] => {
                 if !cur.trim().is_empty() {
                     args.push(cur.trim().to_string());
-                    cur = String::new();
+                    cur.clear();
                 }
             }
             c => cur.push(c),
@@ -1059,7 +1072,7 @@ fn substitute(text: &str, bindings: &[(String, String)], counter: u64) -> String
         return text.to_string();
     }
     let mut names: Vec<&(String, String)> = bindings.iter().collect();
-    names.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    names.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -1131,7 +1144,10 @@ fn split_leading_labels(code: &str) -> (Vec<String>, &str) {
 
 /// Whether the statement is a lone instruction prefix.
 fn is_bare_prefix(stmt: &str) -> bool {
-    matches!(stmt.trim_end_matches([';', ' ', '\t']), "lock" | "rep" | "repe" | "repz" | "repne" | "repnz" | "bnd" | "xacquire" | "xrelease")
+    matches!(
+        stmt.trim_end_matches([';', ' ', '\t']),
+        "lock" | "rep" | "repe" | "repz" | "repne" | "repnz" | "bnd" | "xacquire" | "xrelease"
+    )
 }
 
 /// `sym = expr` assignment (the `.set` alias), recognized textually

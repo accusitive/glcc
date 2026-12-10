@@ -8,5 +8,9 @@ glcc_frontend = { path = "../glcc_frontend" }
 glcc_toolchain = { path = "../glcc_toolchain" }
 # Same interner backend the frontend uses (shared spellings, no conversion).
 string-interner = { version = "0.20.0", default-features = false, features = ["backends"] }
+[target.'cfg(unix)'.dependencies]
 # `localtime_r` for the `__DATE__`/`__TIME__`/`__TIMESTAMP__` formats.
 libc = "0.2"
+
+[lints]
+workspace = true

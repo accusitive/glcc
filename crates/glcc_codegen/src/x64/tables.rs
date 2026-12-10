@@ -180,22 +180,42 @@ pub fn op_id(op: Op) -> OpId {
 const G: RegClass = RegClass::Gpr;
 
 const fn reg(def: bool, constraint: Constraint) -> SlotSpec {
-    SlotSpec { kind: SlotKind::Reg(G), def, constraint }
+    SlotSpec {
+        kind: SlotKind::Reg(G),
+        def,
+        constraint,
+    }
 }
 const fn imm(constraint: Constraint) -> SlotSpec {
-    SlotSpec { kind: SlotKind::Imm, def: false, constraint }
+    SlotSpec {
+        kind: SlotKind::Imm,
+        def: false,
+        constraint,
+    }
 }
 const fn mem_slot() -> SlotSpec {
-    SlotSpec { kind: SlotKind::Mem, def: false, constraint: Constraint::Any }
+    SlotSpec {
+        kind: SlotKind::Mem,
+        def: false,
+        constraint: Constraint::Any,
+    }
 }
 
 const V: RegClass = RegClass::Vec;
 
 const fn vreg(def: bool, constraint: Constraint) -> SlotSpec {
-    SlotSpec { kind: SlotKind::Reg(V), def, constraint }
+    SlotSpec {
+        kind: SlotKind::Reg(V),
+        def,
+        constraint,
+    }
 }
 const fn vslot() -> SlotSpec {
-    SlotSpec { kind: SlotKind::Reg(V), def: false, constraint: Constraint::Reg }
+    SlotSpec {
+        kind: SlotKind::Reg(V),
+        def: false,
+        constraint: Constraint::Reg,
+    }
 }
 
 /// SSE two-operand arithmetic: `op dst, src` with `src` forced into
@@ -205,7 +225,11 @@ fn f2addr() -> Vec<SlotSpec> {
 }
 
 const fn sym() -> SlotSpec {
-    SlotSpec { kind: SlotKind::Sym, def: false, constraint: Constraint::Any }
+    SlotSpec {
+        kind: SlotKind::Sym,
+        def: false,
+        constraint: Constraint::Any,
+    }
 }
 
 /// ALU two-operand register form: `op dst, b` with `a` forced into the
@@ -217,12 +241,20 @@ fn alu_rr() -> Vec<SlotSpec> {
 /// Shift by %cl: the count operand must sit in RCX, which only the
 /// allocator can arrange — the encoder hardcodes the CL register.
 fn alu_cl() -> Vec<SlotSpec> {
-    vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg), reg(false, Constraint::Fixed(PReg::gpr(super::regs::RCX)))]
+    vec![
+        reg(true, Constraint::Reuse(1)),
+        reg(false, Constraint::Reg),
+        reg(false, Constraint::Fixed(PReg::gpr(super::regs::RCX))),
+    ]
 }
 
 /// ALU immediate form: `op dst, imm`, same reuse discipline.
 fn alu_i() -> Vec<SlotSpec> {
-    vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg), imm(Constraint::ImmRange(i32::MIN as i64, i32::MAX as i64))]
+    vec![
+        reg(true, Constraint::Reuse(1)),
+        reg(false, Constraint::Reg),
+        imm(Constraint::ImmRange(i32::MIN as i64, i32::MAX as i64)),
+    ]
 }
 
 fn spec(name: &'static str, slots: Vec<SlotSpec>, flags: OpFlags) -> OpSpec {
@@ -234,11 +266,26 @@ fn plain(name: &'static str, slots: Vec<SlotSpec>) -> OpSpec {
 }
 
 fn branchy(name: &'static str, slots: Vec<SlotSpec>) -> OpSpec {
-    spec(name, slots, OpFlags { branch: true, ..Default::default() })
+    spec(
+        name,
+        slots,
+        OpFlags {
+            branch: true,
+            ..Default::default()
+        },
+    )
 }
 
 fn call(name: &'static str, slots: Vec<SlotSpec>) -> OpSpec {
-    spec(name, slots, OpFlags { call: true, clobbers: regs::ALL_CALLER_SAVED, ..Default::default() })
+    spec(
+        name,
+        slots,
+        OpFlags {
+            call: true,
+            clobbers: regs::ALL_CALLER_SAVED,
+            ..Default::default()
+        },
+    )
 }
 
 fn no_slots(name: &'static str) -> OpSpec {
@@ -250,58 +297,70 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
     // The framework's pseudo-op range occupies OpIds 0..16; target
     // opcodes start at 16, so the table is padded to match.
     let mut ops: Vec<OpSpec> = (0..16)
-        .map(|_| OpSpec { name: "pseudo", slots: Vec::new(), flags: OpFlags::default() })
+        .map(|_| OpSpec {
+            name: "pseudo",
+            slots: Vec::new(),
+            flags: OpFlags::default(),
+        })
         .collect();
     ops.extend(vec![
-        plain("mov", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg)]),          // MovRR
-        plain("mov.i", vec![reg(true, Constraint::Reg), imm(I32)]),                                // MovRI
-        plain("mov.i64", vec![reg(true, Constraint::Reg), imm(Constraint::Any)]),                  // MovRI64
-        plain("lea", vec![reg(true, Constraint::Reg), mem_slot()]),                                // Lea
-        plain("load", vec![reg(true, Constraint::Reg), mem_slot()]),                               // Load
-        plain("store", vec![reg(false, Constraint::Reg), mem_slot()]),                             // Store
-        plain("add", alu_rr()),                                                                 // AddRR
-        plain("sub", alu_rr()),                                                                 // SubRR
-        plain("and", alu_rr()),                                                                 // AndRR
-        plain("or", alu_rr()),                                                                  // OrRR
-        plain("xor", alu_rr()),                                                                 // XorRR
-        plain("add.i", alu_i()),                                                                // AddI
-        plain("sub.i", alu_i()),                                                                // SubI
-        plain("and.i", alu_i()),                                                                // AndI
-        plain("or.i", alu_i()),                                                                 // OrI
-        plain("xor.i", alu_i()),                                                                // XorI
-        plain("cmp", vec![reg(false, Constraint::Reg), reg(false, Constraint::Reg)]),              // CmpRR
-        plain("cmp.i", vec![reg(false, Constraint::Reg), imm(I32)]),                               // CmpI
-        plain("test", vec![reg(false, Constraint::Reg), reg(false, Constraint::Reg)]),             // TestRR
-        branchy("jcc", vec![imm(Constraint::Any)]),                                                // Jcc
-        call("call", vec![sym()]),                                                                 // Call
-        call("call.rm", vec![reg(false, Constraint::Reg)]),                                        // CallRm
-        plain("setcc", vec![reg(true, Constraint::Reg), imm(Constraint::Any)]),                    // Setcc
+        plain("mov", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg)]), // MovRR
+        plain("mov.i", vec![reg(true, Constraint::Reg), imm(I32)]),                       // MovRI
+        plain("mov.i64", vec![reg(true, Constraint::Reg), imm(Constraint::Any)]),         // MovRI64
+        plain("lea", vec![reg(true, Constraint::Reg), mem_slot()]),                       // Lea
+        plain("load", vec![reg(true, Constraint::Reg), mem_slot()]),                      // Load
+        plain("store", vec![reg(false, Constraint::Reg), mem_slot()]),                    // Store
+        plain("add", alu_rr()),                                                           // AddRR
+        plain("sub", alu_rr()),                                                           // SubRR
+        plain("and", alu_rr()),                                                           // AndRR
+        plain("or", alu_rr()),                                                            // OrRR
+        plain("xor", alu_rr()),                                                           // XorRR
+        plain("add.i", alu_i()),                                                          // AddI
+        plain("sub.i", alu_i()),                                                          // SubI
+        plain("and.i", alu_i()),                                                          // AndI
+        plain("or.i", alu_i()),                                                           // OrI
+        plain("xor.i", alu_i()),                                                          // XorI
+        plain("cmp", vec![reg(false, Constraint::Reg), reg(false, Constraint::Reg)]),     // CmpRR
+        plain("cmp.i", vec![reg(false, Constraint::Reg), imm(I32)]),                      // CmpI
+        plain("test", vec![reg(false, Constraint::Reg), reg(false, Constraint::Reg)]),    // TestRR
+        branchy("jcc", vec![imm(Constraint::Any)]),                                       // Jcc
+        call("call", vec![sym()]),                                                        // Call
+        call("call.rm", vec![reg(false, Constraint::Reg)]),                               // CallRm
+        plain("setcc", vec![reg(true, Constraint::Reg), imm(Constraint::Any)]),           // Setcc
         // Conditional move: `cmovcc dst, then` executes in the false
         // value's register, so the definition is tied (Reuse) to the
         // false-path operand: dst = cond ? then : false_path. One
         // definition, no pre-MOVE — a MOVE would define the same vreg
         // twice, which regalloc2 rejects.
-        plain("cmov", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg), reg(false, Constraint::Reg), imm(Constraint::Any)]), // Cmov
-        plain("movzx8", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),            // Movzx8
-        plain("movzx16", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),           // Movzx16
-        plain("movsx8", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),            // Movsx8
-        plain("movsx16", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),           // Movsx16
-        plain("movsxd", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),            // Movsxd
-        plain("imul", alu_rr()),                                                                // ImulRR
-        plain("imul.i", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), imm(I32)]),  // ImulI
-        plain("neg", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg)]),          // Neg
-        plain("not", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg)]),          // Not
-        plain("shl.i", alu_i()),                                                                // ShlI
-        plain("shr.i", alu_i()),                                                                // ShrI
-        plain("sar.i", alu_i()),                                                                // SarI
-        plain("shl.cl", alu_cl()),                                                              // ShlCl
-        plain("shr.cl", alu_cl()),                                                              // ShrCl
-        plain("sar.cl", alu_cl()),                                                              // SarCl
-        plain("push", vec![reg(false, Constraint::Reg)]),                                          // Push
-        plain("pop", vec![reg(true, Constraint::Reg)]),                                            // Pop
-        no_slots("ud2"),                                                                        // Ud2
-        no_slots("mfence"),                                                                     // Mfence
-        plain("bswap", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg)]),        // Bswap
+        plain(
+            "cmov",
+            vec![
+                reg(true, Constraint::Reuse(1)),
+                reg(false, Constraint::Reg),
+                reg(false, Constraint::Reg),
+                imm(Constraint::Any),
+            ],
+        ), // Cmov
+        plain("movzx8", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),  // Movzx8
+        plain("movzx16", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]), // Movzx16
+        plain("movsx8", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),  // Movsx8
+        plain("movsx16", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]), // Movsx16
+        plain("movsxd", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),  // Movsxd
+        plain("imul", alu_rr()),                                                         // ImulRR
+        plain("imul.i", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), imm(I32)]), // ImulI
+        plain("neg", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg)]), // Neg
+        plain("not", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg)]), // Not
+        plain("shl.i", alu_i()),                                                         // ShlI
+        plain("shr.i", alu_i()),                                                         // ShrI
+        plain("sar.i", alu_i()),                                                         // SarI
+        plain("shl.cl", alu_cl()),                                                       // ShlCl
+        plain("shr.cl", alu_cl()),                                                       // ShrCl
+        plain("sar.cl", alu_cl()),                                                       // SarCl
+        plain("push", vec![reg(false, Constraint::Reg)]),                                // Push
+        plain("pop", vec![reg(true, Constraint::Reg)]),                                  // Pop
+        no_slots("ud2"),                                                                 // Ud2
+        no_slots("mfence"),                                                              // Mfence
+        plain("bswap", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg)]), // Bswap
         // Divide: the setup instruction (Cqo/XorRdx) defines the
         // high-half scratch in RDX and pins the dividend in RAX; the
         // divide holds both with an early fixed use while writing the
@@ -310,103 +369,168 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         // form does not return (remainder for div, quotient for
         // rem): a throwaway def so the allocator reloads anything
         // living in that register across the instruction.
-        spec("div.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RDX)))], OpFlags::default()),   // DivQU
-        spec("div.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RDX)))], OpFlags::default()),   // DivQS
-        spec("rem.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()),   // RemQU
-        spec("rem.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()),   // RemQS
-        spec("cqo", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()), // Cqo: scratch <- sext(rax)
-        spec("xor.rdx", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX)))], OpFlags::default()),  // XorRdx: scratch <- 0
+        spec(
+            "div.q",
+            vec![
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Reg),
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))),
+            ],
+            OpFlags::default(),
+        ), // DivQU
+        spec(
+            "div.s",
+            vec![
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Reg),
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))),
+            ],
+            OpFlags::default(),
+        ), // DivQS
+        spec(
+            "rem.q",
+            vec![
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Reg),
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))),
+            ],
+            OpFlags::default(),
+        ), // RemQU
+        spec(
+            "rem.s",
+            vec![
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Reg),
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))),
+            ],
+            OpFlags::default(),
+        ), // RemQS
+        spec(
+            "cqo",
+            vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX)))],
+            OpFlags::default(),
+        ), // Cqo: scratch <- sext(rax)
+        spec("xor.rdx", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX)))], OpFlags::default()), // XorRdx: scratch <- 0
         // SSE scalar float family. Load forms (F3/F2 0F 10) also cover
         // register-to-register moves; store forms write memory.
-        plain("movss.l", vec![vreg(true, Constraint::Reg), vslot()]),   // MovssL
-        plain("movss.s", vec![vreg(false, Constraint::Reg), vslot()]),  // MovssS
-        plain("movsd.l", vec![vreg(true, Constraint::Reg), vslot()]),   // MovsdL
-        plain("movsd.s", vec![vreg(false, Constraint::Reg), vslot()]),  // MovsdS
-        plain("add.ss", f2addr()),                                      // AddSS
-        plain("add.sd", f2addr()),                                      // AddSD
-        plain("sub.ss", f2addr()),                                      // SubSS
-        plain("sub.sd", f2addr()),                                      // SubSD
-        plain("mul.ss", f2addr()),                                      // MulSS
-        plain("mul.sd", f2addr()),                                      // MulSD
-        plain("div.ss", f2addr()),                                      // DivSS
-        plain("div.sd", f2addr()),                                      // DivSD
-        plain("ucomis.s", vec![vreg(false, Constraint::Reg), vslot()]), // UcomisS
-        plain("ucomis.d", vec![vreg(false, Constraint::Reg), vslot()]), // UcomisD
-        plain("sqrt.ss", vec![vreg(true, Constraint::Reg), vslot()]),   // SqrtSS
-        plain("sqrt.sd", vec![vreg(true, Constraint::Reg), vslot()]),   // SqrtSD
+        plain("movss.l", vec![vreg(true, Constraint::Reg), vslot()]),                       // MovssL
+        plain("movss.s", vec![vreg(false, Constraint::Reg), vslot()]),                      // MovssS
+        plain("movsd.l", vec![vreg(true, Constraint::Reg), vslot()]),                       // MovsdL
+        plain("movsd.s", vec![vreg(false, Constraint::Reg), vslot()]),                      // MovsdS
+        plain("add.ss", f2addr()),                                                          // AddSS
+        plain("add.sd", f2addr()),                                                          // AddSD
+        plain("sub.ss", f2addr()),                                                          // SubSS
+        plain("sub.sd", f2addr()),                                                          // SubSD
+        plain("mul.ss", f2addr()),                                                          // MulSS
+        plain("mul.sd", f2addr()),                                                          // MulSD
+        plain("div.ss", f2addr()),                                                          // DivSS
+        plain("div.sd", f2addr()),                                                          // DivSD
+        plain("ucomis.s", vec![vreg(false, Constraint::Reg), vslot()]),                     // UcomisS
+        plain("ucomis.d", vec![vreg(false, Constraint::Reg), vslot()]),                     // UcomisD
+        plain("sqrt.ss", vec![vreg(true, Constraint::Reg), vslot()]),                       // SqrtSS
+        plain("sqrt.sd", vec![vreg(true, Constraint::Reg), vslot()]),                       // SqrtSD
         plain("cvt.si2ss", vec![vreg(true, Constraint::Reg), reg(false, Constraint::Reg)]), // CvtSi2ss
         plain("cvt.si2sd", vec![vreg(true, Constraint::Reg), reg(false, Constraint::Reg)]), // CvtSi2sd
-        plain("cvt.ss2si", vec![reg(true, Constraint::Reg), vslot()]),  // CvtSS2si
-        plain("cvt.sd2si", vec![reg(true, Constraint::Reg), vslot()]),  // CvtSD2si
-        plain("cvt.ss2sd", vec![vreg(true, Constraint::Reg), vslot()]), // CvtSS2sd
-        plain("cvt.sd2ss", vec![vreg(true, Constraint::Reg), vslot()]), // CvtSD2ss
+        plain("cvt.ss2si", vec![reg(true, Constraint::Reg), vslot()]),                      // CvtSS2si
+        plain("cvt.sd2si", vec![reg(true, Constraint::Reg), vslot()]),                      // CvtSD2si
+        plain("cvt.ss2sd", vec![vreg(true, Constraint::Reg), vslot()]),                     // CvtSS2sd
+        plain("cvt.sd2ss", vec![vreg(true, Constraint::Reg), vslot()]),                     // CvtSD2ss
         plain("movq.g2x", vec![vreg(true, Constraint::Reg), reg(false, Constraint::Reg)]),  // MovqG2X
-        plain("movq.x2g", vec![reg(true, Constraint::Reg), vslot()]),   // MovqX2G
+        plain("movq.x2g", vec![reg(true, Constraint::Reg), vslot()]),                       // MovqX2G
         // Widening multiply high half: RDX:RAX = RAX * rm. The result
         // is the implicit RDX definition; RAX and the rm operand are
         // ordinary uses (printed only through the rm slot).
         // The low half in RAX is dead, but declaring it as a def keeps
         // a live dividend from being allocated there across the mul.
-        spec("mulh.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()), // MulQU
-        spec("mulh.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()), // MulQS
-        branchy("jmp.table", vec![reg(false, Constraint::Reg)]),                                     // JmpTable
-        plain("bsf", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),              // Bsf
-        plain("bsr", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),              // Bsr
-        plain("mov.sym32s", vec![reg(true, Constraint::Reg), sym()]),                           // MovSym32S
+        spec(
+            "mulh.q",
+            vec![
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Reg),
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))),
+            ],
+            OpFlags::default(),
+        ), // MulQU
+        spec(
+            "mulh.s",
+            vec![
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Reg),
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))),
+            ],
+            OpFlags::default(),
+        ), // MulQS
+        branchy("jmp.table", vec![reg(false, Constraint::Reg)]),                     // JmpTable
+        plain("bsf", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]), // Bsf
+        plain("bsr", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]), // Bsr
+        plain("mov.sym32s", vec![reg(true, Constraint::Reg), sym()]),                // MovSym32S
         // CMPXCHG compares RAX with the memory operand and stores the
         // replacement only on equality; RAX ends up holding the old
         // value either way, so it is both the expected input and the
         // result output. LOCK makes the read-modify-write atomic.
-        plain("cmpxchg", vec![
-            reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))),
-            reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
-            reg(false, Constraint::Reg),
-            mem_slot(),
-        ]),                                                                                     // Cmpxchg
-        plain("movups.l", vec![vreg(true, Constraint::Reg), vslot()]),  // MovupsL
-        plain("movups.s", vec![vreg(false, Constraint::Reg), vslot()]), // MovupsS
-        plain("addps", f2addr()),                                       // AddPS
-        plain("addpd", f2addr()),                                       // AddPD
-        plain("subps", f2addr()),                                       // SubPS
-        plain("subpd", f2addr()),                                       // SubPD
-        plain("mulps", f2addr()),                                       // MulPS
-        plain("mulpd", f2addr()),                                       // MulPD
-        plain("divps", f2addr()),                                       // DivPS
-        plain("divpd", f2addr()),                                       // DivPD
-        plain("paddb", f2addr()),                                       // PAddB
-        plain("paddw", f2addr()),                                       // PAddW
-        plain("paddd", f2addr()),                                       // PAddD
-        plain("paddq", f2addr()),                                       // PAddQ
-        plain("psubb", f2addr()),                                       // PSubB
-        plain("psubw", f2addr()),                                       // PSubW
-        plain("psubd", f2addr()),                                       // PSubD
-        plain("psubq", f2addr()),                                       // PSubQ
-        plain("pand", f2addr()),                                        // PAnd
-        plain("por", f2addr()),                                         // POr
-        plain("pxor", f2addr()),                                        // PXor
-        plain("pmullw", f2addr()),                                      // PMulLW
-        plain("pmuludq", f2addr()),                                     // PMulUDQ
-        plain("pshufd", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]), // PShufD
-        plain("punpcklbw", f2addr()),                                   // PUnpckLBW
-        plain("punpcklwd", f2addr()),                                   // PUnpckLWD
-        plain("punpckldq", f2addr()),                                   // PUnpckLDQ
-        plain("punpcklqdq", f2addr()),                                  // PUnpckLQDQ
-        plain("psllw.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]), // PSllWImm
-        plain("pslld.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]), // PSllDImm
-        plain("psllq.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]), // PSllQImm
-        plain("psllw", f2addr()),                                       // PSllW
-        plain("pslld", f2addr()),                                       // PSllD
-        plain("psllq", f2addr()),                                       // PSllQ
-        plain("pcmpeqd", f2addr()),                                     // PCmpEqD
+        plain(
+            "cmpxchg",
+            vec![
+                reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Reg),
+                mem_slot(),
+            ],
+        ), // Cmpxchg
+        plain("movups.l", vec![vreg(true, Constraint::Reg), vslot()]),                                  // MovupsL
+        plain("movups.s", vec![vreg(false, Constraint::Reg), vslot()]),                                 // MovupsS
+        plain("addps", f2addr()),                                                                       // AddPS
+        plain("addpd", f2addr()),                                                                       // AddPD
+        plain("subps", f2addr()),                                                                       // SubPS
+        plain("subpd", f2addr()),                                                                       // SubPD
+        plain("mulps", f2addr()),                                                                       // MulPS
+        plain("mulpd", f2addr()),                                                                       // MulPD
+        plain("divps", f2addr()),                                                                       // DivPS
+        plain("divpd", f2addr()),                                                                       // DivPD
+        plain("paddb", f2addr()),                                                                       // PAddB
+        plain("paddw", f2addr()),                                                                       // PAddW
+        plain("paddd", f2addr()),                                                                       // PAddD
+        plain("paddq", f2addr()),                                                                       // PAddQ
+        plain("psubb", f2addr()),                                                                       // PSubB
+        plain("psubw", f2addr()),                                                                       // PSubW
+        plain("psubd", f2addr()),                                                                       // PSubD
+        plain("psubq", f2addr()),                                                                       // PSubQ
+        plain("pand", f2addr()),                                                                        // PAnd
+        plain("por", f2addr()),                                                                         // POr
+        plain("pxor", f2addr()),                                                                        // PXor
+        plain("pmullw", f2addr()),                                                                      // PMulLW
+        plain("pmuludq", f2addr()),                                                                     // PMulUDQ
+        plain("pshufd", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]),              // PShufD
+        plain("punpcklbw", f2addr()),                                                                   // PUnpckLBW
+        plain("punpcklwd", f2addr()),                                                                   // PUnpckLWD
+        plain("punpckldq", f2addr()),                                                                   // PUnpckLDQ
+        plain("punpcklqdq", f2addr()),                                                                  // PUnpckLQDQ
+        plain("psllw.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),        // PSllWImm
+        plain("pslld.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),        // PSllDImm
+        plain("psllq.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),        // PSllQImm
+        plain("psllw", f2addr()),                                                                       // PSllW
+        plain("pslld", f2addr()),                                                                       // PSllD
+        plain("psllq", f2addr()),                                                                       // PSllQ
+        plain("pcmpeqd", f2addr()),                                                                     // PCmpEqD
         plain("cmpps", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // CmpPS
         plain("cmppd", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // CmpPD
-        plain("xor.self", vec![reg(true, Constraint::Reg)]), // XorSelf
+        plain("xor.self", vec![reg(true, Constraint::Reg)]),                                            // XorSelf
         // XCHG with a memory operand is implicitly locked; the LOCK
         // prefix stated explicitly is harmless and keeps one shape.
         plain("xchg", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg), mem_slot()]), // Xchg
-        plain("mov.gs58", vec![reg(true, Constraint::Reg)]),   // MovGs58
-        plain("mov.fs0", vec![reg(true, Constraint::Reg)]),    // MovFs0
-        plain("rol.i", alu_i()),                               // RolI
+        plain("mov.gs58", vec![reg(true, Constraint::Reg)]),                                           // MovGs58
+        plain("mov.fs0", vec![reg(true, Constraint::Reg)]),                                            // MovFs0
+        plain("rol.i", alu_i()),                                                                       // RolI
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -421,7 +545,9 @@ pub static REGINFO_WIN64: LazyLock<RegInfo> = LazyLock::new(|| build_reginfo(|hw
 
 fn build_reginfo(gpr_callee_saved: fn(u8) -> bool, vec_scratch: u8) -> RegInfo {
     let names = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
-    let xmm_names = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"];
+    let xmm_names = [
+        "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+    ];
     let mut pregs: Vec<PRegInfo> = names
         .iter()
         .enumerate()
@@ -449,10 +575,7 @@ fn build_reginfo(gpr_callee_saved: fn(u8) -> bool, vec_scratch: u8) -> RegInfo {
     // regalloc2's preferred set is tried before the non-preferred one, so
     // keep the volatile registers there: a value that does not cross a
     // call should not cost a push/pop pair.
-    let (caller_saved, callee_saved): (Vec<PReg>, Vec<PReg>) = allocatable
-        .iter()
-        .copied()
-        .partition(|p| !pregs[p.hw as usize].callee_saved);
+    let (caller_saved, callee_saved): (Vec<PReg>, Vec<PReg>) = allocatable.iter().copied().partition(|p| !pregs[p.hw as usize].callee_saved);
     RegInfo {
         pregs,
         preferred: [caller_saved, vec_allocatable, Vec::new()],
@@ -467,12 +590,20 @@ fn build_reginfo(gpr_callee_saved: fn(u8) -> bool, vec_scratch: u8) -> RegInfo {
 
 /// Two-operand ALU register op: `op dst, b` with a pinned into dst.
 fn alu(op: Op) -> Vec<Emit> {
-    vec![Emit { op: op_id(op), width: EmitWidth::Result, slots: vec![SlotSel::Result, SlotSel::Opnd(0), SlotSel::Opnd(1)] }]
+    vec![Emit {
+        op: op_id(op),
+        width: EmitWidth::Result,
+        slots: vec![SlotSel::Result, SlotSel::Opnd(0), SlotSel::Opnd(1)],
+    }]
 }
 
 /// Two-operand ALU immediate op with operand 1's constant as imm.
 fn alu_imm(op: Op) -> Vec<Emit> {
-    vec![Emit { op: op_id(op), width: EmitWidth::Result, slots: vec![SlotSel::Result, SlotSel::Opnd(0), SlotSel::OpndImm(1)] }]
+    vec![Emit {
+        op: op_id(op),
+        width: EmitWidth::Result,
+        slots: vec![SlotSel::Result, SlotSel::Opnd(0), SlotSel::OpndImm(1)],
+    }]
 }
 
 fn dummy() -> Value {
@@ -495,9 +626,27 @@ pub static PATTERNS: LazyLock<PatternTable> = LazyLock::new(|| {
         (InstKind::AShr(dummy(), dummy()), Op::SarCl, Op::SarI),
     ];
     for (kind, rr, ri) in alu_kinds {
-        p.push(Pattern { kind: kind.clone(), res_max: Some(64), lhs: Shape::Any, rhs: Shape::ConstIn(0, 255), emit: alu_imm(ri) });
-        p.push(Pattern { kind: kind.clone(), res_max: Some(64), lhs: Shape::Any, rhs: I32, emit: alu_imm(ri) });
-        p.push(Pattern { kind, res_max: Some(64), lhs: Shape::Any, rhs: Shape::Any, emit: alu(rr) });
+        p.push(Pattern {
+            kind: kind.clone(),
+            res_max: Some(64),
+            lhs: Shape::Any,
+            rhs: Shape::ConstIn(0, 255),
+            emit: alu_imm(ri),
+        });
+        p.push(Pattern {
+            kind: kind.clone(),
+            res_max: Some(64),
+            lhs: Shape::Any,
+            rhs: I32,
+            emit: alu_imm(ri),
+        });
+        p.push(Pattern {
+            kind,
+            res_max: Some(64),
+            lhs: Shape::Any,
+            rhs: Shape::Any,
+            emit: alu(rr),
+        });
     }
     // Multiplication by a constant uses the three-operand imul form;
     // otherwise the destructive two-operand one.
@@ -506,49 +655,84 @@ pub static PATTERNS: LazyLock<PatternTable> = LazyLock::new(|| {
         res_max: Some(64),
         lhs: Shape::Any,
         rhs: I32,
-        emit: vec![Emit { op: op_id(Op::ImulI), width: EmitWidth::Result, slots: vec![SlotSel::Result, SlotSel::Opnd(0), SlotSel::OpndImm(1)] }],
+        emit: vec![Emit {
+            op: op_id(Op::ImulI),
+            width: EmitWidth::Result,
+            slots: vec![SlotSel::Result, SlotSel::Opnd(0), SlotSel::OpndImm(1)],
+        }],
     });
     p.push(Pattern {
         kind: InstKind::Mul(dummy(), dummy()),
         res_max: Some(64),
         lhs: Shape::Any,
         rhs: Shape::Any,
-        emit: vec![Emit { op: op_id(Op::ImulRR), width: EmitWidth::Result, slots: vec![SlotSel::Result, SlotSel::Opnd(0), SlotSel::Opnd(1)] }],
+        emit: vec![Emit {
+            op: op_id(Op::ImulRR),
+            width: EmitWidth::Result,
+            slots: vec![SlotSel::Result, SlotSel::Opnd(0), SlotSel::Opnd(1)],
+        }],
     });
     p.push(Pattern {
-        kind: InstKind::Load { addr: dummy(), flags: Default::default() },
+        kind: InstKind::Load {
+            addr: dummy(),
+            flags: Default::default(),
+        },
         res_max: Some(64),
         lhs: Shape::Any,
         rhs: Shape::Any,
-        emit: vec![Emit { op: op_id(Op::Load), width: EmitWidth::Result, slots: vec![SlotSel::Result, SlotSel::MemOf(0)] }],
+        emit: vec![Emit {
+            op: op_id(Op::Load),
+            width: EmitWidth::Result,
+            slots: vec![SlotSel::Result, SlotSel::MemOf(0)],
+        }],
     });
     p.push(Pattern {
-        kind: InstKind::Store { addr: dummy(), val: dummy(), flags: Default::default() },
+        kind: InstKind::Store {
+            addr: dummy(),
+            val: dummy(),
+            flags: Default::default(),
+        },
         res_max: None,
         lhs: Shape::Any,
         rhs: Shape::Any,
-        emit: vec![Emit { op: op_id(Op::Store), width: EmitWidth::OfOpnd(1), slots: vec![SlotSel::Opnd(1), SlotSel::MemOf(0)] }],
+        emit: vec![Emit {
+            op: op_id(Op::Store),
+            width: EmitWidth::OfOpnd(1),
+            slots: vec![SlotSel::Opnd(1), SlotSel::MemOf(0)],
+        }],
     });
     p.push(Pattern {
         kind: InstKind::Neg(dummy()),
         res_max: Some(64),
         lhs: Shape::Any,
         rhs: Shape::Any,
-        emit: vec![Emit { op: op_id(Op::Neg), width: EmitWidth::Result, slots: vec![SlotSel::Result, SlotSel::Opnd(0)] }],
+        emit: vec![Emit {
+            op: op_id(Op::Neg),
+            width: EmitWidth::Result,
+            slots: vec![SlotSel::Result, SlotSel::Opnd(0)],
+        }],
     });
     p.push(Pattern {
         kind: InstKind::Bswap(dummy()),
         res_max: Some(64),
         lhs: Shape::Any,
         rhs: Shape::Any,
-        emit: vec![Emit { op: op_id(Op::Bswap), width: EmitWidth::Result, slots: vec![SlotSel::Result, SlotSel::Opnd(0)] }],
+        emit: vec![Emit {
+            op: op_id(Op::Bswap),
+            width: EmitWidth::Result,
+            slots: vec![SlotSel::Result, SlotSel::Opnd(0)],
+        }],
     });
     p.push(Pattern {
         kind: InstKind::Not(dummy()),
         res_max: Some(64),
         lhs: Shape::Any,
         rhs: Shape::Any,
-        emit: vec![Emit { op: op_id(Op::Not), width: EmitWidth::Result, slots: vec![SlotSel::Result, SlotSel::Opnd(0)] }],
+        emit: vec![Emit {
+            op: op_id(Op::Not),
+            width: EmitWidth::Result,
+            slots: vec![SlotSel::Result, SlotSel::Opnd(0)],
+        }],
     });
     PatternTable { patterns: p.leak() }
 });
@@ -557,130 +741,760 @@ pub static PATTERNS: LazyLock<PatternTable> = LazyLock::new(|| {
 
 pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
     vec![
-        Enc::Rm { opc: 0x89, opc8: 0x88, dir: Dir::ToRm, reg_slot: 1, rm_slot: 0 },          // MovRR
-        Enc::GrpI { opc: 0xC7, opc8: 0xC6, digit: 0, rm_slot: 0, imm_slot: 1 },              // MovRI
-        Enc::PlusRI { opc: 0xB8, reg_slot: 0, imm_slot: 1 },                                 // MovRI64
-        Enc::Rm { opc: 0x8D, opc8: 0x8D, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },         // Lea
-        Enc::Rm { opc: 0x8B, opc8: 0x8A, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },         // Load
-        Enc::Rm { opc: 0x89, opc8: 0x88, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },          // Store
-        Enc::Rm { opc: 0x03, opc8: 0x02, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },         // AddRR
-        Enc::Rm { opc: 0x2B, opc8: 0x2A, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },         // SubRR
-        Enc::Rm { opc: 0x23, opc8: 0x22, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },         // AndRR
-        Enc::Rm { opc: 0x0B, opc8: 0x0A, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },         // OrRR
-        Enc::Rm { opc: 0x33, opc8: 0x32, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },         // XorRR
-        Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 0, rm_slot: 0, imm_slot: 2 },              // AddI
-        Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 5, rm_slot: 0, imm_slot: 2 },              // SubI
-        Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 4, rm_slot: 0, imm_slot: 2 },              // AndI
-        Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 1, rm_slot: 0, imm_slot: 2 },              // OrI
-        Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 6, rm_slot: 0, imm_slot: 2 },              // XorI
-        Enc::Rm { opc: 0x3B, opc8: 0x3A, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },          // CmpRR
-        Enc::GrpI { opc: 0x81, opc8: 0x80, digit: 7, rm_slot: 0, imm_slot: 1 },              // CmpI
-        Enc::Rm { opc: 0x85, opc8: 0x84, dir: Dir::ToRm, reg_slot: 1, rm_slot: 0 },          // TestRR
-        Enc::Jcc,                                                                            // Jcc
-        Enc::Rel32 { call: true },                                                           // Call
-        Enc::CallRm,                                                                         // CallRm
-        Enc::Setcc,                                                                          // Setcc
-        Enc::Cmov { rm_slot: 2, cc_slot: 3 },                                                // Cmov
-        Enc::Rm2 { opc: 0xB6, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Movzx8
-        Enc::Rm2 { opc: 0xB7, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Movzx16
-        Enc::Rm2 { opc: 0xBE, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Movsx8
-        Enc::Rm2 { opc: 0xBF, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Movsx16
-        Enc::Rm { opc: 0x63, opc8: 0x63, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },         // Movsxd
-        Enc::Rm2 { opc: 0xAF, dir: Dir::ToReg, reg_slot: 0, rm_slot: 2 },                    // ImulRR (rm = b)
-        Enc::RmI { opc: 0x69, opc8: 0x6B, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1, imm_slot: 2 }, // ImulI
-        Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 3, rm_slot: 0 },                           // Neg
-        Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 2, rm_slot: 0 },                           // Not
-        Enc::ShiftI { digit: 4, rm_slot: 0, imm_slot: 2 },                                   // ShlI
-        Enc::ShiftI { digit: 5, rm_slot: 0, imm_slot: 2 },                                   // ShrI
-        Enc::ShiftI { digit: 7, rm_slot: 0, imm_slot: 2 },                                   // SarI
-        Enc::Grp0 { opc: 0xD3, opc8: 0xD2, digit: 4, rm_slot: 0 },                           // ShlCl
-        Enc::Grp0 { opc: 0xD3, opc8: 0xD2, digit: 5, rm_slot: 0 },                           // ShrCl
-        Enc::Grp0 { opc: 0xD3, opc8: 0xD2, digit: 7, rm_slot: 0 },                           // SarCl
-        Enc::PlusR { opc: 0x50, reg_slot: 0 },                                               // Push
-        Enc::PlusR { opc: 0x58, reg_slot: 0 },                                               // Pop
-        Enc::Fixed(&[0x0F, 0x0B]),                                                           // Ud2
-        Enc::Fixed(&[0x0F, 0xAE, 0xF0]),                                                     // Mfence
-        Enc::PlusR2 { opc: 0xC8, reg_slot: 0 },                                              // Bswap
-        Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 6, rm_slot: 3 },                           // DivQU
-        Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 7, rm_slot: 3 },                           // DivQS
-        Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 6, rm_slot: 3 },                           // RemQU
-        Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 7, rm_slot: 3 },                           // RemQS
-        Enc::Fixed(&[0x48, 0x99]),                                                           // Cqo (cqo)
-        Enc::Rm { opc: 0x31, opc8: 0x30, dir: Dir::ToRm, reg_slot: 0, rm_slot: 0 },          // XorRdx (rm = the rdx-resident scratch)
-        Enc::Sse { prefix: 0xF3, opc: 0x10, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovssL (reg-to-reg rides the load form)
-        Enc::Sse { prefix: 0xF3, opc: 0x11, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovssS
-        Enc::Sse { prefix: 0xF2, opc: 0x10, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovsdL
-        Enc::Sse { prefix: 0xF2, opc: 0x11, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovsdS
-        Enc::Sse { prefix: 0xF3, opc: 0x58, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // AddSS
-        Enc::Sse { prefix: 0xF2, opc: 0x58, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // AddSD
-        Enc::Sse { prefix: 0xF3, opc: 0x5C, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // SubSS
-        Enc::Sse { prefix: 0xF2, opc: 0x5C, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // SubSD
-        Enc::Sse { prefix: 0xF3, opc: 0x59, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // MulSS
-        Enc::Sse { prefix: 0xF2, opc: 0x59, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // MulSD
-        Enc::Sse { prefix: 0xF3, opc: 0x5E, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // DivSS
-        Enc::Sse { prefix: 0xF2, opc: 0x5E, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // DivSD
-        Enc::Sse { prefix: 0x00, opc: 0x2E, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // UcomisS
-        Enc::Sse { prefix: 0x66, opc: 0x2E, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // UcomisD
-        Enc::Sse { prefix: 0xF3, opc: 0x51, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // SqrtSS
-        Enc::Sse { prefix: 0xF2, opc: 0x51, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // SqrtSD
-        Enc::Sse { prefix: 0xF3, opc: 0x2A, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // CvtSi2ss
-        Enc::Sse { prefix: 0xF2, opc: 0x2A, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // CvtSi2sd
-        Enc::Sse { prefix: 0xF3, opc: 0x2C, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // CvtSS2si
-        Enc::Sse { prefix: 0xF2, opc: 0x2C, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // CvtSD2si
-        Enc::Sse { prefix: 0xF3, opc: 0x5A, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // CvtSS2sd
-        Enc::Sse { prefix: 0xF2, opc: 0x5A, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // CvtSD2ss
-        Enc::Sse { prefix: 0x66, opc: 0x6E, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovqG2X (REX.W via width)
+        Enc::Rm {
+            opc: 0x89,
+            opc8: 0x88,
+            dir: Dir::ToRm,
+            reg_slot: 1,
+            rm_slot: 0,
+        }, // MovRR
+        Enc::GrpI {
+            opc: 0xC7,
+            opc8: 0xC6,
+            digit: 0,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // MovRI
+        Enc::PlusRI {
+            opc: 0xB8,
+            reg_slot: 0,
+            imm_slot: 1,
+        }, // MovRI64
+        Enc::Rm {
+            opc: 0x8D,
+            opc8: 0x8D,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Lea
+        Enc::Rm {
+            opc: 0x8B,
+            opc8: 0x8A,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Load
+        Enc::Rm {
+            opc: 0x89,
+            opc8: 0x88,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Store
+        Enc::Rm {
+            opc: 0x03,
+            opc8: 0x02,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AddRR
+        Enc::Rm {
+            opc: 0x2B,
+            opc8: 0x2A,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // SubRR
+        Enc::Rm {
+            opc: 0x23,
+            opc8: 0x22,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AndRR
+        Enc::Rm {
+            opc: 0x0B,
+            opc8: 0x0A,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // OrRR
+        Enc::Rm {
+            opc: 0x33,
+            opc8: 0x32,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // XorRR
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 0,
+            rm_slot: 0,
+            imm_slot: 2,
+        }, // AddI
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 5,
+            rm_slot: 0,
+            imm_slot: 2,
+        }, // SubI
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 4,
+            rm_slot: 0,
+            imm_slot: 2,
+        }, // AndI
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 1,
+            rm_slot: 0,
+            imm_slot: 2,
+        }, // OrI
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 6,
+            rm_slot: 0,
+            imm_slot: 2,
+        }, // XorI
+        Enc::Rm {
+            opc: 0x3B,
+            opc8: 0x3A,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // CmpRR
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 7,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // CmpI
+        Enc::Rm {
+            opc: 0x85,
+            opc8: 0x84,
+            dir: Dir::ToRm,
+            reg_slot: 1,
+            rm_slot: 0,
+        }, // TestRR
+        Enc::Jcc,                             // Jcc
+        Enc::Rel32 { call: true },            // Call
+        Enc::CallRm,                          // CallRm
+        Enc::Setcc,                           // Setcc
+        Enc::Cmov { rm_slot: 2, cc_slot: 3 }, // Cmov
+        Enc::Rm2 {
+            opc: 0xB6,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Movzx8
+        Enc::Rm2 {
+            opc: 0xB7,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Movzx16
+        Enc::Rm2 {
+            opc: 0xBE,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Movsx8
+        Enc::Rm2 {
+            opc: 0xBF,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Movsx16
+        Enc::Rm {
+            opc: 0x63,
+            opc8: 0x63,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Movsxd
+        Enc::Rm2 {
+            opc: 0xAF,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // ImulRR (rm = b)
+        Enc::RmI {
+            opc: 0x69,
+            opc8: 0x6B,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // ImulI
+        Enc::Grp0 {
+            opc: 0xF7,
+            opc8: 0xF6,
+            digit: 3,
+            rm_slot: 0,
+        }, // Neg
+        Enc::Grp0 {
+            opc: 0xF7,
+            opc8: 0xF6,
+            digit: 2,
+            rm_slot: 0,
+        }, // Not
+        Enc::ShiftI {
+            digit: 4,
+            rm_slot: 0,
+            imm_slot: 2,
+        }, // ShlI
+        Enc::ShiftI {
+            digit: 5,
+            rm_slot: 0,
+            imm_slot: 2,
+        }, // ShrI
+        Enc::ShiftI {
+            digit: 7,
+            rm_slot: 0,
+            imm_slot: 2,
+        }, // SarI
+        Enc::Grp0 {
+            opc: 0xD3,
+            opc8: 0xD2,
+            digit: 4,
+            rm_slot: 0,
+        }, // ShlCl
+        Enc::Grp0 {
+            opc: 0xD3,
+            opc8: 0xD2,
+            digit: 5,
+            rm_slot: 0,
+        }, // ShrCl
+        Enc::Grp0 {
+            opc: 0xD3,
+            opc8: 0xD2,
+            digit: 7,
+            rm_slot: 0,
+        }, // SarCl
+        Enc::PlusR { opc: 0x50, reg_slot: 0 }, // Push
+        Enc::PlusR { opc: 0x58, reg_slot: 0 }, // Pop
+        Enc::Fixed(&[0x0F, 0x0B]),            // Ud2
+        Enc::Fixed(&[0x0F, 0xAE, 0xF0]),      // Mfence
+        Enc::PlusR2 { opc: 0xC8, reg_slot: 0 }, // Bswap
+        Enc::Grp0 {
+            opc: 0xF7,
+            opc8: 0xF6,
+            digit: 6,
+            rm_slot: 3,
+        }, // DivQU
+        Enc::Grp0 {
+            opc: 0xF7,
+            opc8: 0xF6,
+            digit: 7,
+            rm_slot: 3,
+        }, // DivQS
+        Enc::Grp0 {
+            opc: 0xF7,
+            opc8: 0xF6,
+            digit: 6,
+            rm_slot: 3,
+        }, // RemQU
+        Enc::Grp0 {
+            opc: 0xF7,
+            opc8: 0xF6,
+            digit: 7,
+            rm_slot: 3,
+        }, // RemQS
+        Enc::Fixed(&[0x48, 0x99]),            // Cqo (cqo)
+        Enc::Rm {
+            opc: 0x31,
+            opc8: 0x30,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 0,
+        }, // XorRdx (rm = the rdx-resident scratch)
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x10,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // MovssL (reg-to-reg rides the load form)
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x11,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // MovssS
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x10,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // MovsdL
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x11,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // MovsdS
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x58,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AddSS
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x58,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AddSD
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x5C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // SubSS
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x5C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // SubSD
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x59,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // MulSS
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x59,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // MulSD
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x5E,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // DivSS
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x5E,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // DivSD
+        Enc::Sse {
+            prefix: 0x00,
+            opc: 0x2E,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // UcomisS
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x2E,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // UcomisD
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x51,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // SqrtSS
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x51,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // SqrtSD
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x2A,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // CvtSi2ss
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x2A,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // CvtSi2sd
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x2C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // CvtSS2si
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x2C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // CvtSD2si
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x5A,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // CvtSS2sd
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x5A,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // CvtSD2ss
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x6E,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // MovqG2X (REX.W via width)
         // 66 0F 7E /r: REG field is the XMM source, RM the GPR
         // destination — the reverse of the 0x6E form above.
-        Enc::Sse { prefix: 0x66, opc: 0x7E, dir: Dir::ToRm, reg_slot: 1, rm_slot: 0 },       // MovqX2G
-        Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 4, rm_slot: 2 },                           // MulQU
-        Enc::Grp0 { opc: 0xF7, opc8: 0xF6, digit: 5, rm_slot: 2 },                           // MulQS
-        Enc::Fixed(&[]),                                                                     // JmpTable (custom)
-        Enc::Rm2 { opc: 0xBC, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Bsf
-        Enc::Rm2 { opc: 0xBD, dir: Dir::ToReg, reg_slot: 0, rm_slot: 1 },                    // Bsr
-        Enc::GrpSym32S { opc: 0xC7, digit: 0, rm_slot: 0, sym_slot: 1 },                     // MovSym32S
-        Enc::LockRm { opc: 0xB1, opc8: 0xB0, dir: Dir::ToRm, reg_slot: 2, rm_slot: 3 },      // Cmpxchg
-        Enc::Sse { prefix: 0x00, opc: 0x10, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovupsL
-        Enc::Sse { prefix: 0x00, opc: 0x11, dir: Dir::ToRm, reg_slot: 0, rm_slot: 1 },       // MovupsS
-        Enc::Sse { prefix: 0x00, opc: 0x58, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // AddPS
-        Enc::Sse { prefix: 0x66, opc: 0x58, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // AddPD
-        Enc::Sse { prefix: 0x00, opc: 0x5C, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // SubPS
-        Enc::Sse { prefix: 0x66, opc: 0x5C, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // SubPD
-        Enc::Sse { prefix: 0x00, opc: 0x59, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // MulPS
-        Enc::Sse { prefix: 0x66, opc: 0x59, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // MulPD
-        Enc::Sse { prefix: 0x00, opc: 0x5E, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // DivPS
-        Enc::Sse { prefix: 0x66, opc: 0x5E, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // DivPD
-        Enc::Sse { prefix: 0x66, opc: 0xFC, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PAddB
-        Enc::Sse { prefix: 0x66, opc: 0xFD, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PAddW
-        Enc::Sse { prefix: 0x66, opc: 0xFE, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PAddD
-        Enc::Sse { prefix: 0x66, opc: 0xD4, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PAddQ
-        Enc::Sse { prefix: 0x66, opc: 0xF8, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSubB
-        Enc::Sse { prefix: 0x66, opc: 0xF9, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSubW
-        Enc::Sse { prefix: 0x66, opc: 0xFA, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSubD
-        Enc::Sse { prefix: 0x66, opc: 0xFB, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSubQ
-        Enc::Sse { prefix: 0x66, opc: 0xDB, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PAnd
-        Enc::Sse { prefix: 0x66, opc: 0xEB, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // POr
-        Enc::Sse { prefix: 0x66, opc: 0xEF, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PXor
-        Enc::Sse { prefix: 0x66, opc: 0xD5, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PMulLW
-        Enc::Sse { prefix: 0x66, opc: 0xF4, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PMulUDQ
-        Enc::SseImm { prefix: 0x66, opc: 0x70, reg_slot: 0, rm_slot: 1, imm_slot: 2 },       // PShufD
-        Enc::Sse { prefix: 0x66, opc: 0x60, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PUnpckLBW
-        Enc::Sse { prefix: 0x66, opc: 0x61, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PUnpckLWD
-        Enc::Sse { prefix: 0x66, opc: 0x62, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PUnpckLDQ
-        Enc::Sse { prefix: 0x66, opc: 0x6C, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PUnpckLQDQ
-        Enc::SseGrpI { prefix: 0x66, opc: 0x71, digit: 6, rm_slot: 1, imm_slot: 2 },         // PSllWImm
-        Enc::SseGrpI { prefix: 0x66, opc: 0x72, digit: 6, rm_slot: 1, imm_slot: 2 },         // PSllDImm
-        Enc::SseGrpI { prefix: 0x66, opc: 0x73, digit: 6, rm_slot: 1, imm_slot: 2 },         // PSllQImm
-        Enc::Sse { prefix: 0x66, opc: 0xF1, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSllW
-        Enc::Sse { prefix: 0x66, opc: 0xF2, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSllD
-        Enc::Sse { prefix: 0x66, opc: 0xF3, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PSllQ
-        Enc::Sse { prefix: 0x66, opc: 0x76, dir: Dir::ToRm, reg_slot: 0, rm_slot: 2 },       // PCmpEqD
-        Enc::SseImm { prefix: 0x00, opc: 0xC2, reg_slot: 0, rm_slot: 2, imm_slot: 3 },       // CmpPS
-        Enc::SseImm { prefix: 0x66, opc: 0xC2, reg_slot: 0, rm_slot: 2, imm_slot: 3 },       // CmpPD
-        Enc::Rm { opc: 0x31, opc8: 0x30, dir: Dir::ToReg, reg_slot: 0, rm_slot: 0 },         // XorSelf
-        Enc::LockRmPlain { opc: 0x87, opc8: 0x86, dir: Dir::ToRm, reg_slot: 1, rm_slot: 2 }, // Xchg
-        Enc::SegSelf { seg: 0x65, disp: 0x58, reg_slot: 0 },                                // MovGs58
-        Enc::SegSelf { seg: 0x64, disp: 0, reg_slot: 0 },                                   // MovFs0
-        Enc::ShiftI { digit: 0, rm_slot: 0, imm_slot: 2 },                                   // RolI
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x7E,
+            dir: Dir::ToRm,
+            reg_slot: 1,
+            rm_slot: 0,
+        }, // MovqX2G
+        Enc::Grp0 {
+            opc: 0xF7,
+            opc8: 0xF6,
+            digit: 4,
+            rm_slot: 2,
+        }, // MulQU
+        Enc::Grp0 {
+            opc: 0xF7,
+            opc8: 0xF6,
+            digit: 5,
+            rm_slot: 2,
+        }, // MulQS
+        Enc::Fixed(&[]), // JmpTable (custom)
+        Enc::Rm2 {
+            opc: 0xBC,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Bsf
+        Enc::Rm2 {
+            opc: 0xBD,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Bsr
+        Enc::GrpSym32S {
+            opc: 0xC7,
+            digit: 0,
+            rm_slot: 0,
+            sym_slot: 1,
+        }, // MovSym32S
+        Enc::LockRm {
+            opc: 0xB1,
+            opc8: 0xB0,
+            dir: Dir::ToRm,
+            reg_slot: 2,
+            rm_slot: 3,
+        }, // Cmpxchg
+        Enc::Sse {
+            prefix: 0x00,
+            opc: 0x10,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // MovupsL
+        Enc::Sse {
+            prefix: 0x00,
+            opc: 0x11,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // MovupsS
+        Enc::Sse {
+            prefix: 0x00,
+            opc: 0x58,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AddPS
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x58,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AddPD
+        Enc::Sse {
+            prefix: 0x00,
+            opc: 0x5C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // SubPS
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x5C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // SubPD
+        Enc::Sse {
+            prefix: 0x00,
+            opc: 0x59,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // MulPS
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x59,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // MulPD
+        Enc::Sse {
+            prefix: 0x00,
+            opc: 0x5E,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // DivPS
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x5E,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // DivPD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xFC,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAddB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xFD,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAddW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xFE,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAddD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xD4,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAddQ
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xF8,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSubB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xF9,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSubW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xFA,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSubD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xFB,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSubQ
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xDB,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAnd
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xEB,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // POr
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xEF,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PXor
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xD5,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMulLW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xF4,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMulUDQ
+        Enc::SseImm {
+            prefix: 0x66,
+            opc: 0x70,
+            reg_slot: 0,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PShufD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x60,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PUnpckLBW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x61,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PUnpckLWD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x62,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PUnpckLDQ
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x6C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PUnpckLQDQ
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x71,
+            digit: 6,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSllWImm
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x72,
+            digit: 6,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSllDImm
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x73,
+            digit: 6,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSllQImm
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xF1,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSllW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xF2,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSllD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xF3,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSllQ
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x76,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PCmpEqD
+        Enc::SseImm {
+            prefix: 0x00,
+            opc: 0xC2,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // CmpPS
+        Enc::SseImm {
+            prefix: 0x66,
+            opc: 0xC2,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // CmpPD
+        Enc::Rm {
+            opc: 0x31,
+            opc8: 0x30,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 0,
+        }, // XorSelf
+        Enc::LockRmPlain {
+            opc: 0x87,
+            opc8: 0x86,
+            dir: Dir::ToRm,
+            reg_slot: 1,
+            rm_slot: 2,
+        }, // Xchg
+        Enc::SegSelf {
+            seg: 0x65,
+            disp: 0x58,
+            reg_slot: 0,
+        }, // MovGs58
+        Enc::SegSelf { seg: 0x64, disp: 0, reg_slot: 0 }, // MovFs0
+        Enc::ShiftI {
+            digit: 0,
+            rm_slot: 0,
+            imm_slot: 2,
+        }, // RolI
     ]
 });

@@ -272,7 +272,7 @@ impl<'a> Sema<'a> {
                 Ok(CheckedExpr {
                     ty,
                     span,
-                    kind: CheckedExprKind::StmtExpr { items: items },
+                    kind: CheckedExprKind::StmtExpr { items },
                 })
             }
             Expr::CompoundLiteral { ty, init, storage, .. } => {
@@ -287,7 +287,7 @@ impl<'a> Sema<'a> {
                 if matches!(ty.unqualified(), Ty::Func { .. }) {
                     return Err(CompileError::new("compound literal has function type", span));
                 }
-                if self.is_variably_modified(&ty, interner) {
+                if self.is_variably_modified(&ty) {
                     return Err(CompileError::new("variable-sized object may not be initialized", span));
                 }
                 if !self.is_complete(&ty) || matches!(ty.unqualified(), Ty::Array { bound: None, .. }) {

@@ -7,28 +7,22 @@
 //! [`crate::asm`]. An `asm goto` block's result is the label selector
 //! (0 = fallthrough), which the MIR terminator dispatches on.
 
+use cranelift_codegen::ir::Value as ClifValue;
 use cranelift_codegen::ir::immediates::Offset32;
 use cranelift_codegen::ir::types;
-use cranelift_codegen::ir::Value as ClifValue;
 use cranelift_codegen::ir::{InstBuilder, StackSlotData, StackSlotKind};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{Linkage, Module};
 
 use glcc_mir as mir;
 
+use super::super::*;
 use crate::abi::Arch;
 use crate::memflags;
 use crate::ty::clif_ty;
-use super::super::*;
 
 impl<'m> Body<'m> {
-    pub(crate) fn emit_inline_asm<M: Module>(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        clif: &mut M,
-        block: &mir::AsmBlock,
-        wrappers: &mut Wrappers,
-    ) -> Option<ClifValue> {
+    pub(crate) fn emit_inline_asm<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, block: &mir::AsmBlock, wrappers: &mut Wrappers) -> Option<ClifValue> {
         if self.target.arch == Arch::X86_64 {
             match crate::asm_native::plan(block, self.target.arch, self.func) {
                 Ok(native) => return self.emit_native_inline_asm(builder, block, native),
@@ -113,12 +107,7 @@ impl<'m> Body<'m> {
     /// full 64-bit registers the fork passes operands in), outputs become
     /// the instruction's `i64` results, reduced back to the C type and
     /// stored through the output lvalue's address.
-    pub(crate) fn emit_native_inline_asm(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        block: &mir::AsmBlock,
-        native: crate::asm_native::NativeAsm,
-    ) -> Option<ClifValue> {
+    pub(crate) fn emit_native_inline_asm(&mut self, builder: &mut FunctionBuilder, block: &mir::AsmBlock, native: crate::asm_native::NativeAsm) -> Option<ClifValue> {
         let mut contents = cranelift_codegen::ir::InlineAsmContents::new(native.template, true);
         for constraint in &native.constraints {
             contents = contents.operand(constraint.clone());
@@ -140,10 +129,7 @@ impl<'m> Body<'m> {
             let value = load_operand(builder, &op.ty, addr);
             args.push(widen_operand(builder, &op.ty, value));
         }
-        for (op, kind) in block.operands[outputs..]
-            .iter()
-            .zip(&native.operand_kinds[outputs..])
-        {
+        for (op, kind) in block.operands[outputs..].iter().zip(&native.operand_kinds[outputs..]) {
             match *kind {
                 crate::asm_native::NativeKind::Reg => {
                     let value = self.operand(builder, op.value);
@@ -162,8 +148,7 @@ impl<'m> Body<'m> {
                 }
                 crate::asm_native::NativeKind::Imm => {
                     let v = crate::asm::const_int(self.func, op.value);
-                    let imm = i64::try_from(v)
-                        .unwrap_or_else(|_| panic!("asm immediate {v} does not fit in i64"));
+                    let imm = i64::try_from(v).unwrap_or_else(|_| panic!("asm immediate {v} does not fit in i64"));
                     args.push(builder.ins().iconst(types::I64, imm));
                 }
             }
@@ -178,11 +163,7 @@ impl<'m> Body<'m> {
                 crate::asm_native::NativeKind::Vec => results[i],
                 _ => {
                     let ty = clif_ty(&op.ty).expect("asm register operand needs a scalar type");
-                    if ty == types::I64 {
-                        results[i]
-                    } else {
-                        builder.ins().ireduce(ty, results[i])
-                    }
+                    if ty == types::I64 { results[i] } else { builder.ins().ireduce(ty, results[i]) }
                 }
             };
             builder.ins().store(memflags::notrap(), value, addr, Offset32::new(0));

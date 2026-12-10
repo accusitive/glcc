@@ -65,9 +65,10 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             // so same-named user functions still call out
             // normally.
             if self.complex_builtin(id).is_some()
-                && let Some(value) = self.lower_complex_builtin(module, func, frame, funcs, externs, globals, id, args) {
-                    return value;
-                }
+                && let Some(value) = self.lower_complex_builtin(module, func, frame, funcs, externs, globals, id, args)
+            {
+                return value;
+            }
             if let Some(target) = funcs.get(&id) {
                 let target = *target;
                 return self.emit_call(
@@ -213,13 +214,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::parse::Ty::Func { .. } => callee.ty.clone(),
             _ => panic!("indirect call to non-function"),
         };
-        let fe::parse::Ty::Func { ret, params, variadic, prototyped } = func_ty.unqualified() else {
+        let fe::parse::Ty::Func {
+            ret,
+            params,
+            variadic,
+            prototyped,
+        } = func_ty.unqualified()
+        else {
             panic!("indirect call to non-function");
         };
-        let mut sig = mir::Signature::new(
-            params.iter().map(|p| self.lower_param_ty(p)).collect(),
-            lower_ty(ret, self.sema, self.interner),
-        );
+        let mut sig = mir::Signature::new(params.iter().map(|p| self.lower_param_ty(p)).collect(), lower_ty(ret, self.sema, self.interner));
         sig.variadic = *variadic || !*prototyped;
         sig
     }

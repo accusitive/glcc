@@ -1,24 +1,19 @@
-
+use cranelift_codegen::ir::Value as ClifValue;
 use cranelift_codegen::ir::immediates::{Ieee128, Offset32};
 use cranelift_codegen::ir::types::{self, Type};
-use cranelift_codegen::ir::{
-    ConstantData, InstBuilder, MemFlagsData, StackSlot, StackSlotData,
-    StackSlotKind,
-};
-use cranelift_codegen::ir::Value as ClifValue;
+use cranelift_codegen::ir::{ConstantData, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Module};
 
 use glcc_mir as mir;
 
+use super::*;
 use crate::memflags;
 use crate::ty::clif_ty;
-use super::*;
 
 /// Operand value used as a machine address: a 32-bit pointer widens to
 /// the target's 64-bit address width (sign-extended, MSVC's default for
 /// `__ptr32`). Ordinary addresses pass through untouched.
-
 /// One volatile scalar load. C requires every volatile access to touch
 /// memory; this Cranelift (0.136) has no volatile memory flag, and its
 /// alias analysis happily forwards a plain load from a dominating store
@@ -237,10 +232,8 @@ pub(crate) fn emit_memcpy(builder: &mut FunctionBuilder, dst: ClifValue, src: Cl
 /// carriers: its arithmetic goes through the quad helpers — vendored
 /// soft-float on x86-64, trampolines on quad targets — and every other
 /// `F128` op inlines through `quad.rs`).
-
 /// Spill an `F80` scalar (an `F128` carrier value) to a fresh 16-byte
 /// slot and return its address for the out-pointer convention.
-
 /// Load the `F128` carrier back from a 16-byte helper out-slot.
 pub(crate) fn f80_result(builder: &mut FunctionBuilder, out: ClifValue) -> ClifValue {
     builder.ins().load(types::F128, memflags::trusted(), out, Offset32::new(0))
@@ -250,15 +243,12 @@ pub(crate) fn f80_result(builder: &mut FunctionBuilder, out: ClifValue) -> ClifV
 /// (`__extendxftf2`, exact like the `fld` widenings): the source
 /// crosses by value on the stack, the quad result returns in XMM as
 /// an `F128` carrier directly.
-
 /// Narrow a quad carrier to `F80` through the vendored runtime (`__glcc_trunctfxf2`,
 /// single rounding like the `fstp` narrowings): the carrier rides
 /// XMM, the extended result arrives in st(0) and is captured exactly
 /// like a foreign `long double` return.
-
 /// One `F80` comparison through its helper, narrowed to the `Bool`
 /// (`I8`) result the `Fcmp` instruction carries.
-
 /// Width in bits of an integer MIR type.
 pub(crate) fn mir_int_bits(ty: &mir::Ty) -> u32 {
     match ty {
@@ -356,122 +346,122 @@ pub(crate) fn narrow_to_declared(builder: &mut FunctionBuilder, v: ClifValue, mi
     resize_int(builder, v, got, decl)
 }
 
-
 impl<'m> Body<'m> {
-pub(crate) fn f80_cmp<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, helper: FuncId, a: mir::Value, b: mir::Value) -> ClifValue {
-    let a_addr = self.f80_addr(builder, a);
-    let b_addr = self.f80_addr(builder, b);
-    let callee = clif.declare_func_in_func(helper, builder.func);
-    let inst = builder.ins().call(callee, &[a_addr, b_addr]);
-    let r = builder.inst_results(inst)[0];
-    builder.ins().ireduce(types::I8, r)
-}
-
-pub(crate) fn quad_trunc<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, rt: &Rt, helper: FuncId, a: mir::Value) -> ClifValue {
-    let x = self.operand(builder, a);
-    let callee = clif.declare_func_in_func(helper, builder.func);
-    builder.ins().call(callee, &[x]);
-    foreign_f80_result(builder, clif, rt)
-}
-
-pub(crate) fn f80_extend<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, helper: FuncId, a: mir::Value) -> ClifValue {
-    let a_addr = self.f80_addr(builder, a);
-    let callee = clif.declare_func_in_func(helper, builder.func);
-    let inst = builder.ins().call(callee, &[a_addr]);
-    builder.inst_results(inst)[0]
-}
-
-pub(crate) fn addr_operand(&mut self, builder: &mut FunctionBuilder, v: mir::Value) -> ClifValue {
-    let val = self.operand(builder, v);
-    // Only a 32-bit address widens; other address operands (a SysV
-    // `va_list` tag) have no scalar Clif type and pass through.
-    let narrow = match &self.func.values[v].ty {
-        mir::Ty::Ptr { bits, .. } => *bits <= 32,
-        mir::Ty::Int { bits } => (17..=32).contains(bits),
-        _ => false,
-    };
-    if narrow { builder.ins().sextend(types::I64, val) } else { val }
-}
-pub(crate) fn is_f80(&self, v: mir::Value) -> bool {
-    matches!(self.func.values[v].ty, mir::Ty::Float(mir::FloatKind::F80))
-}
-pub(crate) fn f80_addr(&mut self, builder: &mut FunctionBuilder, v: mir::Value) -> ClifValue {
-    let x = self.operand(builder, v);
-    let slot = builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
-    builder.ins().stack_store(types::I64, x, slot, 0);
-    builder.ins().stack_addr(types::I64, slot, 0)
-}
-
-pub(crate) fn operand(&mut self, builder: &mut FunctionBuilder, mir_value: mir::Value) -> ClifValue {
-    if let Some(resolved) = self.values.get(&mir_value) {
-        return *resolved;
+    pub(crate) fn f80_cmp<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, helper: FuncId, a: mir::Value, b: mir::Value) -> ClifValue {
+        let a_addr = self.f80_addr(builder, a);
+        let b_addr = self.f80_addr(builder, b);
+        let callee = clif.declare_func_in_func(helper, builder.func);
+        let inst = builder.ins().call(callee, &[a_addr, b_addr]);
+        let r = builder.inst_results(inst)[0];
+        builder.ins().ireduce(types::I8, r)
     }
-    let data = &self.func.values[mir_value];
-    let mir::Def::Const(c) = &data.def else {
-        let def_block = match data.def {
-            mir::Def::Inst(inst) => Some(self.func.insts[inst].block),
-            mir::Def::Param(block, _) => Some(block),
-            _ => None,
+
+    pub(crate) fn quad_trunc<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, rt: &Rt, helper: FuncId, a: mir::Value) -> ClifValue {
+        let x = self.operand(builder, a);
+        let callee = clif.declare_func_in_func(helper, builder.func);
+        builder.ins().call(callee, &[x]);
+        foreign_f80_result(builder, clif, rt)
+    }
+
+    pub(crate) fn f80_extend<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, helper: FuncId, a: mir::Value) -> ClifValue {
+        let a_addr = self.f80_addr(builder, a);
+        let callee = clif.declare_func_in_func(helper, builder.func);
+        let inst = builder.ins().call(callee, &[a_addr]);
+        builder.inst_results(inst)[0]
+    }
+
+    pub(crate) fn addr_operand(&mut self, builder: &mut FunctionBuilder, v: mir::Value) -> ClifValue {
+        let val = self.operand(builder, v);
+        // Only a 32-bit address widens; other address operands (a SysV
+        // `va_list` tag) have no scalar Clif type and pass through.
+        let narrow = match &self.func.values[v].ty {
+            mir::Ty::Ptr { bits, .. } => *bits <= 32,
+            mir::Ty::Int { bits } => (17..=32).contains(bits),
+            _ => false,
         };
-        panic!(
-            "MIR value used before definition: {:?} of type {:?} in {} (use in {:?}, def in {:?})",
-            data.def, data.ty, self.func.name, self.current, def_block
-        );
-    };
-    let c = c.clone();
-    let ty = data.ty.clone();
-    let block = self.current.expect("operand outside a block");
-    if let Some(&cached) = self.consts.get(&(block, mir_value)) {
-        return cached;
+        if narrow { builder.ins().sextend(types::I64, val) } else { val }
     }
-    let lowered = materialize_const(builder, &c, &ty);
-    self.consts.insert((block, mir_value), lowered);
-    lowered
-}
-pub(crate) fn emit_copy(&self, builder: &mut FunctionBuilder, dst: ClifValue, src: ClifValue, len: u64) {
-    if len >= LIBC_COPY_THRESHOLD
-        && let Some(memcpy) = self.memcpy {
+    pub(crate) fn is_f80(&self, v: mir::Value) -> bool {
+        matches!(self.func.values[v].ty, mir::Ty::Float(mir::FloatKind::F80))
+    }
+    pub(crate) fn f80_addr(&mut self, builder: &mut FunctionBuilder, v: mir::Value) -> ClifValue {
+        let x = self.operand(builder, v);
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+        builder.ins().stack_store(types::I64, x, slot, 0);
+        builder.ins().stack_addr(types::I64, slot, 0)
+    }
+
+    pub(crate) fn operand(&mut self, builder: &mut FunctionBuilder, mir_value: mir::Value) -> ClifValue {
+        if let Some(resolved) = self.values.get(&mir_value) {
+            return *resolved;
+        }
+        let data = &self.func.values[mir_value];
+        let mir::Def::Const(c) = &data.def else {
+            let def_block = match data.def {
+                mir::Def::Inst(inst) => Some(self.func.insts[inst].block),
+                mir::Def::Param(block, _) => Some(block),
+                _ => None,
+            };
+            panic!(
+                "MIR value used before definition: {:?} of type {:?} in {} (use in {:?}, def in {:?})",
+                data.def, data.ty, self.func.name, self.current, def_block
+            );
+        };
+        let c = c.clone();
+        let ty = data.ty.clone();
+        let block = self.current.expect("operand outside a block");
+        if let Some(&cached) = self.consts.get(&(block, mir_value)) {
+            return cached;
+        }
+        let lowered = materialize_const(builder, &c, &ty);
+        self.consts.insert((block, mir_value), lowered);
+        lowered
+    }
+    pub(crate) fn emit_copy(&self, builder: &mut FunctionBuilder, dst: ClifValue, src: ClifValue, len: u64) {
+        if len >= LIBC_COPY_THRESHOLD
+            && let Some(memcpy) = self.memcpy
+        {
             let len = builder.ins().iconst(types::I64, len as i64);
             builder.ins().call(memcpy, &[dst, src, len]);
             return;
         }
-    emit_memcpy(builder, dst, src, len);
-}
-/// Whether a MIR value is an IEEE-quad float: AArch64/RISC-V `long
-/// double` and `__float128` everywhere.
-pub(crate) fn is_f128(&self, v: mir::Value) -> bool {
-    matches!(self.func.values[v].ty, mir::Ty::Float(mir::FloatKind::F128))
-}
-/// One `F80` binary operation through its helper: both sides cross as
-/// addresses, the result comes back through an out-pointer temp as an
-/// `F128` carrier. Rounds once, like the conversions. Also serves the
-/// quad trampolines, which share the out-pointer convention exactly.
-pub(crate) fn f80_binop<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, helper: FuncId, a: mir::Value, b: mir::Value) -> ClifValue {
-    let a_addr = self.f80_addr(builder, a);
-    let b_addr = self.f80_addr(builder, b);
-    let slot = builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
-    let out = builder.ins().stack_addr(types::I64, slot, 0);
-    let callee = clif.declare_func_in_func(helper, builder.func);
-    builder.ins().call(callee, &[out, a_addr, b_addr]);
-    f80_result(builder, out)
-}
-/// One x86-64 `__float128` binary operation through the vendored runtime: both
-/// carriers pass in XMM registers and the result comes back the same
-/// way, so unlike [`f80_binop`] no memory round-trip is needed.
-pub(crate) fn f128_direct_binop<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, helper: FuncId, a: mir::Value, b: mir::Value) -> ClifValue {
-    let x = self.operand(builder, a);
-    let y = self.operand(builder, b);
-    let callee = clif.declare_func_in_func(helper, builder.func);
-    let inst = builder.ins().call(callee, &[x, y]);
-    builder.inst_results(inst)[0]
-}
-pub(crate) fn is_undef(&self, mir_value: mir::Value) -> bool {
-    matches!(&self.func.values[mir_value].def, mir::Def::Const(mir::Const::Undef))
-}
-pub(crate) fn emit_memcpy_offset(&self, builder: &mut FunctionBuilder, dst_base: ClifValue, dst_off: u64, src: ClifValue, len: u64) {
-    let dst = if dst_off == 0 { dst_base } else { builder.ins().iadd_imm_u(dst_base, dst_off as i64) };
-    self.emit_copy(builder, dst, src, len);
-}
+        emit_memcpy(builder, dst, src, len);
+    }
+    /// Whether a MIR value is an IEEE-quad float: AArch64/RISC-V `long
+    /// double` and `__float128` everywhere.
+    pub(crate) fn is_f128(&self, v: mir::Value) -> bool {
+        matches!(self.func.values[v].ty, mir::Ty::Float(mir::FloatKind::F128))
+    }
+    /// One `F80` binary operation through its helper: both sides cross as
+    /// addresses, the result comes back through an out-pointer temp as an
+    /// `F128` carrier. Rounds once, like the conversions. Also serves the
+    /// quad trampolines, which share the out-pointer convention exactly.
+    pub(crate) fn f80_binop<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, helper: FuncId, a: mir::Value, b: mir::Value) -> ClifValue {
+        let a_addr = self.f80_addr(builder, a);
+        let b_addr = self.f80_addr(builder, b);
+        let slot = builder.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 4));
+        let out = builder.ins().stack_addr(types::I64, slot, 0);
+        let callee = clif.declare_func_in_func(helper, builder.func);
+        builder.ins().call(callee, &[out, a_addr, b_addr]);
+        f80_result(builder, out)
+    }
+    /// One x86-64 `__float128` binary operation through the vendored runtime: both
+    /// carriers pass in XMM registers and the result comes back the same
+    /// way, so unlike [`f80_binop`] no memory round-trip is needed.
+    pub(crate) fn f128_direct_binop<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, helper: FuncId, a: mir::Value, b: mir::Value) -> ClifValue {
+        let x = self.operand(builder, a);
+        let y = self.operand(builder, b);
+        let callee = clif.declare_func_in_func(helper, builder.func);
+        let inst = builder.ins().call(callee, &[x, y]);
+        builder.inst_results(inst)[0]
+    }
+    pub(crate) fn is_undef(&self, mir_value: mir::Value) -> bool {
+        matches!(&self.func.values[mir_value].def, mir::Def::Const(mir::Const::Undef))
+    }
+    pub(crate) fn emit_memcpy_offset(&self, builder: &mut FunctionBuilder, dst_base: ClifValue, dst_off: u64, src: ClifValue, len: u64) {
+        let dst = if dst_off == 0 { dst_base } else { builder.ins().iadd_imm_u(dst_base, dst_off as i64) };
+        self.emit_copy(builder, dst, src, len);
+    }
 }
 
 pub(crate) fn emit_memcpy_pub(builder: &mut FunctionBuilder, dst: ClifValue, src: ClifValue, len: u64) {

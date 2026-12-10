@@ -1185,14 +1185,8 @@ pub(crate) fn remap_inst(kind: &InstKind, swap: impl Fn(Value) -> Value) -> Inst
             image: swap(*image),
             coord: swap(*coord),
         },
-        InstKind::Min { a, b } => InstKind::Min {
-            a: swap(*a),
-            b: swap(*b),
-        },
-        InstKind::Max { a, b } => InstKind::Max {
-            a: swap(*a),
-            b: swap(*b),
-        },
+        InstKind::Min { a, b } => InstKind::Min { a: swap(*a), b: swap(*b) },
+        InstKind::Max { a, b } => InstKind::Max { a: swap(*a), b: swap(*b) },
         InstKind::Icmp { pred, lhs, rhs } => InstKind::Icmp {
             pred: *pred,
             lhs: swap(*lhs),
@@ -1331,7 +1325,14 @@ pub(crate) fn remap_term(term: &Terminator, swap: impl Fn(Value) -> Value) -> Te
             default: *default,
         },
         Terminator::Return { val } => Terminator::Return { val: val.map(swap) },
-        Terminator::Invoke { callee, args, sig, normal, normal_args, unwind } => Terminator::Invoke {
+        Terminator::Invoke {
+            callee,
+            args,
+            sig,
+            normal,
+            normal_args,
+            unwind,
+        } => Terminator::Invoke {
             callee: match callee {
                 InvokeCallee::Func(f) => InvokeCallee::Func(*f),
                 InvokeCallee::Extern(e) => InvokeCallee::Extern(*e),
@@ -1561,4 +1562,3 @@ impl Module {
 
 #[cfg(test)]
 mod tests;
-

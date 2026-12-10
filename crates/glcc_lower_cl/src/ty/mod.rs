@@ -96,4 +96,3 @@ pub fn lower_sig(sig: &mir::Signature) -> LoweredSig {
 
 #[cfg(test)]
 mod tests;
-

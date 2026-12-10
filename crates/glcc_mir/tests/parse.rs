@@ -3,7 +3,7 @@
 
 use glcc_mir::display::dump_module;
 use glcc_mir::verify::verify_module;
-use glcc_mir::{Block, Const, DataReloc, Def, Extern, FloatKind, Func, GepIndex, Global, Inst, InstKind, IcmpPred, Ty, parse_module};
+use glcc_mir::{Block, Const, DataReloc, Def, Extern, FloatKind, Func, GepIndex, Global, IcmpPred, Inst, InstKind, Ty, parse_module};
 
 fn ok(text: &str) -> glcc_mir::Module {
     let module = parse_module(text).expect("parse should succeed");
@@ -19,13 +19,11 @@ fn err_at(text: &str, line: u32, needle: &str) {
 
 #[test]
 fn spec_add_example() {
-    let module = ok(
-        ".func @add sig=(i64, i64) -> i64\n\
+    let module = ok(".func @add sig=(i64, i64) -> i64\n\
          .params %0:i64, %1:i64\n\
          b0:\n\
          \x20 %2:i64 = add %0, %1\n\
-         \x20 ret %2\n",
-    );
+         \x20 ret %2\n");
     assert_eq!(module.funcs.len(), 1);
     let func = &module.funcs[Func::from_usize(0)];
     assert_eq!(func.name, "add");
@@ -49,8 +47,7 @@ fn comments_and_blank_lines() {
 
 #[test]
 fn control_flow_with_label_params() {
-    let module = ok(
-        ".func @count sig=(i64) -> i64\n\
+    let module = ok(".func @count sig=(i64) -> i64\n\
          .params %0:i64\n\
          b0:\n\
          \x20 %1:i64 = add %0, 0\n\
@@ -62,8 +59,7 @@ fn control_flow_with_label_params() {
          \x20 %5:i64 = add %2, 1\n\
          \x20 br b1(%5, %3)\n\
          b3:\n\
-         \x20 ret %2\n",
-    );
+         \x20 ret %2\n");
     let func = &module.funcs[Func::from_usize(0)];
     assert_eq!(func.blocks.len(), 4);
     assert_eq!(func.blocks[Block::from_usize(1)].params.len(), 2);
@@ -73,23 +69,20 @@ fn control_flow_with_label_params() {
 
 #[test]
 fn forward_branch_materializes_arity_before_label() {
-    let module = ok(
-        ".func @f sig=(i64) -> i64\n\
+    let module = ok(".func @f sig=(i64) -> i64\n\
          .params %0:i64\n\
          b0:\n\
          \x20 brif %0 b1(%0) b2\n\
          b1(%1:i64):\n\
          \x20 ret %1\n\
          b2:\n\
-         \x20 ret 0\n",
-    );
+         \x20 ret 0\n");
     assert_eq!(module.funcs[Func::from_usize(0)].blocks[Block::from_usize(1)].params.len(), 1);
 }
 
 #[test]
 fn switch_cases_and_default() {
-    let module = ok(
-        ".func @cls sig=(i64) -> i64\n\
+    let module = ok(".func @cls sig=(i64) -> i64\n\
          .params %0:i64\n\
          b0:\n\
          \x20 switch %0 [1: b1, 2: b2, -1: b2] default b3\n\
@@ -98,8 +91,7 @@ fn switch_cases_and_default() {
          b2:\n\
          \x20 ret 20\n\
          b3:\n\
-         \x20 ret 0\n",
-    );
+         \x20 ret 0\n");
     let func = &module.funcs[Func::from_usize(0)];
     let (cases, default) = match &func.blocks[Block::from_usize(0)].term {
         Some(Terminator::Switch { cases, default, .. }) => (cases.clone(), *default),
@@ -127,8 +119,7 @@ fn switch_targets_must_have_no_params() {
 
 #[test]
 fn globals_scalar_array_bytes_zeroinit() {
-    let module = ok(
-        ".global @g1 ty=i64 init=42\n\
+    let module = ok(".global @g1 ty=i64 init=42\n\
          .global @g2 ty=[4 x i8] init=[1, 2, 3, 4]\n\
          .global @g3 ty=struct<12>{0:i64, 8:i32} init=[7, 8]\n\
          .global @g4 ty=i64 init=zeroinit\n\
@@ -136,8 +127,7 @@ fn globals_scalar_array_bytes_zeroinit() {
          .global @g6 ty=i64 init=undef\n\
          .global @g7 local const align=16 ty=i64 init=1\n\
          .global @g8 weak tls ty=i64 init=undef\n\
-         .dataextern @ext ty=i64\n",
-    );
+         .dataextern @ext ty=i64\n");
     assert_eq!(module.globals.len(), 9);
     let g = |i: usize| &module.globals[Global::from_usize(i)];
     assert_eq!(g(0).init, Some(Const::Int { bits: 64, value: 42 }));
@@ -162,14 +152,12 @@ fn globals_scalar_array_bytes_zeroinit() {
 
 #[test]
 fn call_ext_variadic_and_discarded_result() {
-    let module = ok(
-        ".extern @printf sig=(ptr(i8), ...) -> i32\n\
+    let module = ok(".extern @printf sig=(ptr(i8), ...) -> i32\n\
          .func @main sig=() -> i32\n\
          b0:\n\
          \x20 call.ext @printf ptr(i8) null, i64 5\n\
          \x20 %0:i32 = call.ext @printf ptr(i8) null, i64 6\n\
-         \x20 ret %0\n",
-    );
+         \x20 ret %0\n");
     let func = &module.funcs[Func::from_usize(0)];
     assert!(module.externs[Extern::from_usize(0)].sig.variadic);
     assert_eq!(func.blocks[Block::from_usize(0)].insts.len(), 2);
@@ -179,16 +167,14 @@ fn call_ext_variadic_and_discarded_result() {
 
 #[test]
 fn call_internal_forward_reference() {
-    let module = ok(
-        ".func @main sig=() -> i64\n\
+    let module = ok(".func @main sig=() -> i64\n\
          b0:\n\
          \x20 %0:i64 = call @later i64 3\n\
          \x20 ret %0\n\
          .func @later sig=(i64) -> i64\n\
          .params %0:i64\n\
          b0:\n\
-         \x20 ret %0\n",
-    );
+         \x20 ret %0\n");
     assert_eq!(module.funcs.len(), 2);
     let main = &module.funcs[Func::from_usize(0)];
     match &main.insts[main.blocks[main.entry].insts[0]].kind {
@@ -217,13 +203,11 @@ fn call_void_rejects_result_annotation() {
 
 #[test]
 fn call_indirect() {
-    let module = ok(
-        ".func @apply sig=(ptr(i64)) -> i64\n\
+    let module = ok(".func @apply sig=(ptr(i64)) -> i64\n\
          .params %0:ptr(i64)\n\
          b0:\n\
          \x20 %1:i64 = call.ind sig=(i64) -> i64 %0, i64 7\n\
-         \x20 ret %1\n",
-    );
+         \x20 ret %1\n");
     let func = &module.funcs[Func::from_usize(0)];
     match &func.insts[func.blocks[func.entry].insts[0]].kind {
         InstKind::CallIndirect { callee, args, sig } => {
@@ -237,8 +221,7 @@ fn call_indirect() {
 
 #[test]
 fn gep_field_index_const_steps() {
-    let module = ok(
-        ".func @f sig=(i64) -> i64\n\
+    let module = ok(".func @f sig=(i64) -> i64\n\
          .params %0:i64\n\
          b0:\n\
          \x20 %1:ptr(struct<16>{0:i64, 8:[2 x i32]}) = alloca struct<16>{0:i64, 8:[2 x i32]}\n\
@@ -246,8 +229,7 @@ fn gep_field_index_const_steps() {
          \x20 %3:ptr(i32) = gep %2 index %0, 1\n\
          \x20 %4:i32 = load %3\n\
          \x20 %5:i64 = sext %4\n\
-         \x20 ret %5\n",
-    );
+         \x20 ret %5\n");
     let func = &module.funcs[Func::from_usize(0)];
     let block = &func.blocks[func.entry];
     match &func.insts[block.insts[1]].kind {
@@ -258,18 +240,14 @@ fn gep_field_index_const_steps() {
         other => panic!("expected gep, got {other:?}"),
     }
     match &func.insts[block.insts[2]].kind {
-        InstKind::GetElementPtr { indices, .. } => assert!(matches!(
-            &indices[..],
-            [GepIndex::Index(_), GepIndex::ConstIndex(1)]
-        )),
+        InstKind::GetElementPtr { indices, .. } => assert!(matches!(&indices[..], [GepIndex::Index(_), GepIndex::ConstIndex(1)])),
         other => panic!("expected gep, got {other:?}"),
     }
 }
 
 #[test]
 fn casts_icmp_fcmp_preds() {
-    let module = ok(
-        ".func @ops sig=(i32, f64) -> f64\n\
+    let module = ok(".func @ops sig=(i32, f64) -> f64\n\
          .params %0:i32, %1:f64\n\
          b0:\n\
          \x20 %2:i64 = sext %0\n\
@@ -287,8 +265,7 @@ fn casts_icmp_fcmp_preds() {
          \x20 %14:i64 = ptrtoint %13\n\
          \x20 %15:f64 = fpext %5\n\
          \x20 %16:f64 = fneg %15\n\
-         \x20 ret %12\n",
-    );
+         \x20 ret %12\n");
     let func = &module.funcs[Func::from_usize(0)];
     let block = &func.blocks[func.entry];
     assert!(matches!(&func.insts[block.insts[5]].kind, InstKind::Icmp { pred: IcmpPred::Ule, .. }));
@@ -299,8 +276,7 @@ fn casts_icmp_fcmp_preds() {
 
 #[test]
 fn memory_ops_and_flags() {
-    let module = ok(
-        ".func @mem sig=() -> i64\n\
+    let module = ok(".func @mem sig=() -> i64\n\
          b0:\n\
          \x20 %0:ptr(i64) = alloca i64\n\
          \x20 store %0, 42\n\
@@ -311,8 +287,7 @@ fn memory_ops_and_flags() {
          \x20 memset %2, byte=0, len=16\n\
          \x20 %3:ptr(i32) = alloca [4 x i32] x<2>\n\
          \x20 %4:ptr(i8) = alloca.dyn %1\n\
-         \x20 ret %1\n",
-    );
+         \x20 ret %1\n");
     let func = &module.funcs[Func::from_usize(0)];
     let block = &func.blocks[func.entry];
     assert!(matches!(&func.insts[block.insts[2]].kind, InstKind::Load { flags, .. } if flags.volatile));
@@ -326,8 +301,7 @@ fn memory_ops_and_flags() {
 
 #[test]
 fn addr_ops() {
-    let module = ok(
-        ".global @obj ty=i64 init=0\n\
+    let module = ok(".global @obj ty=i64 init=0\n\
          .extern @helper sig=(i64) -> i64\n\
          .func @f sig=() -> i64\n\
          b0:\n\
@@ -335,8 +309,7 @@ fn addr_ops() {
          \x20 %1:ptr(i8) = funcaddr @f\n\
          \x20 %2:ptr(i8) = externaddr @helper\n\
          \x20 %3:i64 = load %0\n\
-         \x20 ret %3\n",
-    );
+         \x20 ret %3\n");
     let func = &module.funcs[Func::from_usize(0)];
     let block = &func.blocks[func.entry];
     assert!(matches!(&func.insts[block.insts[0]].kind, InstKind::GlobalAddr { .. }));
@@ -346,16 +319,14 @@ fn addr_ops() {
 
 #[test]
 fn lazy_forward_reference() {
-    let module = ok(
-        ".func @lazy sig=(i64) -> i64\n\
+    let module = ok(".func @lazy sig=(i64) -> i64\n\
          .params %0:i64\n\
          b0:\n\
          \x20 %1:i64 = add %2, %0\n\
          \x20 br b1\n\
          b1:\n\
          \x20 %2:i64 = add %0, 1\n\
-         \x20 ret %1\n",
-    );
+         \x20 ret %1\n");
     let func = &module.funcs[Func::from_usize(0)];
     let block = &func.blocks[func.entry];
     let add = &func.insts[block.insts[0]];
@@ -368,16 +339,14 @@ fn lazy_forward_reference() {
 
 #[test]
 fn lazy_block_param_bound_after_use() {
-    let module = ok(
-        ".func @lazy sig=(i64) -> i64\n\
+    let module = ok(".func @lazy sig=(i64) -> i64\n\
          .params %0:i64\n\
          b0:\n\
          \x20 brif %0 b1(%2) b2\n\
          b1(%2:i64):\n\
          \x20 ret %2\n\
          b2:\n\
-         \x20 ret 0\n",
-    );
+         \x20 ret 0\n");
     let func = &module.funcs[Func::from_usize(0)];
     let param = func.blocks[Block::from_usize(1)].params[0];
     assert!(matches!(&func.values[param].def, Def::Param(b, 0) if b.index() == 1));
@@ -386,29 +355,31 @@ fn lazy_block_param_bound_after_use() {
 
 #[test]
 fn float_const_bit_patterns() {
-    let module = ok(
-        ".func @f sig=() -> f64\n\
+    let module = ok(".func @f sig=() -> f64\n\
          b0:\n\
          \x20 %0:f64 = fadd f64:0x3ff0000000000000, f64:0x8000000000000000\n\
-         \x20 ret %0\n",
-    );
+         \x20 ret %0\n");
     let func = &module.funcs[Func::from_usize(0)];
     let block = &func.blocks[func.entry];
     let neg = match &func.insts[block.insts[0]].kind {
         InstKind::FAdd(_, b) => func.const_value(*b).unwrap().clone(),
         other => panic!("expected fadd, got {other:?}"),
     };
-    assert_eq!(neg, Const::Float { kind: FloatKind::F64, bits: 0x8000000000000000 });
+    assert_eq!(
+        neg,
+        Const::Float {
+            kind: FloatKind::F64,
+            bits: 0x8000000000000000
+        }
+    );
 }
 
 #[test]
 fn wide_int_and_ptr_bits_types() {
-    let module = ok(
-        ".func @f sig=(i256, ptr<32>(i8)) -> i256\n\
+    let module = ok(".func @f sig=(i256, ptr<32>(i8)) -> i256\n\
          .params %0:i256, %1:ptr<32>(i8)\n\
          b0:\n\
-         \x20 ret undef\n",
-    );
+         \x20 ret undef\n");
     let func = &module.funcs[Func::from_usize(0)];
     assert_eq!(func.sig.params[0], Ty::WideInt { bits: 256 });
     assert_eq!(func.sig.params[1], Ty::ptr_bits(Ty::int(8), 32));
@@ -416,8 +387,7 @@ fn wide_int_and_ptr_bits_types() {
 
 #[test]
 fn unary_ops_and_bare_void_ret() {
-    let module = ok(
-        ".func @f sig=(i64) -> void\n\
+    let module = ok(".func @f sig=(i64) -> void\n\
          .params %0:i64\n\
          b0:\n\
          \x20 %1:i64 = neg %0\n\
@@ -430,15 +400,13 @@ fn unary_ops_and_bare_void_ret() {
          \x20 %8:f64 = floor %6\n\
          \x20 %9:f64 = fneg %6\n\
          \x20 %10:i64 = srem %1, 3\n\
-         \x20 ret\n",
-    );
+         \x20 ret\n");
     assert_eq!(module.funcs[Func::from_usize(0)].blocks[Block::from_usize(0)].insts.len(), 10);
 }
 
 #[test]
 fn dump_round_trip_does_not_panic() {
-    let module = ok(
-        ".global @counter ty=i64 init=0\n\
+    let module = ok(".global @counter ty=i64 init=0\n\
          .extern @putchar sig=(i32) -> i32\n\
          .func @add sig=(i64, i64) -> i64\n\
          .params %0:i64, %1:i64\n\
@@ -457,8 +425,7 @@ fn dump_round_trip_does_not_panic() {
          \x20 %8:i64 = add %6, 1\n\
          \x20 br b1(%5, %8)\n\
          b3:\n\
-         \x20 ret %6\n",
-    );
+         \x20 ret %6\n");
     let text = dump_module(&module);
     assert!(text.contains("func @add:"), "dump should mention @add:\n{text}");
     assert!(text.contains("icmp"), "dump should mention icmp:\n{text}");
@@ -631,12 +598,10 @@ fn error_aggregate_init_too_large() {
 
 #[test]
 fn ptr_paren_spelling() {
-    let module = ok(
-        ".func @f sig=(ptr(i8)) -> ptr(i8)\n\
+    let module = ok(".func @f sig=(ptr(i8)) -> ptr(i8)\n\
          .params %0:ptr(i8)\n\
          b0:\n\
-         \x20 ret %0\n",
-    );
+         \x20 ret %0\n");
     assert_eq!(module.funcs[Func::from_usize(0)].sig.ret, Ty::ptr(Ty::int(8)));
 }
 
@@ -656,10 +621,8 @@ fn error_label_param_type_mismatches_branch_arg() {
 
 #[test]
 fn reloc_scalar_init() {
-    let module = ok(
-        ".global @str ty=[6 x i8] init=bytes<68656c6c6f00>\n\
-         .global @p ty=ptr(i8) init=reloc @str\n",
-    );
+    let module = ok(".global @str ty=[6 x i8] init=bytes<68656c6c6f00>\n\
+         .global @p ty=ptr(i8) init=reloc @str\n");
     let p = &module.globals[Global::from_usize(1)];
     assert_eq!(p.init, Some(Const::Bytes(vec![0u8; 8])));
     assert!(matches!(&p.relocs[..], [(0, DataReloc::Global { target, addend: 0 })] if target.index() == 0));
@@ -667,12 +630,10 @@ fn reloc_scalar_init() {
 
 #[test]
 fn reloc_aggregate_offsets() {
-    let module = ok(
-        ".global @a ty=i64 init=1\n\
+    let module = ok(".global @a ty=i64 init=1\n\
          .global @b ty=i64 init=2\n\
          .global @arr ty=[3 x ptr(i8)] init=[reloc @a, undef, reloc @b]\n\
-         .global @s ty=struct<24>{0:i64, 8:ptr(i8), 16:ptr(i8)} init=[7, reloc @b+4, reloc @a]\n",
-    );
+         .global @s ty=struct<24>{0:i64, 8:ptr(i8), 16:ptr(i8)} init=[7, reloc @b+4, reloc @a]\n");
     let arr = &module.globals[Global::from_usize(2)];
     assert_eq!(arr.init, Some(Const::Bytes(vec![0u8; 24])));
     assert!(matches!(
@@ -694,14 +655,12 @@ fn reloc_aggregate_offsets() {
 
 #[test]
 fn reloc_func_extern_targets() {
-    let module = ok(
-        ".extern @puts sig=(ptr(i8)) -> i32\n\
+    let module = ok(".extern @puts sig=(ptr(i8)) -> i32\n\
          .func @handler sig=() -> void\n\
          b0:\n\
          \x20 ret\n\
          .global @pf ty=ptr(i8) init=reloc @handler\n\
-         .global @pe ty=ptr(i8) init=reloc @puts\n",
-    );
+         .global @pe ty=ptr(i8) init=reloc @puts\n");
     let pf = &module.globals[Global::from_usize(0)];
     assert!(matches!(&pf.relocs[..], [(0, DataReloc::Func { target })] if target.index() == 0));
     let pe = &module.globals[Global::from_usize(1)];
@@ -710,10 +669,8 @@ fn reloc_func_extern_targets() {
 
 #[test]
 fn reloc_addend() {
-    let module = ok(
-        ".global @buf ty=[16 x i8] init=zeroinit\n\
-         .global @p ty=ptr(i8) init=reloc @buf+8\n",
-    );
+    let module = ok(".global @buf ty=[16 x i8] init=zeroinit\n\
+         .global @p ty=ptr(i8) init=reloc @buf+8\n");
     let p = &module.globals[Global::from_usize(1)];
     assert!(matches!(&p.relocs[..], [(0, DataReloc::Global { target, addend: 8 })] if target.index() == 0));
 }
@@ -745,8 +702,7 @@ fn error_reloc_missing_symbol() {
 
 #[test]
 fn init_registers_constructors_in_order() {
-    let module = ok(
-        ".func @sti_b sig=() -> void\n\
+    let module = ok(".func @sti_b sig=() -> void\n\
          b0:\n\
          \x20 ret\n\
          .func @main sig=() -> i32\n\
@@ -756,8 +712,7 @@ fn init_registers_constructors_in_order() {
          .func @sti_a sig=() -> void\n\
          b0:\n\
          \x20 ret\n\
-         .init @sti_a\n",
-    );
+         .init @sti_a\n");
     let names: Vec<&str> = module.init_funcs.iter().map(|f| module.funcs[*f].name.as_str()).collect();
     assert_eq!(names, vec!["sti_b", "sti_a"], "list order is the emission order");
 }
@@ -779,18 +734,12 @@ fn error_init_before_declaration() {
 
 #[test]
 fn error_init_duplicate_entry() {
-    err_at(
-        ".func @f sig=() -> void\nb0:\n  ret\n.init @f\n.init @f\n",
-        5,
-        "duplicate .init entry @f",
-    );
+    err_at(".func @f sig=() -> void\nb0:\n  ret\n.init @f\n.init @f\n", 5, "duplicate .init entry @f");
 }
 
 #[test]
 fn init_shows_up_in_dump() {
-    let module = ok(
-        ".func @sti sig=() -> void\nb0:\n  ret\n.init @sti\n",
-    );
+    let module = ok(".func @sti sig=() -> void\nb0:\n  ret\n.init @sti\n");
     let dump = dump_module(&module);
     assert!(dump.contains(".init @sti"), "{dump}");
 }
@@ -804,8 +753,7 @@ fn error_init_non_void_target() {
 
 #[test]
 fn vector_types_and_ops() {
-    let module = ok(
-        ".func @v sig=(ptr(i32)) -> i32\n\
+    let module = ok(".func @v sig=(ptr(i32)) -> i32\n\
          .params %0:ptr(i32)\n\
          b0:\n\
          \x20 %1:ptr(i32) = gep %0, 0\n\
@@ -813,8 +761,7 @@ fn vector_types_and_ops() {
          \x20 %3:v4xi32 = splat 7\n\
          \x20 %4:v4xi32 = add %2, %3\n\
          \x20 %5:i32 = extractlane %4, 2\n\
-         \x20 ret %5\n",
-    );
+         \x20 ret %5\n");
     let func = &module.funcs[Func::from_usize(0)];
     let kinds: Vec<&InstKind> = func.blocks[func.entry].insts.iter().map(|inst| &func.insts[*inst].kind).collect();
     assert!(matches!(kinds[2], InstKind::Splat(_)), "{kinds:?}");
@@ -836,8 +783,7 @@ fn const_operand_round_trip_probe() {
 
 #[test]
 fn prism_vector_ops_parse_and_verify() {
-    let module = ok(
-        ".func @f sig=(v4xf32, v4xf32) -> v4xf32\n\
+    let module = ok(".func @f sig=(v4xf32, v4xf32) -> v4xf32\n\
          .params %0:v4xf32, %1:v4xf32\n\
          b0:\n\
          \x20 %2:v4xf32 = shufflevector %0, %1 [0,5,2,7]\n\
@@ -845,8 +791,7 @@ fn prism_vector_ops_parse_and_verify() {
          \x20 %4:v4xf32 = max %3, %2\n\
          \x20 %5:f32 = extractlane %4, 1\n\
          \x20 %6:v4xf32 = sampleimage %0, %1\n\
-         \x20 ret %6\n",
-    );
+         \x20 ret %6\n");
     let func = &module.funcs[Func::from_usize(0)];
     let entry = func.entry;
     let insts = &func.blocks[entry].insts;
@@ -861,15 +806,13 @@ fn prism_vector_ops_parse_and_verify() {
 
 #[test]
 fn prism_vector_ops_dump_spells() {
-    let module = ok(
-        ".func @f sig=(v4xf32, v4xf32) -> v4xf32\n\
+    let module = ok(".func @f sig=(v4xf32, v4xf32) -> v4xf32\n\
          .params %0:v4xf32, %1:v4xf32\n\
          b0:\n\
          \x20 %2:v4xf32 = shufflevector %0, %1 [0,5]\n\
          \x20 %3:v4xf32 = min %0, %1\n\
          \x20 %4:v4xf32 = sampleimage %0, %1\n\
-         \x20 ret %4\n",
-    );
+         \x20 ret %4\n");
     let dumped = dump_module(&module);
     assert!(dumped.contains("shufflevector %0, %1 [0,5]"), "dump: {dumped}");
     assert!(dumped.contains("min %0, %1"), "dump: {dumped}");
@@ -893,8 +836,7 @@ fn prism_shufflevector_lane_bounds_rejected() {
 
 #[test]
 fn invoke_zero_args_and_shared_landing_pad() {
-    let module = ok(
-        ".extern @__gxx_personality_v0 sig=() -> i32\n\
+    let module = ok(".extern @__gxx_personality_v0 sig=() -> i32\n\
          .extern @thrower sig=() -> void\n\
          .dataextern @_ZTIi ty=ptr(void)\n\
          .func @f sig=() -> void personality=@__gxx_personality_v0\n\
@@ -905,21 +847,18 @@ fn invoke_zero_args_and_shared_landing_pad() {
          b3:\n\
          \x20 ret\n\
          b2(%0:ptr(void), %1:i64) .lpad [cleanup]:\n\
-         \x20 resume %0, %1\n",
-    );
+         \x20 resume %0, %1\n");
     let func = &module.funcs[Func::from_usize(0)];
-    assert_eq!(func.personality.is_some(), true);
+    assert!(func.personality.is_some());
     assert!(matches!(&func.blocks[Block::from_usize(2)].term, Some(Terminator::Resume { .. })));
 }
 
 #[test]
 fn prism_shufflevector_scalar_rhs_verify() {
     // A scalar rhs acts as a one-lane vector (swizzle stores).
-    ok(
-        ".func @f sig=(v4xf32, f32) -> v4xf32\n\
+    ok(".func @f sig=(v4xf32, f32) -> v4xf32\n\
          .params %0:v4xf32, %1:f32\n\
          b0:\n\
          \x20 %2:v4xf32 = shufflevector %0, %1 [0,1,2,4]\n\
-         \x20 ret %2\n",
-    );
+         \x20 ret %2\n");
 }

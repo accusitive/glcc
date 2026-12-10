@@ -449,14 +449,15 @@ impl<'a> Lexer<'a> {
                     // joins the literal; anything else is an identifier.
                     if matches!(word.as_str(), "u8" | "u" | "U" | "L")
                         && let Some((q, _, _)) = self.chars.peek().copied()
-                            && (q == '"' || q == '\'') {
-                                let _ = self.pp_next(&mut line);
-                                let raw = self.lex_pp_quoted(q, &mut col, &mut line);
-                                let sym = self.intern.get_or_intern(format!("{word}{raw}"));
-                                let tok = if q == '"' { PpToken::Str(sym) } else { PpToken::Char(sym) };
-                                push!(tok, tok_line, start_col, tok_off);
-                                continue;
-                            }
+                        && (q == '"' || q == '\'')
+                    {
+                        let _ = self.pp_next(&mut line);
+                        let raw = self.lex_pp_quoted(q, &mut col, &mut line);
+                        let sym = self.intern.get_or_intern(format!("{word}{raw}"));
+                        let tok = if q == '"' { PpToken::Str(sym) } else { PpToken::Char(sym) };
+                        push!(tok, tok_line, start_col, tok_off);
+                        continue;
+                    }
                     let sym = self.intern.get_or_intern(word);
                     push!(PpToken::Ident(sym), tok_line, start_col, tok_off);
                 }
@@ -1515,7 +1516,7 @@ impl<'a> Lexer<'a> {
         self.lex_ucn_into(&mut raw)
     }
 
-    /// Lex an identifier (or keyword, per `Keyword::try_from`) whose
+    /// Lex an identifier (or keyword, per `Keyword::from_str`) whose
     /// first character `first` was already consumed at `start`.
     /// Identifier-continue characters include further UCNs
     /// (C17 §6.4.2.1).
@@ -1540,7 +1541,7 @@ impl<'a> Lexer<'a> {
         Located {
             loc: start,
             end: self.loc,
-            val: match Keyword::try_from(identifier.as_str()) {
+            val: match identifier.as_str().parse::<Keyword>() {
                 Ok(kw) => Token::Keyword(kw),
                 Err(_) => Token::Identifier(self.intern.get_or_intern(identifier)),
             },
@@ -1557,8 +1558,7 @@ impl<'a> Lexer<'a> {
     /// constant while `1'` still starts a character constant.
     fn lex_digit_run(&mut self, buf: &mut String, is_digit: impl Fn(char) -> bool) {
         let mut after_sep = false;
-        loop {
-            let Some(c) = self.peek_char(0) else { break };
+        while let Some(c) = self.peek_char(0) {
             if is_digit(c) {
                 self.bump_into(buf);
                 after_sep = false;
@@ -2253,10 +2253,10 @@ impl<'a> Lexer<'a> {
     }
 }
 
-impl<'a> TryFrom<&'a str> for Keyword {
-    type Error = ();
+impl core::str::FromStr for Keyword {
+    type Err = ();
 
-    fn try_from(value: &'a str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         Ok(match value {
             "auto" => Keyword::Auto,
             "break" => Keyword::Break,

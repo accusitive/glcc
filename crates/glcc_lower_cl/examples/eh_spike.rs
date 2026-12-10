@@ -18,31 +18,19 @@
 //! and executed; the assertions at the bottom are the spike's acceptance
 //! criteria. Run: `cargo run -p glcc_lower_cl --example eh_spike`
 
-use cranelift_codegen::ir::{
-    types, AbiParam, BlockArg, BlockCall, ExceptionTableData, ExceptionTableItem, Function,
-    InstBuilder, Signature, UserFuncName,
-};
-use cranelift_codegen::isa::unwind::UnwindInfo;
+use cranelift_codegen::ir::{AbiParam, BlockArg, BlockCall, ExceptionTableData, ExceptionTableItem, Function, InstBuilder, Signature, UserFuncName, types};
 use cranelift_codegen::isa::OwnedTargetIsa;
+use cranelift_codegen::isa::unwind::UnwindInfo;
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, MachExceptionHandler};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{default_libcall_names, FuncId, Linkage, Module};
+use cranelift_module::{FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use gimli::constants::{self, DW_EH_PE_absptr, DW_EH_PE_sdata4, DW_EH_PE_sdata8, DW_EH_PE_udata2,
-    DW_EH_PE_udata4, DW_EH_PE_udata8};
-use gimli::write::{
-    Address, CallFrameInstruction, CommonInformationEntry, EhFrame, EndianVec,
-    FrameDescriptionEntry, FrameTable, RelocateWriter, Relocation, RelocationTarget,
-};
+use gimli::constants::{self, DW_EH_PE_absptr, DW_EH_PE_sdata4, DW_EH_PE_sdata8, DW_EH_PE_udata2, DW_EH_PE_udata4, DW_EH_PE_udata8};
+use gimli::write::{Address, CallFrameInstruction, CommonInformationEntry, EhFrame, EndianVec, FrameDescriptionEntry, FrameTable, RelocateWriter, Relocation, RelocationTarget};
 use gimli::{Encoding, Format, Register, RunTimeEndian};
-use object::write::{
-    Object, Relocation as ObjRelocation, StandardSection, Symbol as ObjSymbol, SymbolSection,
-};
-use object::{
-    RelocationEncoding, RelocationFlags, RelocationKind, SectionKind, SymbolFlags, SymbolKind,
-    SymbolScope,
-};
+use object::write::{Object, Relocation as ObjRelocation, StandardSection, Symbol as ObjSymbol, SymbolSection};
+use object::{RelocationEncoding, RelocationFlags, RelocationKind, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 use std::fs;
 use std::process::Command;
 
@@ -79,11 +67,7 @@ fn cie_params(triple: &target_lexicon::Triple) -> (u8, Register, Register, i32, 
     }
 }
 
-fn sig(
-    isa: &OwnedTargetIsa,
-    params: &[cranelift_codegen::ir::Type],
-    rets: &[cranelift_codegen::ir::Type],
-) -> Signature {
+fn sig(isa: &OwnedTargetIsa, params: &[cranelift_codegen::ir::Type], rets: &[cranelift_codegen::ir::Type]) -> Signature {
     Signature {
         params: params.iter().map(|t| AbiParam::new(*t)).collect(),
         returns: rets.iter().map(|t| AbiParam::new(*t)).collect(),
@@ -95,15 +79,11 @@ fn sig(
 /// the exception selector.
 fn build_catcher(module: &mut ObjectModule, isa: &OwnedTargetIsa, thrower_id: FuncId) -> Function {
     let thrower_sig = sig(isa, &[types::I32], &[types::I32]);
-    let mut func = Function::with_name_signature(
-        UserFuncName::user(0, 0),
-        sig(isa, &[types::I32], &[types::I32]),
-    );
+    let mut func = Function::with_name_signature(UserFuncName::user(0, 0), sig(isa, &[types::I32], &[types::I32]));
     let thrower = module.declare_func_in_func(thrower_id, &mut func);
     let thrower_sigref = func.import_signature(thrower_sig);
 
-    let payload =
-        isa.default_call_conv().exception_payload_types(isa.pointer_type()).to_vec();
+    let payload = isa.default_call_conv().exception_payload_types(isa.pointer_type()).to_vec();
     let mut fb_ctx = FunctionBuilderContext::new();
     let mut fb = FunctionBuilder::new(&mut func, &mut fb_ctx);
 
@@ -124,11 +104,11 @@ fn build_catcher(module: &mut ObjectModule, isa: &OwnedTargetIsa, thrower_id: Fu
         payload.iter().enumerate().map(|(i, _)| BlockArg::TryCallExn(i as u32)),
         &mut fb.func.dfg.value_lists,
     );
-    let table = fb.func.dfg.exception_tables.push(ExceptionTableData::new(
-        thrower_sigref,
-        normal,
-        [ExceptionTableItem::Default(unwind)],
-    ));
+    let table = fb
+        .func
+        .dfg
+        .exception_tables
+        .push(ExceptionTableData::new(thrower_sigref, normal, [ExceptionTableItem::Default(unwind)]));
     fb.ins().try_call(thrower, &[x], table);
 
     fb.switch_to_block(b_norm);
@@ -136,11 +116,7 @@ fn build_catcher(module: &mut ObjectModule, isa: &OwnedTargetIsa, thrower_id: Fu
     fb.ins().return_(&[v]);
 
     fb.switch_to_block(b_lpad);
-    let sel32 = if payload[1] == types::I64 {
-        fb.ins().ireduce(types::I32, sel)
-    } else {
-        sel
-    };
+    let sel32 = if payload[1] == types::I64 { fb.ins().ireduce(types::I32, sel) } else { sel };
     fb.ins().return_(&[sel32]);
 
     fb.seal_all_blocks();
@@ -152,10 +128,7 @@ fn build_catcher(module: &mut ObjectModule, isa: &OwnedTargetIsa, thrower_id: Fu
 /// (thrower throws below it; main catches above it).
 fn build_passthru(module: &mut ObjectModule, isa: &OwnedTargetIsa, thrower_id: FuncId) -> Function {
     let thrower_sig = sig(isa, &[types::I32], &[types::I32]);
-    let mut func = Function::with_name_signature(
-        UserFuncName::user(0, 1),
-        sig(isa, &[types::I32], &[types::I32]),
-    );
+    let mut func = Function::with_name_signature(UserFuncName::user(0, 1), sig(isa, &[types::I32], &[types::I32]));
     let thrower = module.declare_func_in_func(thrower_id, &mut func);
     let _ = func.import_signature(thrower_sig);
 
@@ -278,26 +251,18 @@ fn main() {
     let mut flag_builder = settings::builder();
     flag_builder.set("opt_level", "speed").unwrap();
     let flags = settings::Flags::new(flag_builder);
-    let isa = cranelift_native::builder()
-        .expect("host CPU features")
-        .finish(flags)
-        .expect("host target");
+    let isa = cranelift_native::builder().expect("host CPU features").finish(flags).expect("host target");
     let call_conv = isa.default_call_conv();
-    assert!(
-        call_conv.supports_exceptions(),
-        "host call conv {call_conv} does not support exceptions"
-    );
+    assert!(call_conv.supports_exceptions(), "host call conv {call_conv} does not support exceptions");
     let payload_len = call_conv.exception_payload_types(isa.pointer_type()).len();
     assert_eq!(payload_len, 2, "expected two exception payload values");
 
-    let mut builder = ObjectBuilder::new(isa.clone(), "eh_spike".to_string(), default_libcall_names())
-        .unwrap();
+    let mut builder = ObjectBuilder::new(isa.clone(), "eh_spike".to_string(), default_libcall_names()).unwrap();
     builder.unwind_info(false); // we emit .eh_frame ourselves below
     let mut module = ObjectModule::new(builder);
 
     let thrower_sig = sig(&isa, &[types::I32], &[types::I32]);
-    let thrower_id =
-        module.declare_function("thrower", Linkage::Import, &thrower_sig).unwrap();
+    let thrower_id = module.declare_function("thrower", Linkage::Import, &thrower_sig).unwrap();
 
     struct CompiledFunc {
         id: FuncId,
@@ -311,8 +276,7 @@ fn main() {
         ("catcher", build_catcher(&mut module, &isa, thrower_id), true),
         ("passthru", build_passthru(&mut module, &isa, thrower_id), false),
     ] {
-        let id =
-            module.declare_function(name, Linkage::Export, &func.signature).unwrap();
+        let id = module.declare_function(name, Linkage::Export, &func.signature).unwrap();
         let mut ctx = Context::for_function(func);
         module.define_function(id, &mut ctx).unwrap();
         let sites = if eh {
@@ -342,14 +306,9 @@ fn main() {
     }
 
     let product = module.finish();
-    let func_syms: Vec<object::write::SymbolId> =
-        compiled.iter().map(|f| product.function_symbol(f.id)).collect();
+    let func_syms: Vec<object::write::SymbolId> = compiled.iter().map(|f| product.function_symbol(f.id)).collect();
     let mut obj = product.object;
-    assert_eq!(
-        obj.format(),
-        object::BinaryFormat::Elf,
-        "spike assumes ELF unwind metadata"
-    );
+    assert_eq!(obj.format(), object::BinaryFormat::Elf, "spike assumes ELF unwind metadata");
     let endian = match isa.triple().endianness().unwrap() {
         target_lexicon::Endianness::Little => RunTimeEndian::Little,
         target_lexicon::Endianness::Big => RunTimeEndian::Big,
@@ -379,7 +338,10 @@ fn main() {
             section: SymbolSection::Section(lsda_id),
             flags: SymbolFlags::None,
         });
-        lsdas.push(Lsda { sym, ttype_slot_offset: off + ttype_slot_pos as u64 });
+        lsdas.push(Lsda {
+            sym,
+            ttype_slot_offset: off + ttype_slot_pos as u64,
+        });
     }
     assert_eq!(lsdas.len(), 1, "spike LSDA relocation assumes a single LSDA");
 
@@ -393,8 +355,12 @@ fn main() {
     let personality_idx = symbols.len() as u32;
     symbols.push(undefined_symbol(&mut obj, "__gxx_personality_v0"));
 
-    let (code_align, ra_reg, sp_reg, cfa_sp_off, ra_offset) = cie_params(&isa.triple());
-    let encoding = Encoding { address_size: 8, format: Format::Dwarf32, version: 1 };
+    let (code_align, ra_reg, sp_reg, cfa_sp_off, ra_offset) = cie_params(isa.triple());
+    let encoding = Encoding {
+        address_size: 8,
+        format: Format::Dwarf32,
+        version: 1,
+    };
 
     let plain_cie = {
         let mut cie = CommonInformationEntry::new(encoding, code_align, -8, ra_reg);
@@ -412,7 +378,10 @@ fn main() {
         }
         cie.personality = Some((
             constants::DW_EH_PE_absptr,
-            Address::Symbol { symbol: personality_idx as usize, addend: 0 },
+            Address::Symbol {
+                symbol: personality_idx as usize,
+                addend: 0,
+            },
         ));
         cie.lsda_encoding = Some(constants::DW_EH_PE_pcrel | constants::DW_EH_PE_sdata4);
         cie.fde_address_encoding = constants::DW_EH_PE_pcrel | constants::DW_EH_PE_sdata4;
@@ -422,31 +391,32 @@ fn main() {
     let eh_cie_id = frame_table.add_cie(eh_cie);
 
     for (i, f) in compiled.iter().enumerate() {
-        let UnwindInfo::SystemV(sysv) = f
-            .ctx
-            .compiled_code()
-            .unwrap()
-            .create_unwind_info(&*isa)
-            .unwrap()
-            .expect("no unwind info for SystemV host")
-        else {
+        let UnwindInfo::SystemV(sysv) = f.ctx.compiled_code().unwrap().create_unwind_info(&*isa).unwrap().expect("no unwind info for SystemV host") else {
             panic!("expected SystemV unwind info");
         };
         let func_idx = symbols.len() as u32;
         symbols.push(func_syms[i]);
-        let mut fde: FrameDescriptionEntry =
-            sysv.to_fde(Address::Symbol { symbol: func_idx as usize, addend: 0 });
+        let mut fde: FrameDescriptionEntry = sysv.to_fde(Address::Symbol {
+            symbol: func_idx as usize,
+            addend: 0,
+        });
         if f.eh {
             let lsda_idx = symbols.len() as u32;
             symbols.push(lsdas[i].sym);
-            fde.lsda = Some(Address::Symbol { symbol: lsda_idx as usize, addend: 0 });
+            fde.lsda = Some(Address::Symbol {
+                symbol: lsda_idx as usize,
+                addend: 0,
+            });
             frame_table.add_fde(eh_cie_id, fde);
         } else {
             frame_table.add_fde(plain_cie_id, fde);
         }
     }
 
-    let frame_section = FrameSection { writer: EndianVec::new(endian), relocations: Vec::new() };
+    let frame_section = FrameSection {
+        writer: EndianVec::new(endian),
+        relocations: Vec::new(),
+    };
     let frame_section = {
         let mut eh_frame = EhFrame(frame_section);
         frame_table.write_eh_frame(&mut eh_frame).expect("write .eh_frame");
@@ -455,7 +425,7 @@ fn main() {
     obj.append_section_data(eh_frame_id, &frame_section.writer.into_vec(), 8);
     for reloc in &frame_section.relocations {
         let symbol = match reloc.target {
-            RelocationTarget::Symbol(idx) => symbols[idx as usize],
+            RelocationTarget::Symbol(idx) => symbols[idx],
             other => panic!("unexpected .eh_frame relocation target {other:?}"),
         };
         let (kind, bit_size) = eh_pe_flags(reloc.eh_pe, reloc.size);
@@ -519,10 +489,7 @@ fn main() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     println!("{stdout}");
     for expected in ["catcher normal: 0\n", "catcher catch: 1\n", "passthru catch: 42\n"] {
-        assert!(
-            stdout.contains(expected),
-            "missing {expected:?} in spike output:\n{stdout}"
-        );
+        assert!(stdout.contains(expected), "missing {expected:?} in spike output:\n{stdout}");
     }
     println!("eh_spike: all checks passed");
 }

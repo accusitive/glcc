@@ -62,7 +62,11 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     if matches!(sel.isa.abi().ret_loc(&mir.sig.ret), RetLoc::Memory) {
         let sret_reg = sel.isa.abi().sret_reg();
         let vr = sel.alloc_vreg();
-        sel.emit(MInst::new(OpId::MOVE, Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(sret_reg))]));
+        sel.emit(MInst::new(
+            OpId::MOVE,
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(sret_reg))],
+        ));
         sel.sret_loc = Some(vr);
         gp = 1;
     }
@@ -253,20 +257,40 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     sel.emit(MInst::new(OpId::NOP, Width::W64, smallvec::smallvec![]));
     for (ptr, p) in by_ref_vecs {
         let vr = sel.value_vreg(mir, p);
-        let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
-        sel.emit(MInst::new(
-            op_id(Op::MovupsL),
-            Width::W64,
-            smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(src)],
-        ));
+        let src = crate::machine::MemOperand {
+            base: Some(Reg::V(ptr)),
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: None,
+        };
+        sel.emit(MInst::new(op_id(Op::MovupsL), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(src)]));
     }
     for (ptr, slot, ty) in by_ref_stores {
-        let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
-        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+        let src = crate::machine::MemOperand {
+            base: Some(Reg::V(ptr)),
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: None,
+        };
+        let dst = crate::machine::MemOperand {
+            base: Some(Reg::FI(slot)),
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: None,
+        };
         copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
     }
     for (pv, class, piece_bytes, slot, i) in piece_stores {
-        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: i * 8, sym: None };
+        let dst = crate::machine::MemOperand {
+            base: Some(Reg::FI(slot)),
+            index: None,
+            scale: 0,
+            disp: i * 8,
+            sym: None,
+        };
         match class {
             crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => {
                 let op = if piece_bytes >= 8 { Op::MovsdS } else { Op::MovssS };
@@ -281,7 +305,13 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         }
     }
     for (pv, slot) in vec_param_stores {
-        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+        let dst = crate::machine::MemOperand {
+            base: Some(Reg::FI(slot)),
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: None,
+        };
         sel.emit(MInst::new(op_id(Op::MovupsS), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Mem(dst)]));
     }
     for (p, ty, off) in stack_params {
@@ -306,17 +336,31 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             ));
             if matches!(ty, glcc_mir::Ty::Vector { .. }) {
                 let vr = sel.value_vreg(mir, p);
-                let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
-                sel.emit(MInst::new(
-                    op_id(Op::MovupsL),
-                    Width::W64,
-                    smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(src)],
-                ));
+                let src = crate::machine::MemOperand {
+                    base: Some(Reg::V(ptr)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None,
+                };
+                sel.emit(MInst::new(op_id(Op::MovupsL), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(src)]));
             } else {
                 let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
                 sel.set_slot(p, slot);
-                let src = crate::machine::MemOperand { base: Some(Reg::V(ptr)), index: None, scale: 0, disp: 0, sym: None };
-                let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                let src = crate::machine::MemOperand {
+                    base: Some(Reg::V(ptr)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None,
+                };
+                let dst = crate::machine::MemOperand {
+                    base: Some(Reg::FI(slot)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None,
+                };
                 copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
             }
         } else if matches!(ty, glcc_mir::Ty::Vector { .. }) {
@@ -347,7 +391,13 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                 disp: incoming + off,
                 sym: None,
             };
-            let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+            let dst = crate::machine::MemOperand {
+                base: Some(Reg::FI(slot)),
+                index: None,
+                scale: 0,
+                disp: 0,
+                sym: None,
+            };
             copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
         } else {
             let vr = sel.value_vreg(mir, p);
@@ -422,7 +472,13 @@ fn spill_save_area(sel: &mut FuncSel, save_slot: u32, disp: i64, vr: crate::mach
         width,
         smallvec::smallvec![
             Operand::Reg(Reg::V(vr)),
-            Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(save_slot)), index: None, scale: 0, disp, sym: None }),
+            Operand::Mem(crate::machine::MemOperand {
+                base: Some(Reg::FI(save_slot)),
+                index: None,
+                scale: 0,
+                disp,
+                sym: None
+            }),
         ],
     ));
 }

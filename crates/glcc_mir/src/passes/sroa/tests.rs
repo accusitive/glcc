@@ -287,8 +287,16 @@ fn splits_aggregate_load_into_leaves() {
     assert!(run(&mut func));
     assert!(!has_aggregate_alloca(&func));
     let kinds: Vec<&InstKind> = resident_kinds(&func).collect();
-    assert_eq!(kinds.iter().filter(|kind| matches!(kind, InstKind::Load { .. })).count(), 2, "one leaf load per field:\n{func:?}");
-    assert_eq!(kinds.iter().filter(|kind| matches!(kind, InstKind::InsertValue { .. })).count(), 2, "reassembly chain:\n{func:?}");
+    assert_eq!(
+        kinds.iter().filter(|kind| matches!(kind, InstKind::Load { .. })).count(),
+        2,
+        "one leaf load per field:\n{func:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|kind| matches!(kind, InstKind::InsertValue { .. })).count(),
+        2,
+        "reassembly chain:\n{func:?}"
+    );
 }
 
 #[test]
@@ -304,17 +312,33 @@ fn splits_aggregate_store_into_leaves() {
     assert!(run(&mut func));
     assert!(!has_aggregate_alloca(&func));
     let kinds: Vec<&InstKind> = resident_kinds(&func).collect();
-    assert_eq!(kinds.iter().filter(|kind| matches!(kind, InstKind::ExtractValue { .. })).count(), 2, "field extraction:\n{func:?}");
-    assert_eq!(kinds.iter().filter(|kind| matches!(kind, InstKind::Store { .. })).count(), 2, "one leaf store per field:\n{func:?}");
+    assert_eq!(
+        kinds.iter().filter(|kind| matches!(kind, InstKind::ExtractValue { .. })).count(),
+        2,
+        "field extraction:\n{func:?}"
+    );
+    assert_eq!(
+        kinds.iter().filter(|kind| matches!(kind, InstKind::Store { .. })).count(),
+        2,
+        "one leaf store per field:\n{func:?}"
+    );
 }
 
 #[test]
 fn splits_nested_aggregate_access() {
     // struct { struct { int a; int b; } inner; int c; } accessed as a
     // whole: the nested field needs an extractvalue chain.
-    let point = point_ty();
-    let inner = Ty::Struct { fields: vec![Ty::int(32), Ty::int(32)], offsets: vec![0, 4], size: 8 };
-    let outer = Ty::Struct { fields: vec![inner, Ty::int(32)], offsets: vec![0, 8], size: 12 };
+    let _point = point_ty();
+    let inner = Ty::Struct {
+        fields: vec![Ty::int(32), Ty::int(32)],
+        offsets: vec![0, 4],
+        size: 8,
+    };
+    let outer = Ty::Struct {
+        fields: vec![inner, Ty::int(32)],
+        offsets: vec![0, 8],
+        size: 12,
+    };
     let sig = Signature::new(vec![outer.clone()], Ty::int(32));
     let (mut func, entry) = Function::new("nested", sig);
     let value = param(&mut func, entry, outer.clone(), 0);
@@ -328,7 +352,11 @@ fn splits_nested_aggregate_access() {
     assert!(!has_aggregate_alloca(&func));
     // The stored aggregate rebuilds through two nesting levels.
     let kinds: Vec<&InstKind> = resident_kinds(&func).collect();
-    assert_eq!(kinds.iter().filter(|kind| matches!(kind, InstKind::InsertValue { .. })).count(), 5, "nested reassembly:\n{func:?}");
+    assert_eq!(
+        kinds.iter().filter(|kind| matches!(kind, InstKind::InsertValue { .. })).count(),
+        5,
+        "nested reassembly:\n{func:?}"
+    );
 }
 
 #[test]
@@ -379,7 +407,7 @@ fn leaves_punned_aggregate_access_in_memory() {
     let point = point_ty();
     let sig = Signature::new(vec![point.clone()], point.clone());
     let (mut func, entry) = Function::new("punned", sig);
-    let value = param(&mut func, entry, point, 0);
+    let _value = param(&mut func, entry, point, 0);
     let (_, root) = alloca(&mut func, entry, point_ty());
     let byte = gep(&mut func, entry, root, vec![GepIndex::Field(0)], Ty::int(1));
     let byte_val = iconst(&mut func, 8, 1);

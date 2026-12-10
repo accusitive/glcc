@@ -17,12 +17,48 @@ pub(crate) const TYPES: &[(&str, RegTy)] = &[
     ("float2", RegTy::Vector { elem: Scalar::F32, lanes: 2 }),
     ("float3", RegTy::Vector { elem: Scalar::F32, lanes: 3 }),
     ("float4", RegTy::Vector { elem: Scalar::F32, lanes: 4 }),
-    ("i8x2", RegTy::Vector { elem: Scalar::Int { bits: 8 }, lanes: 2 }),
-    ("i8x3", RegTy::Vector { elem: Scalar::Int { bits: 8 }, lanes: 3 }),
-    ("i8x4", RegTy::Vector { elem: Scalar::Int { bits: 8 }, lanes: 4 }),
-    ("i16x2", RegTy::Vector { elem: Scalar::Int { bits: 16 }, lanes: 2 }),
-    ("i16x3", RegTy::Vector { elem: Scalar::Int { bits: 16 }, lanes: 3 }),
-    ("i16x4", RegTy::Vector { elem: Scalar::Int { bits: 16 }, lanes: 4 }),
+    (
+        "i8x2",
+        RegTy::Vector {
+            elem: Scalar::Int { bits: 8 },
+            lanes: 2,
+        },
+    ),
+    (
+        "i8x3",
+        RegTy::Vector {
+            elem: Scalar::Int { bits: 8 },
+            lanes: 3,
+        },
+    ),
+    (
+        "i8x4",
+        RegTy::Vector {
+            elem: Scalar::Int { bits: 8 },
+            lanes: 4,
+        },
+    ),
+    (
+        "i16x2",
+        RegTy::Vector {
+            elem: Scalar::Int { bits: 16 },
+            lanes: 2,
+        },
+    ),
+    (
+        "i16x3",
+        RegTy::Vector {
+            elem: Scalar::Int { bits: 16 },
+            lanes: 3,
+        },
+    ),
+    (
+        "i16x4",
+        RegTy::Vector {
+            elem: Scalar::Int { bits: 16 },
+            lanes: 4,
+        },
+    ),
     ("i32x2", RegTy::Vector { elem: Scalar::i32(), lanes: 2 }),
     ("i32x3", RegTy::Vector { elem: Scalar::i32(), lanes: 3 }),
     ("i32x4", RegTy::Vector { elem: Scalar::i32(), lanes: 4 }),
@@ -122,10 +158,7 @@ pub(crate) fn alu_from_text(text: &str) -> Option<AluForm> {
     if text == "shuffle" {
         return Some(AluForm::Shuffle);
     }
-    ALU_NAMES
-        .iter()
-        .find(|(name, _)| *name == text)
-        .map(|(_, kind)| AluForm::Fixed(kind.clone()))
+    ALU_NAMES.iter().find(|(name, _)| *name == text).map(|(_, kind)| AluForm::Fixed(kind.clone()))
 }
 
 const LANE_CHARS: [char; 4] = ['x', 'y', 'z', 'w'];

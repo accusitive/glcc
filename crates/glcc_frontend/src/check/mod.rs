@@ -56,11 +56,11 @@ mod sync;
 
 pub use atomic::{AtomicOp, RmwOp};
 pub use builtins::{
-    AltivecOp, BuiltinClass, BuiltinSpec, CheckedKind, ComplexKind, ElementwiseKind, FpConstKind, FpPredicate, Guard, OverflowOp, PrismKind, Proto, ScalarKind,
-    TySpec, VaKind, builtin_class, builtin_spec,
+    AltivecOp, BuiltinClass, BuiltinSpec, CheckedKind, ComplexKind, ElementwiseKind, FpConstKind, FpPredicate, Guard, OverflowOp, PrismKind, Proto, ScalarKind, TySpec, VaKind,
+    builtin_class, builtin_spec,
 };
+pub use ia32::{CmpPred, ComiPred, CvtfTy, Ia32Op, PsBitOp, SsOp, Vec128BinOp, Vec128PackKind, Vec128ShiftDir, Vec128ShufMode};
 pub(crate) use prototypes::builtin_prototype;
-pub use ia32::{ComiPred, CmpPred, CvtfTy, Ia32Op, PsBitOp, SsOp, Vec128BinOp, Vec128PackKind, Vec128ShufMode, Vec128ShiftDir};
 
 /// An expression annotated with its type. Conversion nodes make implicit
 /// conversions explicit so later phases never re-derive them.
@@ -354,7 +354,9 @@ pub enum CheckedExprKind<'a> {
     },
     /// prism scalar-to-vector splat (`-fprism`): `expr` (a scalar) is
     /// broadcast to this node's vector type (`v.xy = 1.0f`).
-    Splat { expr: &'a CheckedExpr<'a> },
+    Splat {
+        expr: &'a CheckedExpr<'a>,
+    },
     /// A PowerPC AltiVec builtin (`__builtin_vec_*`): the operation
     /// plus its checked operands. `aux` carries folded constants
     /// (selector bytes for perm/sld, a lane index, an immediate).
@@ -414,10 +416,9 @@ pub fn bitfield_precision<'a>(expr: &CheckedExpr<'a>, target: &crate::target::Ta
     use crate::parse::{BinaryOp, UnaryOp};
     match &expr.kind {
         CheckedExprKind::Member { bitfield: Some((_, width)), .. } if *width > 32 => Some(*width),
-        CheckedExprKind::Unary(op, operand) => match op {
-            UnaryOp::Neg | UnaryOp::BitNot | UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec => bitfield_precision(operand, target),
-            _ => None,
-        },
+        CheckedExprKind::Unary(UnaryOp::Neg | UnaryOp::BitNot | UnaryOp::PreInc | UnaryOp::PreDec | UnaryOp::PostInc | UnaryOp::PostDec, operand) => {
+            bitfield_precision(operand, target)
+        }
         CheckedExprKind::Binary(op, lhs, rhs) => match op {
             BinaryOp::Shl | BinaryOp::Shr => bitfield_precision(lhs, target),
             BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem | BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
@@ -736,4 +737,3 @@ pub fn has_immediate_constraint(constraint: &str, arch: Arch) -> bool {
         .iter()
         .any(|letter| constraint_letter(arch, letter) == Some(LetterClass::Immediate))
 }
-

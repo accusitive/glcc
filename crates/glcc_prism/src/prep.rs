@@ -18,9 +18,9 @@
 use std::format;
 
 use glcc_mir::ir::{InstKind, Module, Terminator};
-use glcc_mir::passes::DomInfo;
 use glcc_mir::pass::{ModulePass, PassManager};
 use glcc_mir::passes;
+use glcc_mir::passes::DomInfo;
 
 /// Prepare a copy of `module` for PrismIR construction.
 pub fn prepare(module: &Module) -> Result<Module, String> {
@@ -140,7 +140,7 @@ fn validate_profile(module: &Module) -> Result<(), String> {
                 return Err(format!(
                     "prism: '{}' contains an operation no shader can express ({}); this is a lowering bug",
                     func.name,
-                    glcc_mir::display::inst_str(&func, &func.insts[id].kind)
+                    glcc_mir::display::inst_str(func, &func.insts[id].kind)
                 ));
             }
         }

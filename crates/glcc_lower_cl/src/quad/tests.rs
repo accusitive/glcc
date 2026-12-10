@@ -1,5 +1,3 @@
-use super::*;
-
 /// Quad exponent bias.
 pub(crate) const Q_BIAS: i32 = 16383;
 
@@ -490,7 +488,7 @@ pub(crate) fn ref_quad_to_f32(lo: u64, hi: u64) -> u32 {
 }
 
 #[cfg(test)]
-mod tests {
+mod unit {
     use super::*;
 
     /// Quad of an f64 value, via the f64 bits (oracle-checked).
@@ -505,7 +503,7 @@ mod tests {
             (0x8000_0000_0000_0000, 0x0000_0000_0000_0000, 0x8000_0000_0000_0000),
             (0x3ff8_0000_0000_0000, 0x0000_0000_0000_0000, 0x3fff_8000_0000_0000), // 1.5
             (0x3fb9_9999_9999_999a, 0xa000_0000_0000_0000, 0x3ffb_9999_9999_9999), // 0.1
-            (0x7feF_ffff_ffff_ffff, 0xf000_0000_0000_0000, 0x43fe_ffff_ffff_ffff), // max
+            (0x7fef_ffff_ffff_ffff, 0xf000_0000_0000_0000, 0x43fe_ffff_ffff_ffff), // max
             (0x0010_0000_0000_0000, 0x0000_0000_0000_0000, 0x3c01_0000_0000_0000), // min normal
             (0x0000_0000_0000_0001, 0x0000_0000_0000_0000, 0x3bcd_0000_0000_0000), // min subnormal
             (0x7ff0_0000_0000_0000, 0x0000_0000_0000_0000, 0x7fff_0000_0000_0000), // inf
@@ -721,4 +719,3 @@ mod tests {
         }
     }
 }
-

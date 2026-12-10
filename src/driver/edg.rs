@@ -11,7 +11,7 @@ use glcc_frontend::target::{Arch, Env, LongDoubleKind, Os, Target};
 
 use super::env::home_dir;
 use super::job::{Action, Input, Job, Lang};
-use super::process::{fail, stem_of, Ctx, Outcome, TempDir};
+use super::process::{Ctx, Outcome, TempDir, fail, stem_of};
 
 /// Which EDG language mode translates an input: C++ (`--c++`) or
 /// C (`--c`, under `--edg-c`).
@@ -30,13 +30,7 @@ pub(crate) fn edg_mode(lang: Lang) -> EdgMode {
 
 /// Shared cpfe invocation: language mode, host version scrapes, and the
 /// user's `-I`/`-D`/`-U` flags, plus caller `extra` options.
-fn cpfe_argv(
-    job: &Job,
-    input_path: &OsStr,
-    mode: EdgMode,
-    scratch: &Path,
-    extra: &[OsString],
-) -> Outcome<Vec<OsString>> {
+fn cpfe_argv(job: &Job, input_path: &OsStr, mode: EdgMode, scratch: &Path, extra: &[OsString]) -> Outcome<Vec<OsString>> {
     let root = job.edg_root.as_ref().ok_or_else(|| fail("edg root not configured (set GLCPP_EDG)"))?;
     let platform = edg_platform(root, job.target);
     let mut fe: Vec<OsString> = vec![OsString::from("cpfe")];
@@ -413,11 +407,7 @@ pub(crate) fn cxx_feature_args(job: &Job) -> Vec<OsString> {
         args.push(OsString::from(if enable { "--unsigned_bit_fields" } else { "--signed_bit_fields" }));
     }
     if let Some(enable) = job.coroutines {
-        args.push(OsString::from(if enable {
-            "--set_flag=coroutines"
-        } else {
-            "--clear_flag=coroutines"
-        }));
+        args.push(OsString::from(if enable { "--set_flag=coroutines" } else { "--clear_flag=coroutines" }));
         if enable && !cxx20_or_later(job) {
             // EDG suppresses __cpp_impl_coroutine before C++20 even when
             // coroutines are enabled, which makes libstdc++'s <coroutine>
@@ -429,10 +419,7 @@ pub(crate) fn cxx_feature_args(job: &Job) -> Vec<OsString> {
 }
 
 fn cxx20_or_later(job: &Job) -> bool {
-    matches!(
-        job.cxx_std.as_deref().and_then(OsStr::to_str),
-        Some("--c++20" | "--c++23" | "--c++26")
-    )
+    matches!(job.cxx_std.as_deref().and_then(OsStr::to_str), Some("--c++20" | "--c++23" | "--c++26"))
 }
 
 /// The EDG target configuration matching a frontend target. EDG knows
@@ -631,11 +618,7 @@ fn edg_scrape(root: &Path) -> EdpScrape {
                     cmd.env("PATH", path);
                 }
                 let out = cmd.arg("--lang").arg(lang).arg(sub).output().ok()?;
-                if out.status.success() {
-                    String::from_utf8(out.stdout).ok()
-                } else {
-                    None
-                }
+                if out.status.success() { String::from_utf8(out.stdout).ok() } else { None }
             };
             let cxx = run("c++", "includes");
             let c = run("c", "includes");
@@ -667,9 +650,10 @@ fn edg_scrape(root: &Path) -> EdpScrape {
 
 pub(crate) fn resolve_edg_root() -> Option<PathBuf> {
     if let Ok(v) = std::env::var("GLCPP_EDG")
-        && !v.is_empty() {
-            return Some(PathBuf::from(v));
-        }
+        && !v.is_empty()
+    {
+        return Some(PathBuf::from(v));
+    }
     let from_manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("edg");
     if from_manifest.is_dir() {
         return Some(from_manifest);
@@ -681,16 +665,18 @@ pub(crate) fn resolve_edg_root() -> Option<PathBuf> {
 /// path wins, then `$GLCPP_LIB_DIR`, then the install location.
 pub(crate) fn resolve_libc_dir() -> Option<PathBuf> {
     if let Some(dir) = EDG_OPS.get().and_then(|ops| ops.libc_dir.as_ref())
-        && dir.join("libC.a").is_file() {
-            return Some(dir.clone());
-        }
+        && dir.join("libC.a").is_file()
+    {
+        return Some(dir.clone());
+    }
     if let Ok(v) = std::env::var("GLCPP_LIB_DIR")
-        && !v.is_empty() {
-            let dir = PathBuf::from(v);
-            if dir.join("libC.a").is_file() {
-                return Some(dir);
-            }
+        && !v.is_empty()
+    {
+        let dir = PathBuf::from(v);
+        if dir.join("libC.a").is_file() {
+            return Some(dir);
         }
+    }
     if let Some(home) = home_dir() {
         let dir = home.join(".local/lib/glcc");
         if dir.join("libC.a").is_file() {
@@ -716,4 +702,3 @@ pub(crate) fn cpp_preprocess_text(job: &Job, input: &Input) -> Outcome<String> {
         text
     })
 }
-

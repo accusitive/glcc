@@ -176,18 +176,17 @@ pub fn prepare(source: &str, opts: &Options) -> Result<Prepared, Output> {
         Err(e) => return Err(Output::failed(vec![e])),
     };
 
-    let (mut module, mir_raw, mir_raw_full, diagnostics) =
-        match pipeline::lower_to_mir(&text, target, opts.async_enabled, opts.std) {
-            Ok(v) => v,
-            Err(e) => {
-                return Err(Output {
-                    mir: e.partial_mir.clone(),
-                    mir_raw: e.partial_mir,
-                    diagnostics: e.diagnostics,
-                    ..Output::failed(e.errors)
-                });
-            }
-        };
+    let (mut module, mir_raw, mir_raw_full, diagnostics) = match pipeline::lower_to_mir(&text, target, opts.async_enabled, opts.std) {
+        Ok(v) => v,
+        Err(e) => {
+            return Err(Output {
+                mir: e.partial_mir.clone(),
+                mir_raw: e.partial_mir,
+                diagnostics: e.diagnostics,
+                ..Output::failed(e.errors)
+            });
+        }
+    };
     pipeline::optimize(&mut module, opts.opt);
     let mir = glcc_mir::display::dump_module(&module);
     let mir_full = glcc_mir::display::dump_module_full(&module);

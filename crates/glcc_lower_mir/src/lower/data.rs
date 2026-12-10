@@ -78,7 +78,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// collects (`KEEP(*(SORT...))` in the default script, like GCC's
     /// own). LP64 assumes an 8-byte function pointer, as does the
     /// legacy backend.
-    pub(crate) fn emit_hook_array(&self, module: &mut mir::ModuleBuilder, funcs: &HashMap<fe::sema::DeclId, mir::Func>, name: &str, section: &str, entries: &[(u64, fe::sema::DeclId)]) {
+    pub(crate) fn emit_hook_array(
+        &self,
+        module: &mut mir::ModuleBuilder,
+        funcs: &HashMap<fe::sema::DeclId, mir::Func>,
+        name: &str,
+        section: &str,
+        entries: &[(u64, fe::sema::DeclId)],
+    ) {
         if entries.is_empty() {
             return;
         }
@@ -443,23 +450,24 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 // are transparent.
                 if let Some(parts) = Self::peek_global_str(e) {
                     if let fe::parse::Ty::Array { elem, bound, .. } = fe_ty.unqualified()
-                        && let Some(lit_elem) = fe::eval::string_elem_ty_in(parts, self.sema.target.wchar()) {
-                            let elem_mir = lower_ty(elem, self.sema, self.interner);
-                            let lit_mir = lower_ty(&lit_elem, self.sema, self.interner);
-                            if elem_mir == lit_mir {
-                                let width = elem_mir.size_bytes();
-                                let content = fe::eval::string_bytes_in(parts, self.interner, self.sema.target.wchar()).expect("checked string folds to bytes");
-                                let room = match bound {
-                                    Some(fe::parse::ArrayBound::Fixed(n)) => n.saturating_mul(width),
-                                    _ => content.len() as u64 + width,
-                                };
-                                let end = base.saturating_add(room.min(content.len() as u64));
-                                let room_in_image = (image.len() as u64).saturating_sub(base);
-                                let end = end.min(base.saturating_add(room_in_image));
-                                image[base as usize..end as usize].copy_from_slice(&content[..(end - base) as usize]);
-                                return;
-                            }
+                        && let Some(lit_elem) = fe::eval::string_elem_ty_in(parts, self.sema.target.wchar())
+                    {
+                        let elem_mir = lower_ty(elem, self.sema, self.interner);
+                        let lit_mir = lower_ty(&lit_elem, self.sema, self.interner);
+                        if elem_mir == lit_mir {
+                            let width = elem_mir.size_bytes();
+                            let content = fe::eval::string_bytes_in(parts, self.interner, self.sema.target.wchar()).expect("checked string folds to bytes");
+                            let room = match bound {
+                                Some(fe::parse::ArrayBound::Fixed(n)) => n.saturating_mul(width),
+                                _ => content.len() as u64 + width,
+                            };
+                            let end = base.saturating_add(room.min(content.len() as u64));
+                            let room_in_image = (image.len() as u64).saturating_sub(base);
+                            let end = end.min(base.saturating_add(room_in_image));
+                            image[base as usize..end as usize].copy_from_slice(&content[..(end - base) as usize]);
+                            return;
                         }
+                    }
                     if matches!(fe_ty.unqualified(), fe::parse::Ty::Pointer { .. }) {
                         let (target, ..) = self.materialize_string_global(module, parts);
                         relocs.push((base, mir::DataReloc::Global { target, addend: 0 }, pointer_reloc_bits(mir_ty)));
@@ -540,11 +548,12 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 // store the (zero) address bytes.
                 if matches!(fe_ty.unqualified(), fe::parse::Ty::Pointer { .. })
                     && let fe::check::CheckedExprKind::Cast { expr, .. } | fe::check::CheckedExprKind::Convert { expr, .. } = &e.kind
-                        && let Some(fe::eval::Value::Int(n)) = fe::eval::eval_const(expr, self.sema, self.interner) {
-                            let len = mir_ty.size_bytes() as usize;
-                            image[base as usize..base as usize + len].copy_from_slice(&n.to_le_bytes()[..len]);
-                            return;
-                        }
+                    && let Some(fe::eval::Value::Int(n)) = fe::eval::eval_const(expr, self.sema, self.interner)
+                {
+                    let len = mir_ty.size_bytes() as usize;
+                    image[base as usize..base as usize + len].copy_from_slice(&n.to_le_bytes()[..len]);
+                    return;
+                }
                 // Addresses, pointer arithmetic, and (through
                 // conversions) string literals for pointer targets.
                 if matches!(fe_ty.unqualified(), fe::parse::Ty::Pointer { .. }) {
@@ -822,7 +831,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::CheckedExprKind::Str(parts) => (AddrRoot::Str(parts), 0),
             fe::check::CheckedExprKind::CompoundLiteral { ty, init, .. } => (AddrRoot::Compound(ty, init), 0),
             fe::check::CheckedExprKind::Cast { expr, .. } | fe::check::CheckedExprKind::Convert { expr, .. } => self.global_ptr_root(expr),
-            fe::check::CheckedExprKind::Unary(op, inner) if matches!(op, fe::parse::UnaryOp::AddrOf) => self.global_pointed_root(inner, 0),
+            fe::check::CheckedExprKind::Unary(fe::parse::UnaryOp::AddrOf, inner) => self.global_pointed_root(inner, 0),
             fe::check::CheckedExprKind::Ternary { cond, then, els } => {
                 let Some(arm) = self.ternary_arm(cond, then, els) else {
                     panic!("non-constant global initializer");
@@ -946,7 +955,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::CheckedExprKind::Str(parts) => (AddrRoot::Str(parts), extra),
             fe::check::CheckedExprKind::CompoundLiteral { ty, init, .. } => (AddrRoot::Compound(ty, init), extra),
             fe::check::CheckedExprKind::Cast { expr, .. } | fe::check::CheckedExprKind::Convert { expr, .. } => self.global_pointed_root(expr, extra),
-            fe::check::CheckedExprKind::Unary(op, inner) if matches!(op, fe::parse::UnaryOp::AddrOf) => self.global_pointed_root(inner, extra),
+            fe::check::CheckedExprKind::Unary(fe::parse::UnaryOp::AddrOf, inner) => self.global_pointed_root(inner, extra),
             fe::check::CheckedExprKind::Ternary { cond, then, els } => {
                 let Some(arm) = self.ternary_arm(cond, then, els) else {
                     panic!("non-constant global initializer");
@@ -967,7 +976,11 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::CheckedExprKind::Binary(op, lhs, rhs) if matches!(op, fe::parse::BinaryOp::Add | fe::parse::BinaryOp::Sub) => {
                 let neg = matches!(op, fe::parse::BinaryOp::Sub);
                 let lhs_addr = matches!(lhs.ty.unqualified(), fe::parse::Ty::Pointer { .. }) || self.is_global_address(lhs);
-                let (ptr, int) = if lhs_addr || matches!(op, fe::parse::BinaryOp::Sub) { (*lhs, *rhs) } else { (*rhs, *lhs) };
+                let (ptr, int) = if lhs_addr || matches!(op, fe::parse::BinaryOp::Sub) {
+                    (*lhs, *rhs)
+                } else {
+                    (*rhs, *lhs)
+                };
                 let k = match fe::eval::eval_const(int, self.sema, self.interner) {
                     Some(fe::eval::Value::Int(n)) => n,
                     _ => {
@@ -1271,7 +1284,6 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         };
         (off, fe, mi, next, bf)
     }
-
 }
 
 fn same_root(a: &AddrRoot<'_>, b: &AddrRoot<'_>) -> bool {

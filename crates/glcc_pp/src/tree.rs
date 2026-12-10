@@ -70,7 +70,9 @@ pub enum ControlLine {
     /// Assembler mode only: an unrecognized `#...` line is a GAS
     /// comment; `toks` are the line's tokens after the `#` (newline
     /// excluded) and are re-emitted verbatim, without macro expansion.
-    AsmComment { toks: Vec<Tok> },
+    AsmComment {
+        toks: Vec<Tok>,
+    },
     Empty,
 }
 
@@ -425,9 +427,10 @@ pub fn parse_control_line(rest: &[Tok], file: &str, line: u64, interner: &Intern
         "pragma" => {
             if tail_args.len() == 1
                 && let Some(n) = ident_name(tail_args[0], interner)
-                    && n == "once" {
-                        return Ok(ControlLine::PragmaOnce);
-                    }
+                && n == "once"
+            {
+                return Ok(ControlLine::PragmaOnce);
+            }
             Ok(ControlLine::PragmaOther {
                 tokens: tail_args.iter().map(|t| (*t).clone()).collect(),
                 line,
@@ -457,34 +460,35 @@ fn parse_define(args: &[&Tok], tail: &[Tok], loc: &str, interner: &Interner) -> 
     // function-like.
     let name_idx = tail.iter().position(|t| matches!(t.tok, PpToken::Ident(_))).unwrap_or(usize::MAX);
     if name_idx != usize::MAX
-        && let Some(PpToken::Punct(Punctuator::LParen)) = tail.get(name_idx + 1).map(|t| &t.tok) {
-            // Function-like: collect to the matching `)`.
-            let mut depth = 0u32;
-            let mut j = name_idx + 1;
-            while j < tail.len() {
-                match tail[j].tok {
-                    PpToken::Punct(Punctuator::LParen) => depth += 1,
-                    PpToken::Punct(Punctuator::RParen) => {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
-                        }
+        && let Some(PpToken::Punct(Punctuator::LParen)) = tail.get(name_idx + 1).map(|t| &t.tok)
+    {
+        // Function-like: collect to the matching `)`.
+        let mut depth = 0u32;
+        let mut j = name_idx + 1;
+        while j < tail.len() {
+            match tail[j].tok {
+                PpToken::Punct(Punctuator::LParen) => depth += 1,
+                PpToken::Punct(Punctuator::RParen) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
                     }
-                    _ => {}
                 }
-                j += 1;
+                _ => {}
             }
-            if j >= tail.len() {
-                return Err(err(format!("{loc}: malformed #define (unclosed parameter list)")));
-            }
-            let parameters = tail[name_idx + 2..j].to_vec();
-            let replacement = trim_ws_tokens(&tail[j + 1..]);
-            return Ok(ControlLine::DefineFunction {
-                macro_name,
-                parameters,
-                replacement,
-            });
+            j += 1;
         }
+        if j >= tail.len() {
+            return Err(err(format!("{loc}: malformed #define (unclosed parameter list)")));
+        }
+        let parameters = tail[name_idx + 2..j].to_vec();
+        let replacement = trim_ws_tokens(&tail[j + 1..]);
+        return Ok(ControlLine::DefineFunction {
+            macro_name,
+            parameters,
+            replacement,
+        });
+    }
     Ok(ControlLine::DefineObject {
         macro_name,
         replacement: trim_ws_tokens(&tail[name_idx.saturating_add(1)..]),
@@ -514,10 +518,7 @@ fn parse_include(tail: &[Tok], next: bool) -> Result<ControlLine, PpError> {
     while k < tail.len() && is_ws(&tail[k]) {
         k += 1;
     }
-    let verbatim = match tail.get(k).map(|t| &t.tok) {
-        Some(PpToken::Str(_)) | Some(PpToken::Punct(Punctuator::Less)) => true,
-        _ => false,
-    };
+    let verbatim = matches!(tail.get(k).map(|t| &t.tok), Some(PpToken::Str(_)) | Some(PpToken::Punct(Punctuator::Less)));
     if verbatim {
         // Parse `"..."` / `<...>` directly (C17 6.4.7: never expanded).
         let header = tail[k..].to_vec();

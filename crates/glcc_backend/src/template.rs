@@ -113,7 +113,7 @@ use std::fmt::Write as _;
 use glcc_frontend::target::Arch;
 use glcc_mir::{Block, Const, Def, Function, GepIndex, IcmpPred, Inst, InstKind, Module, Signature, Terminator, Ty, Value};
 
-use crate::{support, BackendError, EmitOptions, Emitted, MirBackend, Target};
+use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target, support};
 
 /// The reference backend: integer-only x86-64 System V.
 ///
@@ -220,21 +220,13 @@ fn emit_function(module: &Module, func: &Function, text: &mut String) -> Result<
     if entry_params.len() != func.sig.params.len() {
         return Err(function_error(
             &func.name,
-            format_args!(
-                "entry block has {} parameters but the signature has {}",
-                entry_params.len(),
-                func.sig.params.len()
-            ),
+            format_args!("entry block has {} parameters but the signature has {}", entry_params.len(), func.sig.params.len()),
         ));
     }
     if entry_params.len() > ARG_REGS.len() {
         return Err(function_error(
             &func.name,
-            format_args!(
-                "{} arguments exceed the {} SysV integer argument registers",
-                entry_params.len(),
-                ARG_REGS.len()
-            ),
+            format_args!("{} arguments exceed the {} SysV integer argument registers", entry_params.len(), ARG_REGS.len()),
         ));
     }
 
@@ -266,9 +258,10 @@ fn emit_function(module: &Module, func: &Function, text: &mut String) -> Result<
         for &inst in &block.insts {
             emitter.emit_inst(inst)?;
         }
-        let term = block.term.as_ref().ok_or_else(|| {
-            function_error(&func.name, format_args!("block {} has no terminator", block_id.index()))
-        })?;
+        let term = block
+            .term
+            .as_ref()
+            .ok_or_else(|| function_error(&func.name, format_args!("block {} has no terminator", block_id.index())))?;
         emitter.emit_term(term)?;
     }
 
@@ -404,10 +397,7 @@ impl<'a> Emitter<'a> {
         }
         for (id, inst) in self.func.insts.iter_enumerated() {
             if let InstKind::Alloca { pointee, count } = &inst.kind {
-                let size = pointee
-                    .size_bytes()
-                    .checked_mul(*count)
-                    .ok_or_else(|| self.error("alloca is too large"))?;
+                let size = pointee.size_bytes().checked_mul(*count).ok_or_else(|| self.error("alloca is too large"))?;
                 let align = glcc_mir::ty::ty_align(pointee).max(1);
                 self.alloca_off[id.index()] = Some(allocate(&mut self.frame, size, align)?);
             }
@@ -655,6 +645,7 @@ impl<'a> Emitter<'a> {
             }
             InstKind::Umulh(..) | InstKind::Smulh(..) => return Err(not_supported("wide multiply")),
             InstKind::EhTypeId { .. } => return Err(not_supported("exception-handling type id")),
+            InstKind::DynamicAlloca { .. } => return Err(not_supported("dynamic alloca")),
         }
         Ok(())
     }
@@ -708,12 +699,7 @@ impl<'a> Emitter<'a> {
     fn copy_branch_args(&mut self, args: &[Value], dest: Block) -> Result<(), String> {
         let params = &self.func.blocks[dest].params;
         if args.len() != params.len() {
-            return Err(self.error(format_args!(
-                "branch to block {} passes {} values but it takes {}",
-                dest.index(),
-                args.len(),
-                params.len()
-            )));
+            return Err(self.error(format_args!("branch to block {} passes {} values but it takes {}", dest.index(), args.len(), params.len())));
         }
         for (arg, param) in args.iter().zip(params) {
             let ty = self.ty_of(*param);
@@ -728,11 +714,7 @@ impl<'a> Emitter<'a> {
             return Err(self.error(format_args!("call to variadic '{symbol}' is not supported")));
         }
         if args.len() > ARG_REGS.len() {
-            return Err(self.error(format_args!(
-                "call to '{symbol}' has {} arguments; at most {} fit in registers",
-                args.len(),
-                ARG_REGS.len()
-            )));
+            return Err(self.error(format_args!("call to '{symbol}' has {} arguments; at most {} fit in registers", args.len(), ARG_REGS.len())));
         }
         if args.len() != sig.params.len() {
             return Err(self.error(format_args!(
@@ -889,7 +871,7 @@ impl<'a> Emitter<'a> {
 const ARG_REGS: [&str; 6] = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
 
 fn allocate(frame: &mut u64, size: u64, align: u64) -> Result<u64, String> {
-    let align = align.max(1).min(16);
+    let align = align.clamp(1, 16);
     let need = frame.checked_add(size).ok_or_else(|| "frame is too large".to_string())?;
     let offset = align_up(need, align);
     *frame = offset;

@@ -41,5 +41,4 @@ pub fn is_unaligned_spelling(word: &str) -> bool {
 }
 
 /// MSVC's pointer-size attributes, which follow the `*` they modify.
-pub const PTR_SIZE_SPELLINGS: &[(&str, crate::parse::PtrSize)] =
-    &[("__ptr32", crate::parse::PtrSize::Ptr32), ("__ptr64", crate::parse::PtrSize::Ptr64)];
+pub const PTR_SIZE_SPELLINGS: &[(&str, crate::parse::PtrSize)] = &[("__ptr32", crate::parse::PtrSize::Ptr32), ("__ptr64", crate::parse::PtrSize::Ptr64)];

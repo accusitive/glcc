@@ -9,7 +9,7 @@ use crate::pass::FunctionPass;
 use crate::ty::{GepIndex, Ty};
 
 use super::common::{collect_copy_leaves, extract_step, strip_pointer_bitcasts};
-use super::{address_info, aggregate_leaves, make_unit, make_value, non_escaping_stack_slots, undef_value, zero_const_for, MemoryObject};
+use super::{MemoryObject, address_info, aggregate_leaves, make_unit, make_value, non_escaping_stack_slots, undef_value, zero_const_for};
 
 /// Collapse `store dst, load src` into one `Memcpy`.
 ///

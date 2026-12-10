@@ -171,32 +171,33 @@ impl<'a> ArgumentSubstitution<'a> {
             }
         }
         if !tok_is_ws(&tok)
-            && let PpToken::Ident(sym) = tok.tok {
-                let name = self.interner.resolve(sym).unwrap_or("");
-                if self.is_variadic && name == "__VA_OPT__" {
-                    self.pos += 1;
-                    let (open, close) = self.va_opt_group()?;
-                    if self.va_empty() {
-                        self.replacements.drain(open..=close);
-                        self.pos = open;
-                        if self.glue_open {
-                            if matches!(self.peek_non_ws().map(|t| &t.tok), Some(PpToken::Punct(Punctuator::HashHash))) {
-                                self.eat_hashhash();
-                                return Ok(Some(Vec::new()));
-                            }
-                            return self.finish_chain(Vec::new());
-                        }
+            && let PpToken::Ident(sym) = tok.tok
+        {
+            let name = self.interner.resolve(sym).unwrap_or("");
+            if self.is_variadic && name == "__VA_OPT__" {
+                self.pos += 1;
+                let (open, close) = self.va_opt_group()?;
+                if self.va_empty() {
+                    self.replacements.drain(open..=close);
+                    self.pos = open;
+                    if self.glue_open {
                         if matches!(self.peek_non_ws().map(|t| &t.tok), Some(PpToken::Punct(Punctuator::HashHash))) {
                             self.eat_hashhash();
+                            return Ok(Some(Vec::new()));
                         }
-                        return Ok(Some(Vec::new()));
+                        return self.finish_chain(Vec::new());
                     }
-                    let inner = self.replacements[open + 1..close].to_vec();
-                    self.replacements.splice(open..=close, inner);
-                    self.pos = open;
+                    if matches!(self.peek_non_ws().map(|t| &t.tok), Some(PpToken::Punct(Punctuator::HashHash))) {
+                        self.eat_hashhash();
+                    }
                     return Ok(Some(Vec::new()));
                 }
+                let inner = self.replacements[open + 1..close].to_vec();
+                self.replacements.splice(open..=close, inner);
+                self.pos = open;
+                return Ok(Some(Vec::new()));
             }
+        }
         self.pos += 1;
         // Right operand of an open paste chain.
         if self.glue_open {

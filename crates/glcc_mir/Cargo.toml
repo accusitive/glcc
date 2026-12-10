@@ -6,3 +6,6 @@ edition = "2024"
 [dependencies]
 index_vec = "0.1.4"
 smallvec = {version = "1.16.3", features = ["union"]}
+
+[lints]
+workspace = true

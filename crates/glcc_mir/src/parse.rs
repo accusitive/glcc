@@ -12,8 +12,11 @@ use std::fmt;
 use smallvec::SmallVec;
 
 use crate::builder::ModuleBuilder;
-use crate::ir::{AsmBlock, AsmOperand, Block, Const, DataReloc, Def, Extern, FcmpPred, Func, Global, Inst, InstData, InstKind, IcmpPred, InvokeCallee, LpadClause, MemFlags, Module, Terminator, Value, ValueData};
-use crate::ty::{ty_align, FloatKind, GepIndex, Signature, Ty};
+use crate::ir::{
+    AsmBlock, AsmOperand, Block, Const, DataReloc, Def, Extern, FcmpPred, Func, Global, IcmpPred, Inst, InstData, InstKind, InvokeCallee, LpadClause, MemFlags, Module, Terminator,
+    Value, ValueData,
+};
+use crate::ty::{FloatKind, GepIndex, Signature, Ty, ty_align};
 
 /// Parse failure: the 1-based source line it was detected on plus a
 /// plain message. Never panics on malformed input.
@@ -48,12 +51,20 @@ pub fn parse_module(text: &str) -> Result<Module, MirParseError> {
 
     for (line_no, toks) in &lines {
         let Tok::Word(word) = &toks[0] else {
-            return Err(MirParseError { line: *line_no, message: "expected a directive or instruction".into() });
+            return Err(MirParseError {
+                line: *line_no,
+                message: "expected a directive or instruction".into(),
+            });
         };
         if !word.starts_with('.') {
             continue;
         }
-        let mut c = Cursor { toks, pos: 1, line: *line_no, depth: 0 };
+        let mut c = Cursor {
+            toks,
+            pos: 1,
+            line: *line_no,
+            depth: 0,
+        };
         match word.as_str() {
             ".func" => {
                 let id = parse_func_decl(&mut builder, &mut names, &mut c)?;
@@ -73,7 +84,10 @@ pub fn parse_module(text: &str) -> Result<Module, MirParseError> {
     let mut fctx: Option<FnCtx> = None;
     for (line_no, toks) in &lines {
         let Tok::Word(first) = &toks[0] else {
-            return Err(MirParseError { line: *line_no, message: "expected a directive or instruction".into() });
+            return Err(MirParseError {
+                line: *line_no,
+                message: "expected a directive or instruction".into(),
+            });
         };
         match first.as_str() {
             ".func" => {
@@ -86,22 +100,42 @@ pub fn parse_module(text: &str) -> Result<Module, MirParseError> {
             ".extern" | ".dataextern" | ".global" | ".init" => {}
             ".params" => {
                 let Some(ctx) = fctx.as_mut() else {
-                    return Err(MirParseError { line: *line_no, message: ".params outside of a function".into() });
+                    return Err(MirParseError {
+                        line: *line_no,
+                        message: ".params outside of a function".into(),
+                    });
                 };
-                let mut c = Cursor { toks: &toks[1..], pos: 0, line: *line_no, depth: 0 };
+                let mut c = Cursor {
+                    toks: &toks[1..],
+                    pos: 0,
+                    line: *line_no,
+                    depth: 0,
+                };
                 parse_params(&mut builder.module, ctx, &mut c)?;
             }
             _ => {
                 let Some(ctx) = fctx.as_mut() else {
-                    return Err(MirParseError { line: *line_no, message: format!("`{first}` outside of a function") });
+                    return Err(MirParseError {
+                        line: *line_no,
+                        message: format!("`{first}` outside of a function"),
+                    });
                 };
-                let is_label_line = parse_label(first).is_some()
-                    && matches!(toks.get(1), Some(Tok::Punct(':')) | Some(Tok::Punct('(')));
+                let is_label_line = parse_label(first).is_some() && matches!(toks.get(1), Some(Tok::Punct(':')) | Some(Tok::Punct('(')));
                 if is_label_line {
-                    let mut c = Cursor { toks: &toks[1..], pos: 0, line: *line_no, depth: 0 };
+                    let mut c = Cursor {
+                        toks: &toks[1..],
+                        pos: 0,
+                        line: *line_no,
+                        depth: 0,
+                    };
                     parse_label_line(&mut builder.module, ctx, first, &names, &mut c)?;
                 } else {
-                    let mut c = Cursor { toks, pos: 0, line: *line_no, depth: 0 };
+                    let mut c = Cursor {
+                        toks,
+                        pos: 0,
+                        line: *line_no,
+                        depth: 0,
+                    };
                     parse_inst(&mut builder.module, ctx, &names, &mut c)?;
                 }
             }
@@ -260,7 +294,10 @@ struct Cursor<'t> {
 
 impl<'t> Cursor<'t> {
     fn err(&self, message: impl Into<String>) -> MirParseError {
-        MirParseError { line: self.line, message: message.into() }
+        MirParseError {
+            line: self.line,
+            message: message.into(),
+        }
     }
 
     fn done(&self) -> bool {
@@ -314,11 +351,7 @@ impl<'t> Cursor<'t> {
     }
 
     fn expect_word(&mut self, word: &str) -> Result<(), MirParseError> {
-        if self.eat_word(word) {
-            Ok(())
-        } else {
-            Err(self.err(format!("expected `{word}`")))
-        }
+        if self.eat_word(word) { Ok(()) } else { Err(self.err(format!("expected `{word}`"))) }
     }
 
     fn eat_punct(&mut self, p: char) -> bool {
@@ -331,11 +364,7 @@ impl<'t> Cursor<'t> {
     }
 
     fn expect_punct(&mut self, p: char) -> Result<(), MirParseError> {
-        if self.eat_punct(p) {
-            Ok(())
-        } else {
-            Err(self.err(format!("expected `{p}`")))
-        }
+        if self.eat_punct(p) { Ok(()) } else { Err(self.err(format!("expected `{p}`"))) }
     }
 }
 
@@ -432,10 +461,10 @@ fn parse_float_const(c: &mut Cursor, word: &str) -> Result<Option<(FloatKind, u1
         FloatKind::F64 => 16,
         FloatKind::F80 | FloatKind::F128 => 32,
     };
-    if hex.len() > max_digits || !is_hex(&hex) {
+    if hex.len() > max_digits || !is_hex(hex) {
         return Err(c.err(format!("bad {word} bit pattern `{hex}`")));
     }
-    let bits = u128::from_str_radix(&hex, 16).map_err(|_| c.err(format!("bad {word} bit pattern `{hex}`")))?;
+    let bits = u128::from_str_radix(hex, 16).map_err(|_| c.err(format!("bad {word} bit pattern `{hex}`")))?;
     Ok(Some((kind, bits)))
 }
 
@@ -452,7 +481,11 @@ fn int_ty_from_word(word: &str) -> Option<Ty> {
     if bits == 0 {
         return None;
     }
-    Some(if bits > crate::ty::MAX_SCALAR_INT_BITS { Ty::WideInt { bits } } else { Ty::Int { bits } })
+    Some(if bits > crate::ty::MAX_SCALAR_INT_BITS {
+        Ty::WideInt { bits }
+    } else {
+        Ty::Int { bits }
+    })
 }
 
 fn parse_ty(c: &mut Cursor) -> Result<Ty, MirParseError> {
@@ -652,14 +685,8 @@ fn parse_func_decl(builder: &mut ModuleBuilder, names: &mut Names, c: &mut Curso
     if c.eat_word("personality") {
         c.expect_punct('=')?;
         let word = c.word()?;
-        let pname = symbol(&word)
-            .ok_or_else(|| c.err(format!("expected @name after personality=, found `{word}`")))?;
-        personality = Some(
-            *names
-                .externs
-                .get(pname)
-                .ok_or_else(|| c.err(format!("unknown personality @{pname} (missing .extern)")))?,
-        );
+        let pname = symbol(&word).ok_or_else(|| c.err(format!("expected @name after personality=, found `{word}`")))?;
+        personality = Some(*names.externs.get(pname).ok_or_else(|| c.err(format!("unknown personality @{pname} (missing .extern)")))?);
     }
     expect_done(c)?;
     if names.funcs.contains_key(name) {
@@ -865,7 +892,11 @@ fn parse_reloc(names: &Names, c: &mut Cursor) -> Result<DataReloc, MirParseError
     // Not declared yet: a forward reference (the emitter may order a
     // global's users before its definition). Deferred until the whole
     // file has been parsed.
-    Ok(DataReloc::Deferred { name: name.to_string(), addend, line: c.line })
+    Ok(DataReloc::Deferred {
+        name: name.to_string(),
+        addend,
+        line: c.line,
+    })
 }
 
 /// Relocations may only patch pointer-width slots (`long` covers C's
@@ -1058,22 +1089,30 @@ fn close_function(module: &mut Module, ctx: FnCtx) -> Result<(), MirParseError> 
     let entry = module.funcs[ctx.func].entry;
     for (&label, &b) in &ctx.blocks {
         if module.funcs[ctx.func].blocks[b].term.is_none() {
-            let line = if Some(b) == ctx.cur { ctx.last_inst_line.unwrap_or(ctx.block_line[&b]) } else { ctx.block_line[&b] };
-            return Err(MirParseError { line, message: format!("block b{label} has no terminator") });
+            let line = if Some(b) == ctx.cur {
+                ctx.last_inst_line.unwrap_or(ctx.block_line[&b])
+            } else {
+                ctx.block_line[&b]
+            };
+            return Err(MirParseError {
+                line,
+                message: format!("block b{label} has no terminator"),
+            });
         }
         if b != entry && !ctx.labeled.contains(&label) {
-            return Err(MirParseError { line: ctx.block_line[&b], message: format!("block b{label} is referenced but never labeled") });
+            return Err(MirParseError {
+                line: ctx.block_line[&b],
+                message: format!("block b{label} is referenced but never labeled"),
+            });
         }
     }
-    let mut unbound: Vec<(u32, u32)> = ctx
-        .values
-        .iter()
-        .filter(|(n, _)| !ctx.defined.contains(n))
-        .map(|(n, _)| (*n, ctx.use_lines[n]))
-        .collect();
+    let mut unbound: Vec<(u32, u32)> = ctx.values.iter().filter(|(n, _)| !ctx.defined.contains(n)).map(|(n, _)| (*n, ctx.use_lines[n])).collect();
     unbound.sort_unstable();
     if let Some((n, line)) = unbound.first() {
-        return Err(MirParseError { line: *line, message: format!("%{n} is used but never defined") });
+        return Err(MirParseError {
+            line: *line,
+            message: format!("%{n} is used but never defined"),
+        });
     }
     Ok(())
 }
@@ -1083,7 +1122,10 @@ fn value_ref(module: &mut Module, ctx: &mut FnCtx, n: u32, line: u32) -> Result<
     if let Some(&v) = ctx.values.get(&n) {
         return Ok(v);
     }
-    let v = module.funcs[ctx.func].values.push(ValueData { ty: Ty::Void, def: Def::Const(Const::Null) });
+    let v = module.funcs[ctx.func].values.push(ValueData {
+        ty: Ty::Void,
+        def: Def::Const(Const::Null),
+    });
     ctx.values.insert(n, v);
     ctx.unresolved.insert(v);
     Ok(v)
@@ -1091,12 +1133,18 @@ fn value_ref(module: &mut Module, ctx: &mut FnCtx, n: u32, line: u32) -> Result<
 
 fn define_value(module: &mut Module, ctx: &mut FnCtx, n: u32, ty: Ty, def: Def, line: u32) -> Result<Value, MirParseError> {
     if ctx.defined.contains(&n) {
-        return Err(MirParseError { line, message: format!("double definition of %{n}") });
+        return Err(MirParseError {
+            line,
+            message: format!("double definition of %{n}"),
+        });
     }
     let v = match ctx.values.get(&n) {
         Some(&v) => v,
         None => {
-            let v = module.funcs[ctx.func].values.push(ValueData { ty: Ty::Void, def: Def::Const(Const::Null) });
+            let v = module.funcs[ctx.func].values.push(ValueData {
+                ty: Ty::Void,
+                def: Def::Const(Const::Null),
+            });
             ctx.values.insert(n, v);
             v
         }
@@ -1188,8 +1236,7 @@ fn parse_label_line(module: &mut Module, ctx: &mut FnCtx, word: &str, names: &Na
                 "cleanup" => clauses.push(LpadClause::Cleanup),
                 "catch" => {
                     let word = c.word()?;
-                    let gname = symbol(&word)
-                        .ok_or_else(|| c.err(format!("expected @name after catch, found `{word}`")))?;
+                    let gname = symbol(&word).ok_or_else(|| c.err(format!("expected @name after catch, found `{word}`")))?;
                     let global = *names
                         .globals
                         .get(gname)
@@ -1211,11 +1258,15 @@ fn parse_label_line(module: &mut Module, ctx: &mut FnCtx, word: &str, names: &Na
     if ctx.labeled.contains(&label) {
         return Err(c.err(format!("duplicate label b{label}")));
     }
-    if let Some(cur) = ctx.cur {
-        if ctx.blocks.get(&label) != Some(&cur) && module.funcs[ctx.func].blocks[cur].term.is_none() {
-            let at = ctx.last_inst_line.unwrap_or(ctx.block_line[&cur]);
-            return Err(MirParseError { line: at, message: format!("block b{label} starts while the previous block has no terminator") });
-        }
+    if let Some(cur) = ctx.cur
+        && ctx.blocks.get(&label) != Some(&cur)
+        && module.funcs[ctx.func].blocks[cur].term.is_none()
+    {
+        let at = ctx.last_inst_line.unwrap_or(ctx.block_line[&cur]);
+        return Err(MirParseError {
+            line: at,
+            message: format!("block b{label} starts while the previous block has no terminator"),
+        });
     }
     let b = match ctx.blocks.get(&label) {
         Some(&b) => b,
@@ -1332,7 +1383,10 @@ fn materialize(module: &mut Module, ctx: &FnCtx, raw: RawOperand, expected: Opti
                 _ => return Err(err(format!("integer constant used where {ty:?} is expected"))),
             };
             let konst = Const::Int { bits, value }.canonical();
-            func.values.push(ValueData { ty: ty.clone(), def: Def::Const(konst) })
+            func.values.push(ValueData {
+                ty: ty.clone(),
+                def: Def::Const(konst),
+            })
         }
         RawOperand::Float { kind, bits } => {
             match expected {
@@ -1340,7 +1394,10 @@ fn materialize(module: &mut Module, ctx: &FnCtx, raw: RawOperand, expected: Opti
                 Some(other) => return Err(err(format!("float constant used where {other:?} is expected"))),
                 None => {}
             }
-            func.values.push(ValueData { ty: Ty::Float(kind), def: Def::Const(Const::Float { kind, bits }) })
+            func.values.push(ValueData {
+                ty: Ty::Float(kind),
+                def: Def::Const(Const::Float { kind, bits }),
+            })
         }
         RawOperand::Null => {
             let ty = match expected {
@@ -1352,15 +1409,24 @@ fn materialize(module: &mut Module, ctx: &FnCtx, raw: RawOperand, expected: Opti
         }
         RawOperand::Undef => {
             let ty = expected.ok_or_else(|| err("undef operand has no type from context".into()))?;
-            func.values.push(ValueData { ty: ty.clone(), def: Def::Const(Const::Undef) })
+            func.values.push(ValueData {
+                ty: ty.clone(),
+                def: Def::Const(Const::Undef),
+            })
         }
         RawOperand::Zero => {
             let ty = expected.ok_or_else(|| err("zeroinit operand has no type from context".into()))?;
-            func.values.push(ValueData { ty: ty.clone(), def: Def::Const(Const::Zero) })
+            func.values.push(ValueData {
+                ty: ty.clone(),
+                def: Def::Const(Const::Zero),
+            })
         }
         RawOperand::Bytes(bytes) => {
             let ty = expected.ok_or_else(|| err("bytes operand has no type from context".into()))?;
-            func.values.push(ValueData { ty: ty.clone(), def: Def::Const(Const::Bytes(bytes)) })
+            func.values.push(ValueData {
+                ty: ty.clone(),
+                def: Def::Const(Const::Bytes(bytes)),
+            })
         }
     })
 }
@@ -1395,12 +1461,18 @@ fn elem_ty_of(module: &Module, ctx: &FnCtx, agg: Value, index: u32) -> Option<Ty
 }
 
 fn need_result(result: Option<(u32, Ty)>, op: &str, line: u32) -> Result<(u32, Ty), MirParseError> {
-    result.ok_or_else(|| MirParseError { line, message: format!("{op} needs a result: %n:ty = {op} ...") })
+    result.ok_or_else(|| MirParseError {
+        line,
+        message: format!("{op} needs a result: %n:ty = {op} ..."),
+    })
 }
 
 fn no_result(result: &Option<(u32, Ty)>, op: &str, line: u32) -> Result<(), MirParseError> {
     if result.is_some() {
-        Err(MirParseError { line, message: format!("{op} does not produce a value") })
+        Err(MirParseError {
+            line,
+            message: format!("{op} does not produce a value"),
+        })
     } else {
         Ok(())
     }
@@ -1553,7 +1625,10 @@ fn reserve_edge_params(module: &mut Module, ctx: &FnCtx, block: Block, tys: &[Ty
     let have = func.blocks[block].params.len();
     if have == 0 {
         for (i, ty) in tys.iter().enumerate() {
-            let v = func.values.push(ValueData { ty: ty.clone(), def: Def::Param(block, i as u32) });
+            let v = func.values.push(ValueData {
+                ty: ty.clone(),
+                def: Def::Param(block, i as u32),
+            });
             func.blocks[block].params.push(v);
         }
         return Ok(());
@@ -1577,7 +1652,13 @@ fn parse_term(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
             let cond = need_val_operand(module, ctx, c, "brif condition")?;
             let (then_block, then_args) = parse_branch_target(module, ctx, c)?;
             let (else_block, else_args) = parse_branch_target(module, ctx, c)?;
-            Ok(Terminator::CondBr { cond, then_block, else_block, then_args, else_args })
+            Ok(Terminator::CondBr {
+                cond,
+                then_block,
+                else_block,
+                then_args,
+                else_args,
+            })
         }
         "switch" => {
             let scrutinee = need_val_operand(module, ctx, c, "switch scrutinee")?;
@@ -1641,7 +1722,10 @@ fn parse_term(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
                 "invoke.ext" => {
                     let word = c.word()?;
                     let name = symbol(&word).ok_or_else(|| c.err(format!("expected @name, found `{word}`")))?;
-                    let e = *names.externs.get(name).ok_or_else(|| c.err(format!("invoke of unknown extern @{name} (missing .extern)")))?;
+                    let e = *names
+                        .externs
+                        .get(name)
+                        .ok_or_else(|| c.err(format!("invoke of unknown extern @{name} (missing .extern)")))?;
                     InvokeCallee::Extern(e)
                 }
                 _ => InvokeCallee::Indirect(need_val_operand(module, ctx, c, "invoke.ind callee")?),
@@ -1682,7 +1766,14 @@ fn parse_term(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
             };
             reserve_edge_params(module, ctx, unwind, &[Ty::Void, Ty::Void], c.line)?;
             expect_done(c)?;
-            Ok(Terminator::Invoke { callee, args, sig, normal, normal_args: Default::default(), unwind })
+            Ok(Terminator::Invoke {
+                callee,
+                args,
+                sig,
+                normal,
+                normal_args: Default::default(),
+                unwind,
+            })
         }
         "unreachable" => Ok(Terminator::Unreachable),
         _ => unreachable!("terminator op checked by caller"),
@@ -1728,7 +1819,10 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
 
     ctx.last_inst_line = Some(line);
 
-    if matches!(op.as_str(), "br" | "brif" | "switch" | "ret" | "unreachable" | "resume" | "invoke" | "invoke.ext" | "invoke.ind") {
+    if matches!(
+        op.as_str(),
+        "br" | "brif" | "switch" | "ret" | "unreachable" | "resume" | "invoke" | "invoke.ext" | "invoke.ind"
+    ) {
         no_result(&result, &op, line)?;
         let term = parse_term(module, ctx, names, c, &op)?;
         let func = &mut module.funcs[ctx.func];
@@ -1860,7 +1954,15 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
             if outputs as usize > operands.len() {
                 return Err(c.err(format!("inline.asm declares {outputs} outputs but has only {} operands", operands.len())));
             }
-            let block = AsmBlock { template, operands, outputs, clobbers, labels, is_volatile, is_basic };
+            let block = AsmBlock {
+                template,
+                operands,
+                outputs,
+                clobbers,
+                labels,
+                is_volatile,
+                is_basic,
+            };
             let kind = InstKind::InlineAsm { block: Box::new(block) };
             if let Some((n, ty)) = result {
                 emit_value(module, ctx, cur, kind, n, ty, line)?;
@@ -2015,11 +2117,7 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
             let a = need_val_operand(module, ctx, c, "min/max lhs")?;
             c.expect_punct(',')?;
             let b = need_val_operand(module, ctx, c, "min/max rhs")?;
-            let kind = if op == "min" {
-                InstKind::Min { a, b }
-            } else {
-                InstKind::Max { a, b }
-            };
+            let kind = if op == "min" { InstKind::Min { a, b } } else { InstKind::Max { a, b } };
             emit_value(module, ctx, cur, kind, n, ty, line)?;
         }
         "memcpy" => {

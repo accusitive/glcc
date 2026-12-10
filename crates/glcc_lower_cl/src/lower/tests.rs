@@ -1,4 +1,3 @@
-
 use cranelift_jit::{JITBuilder, JITModule};
 
 use glcc_mir as mir;
@@ -6,6 +5,9 @@ use smallvec::smallvec;
 
 use super::inst::dense_switch_span;
 use super::lower_module;
+
+type F128ArithCase = (fn(mir::Value, mir::Value) -> mir::InstKind, &'static str);
+type QuadHalvesPair = ((u64, u64), (u64, u64));
 
 #[test]
 fn dense_switch_span_fills_small_gaps() {
@@ -151,7 +153,10 @@ fn slp_vectorized_mir_executes() {
         let to = emit(
             &mut f,
             entry,
-            mir::InstKind::GetElementPtr { base: dst, indices: smallvec![mir::GepIndex::ConstIndex(i)] },
+            mir::InstKind::GetElementPtr {
+                base: dst,
+                indices: smallvec![mir::GepIndex::ConstIndex(i)],
+            },
             mir::Ty::ptr(mir::Ty::int(32)),
         );
         addrs.push(to);
@@ -160,13 +165,32 @@ fn slp_vectorized_mir_executes() {
         let from = emit(
             &mut f,
             entry,
-            mir::InstKind::GetElementPtr { base: src, indices: smallvec![mir::GepIndex::ConstIndex(i as u64)] },
+            mir::InstKind::GetElementPtr {
+                base: src,
+                indices: smallvec![mir::GepIndex::ConstIndex(i as u64)],
+            },
             mir::Ty::ptr(mir::Ty::int(32)),
         );
-        let loaded = emit(&mut f, entry, mir::InstKind::Load { addr: from, flags: mir::MemFlags::plain() }, mir::Ty::int(32));
+        let loaded = emit(
+            &mut f,
+            entry,
+            mir::InstKind::Load {
+                addr: from,
+                flags: mir::MemFlags::plain(),
+            },
+            mir::Ty::int(32),
+        );
         let one = iconst(&mut f, 32, 1);
         let bumped = emit(&mut f, entry, mir::InstKind::Add(loaded, one), mir::Ty::int(32));
-        emit_unit(&mut f, entry, mir::InstKind::Store { addr: *to, val: bumped, flags: mir::MemFlags::plain() });
+        emit_unit(
+            &mut f,
+            entry,
+            mir::InstKind::Store {
+                addr: *to,
+                val: bumped,
+                flags: mir::MemFlags::plain(),
+            },
+        );
     }
     ret(&mut f, entry, None);
     let mut slp = mir::passes::Slp;
@@ -196,13 +220,37 @@ fn vector_integer_arithmetic_executes() {
     let a = param(&mut f, entry, mir::Ty::ptr(mir::Ty::int(32)), 0);
     let b = param(&mut f, entry, mir::Ty::ptr(mir::Ty::int(32)), 1);
     let v4 = mir::Ty::vector(mir::Ty::int(32), 4);
-    let va = emit(&mut f, entry, mir::InstKind::Load { addr: a, flags: mir::MemFlags::plain() }, v4.clone());
-    let vb = emit(&mut f, entry, mir::InstKind::Load { addr: b, flags: mir::MemFlags::plain() }, v4.clone());
+    let va = emit(
+        &mut f,
+        entry,
+        mir::InstKind::Load {
+            addr: a,
+            flags: mir::MemFlags::plain(),
+        },
+        v4.clone(),
+    );
+    let vb = emit(
+        &mut f,
+        entry,
+        mir::InstKind::Load {
+            addr: b,
+            flags: mir::MemFlags::plain(),
+        },
+        v4.clone(),
+    );
     let vsum = emit(&mut f, entry, mir::InstKind::Add(va, vb), v4.clone());
     let ten = iconst(&mut f, 32, 10);
     let spread = emit(&mut f, entry, mir::InstKind::Splat(ten), v4.clone());
     let vtotal = emit(&mut f, entry, mir::InstKind::Add(vsum, spread), v4.clone());
-    emit_unit(&mut f, entry, mir::InstKind::Store { addr: b, val: vtotal, flags: mir::MemFlags::plain() });
+    emit_unit(
+        &mut f,
+        entry,
+        mir::InstKind::Store {
+            addr: b,
+            val: vtotal,
+            flags: mir::MemFlags::plain(),
+        },
+    );
     let mut sum = emit(&mut f, entry, mir::InstKind::ExtractLane { vec: vtotal, lane: 0 }, mir::Ty::int(32));
     for lane in 1..4 {
         let part = emit(&mut f, entry, mir::InstKind::ExtractLane { vec: vtotal, lane }, mir::Ty::int(32));
@@ -211,11 +259,10 @@ fn vector_integer_arithmetic_executes() {
     ret(&mut f, entry, Some(sum));
     module.push_func(f);
     let (jit, ids) = jit_module(&module);
-    let mut left = [1i32, 2, 3, 4];
+    let left = [1i32, 2, 3, 4];
     let mut right = [10i32, 20, 30, 40];
     unsafe {
-        let func: extern "C" fn(*const i32, *mut i32) -> i32 =
-            std::mem::transmute(func_addr(&jit, &ids, 0));
+        let func: extern "C" fn(*const i32, *mut i32) -> i32 = std::mem::transmute(func_addr(&jit, &ids, 0));
         assert_eq!(func(left.as_ptr(), right.as_mut_ptr()), 21 + 32 + 43 + 54);
     }
     assert_eq!(right, [21, 32, 43, 54]);
@@ -233,8 +280,19 @@ fn vector_float_arithmetic_executes() {
     let (mut f, entry) = mir::Function::new("vscale_sum", sig);
     let a = param(&mut f, entry, mir::Ty::ptr(mir::Ty::Float(mir::FloatKind::F64)), 0);
     let v2 = mir::Ty::vector(mir::Ty::Float(mir::FloatKind::F64), 2);
-    let va = emit(&mut f, entry, mir::InstKind::Load { addr: a, flags: mir::MemFlags::plain() }, v2.clone());
-    let two = f.push_const(mir::Const::Float { kind: mir::FloatKind::F64, bits: (2.0f64).to_bits() as u128 });
+    let va = emit(
+        &mut f,
+        entry,
+        mir::InstKind::Load {
+            addr: a,
+            flags: mir::MemFlags::plain(),
+        },
+        v2.clone(),
+    );
+    let two = f.push_const(mir::Const::Float {
+        kind: mir::FloatKind::F64,
+        bits: (2.0f64).to_bits() as u128,
+    });
     let spread = emit(&mut f, entry, mir::InstKind::Splat(two), v2.clone());
     let scaled = emit(&mut f, entry, mir::InstKind::FMul(va, spread), v2.clone());
     let lo = emit(&mut f, entry, mir::InstKind::ExtractLane { vec: scaled, lane: 0 }, mir::Ty::Float(mir::FloatKind::F64));
@@ -311,7 +369,15 @@ fn native_inline_asm_executes_in_place() {
             }),
         },
     );
-    let result = emit(&mut f, entry, mir::InstKind::Load { addr: out, flags: mir::MemFlags::plain() }, mir::Ty::int(64));
+    let result = emit(
+        &mut f,
+        entry,
+        mir::InstKind::Load {
+            addr: out,
+            flags: mir::MemFlags::plain(),
+        },
+        mir::Ty::int(64),
+    );
     ret(&mut f, entry, Some(result));
     module.push_func(f);
     let (jit, ids) = jit_module(&module);
@@ -364,7 +430,15 @@ fn native_inline_asm_fixed_inout_executes() {
             }),
         },
     );
-    let result = emit(&mut f, entry, mir::InstKind::Load { addr: out, flags: mir::MemFlags::plain() }, mir::Ty::int(32));
+    let result = emit(
+        &mut f,
+        entry,
+        mir::InstKind::Load {
+            addr: out,
+            flags: mir::MemFlags::plain(),
+        },
+        mir::Ty::int(32),
+    );
     ret(&mut f, entry, Some(result));
     module.push_func(f);
     let (jit, ids) = jit_module(&module);
@@ -383,7 +457,9 @@ fn run_gep_offset(pointee: mir::Ty, steps: impl FnOnce(mir::Value) -> Vec<mir::G
     let base = param(&mut f, entry, mir::Ty::ptr(pointee.clone()), 0);
     let idx = param(&mut f, entry, mir::Ty::int(64), 1);
     let indices = steps(idx);
-    let walked = indices.iter().fold(pointee, |ty, step| mir::Signature::gep_step(&ty, step).expect("gep step walks the pointee"));
+    let walked = indices
+        .iter()
+        .fold(pointee, |ty, step| mir::Signature::gep_step(&ty, step).expect("gep step walks the pointee"));
     let addr = emit(
         &mut f,
         entry,
@@ -408,8 +484,14 @@ fn run_gep_offset(pointee: mir::Ty, steps: impl FnOnce(mir::Value) -> Vec<mir::G
 
 #[test]
 fn gep_step_strides_execute() {
-    let row = mir::Ty::Array { elem: Box::new(mir::Ty::int(32)), len: 3 };
-    let grid = mir::Ty::Array { elem: Box::new(row.clone()), len: 2 };
+    let row = mir::Ty::Array {
+        elem: Box::new(mir::Ty::int(32)),
+        len: 3,
+    };
+    let grid = mir::Ty::Array {
+        elem: Box::new(row.clone()),
+        len: 2,
+    };
     // Index/ConstIndex over an array pointee strides by the ELEMENT
     // size: it indexes the elements of the pointed-to array,
     // including backwards (dynamic indices are sign-extended).
@@ -835,7 +917,7 @@ fn dense_switches_lower_to_a_jump_table() {
     for value in 0..4 {
         let block = f.push_block(vec![]);
         cases.push((value, block));
-        let c = iconst(&mut f, 32, 10 + value as i128);
+        let c = iconst(&mut f, 32, 10 + value);
         f.blocks[block].term = Some(mir::Terminator::Return { val: Some(c) });
     }
     f.blocks[entry].term = Some(mir::Terminator::Switch { scrutinee: x, cases, default });
@@ -1215,7 +1297,7 @@ fn foreign_f80_return_comes_from_st0() {
 #[test]
 fn f128_arith_calls_quad_trampolines() {
     use cranelift_codegen::settings::Configurable;
-    let cases: &[(fn(mir::Value, mir::Value) -> mir::InstKind, &str)] = &[
+    let cases: &[F128ArithCase] = &[
         (mir::InstKind::FAdd, "__glcc_quad_add"),
         (mir::InstKind::FSub, "__glcc_quad_sub"),
         (mir::InstKind::FMul, "__glcc_quad_mul"),
@@ -1256,7 +1338,7 @@ fn f128_arith_calls_quad_trampolines() {
 #[test]
 fn f128_arith_calls_libgcc_on_x86_64() {
     use cranelift_codegen::settings::Configurable;
-    let cases: &[(fn(mir::Value, mir::Value) -> mir::InstKind, &str)] = &[
+    let cases: &[F128ArithCase] = &[
         (mir::InstKind::FAdd, "__glcc_addtf3"),
         (mir::InstKind::FSub, "__glcc_subtf3"),
         (mir::InstKind::FMul, "__glcc_multf3"),
@@ -1334,6 +1416,7 @@ fn entry_params_lower_deterministically() {
 
 /// Build `run(out, a, b)`: load an `F128` at each address, one
 /// binary op, store the `F128` result at `out`.
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 fn qbinop_module(op: fn(mir::Value, mir::Value) -> mir::InstKind) -> mir::Module {
     let f128 = mir::Ty::Float(mir::FloatKind::F128);
     let mut module = mir::Module::new();
@@ -1960,7 +2043,7 @@ fn quad_neg_executes() {
     let module = qunary_module(mir::InstKind::FNeg);
     let (jit, ids) = jit_module(&module);
     // (input lo/hi, expected lo/hi): sign flip, payload kept.
-    let cases: &[((u64, u64), (u64, u64))] = &[
+    let cases: &[QuadHalvesPair] = &[
         ((0, 0x3fff_8000_0000_0000), (0, 0xbfff_8000_0000_0000)),                                         // 1.5
         ((0, 0x8000_0000_0000_0000), (0, 0x0000_0000_0000_0000)),                                         // -0 -> +0
         ((0, 0x0000_0000_0000_0000), (0, 0x8000_0000_0000_0000)),                                         // +0 -> -0
@@ -2073,7 +2156,7 @@ fn quad_cmp_executes() {
     let nzero = (0u64, 0x8000_0000_0000_0000u64);
     let inf = crate::quad::ref_f64_to_quad(0x7ff0_0000_0000_0000);
     let nan = crate::quad::ref_f64_to_quad(0x7ff8_0000_0000_0000);
-    let pairs: &[((u64, u64), (u64, u64))] = &[(one, one), (one, two), (negtwo, one), (pzero, nzero), (nan, one), (one, inf), (negtwo, nzero)];
+    let pairs: &[QuadHalvesPair] = &[(one, one), (one, two), (negtwo, one), (pzero, nzero), (nan, one), (one, inf), (negtwo, nzero)];
     for (pred, check) in [
         (Eq, crate::quad::ref_quad_eq as fn(u64, u64, u64, u64) -> bool),
         (Ne, (|a, b, c, d| !crate::quad::ref_quad_eq(a, b, c, d)) as fn(u64, u64, u64, u64) -> bool),
@@ -3028,11 +3111,7 @@ fn aggregate_argument_passed_by_address_loads_pieces_win64() {
     let mut jit = JITModule::new(builder);
     let ids = lower_module(&module, &mut jit, crate::abi::Target::WINDOWS_X86_64);
     jit.finalize_definitions().expect("jit finalize");
-    assert_eq!(
-        run_i64_0(&jit, &ids, 1),
-        9,
-        "second register piece comes from the address (Win64 by-reference)"
-    );
+    assert_eq!(run_i64_0(&jit, &ids, 1), 9, "second register piece comes from the address (Win64 by-reference)");
 }
 
 #[test]
@@ -3078,11 +3157,11 @@ fn division_by_constants_uses_magic_multipliers() {
     let (jit, ids) = jit_module(&module);
 
     // Exhaustive over the 8-bit domains.
-    for (index, (name, bits, signed, remainder, divisor)) in specs.iter().enumerate().filter(|(_, (_, bits, ..))| *bits == 8) {
+    for (index, (name, _bits, signed, remainder, divisor)) in specs.iter().enumerate().filter(|(_, (_, bits, ..))| *bits == 8) {
         let _ = name;
         let func: extern "C" fn(i8) -> i8 = unsafe { std::mem::transmute(func_addr(&jit, &ids, index)) };
         for raw in -128i8..=127 {
-            let (x, dv) = (raw as i128, *divisor as i128);
+            let (x, dv) = (raw as i128, (*divisor));
             let expected = match (signed, remainder) {
                 (false, false) => ((raw as u8) / (*divisor as u8)) as i8,
                 (false, true) => ((raw as u8) % (*divisor as u8)) as i8,
@@ -3164,11 +3243,29 @@ fn build_runtime_loop() -> mir::Module {
     let srci = emit(&mut f, entry, mir::InstKind::PtrToInt(src), mir::Ty::int(64));
     let header = f.push_block(vec![mir::Ty::int(32)]);
     let iv = f.blocks[header].params[0];
-    f.blocks[entry].term = Some(mir::Terminator::Br { dest: header, args: smallvec![iconst(&mut f, 32, 0)] });
+    f.blocks[entry].term = Some(mir::Terminator::Br {
+        dest: header,
+        args: smallvec![iconst(&mut f, 32, 0)],
+    });
     let body = f.push_block(vec![]);
     let exit = f.push_block(vec![]);
-    let cond = emit(&mut f, header, mir::InstKind::Icmp { pred: mir::IcmpPred::Slt, lhs: iv, rhs: n }, mir::Ty::Bool);
-    f.blocks[header].term = Some(mir::Terminator::CondBr { cond, then_block: body, else_block: exit, then_args: smallvec![], else_args: smallvec![] });
+    let cond = emit(
+        &mut f,
+        header,
+        mir::InstKind::Icmp {
+            pred: mir::IcmpPred::Slt,
+            lhs: iv,
+            rhs: n,
+        },
+        mir::Ty::Bool,
+    );
+    f.blocks[header].term = Some(mir::Terminator::CondBr {
+        cond,
+        then_block: body,
+        else_block: exit,
+        then_args: smallvec![],
+        else_args: smallvec![],
+    });
     let sext = emit(&mut f, body, mir::InstKind::Sext(iv), mir::Ty::int(64));
     let two = iconst(&mut f, 64, 2);
     let scaled = emit(&mut f, body, mir::InstKind::Shl(sext, two), mir::Ty::int(64));
@@ -3176,12 +3273,31 @@ fn build_runtime_loop() -> mir::Module {
     let dptr = emit(&mut f, body, mir::InstKind::IntToPtr(daddr), mir::Ty::ptr(mir::Ty::int(32)));
     let saddr = emit(&mut f, body, mir::InstKind::Add(srci, scaled), mir::Ty::int(64));
     let sptr = emit(&mut f, body, mir::InstKind::IntToPtr(saddr), mir::Ty::ptr(mir::Ty::int(32)));
-    let loaded = emit(&mut f, body, mir::InstKind::Load { addr: sptr, flags: mir::MemFlags::plain() }, mir::Ty::int(32));
+    let loaded = emit(
+        &mut f,
+        body,
+        mir::InstKind::Load {
+            addr: sptr,
+            flags: mir::MemFlags::plain(),
+        },
+        mir::Ty::int(32),
+    );
     let one = iconst(&mut f, 32, 1);
     let bumped = emit(&mut f, body, mir::InstKind::Add(loaded, one), mir::Ty::int(32));
-    emit_unit(&mut f, body, mir::InstKind::Store { addr: dptr, val: bumped, flags: mir::MemFlags::plain() });
+    emit_unit(
+        &mut f,
+        body,
+        mir::InstKind::Store {
+            addr: dptr,
+            val: bumped,
+            flags: mir::MemFlags::plain(),
+        },
+    );
     let next = emit(&mut f, body, mir::InstKind::Add(iv, one), mir::Ty::int(32));
-    f.blocks[body].term = Some(mir::Terminator::Br { dest: header, args: smallvec![next] });
+    f.blocks[body].term = Some(mir::Terminator::Br {
+        dest: header,
+        args: smallvec![next],
+    });
     f.blocks[exit].term = Some(mir::Terminator::Return { val: None });
     assert!(mir::pass::FunctionPass::run(&mut mir::passes::LoopVec, &mut f), "loop should vectorize");
     let errors = mir::verify::verify_func(&f);
@@ -3202,9 +3318,9 @@ fn vectorized_loop_executes_across_trip_counts() {
     for &n in &[0i32, 1, 3, 4, 5, 7, 8, 9, 16, 33, 64] {
         let mut out = [0i32; 64];
         func(out.as_mut_ptr(), input.as_ptr(), n);
-        for i in 0..64 {
+        for (i, &value) in out.iter().enumerate() {
             let want = if (i as i32) < n { 11 } else { 0 };
-            assert_eq!(out[i], want, "n={n} i={i}");
+            assert_eq!(value, want, "n={n} i={i}");
         }
     }
 }
@@ -3225,7 +3341,7 @@ fn vectorized_loop_alias_check_runs_scalar_when_overlapping() {
     }
     let base = data.as_mut_ptr();
     let (dst, src) = unsafe { (base.add(10), base.add(7)) };
-    let mut expected = data.clone();
+    let mut expected = data;
     for i in 0..5 {
         // Scalar iterations read freshly stored values where the ranges
         // overlap, so the expectation simulates the loop step by step.
@@ -3238,8 +3354,6 @@ fn vectorized_loop_alias_check_runs_scalar_when_overlapping() {
         assert_eq!(data[10 + i], expected[10 + i], "i={i}");
     }
 }
-
-
 
 /// `dst[i] = a[i]` plus `sum += a[i]` with a runtime bound and a
 /// nonzero initial sum, vectorized and then executed.
@@ -3263,24 +3377,61 @@ fn vectorized_reduction_executes_across_trip_counts() {
     let header = f.push_block(vec![mir::Ty::int(32), mir::Ty::int(32)]);
     let iv = f.blocks[header].params[0];
     let sum = f.blocks[header].params[1];
-    f.blocks[entry].term = Some(mir::Terminator::Br { dest: header, args: smallvec![iconst(&mut f, 32, 0), sum_init] });
+    f.blocks[entry].term = Some(mir::Terminator::Br {
+        dest: header,
+        args: smallvec![iconst(&mut f, 32, 0), sum_init],
+    });
     let body = f.push_block(vec![]);
     let exit = f.push_block(vec![]);
-    let cond = emit(&mut f, header, mir::InstKind::Icmp { pred: mir::IcmpPred::Slt, lhs: iv, rhs: n }, mir::Ty::Bool);
-    f.blocks[header].term = Some(mir::Terminator::CondBr { cond, then_block: body, else_block: exit, then_args: smallvec![], else_args: smallvec![] });
+    let cond = emit(
+        &mut f,
+        header,
+        mir::InstKind::Icmp {
+            pred: mir::IcmpPred::Slt,
+            lhs: iv,
+            rhs: n,
+        },
+        mir::Ty::Bool,
+    );
+    f.blocks[header].term = Some(mir::Terminator::CondBr {
+        cond,
+        then_block: body,
+        else_block: exit,
+        then_args: smallvec![],
+        else_args: smallvec![],
+    });
     let sext = emit(&mut f, body, mir::InstKind::Sext(iv), mir::Ty::int(64));
     let two = iconst(&mut f, 64, 2);
     let scaled = emit(&mut f, body, mir::InstKind::Shl(sext, two), mir::Ty::int(64));
     let aaddr = emit(&mut f, body, mir::InstKind::Add(ai, scaled), mir::Ty::int(64));
     let aptr = emit(&mut f, body, mir::InstKind::IntToPtr(aaddr), mir::Ty::ptr(mir::Ty::int(32)));
-    let loaded = emit(&mut f, body, mir::InstKind::Load { addr: aptr, flags: mir::MemFlags::plain() }, mir::Ty::int(32));
+    let loaded = emit(
+        &mut f,
+        body,
+        mir::InstKind::Load {
+            addr: aptr,
+            flags: mir::MemFlags::plain(),
+        },
+        mir::Ty::int(32),
+    );
     let daddr = emit(&mut f, body, mir::InstKind::Add(dsti, scaled), mir::Ty::int(64));
     let dptr = emit(&mut f, body, mir::InstKind::IntToPtr(daddr), mir::Ty::ptr(mir::Ty::int(32)));
-    emit_unit(&mut f, body, mir::InstKind::Store { addr: dptr, val: loaded, flags: mir::MemFlags::plain() });
+    emit_unit(
+        &mut f,
+        body,
+        mir::InstKind::Store {
+            addr: dptr,
+            val: loaded,
+            flags: mir::MemFlags::plain(),
+        },
+    );
     let one = iconst(&mut f, 32, 1);
     let acc = emit(&mut f, body, mir::InstKind::Add(sum, loaded), mir::Ty::int(32));
     let next = emit(&mut f, body, mir::InstKind::Add(iv, one), mir::Ty::int(32));
-    f.blocks[body].term = Some(mir::Terminator::Br { dest: header, args: smallvec![next, acc] });
+    f.blocks[body].term = Some(mir::Terminator::Br {
+        dest: header,
+        args: smallvec![next, acc],
+    });
     f.blocks[exit].term = Some(mir::Terminator::Return { val: Some(sum) });
     assert!(mir::pass::FunctionPass::run(&mut mir::passes::LoopVec, &mut f), "loop should vectorize");
     let errors = mir::verify::verify_func(&f);
@@ -3292,11 +3443,11 @@ fn vectorized_reduction_executes_across_trip_counts() {
     for &n in &[0i32, 1, 3, 4, 5, 7, 8, 9, 16, 33, 64] {
         let mut out = [0i32; 64];
         let sum = func(data.as_ptr(), out.as_mut_ptr(), 1000, n);
-        let want: i32 = 1000 + (0..n).map(|i| i).sum::<i32>();
+        let want: i32 = 1000 + (0..n).sum::<i32>();
         assert_eq!(sum, want, "n={n}");
-        for i in 0..64 {
+        for (i, &value) in out.iter().enumerate() {
             let want = if (i as i32) < n { i as i32 } else { 0 };
-            assert_eq!(out[i], want, "n={n} i={i}");
+            assert_eq!(value, want, "n={n} i={i}");
         }
     }
 }

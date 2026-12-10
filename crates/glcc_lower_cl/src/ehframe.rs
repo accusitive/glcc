@@ -13,25 +13,18 @@
 //! call-site records come from the compiled `call_sites` and whose type
 //! table mirrors the landing pads' clause order.
 
-use cranelift_codegen::gimli::constants::{self, DW_EH_PE_absptr, DW_EH_PE_sdata4, DW_EH_PE_sdata8,
-    DW_EH_PE_udata2, DW_EH_PE_udata4, DW_EH_PE_udata8};
+use cranelift_codegen::gimli::constants::{self, DW_EH_PE_absptr, DW_EH_PE_sdata4, DW_EH_PE_sdata8, DW_EH_PE_udata2, DW_EH_PE_udata4, DW_EH_PE_udata8};
 use cranelift_codegen::gimli::write::{
-    Address, CallFrameInstruction, CommonInformationEntry, EhFrame, EndianVec,
-    FrameDescriptionEntry, FrameTable, RelocateWriter, Relocation, RelocationTarget,
+    Address, CallFrameInstruction, CommonInformationEntry, EhFrame, EndianVec, FrameDescriptionEntry, FrameTable, RelocateWriter, Relocation, RelocationTarget,
 };
 use cranelift_codegen::gimli::{Encoding, Format, Register, RunTimeEndian};
-use cranelift_codegen::isa::unwind::{systemv, UnwindInfo};
 use cranelift_codegen::isa::TargetIsa;
+use cranelift_codegen::isa::unwind::{UnwindInfo, systemv};
 use cranelift_codegen::{Context, MachExceptionHandler};
 use cranelift_module::FuncId;
 use glcc_mir as mir;
-use object::write::{
-    Object, Relocation as ObjRelocation, StandardSection, Symbol as ObjSymbol, SymbolSection,
-};
-use object::{
-    RelocationEncoding, RelocationFlags, RelocationKind, SectionKind, SymbolFlags, SymbolKind,
-    SymbolScope,
-};
+use object::write::{Object, Relocation as ObjRelocation, StandardSection, Symbol as ObjSymbol, SymbolSection};
+use object::{RelocationEncoding, RelocationFlags, RelocationKind, SectionKind, SymbolFlags, SymbolKind, SymbolScope};
 
 /// EH metadata collected for one lowered function.
 pub struct FuncEh {
@@ -117,12 +110,15 @@ pub(crate) fn collect_func_eh(
     } else {
         Vec::new()
     };
-    let cleanup = eh
-        && mir_func
-            .blocks
-            .iter()
-            .any(|b| b.lpad.iter().flatten().any(|c| matches!(c, mir::LpadClause::Cleanup)));
-    FuncEh { func: clif_id, eh, sysv, sites, type_table, cleanup }
+    let cleanup = eh && mir_func.blocks.iter().any(|b| b.lpad.iter().flatten().any(|c| matches!(c, mir::LpadClause::Cleanup)));
+    FuncEh {
+        func: clif_id,
+        eh,
+        sysv,
+        sites,
+        type_table,
+        cleanup,
+    }
 }
 
 fn write_uleb(b: &mut Vec<u8>, mut v: u64) {
@@ -274,9 +270,7 @@ fn undefined_symbol(obj: &mut Object<'static>, name: &str) -> object::write::Sym
 /// relocations against preemptible symbols, so `eh_frame`/LSDA readers
 /// dereference one of these instead (the same trick GCC uses).
 fn dwref_slot(obj: &mut Object<'static>, section: object::write::SectionId, name: &str) -> object::write::SymbolId {
-    let target = obj
-        .symbol_id(name.as_bytes())
-        .unwrap_or_else(|| undefined_symbol(obj, name));
+    let target = obj.symbol_id(name.as_bytes()).unwrap_or_else(|| undefined_symbol(obj, name));
     let off = obj.append_section_data(section, &[0u8; 8], 8);
     let sym = obj.add_symbol(ObjSymbol {
         name: format!("DW.ref.{name}").into_bytes(),
@@ -371,14 +365,8 @@ impl RelocateWriter for FrameSection {
 /// at lowering time. `typeinfo` resolves a typeinfo global name to its
 /// object symbol (declared by lowering as a data extern); unknown names
 /// become undefined symbols so the linker resolves them from libstdc++.
-pub fn emit_unwind(
-    product: &mut cranelift_object::ObjectProduct,
-    funcs: &[FuncEh],
-    _global_names: &[String],
-    isa: &dyn TargetIsa,
-) -> Result<(), String> {
-    let func_symbols: std::collections::HashMap<FuncId, object::write::SymbolId> =
-        funcs.iter().map(|f| (f.func, product.function_symbol(f.func))).collect();
+pub fn emit_unwind(product: &mut cranelift_object::ObjectProduct, funcs: &[FuncEh], _global_names: &[String], isa: &dyn TargetIsa) -> Result<(), String> {
+    let func_symbols: std::collections::HashMap<FuncId, object::write::SymbolId> = funcs.iter().map(|f| (f.func, product.function_symbol(f.func))).collect();
     let obj = &mut product.object;
     if obj.format() != object::BinaryFormat::Elf {
         return Err(format!("no .eh_frame emission for {:?} objects", obj.format()));
@@ -412,18 +400,13 @@ pub fn emit_unwind(
             section: SymbolSection::Section(lsda_id),
             flags: SymbolFlags::None,
         });
-        let slots = slot_offsets
-            .into_iter()
-            .zip(f.type_table.iter())
-            .map(|(o, name)| (off + o as u64, name.clone()))
-            .collect();
+        let slots = slot_offsets.into_iter().zip(f.type_table.iter()).map(|(o, name)| (off + o as u64, name.clone())).collect();
         lsdas.push(Lsda { sym, slots });
     }
 
     // Indirect pointer slots for the personality and every type_info.
     let dwref_id = obj.add_section(Vec::new(), b".data.rel.local".to_vec(), SectionKind::Data);
-    let mut dwref_syms: std::collections::HashMap<String, object::write::SymbolId> =
-        std::collections::HashMap::new();
+    let mut dwref_syms: std::collections::HashMap<String, object::write::SymbolId> = std::collections::HashMap::new();
     let personality_ref = dwref_slot(obj, dwref_id, "__gxx_personality_v0");
     for lsda in &lsdas {
         for (_, name) in &lsda.slots {
@@ -445,7 +428,11 @@ pub fn emit_unwind(
     symbols.push(personality_ref);
 
     let (code_align, ra_reg, sp_reg, cfa_sp_off, ra_offset) = cie_params(isa);
-    let encoding = Encoding { address_size: 8, format: Format::Dwarf32, version: 1 };
+    let encoding = Encoding {
+        address_size: 8,
+        format: Format::Dwarf32,
+        version: 1,
+    };
 
     let plain_cie = {
         let mut cie = CommonInformationEntry::new(encoding, code_align, -8, ra_reg);
@@ -463,7 +450,10 @@ pub fn emit_unwind(
         }
         cie.personality = Some((
             constants::DW_EH_PE_indirect | constants::DW_EH_PE_pcrel | constants::DW_EH_PE_sdata4,
-            Address::Symbol { symbol: personality_idx, addend: 0 },
+            Address::Symbol {
+                symbol: personality_idx,
+                addend: 0,
+            },
         ));
         cie.lsda_encoding = Some(constants::DW_EH_PE_pcrel | constants::DW_EH_PE_sdata4);
         cie.fde_address_encoding = constants::DW_EH_PE_pcrel | constants::DW_EH_PE_sdata4;
@@ -479,8 +469,7 @@ pub fn emit_unwind(
         };
         let func_idx = symbols.len();
         symbols.push(func_symbols[&f.func]);
-        let mut fde: FrameDescriptionEntry =
-            sysv.to_fde(Address::Symbol { symbol: func_idx, addend: 0 });
+        let mut fde: FrameDescriptionEntry = sysv.to_fde(Address::Symbol { symbol: func_idx, addend: 0 });
         if f.eh && !f.sites.is_empty() {
             let lsda = lsda_iter.next().ok_or("ran out of LSDAs")?;
             let lsda_idx = symbols.len();
@@ -494,7 +483,10 @@ pub fn emit_unwind(
         }
     }
 
-    let frame_section = FrameSection { writer: EndianVec::new(endian), relocations: Vec::new() };
+    let frame_section = FrameSection {
+        writer: EndianVec::new(endian),
+        relocations: Vec::new(),
+    };
     let frame_section = {
         let mut eh_frame = EhFrame(frame_section);
         frame_table.write_eh_frame(&mut eh_frame).map_err(|e| format!("write .eh_frame: {e}"))?;

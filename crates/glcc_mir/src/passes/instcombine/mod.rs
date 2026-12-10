@@ -13,10 +13,10 @@
 //! rewritten this way leave the block immediately; the pipeline's
 //! `DeadCodeElim` only has to sweep what the rewrite orphaned.
 
+use super::{eval_icmp, int_ty_bits, mask, wrap};
 use crate::ir::{Block, Const, Def, FcmpPred, Function, IcmpPred, Inst, InstData, InstKind, Value, ValueData};
 use crate::pass::FunctionPass;
 use crate::ty::{FloatKind, GepIndex, Ty};
-use super::{eval_icmp, int_ty_bits, mask, wrap};
 
 mod magic;
 use magic::{narrow_signed_magic, signed_magic, unsigned_magic};
@@ -107,19 +107,10 @@ enum Plan {
     BoolNot(Value),
     /// `fptrunc` of a select over two float constants, rebuilt as the
     /// select of the narrowed constants at the destination width.
-    TruncSelect {
-        cond: Value,
-        then_bits: u128,
-        else_bits: u128,
-    },
+    TruncSelect { cond: Value, then_bits: u128, else_bits: u128 },
     /// `sext`/`zext` of a select, rebuilt as a select of the extended
     /// arms at the wider width (constant arms fold during the rebuild).
-    ExtendSelect {
-        cond: Value,
-        then_val: Value,
-        else_val: Value,
-        signed: bool,
-    },
+    ExtendSelect { cond: Value, then_val: Value, else_val: Value, signed: bool },
     /// Compare `v` against zero (`Eq` when `equal`, otherwise `Ne`).
     CompareZero { value: Value, equal: bool },
     /// Signed division (or remainder when `remainder`) by a positive
@@ -527,11 +518,17 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
             let ty = func.values[result].ty.clone();
             let then_val = func.values.push(ValueData {
                 ty: ty.clone(),
-                def: Def::Const(Const::Float { kind: FloatKind::F32, bits: then_bits }),
+                def: Def::Const(Const::Float {
+                    kind: FloatKind::F32,
+                    bits: then_bits,
+                }),
             });
             let else_val = func.values.push(ValueData {
                 ty,
-                def: Def::Const(Const::Float { kind: FloatKind::F32, bits: else_bits }),
+                def: Def::Const(Const::Float {
+                    kind: FloatKind::F32,
+                    bits: else_bits,
+                }),
             });
             Plan::Inst(InstKind::Select { cond, then_val, else_val })
         }

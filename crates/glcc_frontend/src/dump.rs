@@ -217,7 +217,12 @@ fn dump_ex(e: &CheckedExpr, sema: &Sema, interner: &Interner) -> String {
         CheckedExprKind::Int(lit) => format!("(int {} :{})", interner.resolve(lit.spelling).unwrap_or("?"), t),
         CheckedExprKind::Float(lit) => format!("(float {} :{})", interner.resolve(lit.spelling).unwrap_or("?"), t),
         CheckedExprKind::Char(lit) => format!("(char {} :{})", interner.resolve(lit.spelling).unwrap_or("?"), t),
-        CheckedExprKind::Altivec { op, args, .. } => format!("(altivec {:?} {} :{})", op, args.iter().map(|a| dump_ex(a, sema, interner)).collect::<Vec<_>>().join(" "), t),
+        CheckedExprKind::Altivec { op, args, .. } => format!(
+            "(altivec {:?} {} :{})",
+            op,
+            args.iter().map(|a| dump_ex(a, sema, interner)).collect::<Vec<_>>().join(" "),
+            t
+        ),
         CheckedExprKind::Str(parts) => {
             let mut literals = Vec::new();
             for part in *parts {
@@ -420,7 +425,13 @@ fn dump_ex(e: &CheckedExpr, sema: &Sema, interner: &Interner) -> String {
         }
         CheckedExprKind::SwizzleStore { base, lanes, rhs } => {
             let lanes: Vec<String> = lanes.iter().map(|l| ["x", "y", "z", "w"][*l as usize].to_string()).collect();
-            format!("(swizzlestore .{} {} {} :{})", lanes.join(""), dump_ex(base, sema, interner), dump_ex(rhs, sema, interner), t)
+            format!(
+                "(swizzlestore .{} {} {} :{})",
+                lanes.join(""),
+                dump_ex(base, sema, interner),
+                dump_ex(rhs, sema, interner),
+                t
+            )
         }
         CheckedExprKind::PrismSample { global, coord } => {
             let binding = &sema.decls[global.0 as usize];

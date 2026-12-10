@@ -44,10 +44,7 @@ impl<'a> Sema<'a> {
                         kind: CheckedExprKind::Unary(op, self.alloc(operand)),
                     });
                 }
-                if !is_integer(&operand.ty)
-                    && !(is_vector(&operand.ty)
-                        && matches!(operand.ty.unqualified(), Ty::Vector { elem, .. } if is_integer(elem)))
-                {
+                if !is_integer(&operand.ty) && !(is_vector(&operand.ty) && matches!(operand.ty.unqualified(), Ty::Vector { elem, .. } if is_integer(elem))) {
                     return Err(CompileError::new("operand of `~` must have integer type", operand.span));
                 }
                 let operand = self.integer_promote(operand);
@@ -85,7 +82,6 @@ impl<'a> Sema<'a> {
                 // already the bounded array). It is accepted with a
                 // warning since the bare literal already decays to
                 // `char *` and the `&` is usually redundant.
-                let operand = operand;
                 if matches!(operand.kind, CheckedExprKind::Str(_)) {
                     self.warnings.borrow_mut().push(CompileError::warning("taking the address of a string literal", span));
                 }
@@ -175,10 +171,7 @@ impl<'a> Sema<'a> {
         if !is_vector(&l.ty) && !is_vector(&r.ty) {
             return None;
         }
-        let supported = matches!(
-            op,
-            Add | Sub | Mul | Div | Rem | BitAnd | BitOr | BitXor | Shl | Shr | Lt | Le | Gt | Ge | Eq | Ne
-        );
+        let supported = matches!(op, Add | Sub | Mul | Div | Rem | BitAnd | BitOr | BitXor | Shl | Shr | Lt | Le | Gt | Ge | Eq | Ne);
         if !supported {
             return Some(Err(CompileError::new("invalid operands to binary operator", span)));
         }
@@ -410,7 +403,9 @@ impl<'a> Sema<'a> {
         // prism (`-fprism`): a swizzle on the left of `=` replaces the
         // named lanes of the whole vector (`v.xy = e`), so intercept
         // before the plain lvalue rules.
-        if self.lang.prism && let CheckedExprKind::Swizzle { base, lanes } = &l.kind {
+        if self.lang.prism
+            && let CheckedExprKind::Swizzle { base, lanes } = &l.kind
+        {
             return self.check_swizzle_store(base, lanes, op, rhs, interner, span, &l);
         }
         if !self.is_lvalue(&l) {

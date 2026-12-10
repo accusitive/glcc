@@ -7,8 +7,8 @@
 pub mod aarch64;
 pub mod arch;
 pub mod assemble;
-mod common;
 pub mod coff;
+mod common;
 pub mod elf;
 pub mod encoding;
 pub mod expr;
@@ -49,7 +49,10 @@ pub fn assemble_to_elf64(src: &str) -> Result<Vec<u8>, Vec<AsmError>> {
 /// Without the `text-asm` feature there is no text assembler to call.
 #[cfg(not(feature = "text-asm"))]
 pub fn assemble_to_elf64(_src: &str) -> Result<Vec<u8>, Vec<AsmError>> {
-    Err(vec![AsmError { line: 0, msg: "text assembly is disabled in this build (glasm `text-asm` feature)".to_string() }])
+    Err(vec![AsmError {
+        line: 0,
+        msg: "text assembly is disabled in this build (glasm `text-asm` feature)".to_string(),
+    }])
 }
 
 #[cfg(all(test, feature = "text-asm"))]

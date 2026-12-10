@@ -30,9 +30,9 @@ pub mod loopvec;
 pub mod mem;
 pub mod sccp;
 pub mod slp;
-pub mod vector;
 pub mod sroa;
 pub mod unroll;
+pub mod vector;
 pub mod wide_int;
 
 pub use constfold::ConstFold;
@@ -63,10 +63,10 @@ pub use unroll::LoopUnroll;
 pub use wide_int::LegalizeWideInts;
 
 pub(crate) use common::{
-    aggregate_leaves, collapse_chains, eval_icmp, fold_ashr_bits, fold_div_bits, fold_fcmp_bits, fold_int2_bits, fold_neg_bits, fold_not_bits, fold_shift_bits, int_const, int_ty_bits,
-    make_unit, make_value, mask, undef_value, wrap, zero_const_for,
+    aggregate_leaves, collapse_chains, eval_icmp, fold_ashr_bits, fold_div_bits, fold_fcmp_bits, fold_int2_bits, fold_neg_bits, fold_not_bits, fold_shift_bits, int_const,
+    int_ty_bits, make_unit, make_value, mask, undef_value, wrap, zero_const_for,
 };
-pub(crate) use memory::{address_info, non_escaping_stack_slots, range_contains, ranges_may_overlap, AddressInfo, MemoryObject};
+pub(crate) use memory::{AddressInfo, MemoryObject, address_info, non_escaping_stack_slots, range_contains, ranges_may_overlap};
 
 #[cfg(test)]
 mod tests;

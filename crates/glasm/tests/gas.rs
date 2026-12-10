@@ -2,7 +2,6 @@
 //! system assembler's behavior, plus the asm glcc's own driver emits.
 
 use object::read::{Object, ObjectSection, ObjectSymbol};
-use std::process::Command;
 
 fn assemble(src: &str, obj: &std::path::Path) -> Result<(), String> {
     let bytes = glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64).map_err(|errs| errs.iter().map(|e| format!("line {}: {}", e.line, e.msg)).collect::<Vec<_>>().join("\n"))?;
@@ -134,10 +133,7 @@ defsym: .quad 0
     let obj = object::File::parse(&*bytes).expect("parse object");
     let rela = obj.section_by_name(".rela.text").expect(".rela.text");
     let data = rela.data().expect("rela data");
-    let types: Vec<u32> = data
-        .chunks_exact(24)
-        .map(|e| u32::from_le_bytes(e[8..12].try_into().unwrap()))
-        .collect();
+    let types: Vec<u32> = data.as_chunks::<24>().0.iter().map(|e| u32::from_le_bytes(e[8..12].try_into().unwrap())).collect();
     assert_eq!(types, [11, 11, 10, 10, 11, 11, 11]);
 }
 
@@ -159,10 +155,7 @@ tgt:    nop
     let obj = object::File::parse(&*bytes).expect("parse object");
     let rela = obj.section_by_name(".rela.altinstructions").expect(".rela.altinstructions");
     let data = rela.data().expect("rela data");
-    let types: Vec<u32> = data
-        .chunks_exact(24)
-        .map(|e| u32::from_le_bytes(e[8..12].try_into().unwrap()))
-        .collect();
+    let types: Vec<u32> = data.as_chunks::<24>().0.iter().map(|e| u32::from_le_bytes(e[8..12].try_into().unwrap())).collect();
     // PC32, PC32, PC64.
     assert_eq!(types, [2, 2, 24]);
 }
@@ -548,10 +541,7 @@ f:      nop
     .expect("assemble");
     let obj = object::File::parse(&*bytes).expect("parse object");
     use object::read::{Object, ObjectSection, ObjectSymbol};
-    let sz = obj
-        .symbols()
-        .find(|s| s.name().unwrap_or("") == "sz")
-        .expect("sz symbol");
+    let sz = obj.symbols().find(|s| s.name().unwrap_or("") == "sz").expect("sz symbol");
     assert_eq!(sz.address(), 1);
     assert!(matches!(sz.section(), object::SymbolSection::Absolute), "sz must be absolute");
     let text = obj.section_by_name(".text").expect(".text");
@@ -635,13 +625,9 @@ sz = . - f
     .expect("assemble");
     let obj = object::File::parse(&*bytes).expect("parse object");
     use object::read::{Object, ObjectSymbol};
-    let sz = obj
-        .symbols()
-        .find(|s| s.name().unwrap_or("") == "sz")
-        .expect("sz symbol");
+    let sz = obj.symbols().find(|s| s.name().unwrap_or("") == "sz").expect("sz symbol");
     assert_eq!(sz.address(), 1);
 }
-
 
 #[test]
 fn gas_kernel_macros() {

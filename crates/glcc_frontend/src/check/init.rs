@@ -19,16 +19,17 @@ impl<'a> Sema<'a> {
                 // lands in `check_array_init` instead).
                 if let Ty::Array { elem, bound, .. } = target.unqualified()
                     && matches!(expr.ty.unqualified(), Ty::Array { .. })
-                        && let CheckedExprKind::Str(parts) = &expr.kind {
-                            let lit_elem = self.string_elem_ty(parts);
-                            if lit_elem.is_some_and(|lit| Self::string_elem_matches(elem, &lit)) {
-                                // Same overlong-literal warning the
-                                // braced path gets; only the fit check
-                                // differs.
-                                self.check_string_fit(parts, bound, expr.span(), interner);
-                                return Ok(Initializer::Expr(expr.clone()));
-                            }
-                        }
+                    && let CheckedExprKind::Str(parts) = &expr.kind
+                {
+                    let lit_elem = self.string_elem_ty(parts);
+                    if lit_elem.is_some_and(|lit| Self::string_elem_matches(elem, &lit)) {
+                        // Same overlong-literal warning the
+                        // braced path gets; only the fit check
+                        // differs.
+                        self.check_string_fit(parts, bound, expr.span(), interner);
+                        return Ok(Initializer::Expr(expr.clone()));
+                    }
+                }
                 // A scalar against a struct/union (`.m = 0` for a mutex,
                 // `= 5` for a one-member struct) initializes the first
                 // member recursively — the elided-braces rule applied
@@ -65,12 +66,13 @@ impl<'a> Sema<'a> {
                 // by the element (`char x[2][3] = { "ab" }`).
                 if let Ty::Array { elem, .. } = target.unqualified()
                     && let [item] = items.as_slice()
-                        && item.designators.is_empty()
-                            && let Initializer::Expr(expr) = item.init
-                                && let CheckedExprKind::Str(parts) = &expr.kind
-                                    && self.string_elem_ty(parts).is_some_and(|lit| Self::string_elem_matches(elem, &lit)) {
-                                        return Ok(Initializer::Expr(expr.clone()));
-                                    }
+                    && item.designators.is_empty()
+                    && let Initializer::Expr(expr) = item.init
+                    && let CheckedExprKind::Str(parts) = &expr.kind
+                    && self.string_elem_ty(parts).is_some_and(|lit| Self::string_elem_matches(elem, &lit))
+                {
+                    return Ok(Initializer::Expr(expr.clone()));
+                }
                 Ok(Initializer::List {
                     items: self.alloc_slice(items),
                     span: *span,
@@ -129,10 +131,7 @@ impl<'a> Sema<'a> {
                     span: item.span,
                 }])
             }
-            _ => Err(CompileError::new(
-                "invalid initializer for type",
-                items.first().map(|item| item.span).unwrap_or_default(),
-            )),
+            _ => Err(CompileError::new("invalid initializer for type", items.first().map(|item| item.span).unwrap_or_default())),
         }
     }
 
@@ -251,9 +250,10 @@ impl<'a> Sema<'a> {
         match member_ty.unqualified() {
             Ty::Array { elem, .. } => {
                 if let CheckedExprKind::Str(parts) = &expr.kind
-                    && let Some(lit_elem) = self.string_elem_ty(parts) {
-                        return !Self::string_elem_matches(elem, &lit_elem);
-                    }
+                    && let Some(lit_elem) = self.string_elem_ty(parts)
+                {
+                    return !Self::string_elem_matches(elem, &lit_elem);
+                }
                 true
             }
             // A struct-valued expression of the member's own type
@@ -412,10 +412,7 @@ impl<'a> Sema<'a> {
             cursor.push(0);
         }
         let mut visiting = Vec::new();
-        loop {
-            let Some(member) = self.member_at(id, cursor) else {
-                break;
-            };
+        while let Some(member) = self.member_at(id, cursor) {
             if member.name.is_some() {
                 break;
             }
@@ -571,15 +568,15 @@ impl<'a> Sema<'a> {
     /// integer constant, or (recursively) containing one. Function
     /// types stop the search: prototypes may be variably modified
     /// (`void f(int n, int a[n]);` is fine at file scope).
-    pub(crate) fn is_variably_modified(&self, ty: &Ty, interner: &Interner) -> bool {
+    pub(crate) fn is_variably_modified(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Array {
                 bound: Some(ArrayBound::Star) | Some(ArrayBound::Vla(_)),
                 ..
             } => true,
-            Ty::Array { elem, .. } => self.is_variably_modified(elem, interner),
-            Ty::Pointer { pointee, .. } => self.is_variably_modified(pointee, interner),
-            Ty::Qualified { inner, .. } => self.is_variably_modified(inner, interner),
+            Ty::Array { elem, .. } => self.is_variably_modified(elem),
+            Ty::Pointer { pointee, .. } => self.is_variably_modified(pointee),
+            Ty::Qualified { inner, .. } => self.is_variably_modified(inner),
             Ty::Func { .. } => false,
             _ => false,
         }
@@ -590,14 +587,14 @@ impl<'a> Sema<'a> {
     /// an array whose element type is one. Pointers stop the search:
     /// a pointer to a VLA is variably modified but not a VLA, so
     /// having static storage is fine for it (C17 §6.7.6.2p2).
-    pub(crate) fn is_vla_type(&self, ty: &Ty, interner: &Interner) -> bool {
+    pub(crate) fn is_vla_type(&self, ty: &Ty) -> bool {
         match ty {
             Ty::Array {
                 bound: Some(ArrayBound::Star) | Some(ArrayBound::Vla(_)),
                 ..
             } => true,
-            Ty::Array { elem, .. } => self.is_vla_type(elem, interner),
-            Ty::Qualified { inner, .. } => self.is_vla_type(inner, interner),
+            Ty::Array { elem, .. } => self.is_vla_type(elem),
+            Ty::Qualified { inner, .. } => self.is_vla_type(inner),
             _ => false,
         }
     }
@@ -618,16 +615,18 @@ impl<'a> Sema<'a> {
             unreachable!("array initializer needs an array type")
         };
         if let [item] = items
-            && item.designators.is_empty() && matches!(item.init, Initializer::Expr (expr) if matches!(expr.ty.unqualified(), Ty::Array { .. }))
-                && let Initializer::Expr(expr) = item.init
-                    && let CheckedExprKind::Str(parts) = &expr.kind {
-                        let lit_elem = self.string_elem_ty(parts);
-                        if lit_elem.is_some_and(|lit| Self::string_elem_matches(elem, &lit)) {
-                            self.check_string_fit(parts, bound, item.span, interner);
-                            return Ok(vec![item.clone()]);
-                        }
-                    }
-        if !items.is_empty() && self.is_variably_modified(target, interner) {
+            && item.designators.is_empty()
+            && matches!(item.init, Initializer::Expr (expr) if matches!(expr.ty.unqualified(), Ty::Array { .. }))
+            && let Initializer::Expr(expr) = item.init
+            && let CheckedExprKind::Str(parts) = &expr.kind
+        {
+            let lit_elem = self.string_elem_ty(parts);
+            if lit_elem.is_some_and(|lit| Self::string_elem_matches(elem, &lit)) {
+                self.check_string_fit(parts, bound, item.span, interner);
+                return Ok(vec![item.clone()]);
+            }
+        }
+        if !items.is_empty() && self.is_variably_modified(target) {
             return Err(CompileError::new(
                 "variable-sized object may not be initialized",
                 items.first().map(|item| item.span).unwrap_or_default(),
@@ -676,19 +675,20 @@ impl<'a> Sema<'a> {
             }
             if trackable {
                 if let Some(n) = count
-                    && pos >= n {
-                        if designated {
-                            return Err(CompileError::new("array index in initializer exceeds array bounds", item.span));
-                        }
-                        // Plain excess is a warning under both GCC and
-                        // clang (an error only with `-pedantic-errors`).
-                        // Drop the element rather than carrying it: the
-                        // backend lowers items by offset with no bound of
-                        // its own, so keeping it writes past the object.
-                        self.warnings.borrow_mut().push(CompileError::warning("excess elements in array initializer", item.span));
-                        i += 1;
-                        continue;
+                    && pos >= n
+                {
+                    if designated {
+                        return Err(CompileError::new("array index in initializer exceeds array bounds", item.span));
                     }
+                    // Plain excess is a warning under both GCC and
+                    // clang (an error only with `-pedantic-errors`).
+                    // Drop the element rather than carrying it: the
+                    // backend lowers items by offset with no bound of
+                    // its own, so keeping it writes past the object.
+                    self.warnings.borrow_mut().push(CompileError::warning("excess elements in array initializer", item.span));
+                    i += 1;
+                    continue;
+                }
                 next = pos.saturating_add(1);
             }
             // Brace elision into an aggregate element (`struct P a[] =
@@ -780,21 +780,22 @@ impl<'a> Sema<'a> {
             },
         };
         if let Some(expr) = string
-            && let CheckedExprKind::Str(parts) = &expr.kind {
-                let lit_elem = self.string_elem_ty(parts);
-                if lit_elem.is_some_and(|lit| Self::string_elem_matches(elem, &lit)) {
-                    match crate::eval::string_length(parts, interner) {
-                        Some(len) => {
-                            return Ty::Array {
-                                elem: elem.clone(),
-                                quals: *quals,
-                                bound: Some(ArrayBound::Fixed(len.saturating_add(1))),
-                            };
-                        }
-                        None => return ty.clone(),
+            && let CheckedExprKind::Str(parts) = &expr.kind
+        {
+            let lit_elem = self.string_elem_ty(parts);
+            if lit_elem.is_some_and(|lit| Self::string_elem_matches(elem, &lit)) {
+                match crate::eval::string_length(parts, interner) {
+                    Some(len) => {
+                        return Ty::Array {
+                            elem: elem.clone(),
+                            quals: *quals,
+                            bound: Some(ArrayBound::Fixed(len.saturating_add(1))),
+                        };
                     }
+                    None => return ty.clone(),
                 }
             }
+        }
         let Initializer::List { items, .. } = init else {
             return ty.clone();
         };

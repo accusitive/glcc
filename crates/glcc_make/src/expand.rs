@@ -87,10 +87,10 @@ impl Make {
     fn expand_reference(&mut self, inner: &str, scope: &Scope) -> Result<String, String> {
         // A function call is recognized by a known name followed by
         // whitespace. A bare word is always a variable reference.
-        if let Some((name, rest)) = split_function_call(inner) {
-            if is_function(name) {
-                return self.call_function(name, rest, scope);
-            }
+        if let Some((name, rest)) = split_function_call(inner)
+            && is_function(name)
+        {
+            return self.call_function(name, rest, scope);
         }
 
         if let Some((name, pattern, replacement)) = split_substitution_ref(inner) {
@@ -300,7 +300,7 @@ impl Make {
                 let n = a.len().max(b.len());
                 let mut out = Vec::with_capacity(n);
                 for i in 0..n {
-                    out.push(format!("{}{}", a.get(i).map(|s| *s).unwrap_or(""), b.get(i).map(|s| *s).unwrap_or("")));
+                    out.push(format!("{}{}", a.get(i).copied().unwrap_or(""), b.get(i).copied().unwrap_or("")));
                 }
                 Ok(out.join(" "))
             }
@@ -308,7 +308,7 @@ impl Make {
                 let text = expand_arg(self, 0)?;
                 let mut out = Vec::new();
                 for pattern in split_words(&text) {
-                    out.extend(glob(&pattern));
+                    out.extend(glob(pattern));
                 }
                 Ok(out.join(" "))
             }
@@ -316,14 +316,14 @@ impl Make {
                 let text = expand_arg(self, 0)?;
                 Ok(split_words(&text)
                     .into_iter()
-                    .filter_map(|word| fs::canonicalize(&word).ok())
+                    .filter_map(|word| fs::canonicalize(word).ok())
                     .map(|p| p.to_string_lossy().into_owned())
                     .collect::<Vec<_>>()
                     .join(" "))
             }
             "abspath" => {
                 let text = expand_arg(self, 0)?;
-                Ok(split_words(&text).into_iter().map(|word| abspath(&word)).collect::<Vec<_>>().join(" "))
+                Ok(split_words(&text).into_iter().map(abspath).collect::<Vec<_>>().join(" "))
             }
             "if" => {
                 let cond = expand_arg(self, 0)?;
@@ -405,8 +405,8 @@ impl Make {
                 // $(1), $(2), ... are eclipsed, not inherited.
                 inner.locals.retain(|name, _| !name.chars().all(|c| c.is_ascii_digit()));
                 inner.locals.insert("0".to_string(), Variable::simple(var_name.clone(), Origin::Automatic));
-                for i in 1..args.len() {
-                    let value = self.expand(&args[i], scope)?;
+                for (i, arg) in args.iter().enumerate().skip(1) {
+                    let value = self.expand(arg, scope)?;
                     inner.locals.insert(i.to_string(), Variable::simple(value, Origin::Automatic));
                 }
                 self.expanding_vars.push(var_name.clone());
@@ -825,11 +825,11 @@ fn split_args_limited(s: &str, max: Option<usize>) -> Vec<String> {
             b'(' | b'{' => depth += 1,
             b')' | b'}' => depth -= 1,
             b',' if depth == 0 => {
-                if let Some(max) = max {
-                    if args.len() + 1 >= max {
-                        args.push(s[start..].to_string());
-                        return args;
-                    }
+                if let Some(max) = max
+                    && args.len() + 1 >= max
+                {
+                    args.push(s[start..].to_string());
+                    return args;
                 }
                 args.push(s[start..i].to_string());
                 start = i + 1;
@@ -908,7 +908,7 @@ pub fn normalize_spaces(text: &str) -> String {
 /// stem. A pattern without `%` matches only itself.
 pub fn pattern_match(pattern: &str, word: &str) -> Option<String> {
     let Some(percent) = find_percent(pattern) else {
-        return (unescape_percent(pattern) == word).then(|| String::new());
+        return (unescape_percent(pattern) == word).then(String::new);
     };
     let prefix = unescape_percent(&pattern[..percent]);
     let suffix = unescape_percent(&pattern[percent + 1..]);
@@ -1043,9 +1043,7 @@ pub fn glob(pattern: &str) -> Vec<String> {
                 }
                 if glob_component_match(component, &name) {
                     let candidate = join_path(root, &name);
-                    if last {
-                        next.push(candidate);
-                    } else if entry.path().is_dir() {
+                    if last || entry.path().is_dir() {
                         next.push(candidate);
                     }
                 }

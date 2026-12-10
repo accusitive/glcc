@@ -19,15 +19,16 @@ impl<'a> Sema<'a> {
         // the scalar rule below.
         if let Ty::Complex(inner) = expr.ty.unqualified() {
             if let Some(rank) = int_rank(inner)
-                && rank < int_rank(&Ty::Int).expect("Int has a rank") {
-                    let int_size = int_type_size(&Ty::Int, &self.target).expect("Int has a size");
-                    let target = if int_type_size(inner, &self.target).expect("rank implies size") < int_size {
-                        Ty::Int
-                    } else {
-                        Ty::UnsignedInt
-                    };
-                    return self.convert(expr, Ty::Complex(Box::new(target)));
-                }
+                && rank < int_rank(&Ty::Int).expect("Int has a rank")
+            {
+                let int_size = int_type_size(&Ty::Int, &self.target).expect("Int has a size");
+                let target = if int_type_size(inner, &self.target).expect("rank implies size") < int_size {
+                    Ty::Int
+                } else {
+                    Ty::UnsignedInt
+                };
+                return self.convert(expr, Ty::Complex(Box::new(target)));
+            }
             return expr;
         }
         if let Ty::Enum(id) = expr.ty.unqualified() {
@@ -343,9 +344,10 @@ impl<'a> Sema<'a> {
             return true;
         }
         if matches!(&expr.ty, Ty::Pointer { pointee, .. } if pointee.as_ref() == &Ty::Void)
-            && let CheckedExprKind::Cast { expr, .. } | CheckedExprKind::Convert { expr, .. } = &expr.kind {
-                return self.is_null_pointer_constant(expr, interner);
-            }
+            && let CheckedExprKind::Cast { expr, .. } | CheckedExprKind::Convert { expr, .. } = &expr.kind
+        {
+            return self.is_null_pointer_constant(expr, interner);
+        }
         matches!(crate::eval::eval_const(expr, self, interner), Some(crate::eval::Value::Int(0)))
     }
 

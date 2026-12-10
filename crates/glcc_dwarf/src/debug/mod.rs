@@ -326,7 +326,11 @@ mod tests {
             is_union: false,
             size: 4,
             declaration: false,
-            members: vec![Member { name: Some("a".into()), ty: 0, location: MemberLocation::Byte(0) }],
+            members: vec![Member {
+                name: Some("a".into()),
+                ty: 0,
+                location: MemberLocation::Byte(0),
+            }],
         });
         let global = module.push_global("g", mir::Ty::int(32), None);
 
@@ -341,18 +345,42 @@ mod tests {
             size: 16,
             srclocs: vec![
                 SrcLocRow { start: 0, end: 8, loc: open_row },
-                SrcLocRow { start: 8, end: 16, loc: close_row },
+                SrcLocRow {
+                    start: 8,
+                    end: 16,
+                    loc: close_row,
+                },
             ],
             external: true,
-            params: vec![VarDebug { name: Some("argc".into()), decl: Some(open), debug_ty: Some(0), loc: VarLoc::Fbreg(-4) }],
+            params: vec![VarDebug {
+                name: Some("argc".into()),
+                decl: Some(open),
+                debug_ty: Some(0),
+                loc: VarLoc::Fbreg(-4),
+            }],
             vars: vec![
-                VarDebug { name: Some("local".into()), decl: Some(open), debug_ty: Some(1), loc: VarLoc::Fbreg(-16) },
-                VarDebug { name: Some("stat".into()), decl: Some(close), debug_ty: Some(0), loc: VarLoc::Static(global) },
+                VarDebug {
+                    name: Some("local".into()),
+                    decl: Some(open),
+                    debug_ty: Some(1),
+                    loc: VarLoc::Fbreg(-16),
+                },
+                VarDebug {
+                    name: Some("stat".into()),
+                    decl: Some(close),
+                    debug_ty: Some(0),
+                    loc: VarLoc::Static(global),
+                },
             ],
             scopes: vec![ScopeDebug {
                 start: open,
                 end: close,
-                vars: vec![VarDebug { name: Some("folded".into()), decl: Some(close), debug_ty: Some(2), loc: VarLoc::OptimizedOut }],
+                vars: vec![VarDebug {
+                    name: Some("folded".into()),
+                    decl: Some(close),
+                    debug_ty: Some(2),
+                    loc: VarLoc::OptimizedOut,
+                }],
                 children: vec![],
             }],
         });
@@ -531,15 +559,10 @@ mod tests {
     fn relocations_name_functions_and_data() {
         let (debug, module) = fixture();
         let built = build_sections(&debug, &module);
-        let has_symbol = |name| {
-            built.relocs.iter().any(|reloc| matches!(&reloc.target, DebugRelocTarget::Symbol(sym) if sym == name))
-        };
+        let has_symbol = |name| built.relocs.iter().any(|reloc| matches!(&reloc.target, DebugRelocTarget::Symbol(sym) if sym == name));
         assert!(has_symbol("main"));
         assert!(has_symbol("g"));
-        assert!(built
-            .relocs
-            .iter()
-            .any(|reloc| matches!(reloc.target, DebugRelocTarget::Section(".debug_abbrev"))));
+        assert!(built.relocs.iter().any(|reloc| matches!(reloc.target, DebugRelocTarget::Section(".debug_abbrev"))));
     }
 
     #[test]

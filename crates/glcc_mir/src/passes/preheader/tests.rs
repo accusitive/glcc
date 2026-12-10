@@ -28,7 +28,7 @@ fn emit_cmp(func: &mut Function, block: Block, lhs: crate::ir::Value, rhs: crate
     result
 }
 
-use crate::ir::{Inst, Value};
+use crate::ir::Inst;
 
 /// Nested shape: entry -> outer header (cond) -> inner header (cond)
 /// -> latch -> inner header; outer header's other arm exits to a ret
@@ -48,7 +48,10 @@ fn inserts_preheader_on_conditional_entry_edge() {
     let exit = func.push_block(vec![]);
     // entry -> outer(i = 0 as inner init comes from outer)
     let zero = func.push_const(Const::Int { bits: 32, value: 0 });
-    func.blocks[entry].term = Some(Terminator::Br { dest: outer, args: Default::default() });
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: outer,
+        args: Default::default(),
+    });
     // outer: cond ? inner(0) : exit
     func.blocks[outer].term = Some(Terminator::CondBr {
         cond: b,
@@ -68,11 +71,22 @@ fn inserts_preheader_on_conditional_entry_edge() {
         else_args: Default::default(),
     });
     let one = func.push_const(Const::Int { bits: 32, value: 1 });
-    let next = func.values.push(ValueData { ty: Ty::int(32), def: crate::ir::Def::Inst(Inst::from_usize(func.insts.len())) });
-    let inst = func.insts.push(InstData { block: latch, kind: InstKind::Add(iv, one), result: Some(next), loc: None });
+    let next = func.values.push(ValueData {
+        ty: Ty::int(32),
+        def: crate::ir::Def::Inst(Inst::from_usize(func.insts.len())),
+    });
+    let inst = func.insts.push(InstData {
+        block: latch,
+        kind: InstKind::Add(iv, one),
+        result: Some(next),
+        loc: None,
+    });
     func.values[next].def = crate::ir::Def::Inst(inst);
     func.blocks[latch].insts.push(inst);
-    func.blocks[latch].term = Some(Terminator::Br { dest: inner, args: [next].into_iter().collect() });
+    func.blocks[latch].term = Some(Terminator::Br {
+        dest: inner,
+        args: [next].into_iter().collect(),
+    });
     func.blocks[exit].term = Some(Terminator::Return { val: None });
     let _ = n;
 

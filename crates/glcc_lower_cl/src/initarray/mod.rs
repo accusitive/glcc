@@ -18,8 +18,8 @@
 
 use cranelift_module::FuncId;
 use cranelift_object::ObjectProduct;
-use cranelift_object::object::{BinaryFormat, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 use cranelift_object::object::write::{Object, Relocation};
+use cranelift_object::object::{BinaryFormat, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 
 /// LP64: one pointer-width slot per constructor.
 const PTR_SIZE: u64 = 8;
@@ -55,7 +55,7 @@ pub fn emit_init_table(product: &mut ObjectProduct, init_funcs: &[FuncId], table
     // initialized read/write data on COFF; both linkers collect the
     // section by name.
     let section = object.add_section(Vec::new(), section_name.to_vec(), SectionKind::Data);
-    let data = vec![0u8; init_funcs.len() as usize * PTR_SIZE as usize];
+    let data = vec![0u8; init_funcs.len() * PTR_SIZE as usize];
     object.append_section_data(section, &data, PTR_SIZE);
     for (i, symbol) in symbols.into_iter().enumerate() {
         object
@@ -79,4 +79,3 @@ pub fn emit_init_table(product: &mut ObjectProduct, init_funcs: &[FuncId], table
 
 #[cfg(test)]
 mod tests;
-

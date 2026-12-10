@@ -5,7 +5,7 @@ use crate::ir::{Block, Def, Function, Inst, InstData, InstKind, Terminator, Valu
 use crate::pass::FunctionPass;
 use crate::ty::Ty;
 
-use super::{collapse_chains, int_const, DomInfo};
+use super::{DomInfo, collapse_chains, int_const};
 
 /// Drop blocks unreachable from the entry and collapse branch chains.
 #[derive(Default)]
@@ -94,12 +94,11 @@ fn dedicated_preheaders(func: &Function) -> std::collections::HashSet<Block> {
                 }
             }
         }
-        if outside.len() == 1 {
-            if let Some(Terminator::Br { dest, .. }) = &func.blocks[outside[0]].term {
-                if *dest == header {
-                    keep.insert(outside[0]);
-                }
-            }
+        if outside.len() == 1
+            && let Some(Terminator::Br { dest, .. }) = &func.blocks[outside[0]].term
+            && *dest == header
+        {
+            keep.insert(outside[0]);
         }
     }
     keep
@@ -213,9 +212,9 @@ fn thread_trivial_blocks(func: &mut Function, keep: &std::collections::HashSet<B
     let dom = DomInfo::compute(func, &reachable);
     let entry = func.entry;
     let mut changed = false;
-    for idx in 0..func.blocks.len() {
+    for (idx, &is_reachable) in reachable.iter().enumerate() {
         let pred = Block::from_usize(idx);
-        if !reachable[idx] {
+        if !is_reachable {
             continue;
         }
         let Some(term) = func.blocks[pred].term.clone() else {
@@ -262,7 +261,14 @@ fn thread_trivial_blocks(func: &mut Function, keep: &std::collections::HashSet<B
     changed
 }
 
-fn thread_edge(func: &Function, dom: &DomInfo, entry: Block, pred: Block, target: Block, keep: &std::collections::HashSet<Block>) -> Option<(Block, smallvec::SmallVec<[Value; 4]>)> {
+fn thread_edge(
+    func: &Function,
+    dom: &DomInfo,
+    entry: Block,
+    pred: Block,
+    target: Block,
+    keep: &std::collections::HashSet<Block>,
+) -> Option<(Block, smallvec::SmallVec<[Value; 4]>)> {
     if target == pred || target == entry || keep.contains(&target) {
         return None;
     }
@@ -278,9 +284,10 @@ fn thread_edge(func: &Function, dom: &DomInfo, entry: Block, pred: Block, target
     }
     for &arg in args.iter() {
         if let Some(def_block) = value_block(func, arg)
-            && !dom.dominates(def_block, pred, entry) {
-                return None;
-            }
+            && !dom.dominates(def_block, pred, entry)
+        {
+            return None;
+        }
     }
     Some((*dest, args.clone()))
 }
@@ -392,7 +399,14 @@ fn remap_successors(term: &Terminator, remap: impl Fn(Block) -> Block) -> Termin
             cases: cases.iter().map(|(value, dest)| (*value, remap(*dest))).collect(),
             default: remap(*default),
         },
-        Terminator::Invoke { callee, args, sig, normal, normal_args, unwind } => Terminator::Invoke {
+        Terminator::Invoke {
+            callee,
+            args,
+            sig,
+            normal,
+            normal_args,
+            unwind,
+        } => Terminator::Invoke {
             callee: *callee,
             args: args.clone(),
             sig: sig.clone(),
@@ -828,7 +842,14 @@ fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::coll
     if func.blocks[latch].lpad.is_some() {
         return false;
     }
-    let Terminator::CondBr { cond, then_block, else_block, then_args, else_args } = func.blocks[header].term.clone().unwrap_or(Terminator::Unreachable) else {
+    let Terminator::CondBr {
+        cond,
+        then_block,
+        else_block,
+        then_args,
+        else_args,
+    } = func.blocks[header].term.clone().unwrap_or(Terminator::Unreachable)
+    else {
         return false;
     };
     // The header's instructions are pure computations cloned into
@@ -870,10 +891,7 @@ fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::coll
         return false;
     }
     let params: Vec<Value> = func.blocks[header].params.clone();
-    if back_args.len() != params.len()
-        || body_args.len() != func.blocks[latch].params.len()
-        || exit_args.len() != func.blocks[exit].params.len()
-    {
+    if back_args.len() != params.len() || body_args.len() != func.blocks[latch].params.len() || exit_args.len() != func.blocks[exit].params.len() {
         return false;
     }
     let param_index: std::collections::HashMap<Value, usize> = params.iter().enumerate().map(|(i, p)| (*p, i)).collect();
@@ -1023,7 +1041,21 @@ fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::coll
         }
     }
     let back_args: Vec<Value> = back_args.iter().map(|v| body_remap.get(v).copied().unwrap_or(*v)).collect();
-    finish_rotate(func, dom, header, latch, exit, &params, &param_index, &snapshot, test_result, &body_args, &exit_args, &back_args, then_block == latch)
+    finish_rotate(
+        func,
+        dom,
+        header,
+        latch,
+        exit,
+        &params,
+        &param_index,
+        &snapshot,
+        test_result,
+        &body_args,
+        &exit_args,
+        &back_args,
+        then_block == latch,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1034,7 +1066,7 @@ fn finish_rotate(
     latch: Block,
     exit: Block,
     params: &[Value],
-    param_index: &std::collections::HashMap<Value, usize>,
+    _param_index: &std::collections::HashMap<Value, usize>,
     snapshot: &[(InstKind, Value, Ty)],
     test_result: Value,
     body_args: &[Value],
@@ -1176,7 +1208,14 @@ fn sink_one_round(func: &mut Function) -> bool {
     let nblocks = func.blocks.len();
     for idx in 0..nblocks {
         let block = Block::from_usize(idx);
-        let Some(Terminator::CondBr { cond, then_block, else_block, then_args, else_args }) = func.blocks[block].term.clone() else {
+        let Some(Terminator::CondBr {
+            cond,
+            then_block,
+            else_block,
+            then_args,
+            else_args,
+        }) = func.blocks[block].term.clone()
+        else {
             continue;
         };
         if then_block == else_block {
@@ -1201,7 +1240,7 @@ fn sink_one_round(func: &mut Function) -> bool {
             // Candidates: pure insts defined in `block` whose only
             // use anywhere is this arm's argument list.
             let mut candidate_insts: Vec<Inst> = Vec::new();
-            let mut is_candidate = |func: &Function, v: Value| -> Option<Inst> {
+            let is_candidate = |func: &Function, v: Value| -> Option<Inst> {
                 if uses[v.index()] != 1 {
                     return None;
                 }
@@ -1212,10 +1251,10 @@ fn sink_one_round(func: &mut Function) -> bool {
                 Some(inst)
             };
             for &arg in args.iter() {
-                if let Some(inst) = is_candidate(func, arg) {
-                    if !candidate_insts.contains(&inst) {
-                        candidate_insts.push(inst);
-                    }
+                if let Some(inst) = is_candidate(func, arg)
+                    && !candidate_insts.contains(&inst)
+                {
+                    candidate_insts.push(inst);
                 }
             }
             if candidate_insts.is_empty() {
@@ -1246,7 +1285,14 @@ fn sink_one_round(func: &mut Function) -> bool {
             // The branching arm now enters the edge block with no
             // arguments (it has no parameters); every other value
             // it referenced still dominates the edge block.
-            if let Some(Terminator::CondBr { then_block, else_block, then_args, else_args, .. }) = &mut func.blocks[block].term {
+            if let Some(Terminator::CondBr {
+                then_block,
+                else_block,
+                then_args,
+                else_args,
+                ..
+            }) = &mut func.blocks[block].term
+            {
                 if is_then {
                     *then_block = edge;
                     then_args.clear();

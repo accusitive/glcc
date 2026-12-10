@@ -46,7 +46,7 @@ fn ppcbe_align_bits(align: u64) -> u32 {
     if (1u64 << log2) != a || log2 > 12 {
         return 0x0010_0000;
     }
-    ((log2 + 1) as u32) << 20
+    (log2 + 1) << 20
 }
 
 fn ppcbe_section_characteristics(name: &str, flags: &SectionFlags, align: u64) -> u32 {
@@ -210,8 +210,7 @@ fn write_coff_ppcbe(module: &Module) -> Result<Vec<u8>, String> {
     let nsects = module.sections.len() as u16;
     let header_size = 20usize;
     let sect_headers_size = 40 * module.sections.len();
-    let mut out: Vec<u8> = Vec::new();
-    out.resize(header_size + sect_headers_size, 0);
+    let mut out: Vec<u8> = vec![0; header_size + sect_headers_size];
 
     // Section data followed by its relocations.
     let mut sect_raw_ptrs: Vec<u32> = Vec::new();
@@ -262,7 +261,11 @@ fn write_coff_ppcbe(module: &Module) -> Result<Vec<u8>, String> {
     for (i, s) in module.sections.iter().enumerate() {
         put_sym(&mut symtab, sect_names[i], 0, (i + 1) as i16, 0, 3, 1);
         // Aux section definition: length, #relocs, #lines, checksum, number, selection.
-        let size = if matches!(s.flags, SectionFlags::Bss | SectionFlags::Custom { nobits: true, .. }) { s.data.len() as u32 } else { datas[i].len() as u32 };
+        let size = if matches!(s.flags, SectionFlags::Bss | SectionFlags::Custom { nobits: true, .. }) {
+            s.data.len() as u32
+        } else {
+            datas[i].len() as u32
+        };
         symtab.extend_from_slice(&size.to_le_bytes());
         symtab.extend_from_slice(&(sect_relocs[i].len() as u16).to_le_bytes());
         symtab.extend_from_slice(&0u16.to_le_bytes());

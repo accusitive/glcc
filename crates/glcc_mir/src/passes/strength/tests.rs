@@ -31,7 +31,12 @@ fn emit(func: &mut Function, block: Block, kind: InstKind, ty: Ty) -> Value {
 }
 
 fn emit_unit(func: &mut Function, block: Block, kind: InstKind) {
-    let inst = func.insts.push(InstData { block, kind, result: None, loc: None });
+    let inst = func.insts.push(InstData {
+        block,
+        kind,
+        result: None,
+        loc: None,
+    });
     func.blocks[block].insts.push(inst);
 }
 
@@ -53,10 +58,22 @@ fn affine_addresses_become_pointer_phis() {
     let srci = emit(&mut func, entry, InstKind::PtrToInt(src), Ty::int(64));
     let header = func.push_block(vec![Ty::int(32)]);
     let iv = func.blocks[header].params[0];
-    func.blocks[entry].term = Some(Terminator::Br { dest: header, args: smallvec![iconst(&mut func, 32, 0)] });
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![iconst(&mut func, 32, 0)],
+    });
     let body = func.push_block(vec![]);
     let exit = func.push_block(vec![]);
-    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: n }, Ty::Bool);
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: n,
+        },
+        Ty::Bool,
+    );
     func.blocks[header].term = Some(Terminator::CondBr {
         cond,
         then_block: body,
@@ -73,12 +90,31 @@ fn affine_addresses_become_pointer_phis() {
     let dptr = emit(&mut func, body, InstKind::IntToPtr(daddr), Ty::ptr(Ty::int(32)));
     let saddr = emit(&mut func, body, InstKind::Add(srci, scaled), Ty::int(64));
     let sptr = emit(&mut func, body, InstKind::IntToPtr(saddr), Ty::ptr(Ty::int(32)));
-    let loaded = emit(&mut func, body, InstKind::Load { addr: sptr, flags: MemFlags::plain() }, Ty::int(32));
+    let loaded = emit(
+        &mut func,
+        body,
+        InstKind::Load {
+            addr: sptr,
+            flags: MemFlags::plain(),
+        },
+        Ty::int(32),
+    );
     let one = iconst(&mut func, 32, 1);
     let bumped = emit(&mut func, body, InstKind::Add(loaded, one), Ty::int(32));
-    emit_unit(&mut func, body, InstKind::Store { addr: dptr, val: bumped, flags: MemFlags::plain() });
+    emit_unit(
+        &mut func,
+        body,
+        InstKind::Store {
+            addr: dptr,
+            val: bumped,
+            flags: MemFlags::plain(),
+        },
+    );
     let next = emit(&mut func, body, InstKind::Add(iv, one), Ty::int(32));
-    func.blocks[body].term = Some(Terminator::Br { dest: header, args: smallvec![next] });
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![next],
+    });
     func.blocks[exit].term = Some(Terminator::Return { val: None });
 
     let mut pass = StrengthReduce;
@@ -115,19 +151,39 @@ fn rotated_self_loop_becomes_pointer_phi() {
     let (mut func, entry) = Function::new("f", sig);
     let base = param(&mut func, entry, Ty::ptr(Ty::int(32)), 0);
     let n = param(&mut func, entry, Ty::int(32), 1);
-    let basI = emit(&mut func, entry, InstKind::PtrToInt(base), Ty::int(64));
+    let bas_i = emit(&mut func, entry, InstKind::PtrToInt(base), Ty::int(64));
     let header = func.push_block(vec![Ty::int(32)]);
     let iv = func.blocks[header].params[0];
-    func.blocks[entry].term = Some(Terminator::Br { dest: header, args: smallvec![iconst(&mut func, 32, 0)] });
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![iconst(&mut func, 32, 0)],
+    });
     let sext = emit(&mut func, header, InstKind::Sext(iv), Ty::int(64));
     let two = iconst(&mut func, 64, 2);
     let scaled = emit(&mut func, header, InstKind::Shl(sext, two), Ty::int(64));
-    let addr = emit(&mut func, header, InstKind::Add(basI, scaled), Ty::int(64));
+    let addr = emit(&mut func, header, InstKind::Add(bas_i, scaled), Ty::int(64));
     let ptr = emit(&mut func, header, InstKind::IntToPtr(addr), Ty::ptr(Ty::int(32)));
-    let _loaded = emit(&mut func, header, InstKind::Load { addr: ptr, flags: MemFlags::plain() }, Ty::int(32));
+    let _loaded = emit(
+        &mut func,
+        header,
+        InstKind::Load {
+            addr: ptr,
+            flags: MemFlags::plain(),
+        },
+        Ty::int(32),
+    );
     let one = iconst(&mut func, 32, 1);
     let next = emit(&mut func, header, InstKind::Add(iv, one), Ty::int(32));
-    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: next, rhs: n }, Ty::Bool);
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: next,
+            rhs: n,
+        },
+        Ty::Bool,
+    );
     let exit = func.push_block(vec![]);
     func.blocks[header].term = Some(Terminator::CondBr {
         cond,
@@ -164,17 +220,29 @@ fn invariant_addend_folds_into_entry_value() {
     let (mut func, entry) = Function::new("f", sig);
     let base = param(&mut func, entry, Ty::ptr(Ty::int(32)), 0);
     let j = param(&mut func, entry, Ty::int(32), 1);
-    let basI = emit(&mut func, entry, InstKind::PtrToInt(base), Ty::int(64));
+    let bas_i = emit(&mut func, entry, InstKind::PtrToInt(base), Ty::int(64));
     let j64 = emit(&mut func, entry, InstKind::Sext(j), Ty::int(64));
     let three = iconst(&mut func, 64, 3);
     let inv = emit(&mut func, entry, InstKind::Shl(j64, three), Ty::int(64));
     let header = func.push_block(vec![Ty::int(32)]);
     let iv = func.blocks[header].params[0];
-    func.blocks[entry].term = Some(Terminator::Br { dest: header, args: smallvec![iconst(&mut func, 32, 0)] });
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![iconst(&mut func, 32, 0)],
+    });
     let body = func.push_block(vec![]);
     let exit = func.push_block(vec![]);
     let bound = iconst(&mut func, 32, 1024);
-    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: bound }, Ty::Bool);
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: bound,
+        },
+        Ty::Bool,
+    );
     func.blocks[header].term = Some(Terminator::CondBr {
         cond,
         then_block: body,
@@ -185,13 +253,24 @@ fn invariant_addend_folds_into_entry_value() {
     let sext = emit(&mut func, body, InstKind::Sext(iv), Ty::int(64));
     let two = iconst(&mut func, 64, 2);
     let scaled = emit(&mut func, body, InstKind::Shl(sext, two), Ty::int(64));
-    let a1 = emit(&mut func, body, InstKind::Add(basI, scaled), Ty::int(64));
+    let a1 = emit(&mut func, body, InstKind::Add(bas_i, scaled), Ty::int(64));
     let a2 = emit(&mut func, body, InstKind::Add(a1, inv), Ty::int(64));
     let ptr = emit(&mut func, body, InstKind::IntToPtr(a2), Ty::ptr(Ty::int(32)));
-    let _loaded = emit(&mut func, body, InstKind::Load { addr: ptr, flags: MemFlags::plain() }, Ty::int(32));
+    let _loaded = emit(
+        &mut func,
+        body,
+        InstKind::Load {
+            addr: ptr,
+            flags: MemFlags::plain(),
+        },
+        Ty::int(32),
+    );
     let one = iconst(&mut func, 32, 1);
     let next = emit(&mut func, body, InstKind::Add(iv, one), Ty::int(32));
-    func.blocks[body].term = Some(Terminator::Br { dest: header, args: smallvec![next] });
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![next],
+    });
     func.blocks[exit].term = Some(Terminator::Return { val: None });
 
     let mut pass = StrengthReduce;

@@ -137,12 +137,7 @@ fn preheader_of(func: &Function, dom: &DomInfo, header: Block, loop_blocks: &Has
 fn is_address_computation(func: &Function, kind: &InstKind, result: Value) -> bool {
     let is_ptr = |v: Value| matches!(func.values[v].ty, Ty::Ptr { .. });
     match kind {
-        InstKind::GlobalAddr { .. }
-        | InstKind::FuncAddr { .. }
-        | InstKind::GetElementPtr { .. }
-        | InstKind::Bitcast(_)
-        | InstKind::IntToPtr(_)
-        | InstKind::PtrToInt(_) => true,
+        InstKind::GlobalAddr { .. } | InstKind::FuncAddr { .. } | InstKind::GetElementPtr { .. } | InstKind::Bitcast(_) | InstKind::IntToPtr(_) | InstKind::PtrToInt(_) => true,
         InstKind::Add(a, _) | InstKind::Sub(a, _) => is_ptr(result) || is_ptr(*a),
         _ => false,
     }
@@ -152,26 +147,18 @@ fn is_address_computation(func: &Function, kind: &InstKind, result: Value) -> bo
 fn loop_has_call(func: &Function, loop_blocks: &HashSet<Block>) -> bool {
     loop_blocks.iter().any(|&b| {
         let block = &func.blocks[b];
-        block.insts.iter().any(|&i| {
-            matches!(
-                func.insts[i].kind,
-                InstKind::Call { .. } | InstKind::CallIndirect { .. } | InstKind::CallExtern { .. }
-            )
-        }) || matches!(block.term, Some(Terminator::Invoke { .. }))
+        block
+            .insts
+            .iter()
+            .any(|&i| matches!(func.insts[i].kind, InstKind::Call { .. } | InstKind::CallIndirect { .. } | InstKind::CallExtern { .. }))
+            || matches!(block.term, Some(Terminator::Invoke { .. }))
     })
 }
 
 /// Hoist one loop's invariants. Candidates repeat: an instruction
 /// hoisted earlier in this sweep leaves the loop blocks behind, so its
 /// own users become invariant until the sweep stops moving.
-fn hoist_loop(
-    func: &mut Function,
-    preheader: Block,
-    loop_blocks: &HashSet<Block>,
-    uses: &[u32],
-    non_escaping: &HashSet<Value>,
-    has_call: bool,
-) -> bool {
+fn hoist_loop(func: &mut Function, preheader: Block, loop_blocks: &HashSet<Block>, uses: &[u32], non_escaping: &HashSet<Value>, has_call: bool) -> bool {
     let mut changed = false;
     let mut order: Vec<Block> = loop_blocks.iter().copied().collect();
     order.sort_by_key(|b| b.index());
@@ -200,14 +187,7 @@ fn hoist_loop(
     }
 }
 
-fn should_hoist(
-    func: &Function,
-    inst: Inst,
-    loop_blocks: &HashSet<Block>,
-    uses: &[u32],
-    non_escaping: &HashSet<Value>,
-    has_call: bool,
-) -> bool {
+fn should_hoist(func: &Function, inst: Inst, loop_blocks: &HashSet<Block>, uses: &[u32], non_escaping: &HashSet<Value>, has_call: bool) -> bool {
     let Some(result) = func.insts[inst].result else {
         return false;
     };
@@ -247,9 +227,10 @@ fn should_hoist(
     let mut invariant = true;
     kind.for_each_operand(&mut |op| {
         if let Some(def) = def_block(func, op)
-            && loop_blocks.contains(&def) {
-                invariant = false;
-            }
+            && loop_blocks.contains(&def)
+        {
+            invariant = false;
+        }
     });
     invariant
 }
@@ -330,4 +311,3 @@ fn dominates(dom: &DomInfo, ancestor: Block, node: Block, entry: Block) -> bool 
 
 #[cfg(test)]
 mod tests;
-

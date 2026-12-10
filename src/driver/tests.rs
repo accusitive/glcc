@@ -8,7 +8,6 @@ use glcc_frontend::lang::{LangOpts, Std};
 use glcc_frontend::target::Target;
 use object::read::{Object, ObjectSymbol};
 
-use super::*;
 use super::args::*;
 use super::asm::*;
 use super::backend::*;
@@ -17,6 +16,7 @@ use super::edg::*;
 use super::env::*;
 use super::link::*;
 use super::preprocess::*;
+use super::*;
 
 fn args(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
@@ -235,8 +235,30 @@ fn action_last_wins() {
 #[test]
 fn full_mir_annotates_instructions_with_source_locations() {
     let src = "# 1 \"t.c\"\nint add(int a, int b) { return a + b; }\nint main() { return add(2, 3); }\n";
-    let plain = dump_mir_source(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native, false).expect("plain dump");
-    let full = dump_mir_source(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native, true).expect("full dump");
+    let plain = dump_mir_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+        false,
+    )
+    .expect("plain dump");
+    let full = dump_mir_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+        true,
+    )
+    .expect("full dump");
     assert!(!plain.contains("t.c:"), "{plain}");
     assert!(full.contains("; t.c:"), "{full}");
     // The full dump is the compact text plus location suffixes:
@@ -297,9 +319,20 @@ fn has_section(bytes: &[u8], name: &[u8]) -> bool {
 fn debug_flag_controls_debug_sections() {
     let src = "int add(int a, int b) { return a + b; }\nint main() { return add(2, 3); }\n";
     let compile = |debug| {
-        compile_source(src, Flavor::C, Target::LP64, debug, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-            .expect("compiles")
-            .0
+        compile_source(
+            src,
+            Flavor::C,
+            Target::LP64,
+            debug,
+            true,
+            OptLevel::None,
+            false,
+            LangOpts::default(),
+            ErrorFormat::Human,
+            Backend::Cranelift,
+        )
+        .expect("compiles")
+        .0
     };
     let with = compile(true);
     assert!(has_section(&with, b".debug_info"), "missing .debug_info with -g");
@@ -315,9 +348,20 @@ fn debug_flag_controls_debug_sections() {
     assert!(has_section(&without, b".eh_frame"), "missing .eh_frame with -g0");
     // Optimized builds still carry debug info through the MIR
     // passes (locations ride on instructions).
-    let optimized = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::Speed, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let optimized = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::Speed,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     assert!(has_section(&optimized, b".debug_info"), "missing .debug_info at -O2 -g");
     assert!(has_section(&optimized, b".debug_line"), "missing .debug_line at -O2 -g");
 }
@@ -328,9 +372,20 @@ fn debug_sections_survive_empty_functions() {
     // A function with no statements still gets a subprogram and an
     // (empty) line sequence rather than failing emission.
     let src = "void e() {}\nint main() { e(); return 0; }\n";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     assert!(has_section(&bytes, b".debug_info"));
     assert!(has_section(&bytes, b".debug_line"));
 }
@@ -340,9 +395,20 @@ fn debug_sections_survive_empty_functions() {
 fn native_debug_flag_controls_debug_sections() {
     let src = "int add(int a, int b) { return a + b; }\nint main() { return add(2, 3); }\n";
     let compile = |debug, opt| {
-        compile_source(src, Flavor::C, Target::LP64, debug, true, opt, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-            .expect("compiles")
-            .0
+        compile_source(
+            src,
+            Flavor::C,
+            Target::LP64,
+            debug,
+            true,
+            opt,
+            false,
+            LangOpts::default(),
+            ErrorFormat::Human,
+            Backend::Native,
+        )
+        .expect("compiles")
+        .0
     };
     let with = compile(true, OptLevel::None);
     assert!(has_section(&with, b".debug_info"), "missing .debug_info with -g");
@@ -398,9 +464,20 @@ fn native_asm_goto_side_section_relocation_targets_the_jump_field() {
             return a;
         }
     "#;
-    let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        false,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles")
+    .0;
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
     let obj = object::File::parse(&bytes[..]).expect("object parses");
     let text = obj.section_by_name(".text").expect(".text");
@@ -434,9 +511,20 @@ fn naked_function_emits_its_asm_verbatim() {
             __asm__("leal 1(%rdi), %eax\n\tret");
         }
     "#;
-    let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        false,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles")
+    .0;
     use object::{Object as _, ObjectSection as _};
     let obj = object::File::parse(&bytes[..]).expect("object parses");
     let text = obj.section_by_name(".text").expect(".text").data().expect(".text data");
@@ -456,8 +544,19 @@ fn file_scope_asm_merges_into_native_object() {
         extern int get_answer(void);
         int call_it(void) { return get_answer(); }
     "#;
-    let (bytes, asm_text) = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles");
+    let (bytes, asm_text) = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        false,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles");
     assert!(asm_text.is_empty(), "native backend consumed the asm text: {asm_text:?}");
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
     let obj = object::File::parse(&bytes[..]).expect("object parses");
@@ -482,8 +581,19 @@ fn file_scope_asm_local_definition_satisfies_extern_reference() {
         extern int localfn(void);
         int call_it(void) { return localfn(); }
     "#;
-    let (bytes, asm_text) = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles");
+    let (bytes, asm_text) = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        false,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles");
     assert!(asm_text.is_empty(), "native backend consumed the asm text: {asm_text:?}");
     use object::{Object as _, ObjectSymbol as _};
     let obj = object::File::parse(&bytes[..]).expect("object parses");
@@ -506,13 +616,31 @@ fn native_alloca_needs_no_allocator() {
         }
         int call_it(void) { return touch(24); }
     "#;
-    let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::Speed, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        false,
+        OptLevel::Speed,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles")
+    .0;
     use object::{Object as _, ObjectSymbol as _};
     let obj = object::File::parse(&bytes[..]).expect("object parses");
-    let bad: Vec<_> = obj.symbols().filter(|s| s.is_undefined() && matches!(s.name().unwrap_or_default(), "malloc" | "free")).collect();
-    assert!(bad.is_empty(), "stack alloca left allocator undefineds: {:?}", bad.iter().map(|s| s.name().unwrap_or_default()).collect::<Vec<_>>());
+    let bad: Vec<_> = obj
+        .symbols()
+        .filter(|s| s.is_undefined() && matches!(s.name().unwrap_or_default(), "malloc" | "free"))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "stack alloca left allocator undefineds: {:?}",
+        bad.iter().map(|s| s.name().unwrap_or_default()).collect::<Vec<_>>()
+    );
 }
 
 /// File-scope asm can append a new section holding a relocation
@@ -526,16 +654,29 @@ fn file_scope_asm_side_section_relocates_to_static() {
         asm(".section \".initcalltest\",\"a\"\n.globl myentry\nmyentry:\n.quad stub\n.previous");
         int call_it(void) { return stub(); }
     "#;
-    let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        false,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles")
+    .0;
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
     let obj = object::File::parse(&bytes[..]).expect("object parses");
     let sect = obj.section_by_name(".initcalltest").expect(".initcalltest section");
     assert_eq!(sect.size(), 8);
     let relocs: Vec<_> = sect.relocations().collect();
     assert_eq!(relocs.len(), 1);
-    let object::RelocationTarget::Symbol(idx) = relocs[0].1.target() else { panic!("relocation is not against a symbol") };
+    let object::RelocationTarget::Symbol(idx) = relocs[0].1.target() else {
+        panic!("relocation is not against a symbol")
+    };
     let target = obj.symbol_by_index(idx).expect("relocation target");
     assert_eq!(target.name().unwrap_or_default(), "stub", "relocation names the TU-local static");
 }
@@ -553,9 +694,22 @@ fn kernel_code_model_uses_absolute_address_constants() {
         unsigned long text_addr(void) { return (unsigned long)_text; }
         int read_g(void) { return g; }
     "#;
-    let bytes = compile_source_with_model(src, Flavor::C, Target::LP64, false, false, true, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source_with_model(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        false,
+        true,
+        false,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles")
+    .0;
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
     let obj = object::File::parse(&bytes[..]).expect("object parses");
     let mut text_reloc = None;
@@ -594,9 +748,22 @@ fn no_sse_suppresses_vectorized_stores() {
         }
     "#;
     let compile = |no_sse: bool| {
-        compile_source_with_model(src, Flavor::C, Target::LP64, false, false, true, no_sse, OptLevel::Speed, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-            .expect("compiles")
-            .0
+        compile_source_with_model(
+            src,
+            Flavor::C,
+            Target::LP64,
+            false,
+            false,
+            true,
+            no_sse,
+            OptLevel::Speed,
+            false,
+            LangOpts::default(),
+            ErrorFormat::Human,
+            Backend::Native,
+        )
+        .expect("compiles")
+        .0
     };
     let has_sse_store = |bytes: &[u8]| {
         use object::{Object as _, ObjectSection as _};
@@ -604,8 +771,7 @@ fn no_sse_suppresses_vectorized_stores() {
         let text = obj.section_by_name(".text").expect(".text section");
         let code = text.data().expect("text bytes");
         // movups store (0f 11) / pshufd (66 0f 70) / movd xmm (66 0f 6e).
-        code.windows(2).any(|w| w == [0x0f, 0x11])
-            || code.windows(3).any(|w| w == [0x66, 0x0f, 0x70] || w == [0x66, 0x0f, 0x6e])
+        code.windows(2).any(|w| w == [0x0f, 0x11]) || code.windows(3).any(|w| w == [0x66, 0x0f, 0x70] || w == [0x66, 0x0f, 0x6e])
     };
     assert!(has_sse_store(&compile(false)), "default build vectorizes the zero run");
     assert!(!has_sse_store(&compile(true)), "-mno-sse build must not emit SSE stores");
@@ -621,9 +787,22 @@ fn return_of_second_param_moves_to_return_register() {
     // into the RET operand and deleted the move, returning
     // whatever the caller left in rax.
     let src = "int second_int(int x, int y) { return y; }";
-    let bytes = compile_source_with_model(src, Flavor::C, Target::LP64, false, false, false, false, OptLevel::Speed, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source_with_model(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        false,
+        false,
+        false,
+        OptLevel::Speed,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles")
+    .0;
     use object::{Object as _, ObjectSection as _};
     let obj = object::File::parse(&bytes[..]).expect("object parses");
     let text = obj.section_by_name(".text").expect(".text section");
@@ -648,9 +827,22 @@ fn function_section_attribute_places_function() {
         enum E { E0 };
         enum E __attribute__((section(".init.text"))) enumfn(void) { return E0; }
     "#;
-    let bytes = compile_source_with_model(src, Flavor::C, Target::LP64, false, false, false, false, OptLevel::Speed, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source_with_model(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        false,
+        false,
+        false,
+        OptLevel::Speed,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles")
+    .0;
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
     let obj = object::File::parse(&bytes[..]).expect("object parses");
     let section_of = |name: &str| {
@@ -683,9 +875,20 @@ fn native_debug_info_records_vars_and_original_lines() {
              return total + p.x + g;\n\
          }\n\
          int main() { g = 1; return add(2, 3); }\n";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles")
+    .0;
     assert!(has_section(&bytes, b"orig.c"), "line program lost the original file name");
     let (dies, rows) = read_dies(&bytes);
     let add = find(&dies, DW_TAG_subprogram, "add");
@@ -700,7 +903,11 @@ fn native_debug_info_records_vars_and_original_lines() {
     let total = find(&dies, DW_TAG_variable, "total");
     assert_eq!(total.decl_line, Some(103));
     assert!(total.has_location, "local lost its frame location");
-    assert!(params.iter().all(|name| dies.iter().any(|d| d.tag == DW_TAG_formal_parameter && d.name.as_deref() == Some(name) && d.has_location)));
+    assert!(
+        params
+            .iter()
+            .all(|name| dies.iter().any(|d| d.tag == DW_TAG_formal_parameter && d.name.as_deref() == Some(name) && d.has_location))
+    );
     let global = find(&dies, DW_TAG_variable, "g");
     assert_eq!(global.depth, 1);
     assert_eq!(global.decl_line, Some(101));
@@ -712,9 +919,20 @@ fn native_debug_info_records_vars_and_original_lines() {
 #[test]
 fn native_debug_extern_declaration_has_no_location() {
     let src = "extern int x;\nint main() { return 0; }\n";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles")
+    .0;
     let (dies, _) = read_dies(&bytes);
     let x = find(&dies, gimli::constants::DW_TAG_variable, "x");
     assert!(x.flags.contains(&gimli::constants::DW_AT_declaration));
@@ -730,9 +948,20 @@ fn native_debug_extern_declaration_has_no_location() {
 #[test]
 fn debug_extern_declaration_has_no_location() {
     let src = "extern int x;\nint main() { return 0; }\n";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     let (dies, _) = read_dies(&bytes);
     let x = find(&dies, gimli::constants::DW_TAG_variable, "x");
     assert!(x.flags.contains(&gimli::constants::DW_AT_declaration));
@@ -763,9 +992,20 @@ fn debug_extern_declaration_has_no_location() {
 fn ptr32_global_initializer_emits_a_32_bit_relocation() {
     let src = "int x;\nint *__ptr32 g = &x;\nint main(void) { return 0; }\n";
     let lang = LangOpts { ms: true, ..LangOpts::default() };
-    let bytes = compile_source(src, Flavor::C, Target::LP64, false, true, OptLevel::None, false, lang, ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        true,
+        OptLevel::None,
+        false,
+        lang,
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
     let obj = object::File::parse(&bytes[..]).expect("object parses");
     let g = obj.symbol_by_name("g").expect("g is defined");
@@ -773,10 +1013,10 @@ fn ptr32_global_initializer_emits_a_32_bit_relocation() {
     let mut relocs = Vec::new();
     for section in obj.sections() {
         for (_, reloc) in section.relocations() {
-            if let object::RelocationTarget::Symbol(idx) = reloc.target() {
-                if obj.symbol_by_index(idx).ok().and_then(|s| s.name().ok()) == Some("x") {
-                    relocs.push(reloc);
-                }
+            if let object::RelocationTarget::Symbol(idx) = reloc.target()
+                && obj.symbol_by_index(idx).ok().and_then(|s| s.name().ok()) == Some("x")
+            {
+                relocs.push(reloc);
             }
         }
     }
@@ -798,9 +1038,20 @@ fn debug_optimized_out_variables_keep_their_die() {
                    return t * 2;\n\
                }\n\
                int main(void) { return f(3); }\n";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::Speed, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::Speed,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     let (dies, _) = read_dies(&bytes);
     let param = find(&dies, DW_TAG_formal_parameter, "a");
     let local = find(&dies, DW_TAG_variable, "t");
@@ -897,9 +1148,20 @@ fn windows_target_emits_unwind_tables() {
     }
 
     // Other targets must not grow the sections.
-    let bytes = compile_source(src, Flavor::C, Target::AARCH64, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::AARCH64,
+        false,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     let obj = object::File::parse(&bytes[..]).expect("object parses");
     assert_eq!(obj.format(), object::BinaryFormat::Elf);
     assert!(obj.section_by_name(".pdata").is_none());
@@ -1057,9 +1319,20 @@ fn debug_info_records_types_vars_and_original_lines() {
              return total + p.x + bs.a + col + g;\n\
          }\n\
          int main() { g = 1; return add(2, 3); }\n";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     assert!(has_section(&bytes, b"orig.c"), "line program lost the original file name");
     let (dies, rows) = read_dies(&bytes);
     let add = find(&dies, DW_TAG_subprogram, "add");
@@ -1138,9 +1411,20 @@ fn opt_levels_produce_different_code_sizes() {
         }
     "#;
     let text_size = |level: OptLevel| {
-        let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, level, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-            .expect("compiles")
-            .0;
+        let bytes = compile_source(
+            src,
+            Flavor::C,
+            Target::LP64,
+            false,
+            false,
+            level,
+            false,
+            LangOpts::default(),
+            ErrorFormat::Human,
+            Backend::Native,
+        )
+        .expect("compiles")
+        .0;
         use object::{Object as _, ObjectSection as _};
         let obj = object::File::parse(&bytes[..]).expect("object parses");
         obj.section_by_name(".text").expect(".text section").size()
@@ -1161,9 +1445,20 @@ fn size_levels_drop_function_alignment_padding() {
     // levels pack functions back to back instead.
     let src = "int add(int a, int b) { return a + b; }\nint main(void) { return add(2, 3); }\n";
     let layout = |level: OptLevel| {
-        let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, level, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-            .expect("compiles")
-            .0;
+        let bytes = compile_source(
+            src,
+            Flavor::C,
+            Target::LP64,
+            false,
+            false,
+            level,
+            false,
+            LangOpts::default(),
+            ErrorFormat::Human,
+            Backend::Native,
+        )
+        .expect("compiles")
+        .0;
         use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
         let obj = object::File::parse(&bytes[..]).expect("object parses");
         let text = obj.section_by_name(".text").expect(".text section").size();
@@ -1199,9 +1494,20 @@ fn string_literals_are_emitted_read_only() {
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
 
     let src = "int main(void) { char *p = \"abc\"; char *e = \"\"; return p[0] + e[0]; }";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     let obj = object::File::parse(&bytes[..]).expect("object parses");
     let rodata = obj.section_by_name(".rodata").expect(".rodata section");
     let literals: Vec<_> = obj.symbols().filter(|symbol| symbol.name().is_ok_and(|name| name.starts_with("__str."))).collect();
@@ -1222,9 +1528,20 @@ fn non_pic_globals_avoid_the_got() {
     let reloc_kinds = |pic| {
         use object::{Object as _, ObjectSection as _};
         let src = "int x; int get(void) { return x; }";
-        let bytes = compile_source(src, Flavor::C, Target::LP64, false, pic, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-            .expect("compiles")
-            .0;
+        let bytes = compile_source(
+            src,
+            Flavor::C,
+            Target::LP64,
+            false,
+            pic,
+            OptLevel::None,
+            false,
+            LangOpts::default(),
+            ErrorFormat::Human,
+            Backend::Cranelift,
+        )
+        .expect("compiles")
+        .0;
         let obj = object::File::parse(&bytes[..]).expect("object parses");
         obj.section_by_name(".text")
             .expect(".text")
@@ -1440,8 +1757,19 @@ fn edg_include_dirs_rejoin_windows_drives_and_trim_crlf() {
 #[test]
 fn native_extern_globals_stay_undefined() {
     let src = "extern int ext_counter;\nint get(void) { return ext_counter; }\n";
-    let (bytes, _) = compile_source(src, Flavor::C, Target::LP64, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles");
+    let (bytes, _) = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles");
     let obj = object::File::parse(&*bytes).expect("object parses");
     let sym = obj.symbols().find(|s| s.name() == Ok("ext_counter")).expect("ext_counter symbol");
     assert!(!sym.is_definition(), "a declaration must not define storage");
@@ -1495,8 +1823,19 @@ b2(%3:ptr(void), %4:i64) .lpad [catch @_ZTIi]:
 #[test]
 fn native_ppc64_emits_big_endian_elfv1_descriptors() {
     let src = "long add(long a, long b) { return a + b; }\n";
-    let (bytes, _) = compile_source(src, Flavor::C, Target::PPC64, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles");
+    let (bytes, _) = compile_source(
+        src,
+        Flavor::C,
+        Target::PPC64,
+        false,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles");
     assert_eq!(&bytes[..4], b"\x7fELF");
     assert_eq!((bytes[4], bytes[5]), (2, 2), "ELF64 big-endian");
     assert_eq!(&bytes[18..20], &[0, 21], "EM_PPC64");
@@ -1515,8 +1854,19 @@ fn native_ppc64_emits_big_endian_elfv1_descriptors() {
 fn native_ps3_emits_celloslv2_two_word_descriptors() {
     use object::ObjectSection as _;
     let src = "long add(long a, long b) { return a + b; }\nlong f2(void) { return add(1, 2); }\n";
-    let (bytes, _) = compile_source(src, Flavor::C, Target::PS3, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
-        .expect("compiles");
+    let (bytes, _) = compile_source(
+        src,
+        Flavor::C,
+        Target::PS3,
+        false,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+    )
+    .expect("compiles");
     assert_eq!(&bytes[..4], b"\x7fELF");
     assert_eq!((bytes[4], bytes[5]), (2, 2), "ELF64 big-endian");
     assert_eq!(bytes[7], 0x66, "EI_OSABI selects CellOS Lv-2");
@@ -1539,8 +1889,21 @@ fn native_ps3_emits_celloslv2_two_word_descriptors() {
 
 #[cfg(feature = "cranelift")]
 #[test]
-fn file_scope_asm_becomes_assembler_text() {        let src = "asm(\".globl x\\nx:\\n  ret\\n\");\nint f(void){return 0;}\n";
-    let (bytes, asm_text) = compile_source(src, Flavor::C, Target::LP64, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift).expect("compiles");
+fn file_scope_asm_becomes_assembler_text() {
+    let src = "asm(\".globl x\\nx:\\n  ret\\n\");\nint f(void){return 0;}\n";
+    let (bytes, asm_text) = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles");
     assert!(!bytes.is_empty());
     assert_eq!(asm_text, ".globl x\nx:\n  ret\n\n");
 }
@@ -1550,7 +1913,19 @@ fn file_scope_asm_becomes_assembler_text() {        let src = "asm(\".globl x\\n
 fn inline_asm_wrappers_become_assembler_text() {
     let src = "int f(int x){ __asm__(\"addl $1, %0\" : \"+r\"(x)); return x; }\n\
                int g(int x){ __asm__(\"addl $1, %0\" : \"+r\"(x)); return x; }\n";
-    let (bytes, asm_text) = compile_source(src, Flavor::C, Target::LP64, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift).expect("compiles");
+    let (bytes, asm_text) = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles");
     assert!(!bytes.is_empty());
     assert!(asm_text.contains("addl $1, %eax"), "{asm_text}");
     // Identical blocks share one content-addressed wrapper.
@@ -1561,7 +1936,19 @@ fn inline_asm_wrappers_become_assembler_text() {
 #[test]
 fn native_divide_sign_extends_narrow_operands() {
     let src = "int d10(int x) { return x / 10; }\nlong ds(short x) { return (long)x / 3; }\n";
-    let (mir, _) = lower_source_to_mir(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native, false, false).expect("lower");
+    let (mir, _) = lower_source_to_mir(
+        src,
+        Flavor::C,
+        Target::LP64,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Native,
+        false,
+        false,
+    )
+    .expect("lower");
     let out = glcc_codegen::emit_module(&mir, glcc_codegen::Arch::X86_64).expect("emit");
     // The divide always runs at 64 bits, so a narrow dividend must
     // be canonicalized first: without the movsxd, cqo consumes the
@@ -1577,7 +1964,19 @@ fn native_divide_sign_extends_narrow_operands() {
 #[test]
 fn asm_goto_wrapper_returns_a_selector() {
     let src = "int f(int x){ asm volatile goto(\"testl %0, %0; jnz %l[lab]\" : : \"r\"(x) : : lab); return 1; lab: return 2; }\n";
-    let (bytes, asm_text) = compile_source(src, Flavor::C, Target::LP64, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift).expect("compiles");
+    let (bytes, asm_text) = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        false,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles");
     assert!(!bytes.is_empty());
     assert!(asm_text.contains("jnz .Lasm"), "{asm_text}");
     assert!(asm_text.contains("movq $1,"), "{asm_text}");
@@ -1796,7 +2195,11 @@ fn mingw_cpp_links_only_the_cpp_runtime() {
     let job = parse_cpp(&["--target=x86_64-pc-windows-gnu", "a.cpp"]);
     assert_eq!(job.link_libs, vec![OsString::from("-lstdc++")]);
     let native = parse_cpp(&["--target=x86_64-unknown-linux-gnu", "a.cpp"]);
-    assert!(native.link_libs.iter().any(|lib| lib == "-lgcc_s"), "native C++ keeps g++'s library set: {:?}", native.link_libs);
+    assert!(
+        native.link_libs.iter().any(|lib| lib == "-lgcc_s"),
+        "native C++ keeps g++'s library set: {:?}",
+        native.link_libs
+    );
 }
 
 /// `-mwindows`/`-mconsole` select the PE subsystem and the GUI import
@@ -1884,9 +2287,20 @@ fn async_functions_split_into_start_and_resume() {
 __attribute__((async)) int add1(int x) { return x + 1; }
 int main(void) { add1(1); return 0; }
 ";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::None, true, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::None,
+        true,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     assert!(has_section(&bytes, b"add1$resume"), "resume symbol");
     assert!(has_section(&bytes, b"__glcc_frame_alloc"), "frame hook");
 }
@@ -1900,9 +2314,20 @@ __attribute__((async)) int add1(int x) { return x + 1; }
 __attribute__((async)) int twice(int x) { return __builtin_await(add1(x)) * 2; }
 int main(void) { return 0; }
 ";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::None, true, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::None,
+        true,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     assert!(has_section(&bytes, b"twice$resume"), "resume symbol");
     assert!(has_section(&bytes, b"__glcc_frame_free"), "free hook");
 }
@@ -1917,9 +2342,20 @@ __attribute__((async)) int add1(int x) { return x + 1; }
 __attribute__((async)) int twice(int x) { return __builtin_await(add1(x)) * 2; }
 int main(void) { _Future(int) f = twice(20); (void)f; return 0; }
 ";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::Speed, true, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::Speed,
+        true,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     assert!(has_section(&bytes, b"twice$resume"), "resume symbol");
 }
 
@@ -1932,19 +2368,28 @@ fn async_extension_off_by_default() {
 __attribute__((async)) int add1(int x) { return x + 1; }
 int main(void) { return add1(1); }
 ";
-    let bytes = compile_source(src, Flavor::C, Target::LP64, true, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Cranelift)
-        .expect("compiles")
-        .0;
+    let bytes = compile_source(
+        src,
+        Flavor::C,
+        Target::LP64,
+        true,
+        true,
+        OptLevel::None,
+        false,
+        LangOpts::default(),
+        ErrorFormat::Human,
+        Backend::Cranelift,
+    )
+    .expect("compiles")
+    .0;
     assert!(!has_section(&bytes, b"$resume"), "no split without the flag");
 }
 #[test]
 fn integrated_as_flag() {
-assert!(!parse(&["a.c"]).integrated_as);
-assert!(parse(&["-fintegrated-as", "a.c"]).integrated_as);
-assert!(parse(&["-integrated-as", "a.c"]).integrated_as);
-assert!(parse(&["-fintegrated-as", "-fno-integrated-as", "a.c"])
-    .integrated_as
-    .eq(&false));
+    assert!(!parse(&["a.c"]).integrated_as);
+    assert!(parse(&["-fintegrated-as", "a.c"]).integrated_as);
+    assert!(parse(&["-integrated-as", "a.c"]).integrated_as);
+    assert!(parse(&["-fintegrated-as", "-fno-integrated-as", "a.c"]).integrated_as.eq(&false));
 }
 
 #[test]
@@ -1972,31 +2417,28 @@ fn integrated_as_ppc64_assembles_s() {
 
 #[test]
 fn integrated_as_assembles_s_and_generated_text() {
-// Raw .s through the in-process assembler (the file is GAS syntax).
-let dir = std::env::temp_dir().join(format!("glcc-ia-{}", std::process::id()));
-std::fs::create_dir_all(&dir).unwrap();
-let s = dir.join("ia.s");
-std::fs::write(
-    &s,
-    ".text\n.globl f\n.weak __glcc_asm_wrapper\n__glcc_asm_wrapper: ret\nf: mov $60, %rax\nmov $5, %rdi\nsyscall\n",
-)
-.unwrap();
-let obj = dir.join("ia.o");
-let out = assemble_in_process(s.as_os_str(), &obj, Target::X86_64);
-assert!(out.is_ok(), "{out:?}");
-let bytes = std::fs::read(&obj).unwrap();
-assert_eq!(&bytes[..4], &[
-    0x7f, b'E', b'L', b'F',
-]);
-// The symbol table must carry through: a .weak definition (the shape
-// glcc's inline-asm wrappers take) has to come out defined and weak,
-// not undefined, or the link fails.
-let file = object::File::parse(&*bytes).unwrap();
-let f = file
-    .symbols()
-    .find(|s| s.name() == Ok("__glcc_asm_wrapper"))
-    .expect("weak wrapper missing from symbol table");
-assert!(f.is_weak() && f.is_definition());
-std::fs::remove_dir_all(&dir).ok();
+    // Raw .s through the in-process assembler (the file is GAS syntax).
+    let dir = std::env::temp_dir().join(format!("glcc-ia-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let s = dir.join("ia.s");
+    std::fs::write(
+        &s,
+        ".text\n.globl f\n.weak __glcc_asm_wrapper\n__glcc_asm_wrapper: ret\nf: mov $60, %rax\nmov $5, %rdi\nsyscall\n",
+    )
+    .unwrap();
+    let obj = dir.join("ia.o");
+    let out = assemble_in_process(s.as_os_str(), &obj, Target::X86_64);
+    assert!(out.is_ok(), "{out:?}");
+    let bytes = std::fs::read(&obj).unwrap();
+    assert_eq!(&bytes[..4], &[0x7f, b'E', b'L', b'F',]);
+    // The symbol table must carry through: a .weak definition (the shape
+    // glcc's inline-asm wrappers take) has to come out defined and weak,
+    // not undefined, or the link fails.
+    let file = object::File::parse(&*bytes).unwrap();
+    let f = file
+        .symbols()
+        .find(|s| s.name() == Ok("__glcc_asm_wrapper"))
+        .expect("weak wrapper missing from symbol table");
+    assert!(f.is_weak() && f.is_definition());
+    std::fs::remove_dir_all(&dir).ok();
 }
-

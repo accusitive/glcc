@@ -29,3 +29,6 @@ cranelift-object = { git = "https://github.com/accusitive/wasmtime", branch = "i
 gimli = { version = "0.33.0", default-features = false, features = ["write", "std"] }
 object = "0.40.0"
 target-lexicon = "0.13.5"
+
+[lints]
+workspace = true

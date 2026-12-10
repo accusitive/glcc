@@ -1,6 +1,17 @@
 [workspace]
 members = ["crates/glcc_frontend", "crates/glcc_cxx", "crates/edg-sys", "crates/glcc_mir", "crates/glcc_dwarf", "crates/glcc_lower_cl", "crates/glcc_lower_mir", "crates/glcc_codegen", "crates/glcc_backend", "crates/glcc_prism", "crates/abi_probe", "crates/glcc_explorer", "crates/glcc_pp", "crates/glcc_toolchain", "crates/glcc_make", "crates/glasm", "crates/glasm_data"]
 
+[workspace.lints.clippy]
+# CompileError is the frontend's deliberate internal error type
+# (Result<T, CompileError> flows through parse/check); it is only ever
+# constructed on cold failure paths, so boxing it would be API churn
+# for no hot-path gain.
+result_large_err = "allow"
+# Lowering passes thread (module, function, frame, symbol maps) through
+# explicit parameters by design (see glcc_lower_mir::Lowerer); bundling
+# them into a context struct would alias state the signatures keep split.
+too_many_arguments = "allow"
+
 [package]
 name = "glcc"
 version = "0.1.0"
@@ -68,3 +79,6 @@ lto = true
 panic = "abort"
 debug = false
 strip = true
+
+[lints]
+workspace = true

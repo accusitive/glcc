@@ -19,11 +19,9 @@
 
 use std::collections::HashMap;
 
-use crate::ir::{
-    Block, Const, Def, Func, Function, Inst, InstData, InstKind, IcmpPred, Module, Terminator, Value, ValueData,
-};
+use crate::ir::{Block, Const, Def, Func, Function, IcmpPred, Inst, InstData, InstKind, Module, Terminator, Value, ValueData};
 use crate::pass::ModulePass;
-use crate::ty::{Signature, Ty, LIMB_BITS, MAX_SCALAR_INT_BITS};
+use crate::ty::{LIMB_BITS, MAX_SCALAR_INT_BITS, Signature, Ty};
 
 /// Rewrite every integer field of `ty` wider than `max_bits` into a
 /// [`Ty::WideInt`]. Recurses through pointers, arrays, and structs so
@@ -235,10 +233,7 @@ fn wide_ty(bits: u32) -> Ty {
 
 fn emit_value(func: &mut Function, block: Block, kind: InstKind, ty: Ty) -> Value {
     let id = Inst::from_usize(func.insts.len());
-    let value = func.values.push(ValueData {
-        ty,
-        def: Def::Inst(id),
-    });
+    let value = func.values.push(ValueData { ty, def: Def::Inst(id) });
     let inst = func.insts.push(InstData {
         block,
         kind,
@@ -270,10 +265,7 @@ fn emit_as(func: &mut Function, block: Block, kind: InstKind, ty: Ty, value: Val
         result: Some(value),
         loc: None,
     });
-    func.values[value] = ValueData {
-        ty,
-        def: Def::Inst(id),
-    };
+    func.values[value] = ValueData { ty, def: Def::Inst(id) };
     func.blocks[block].insts.push(inst);
     value
 }
@@ -311,9 +303,7 @@ fn zext_i64(func: &mut Function, block: Block, value: Value) -> Value {
 fn to_i64_count(func: &mut Function, block: Block, value: Value) -> Value {
     match func.values[value].ty.clone() {
         Ty::Bool => emit_value(func, block, InstKind::Zext(value), Ty::int(LIMB_BITS)),
-        Ty::Int { bits } if bits < LIMB_BITS => {
-            emit_value(func, block, InstKind::Zext(value), Ty::int(LIMB_BITS))
-        }
+        Ty::Int { bits } if bits < LIMB_BITS => emit_value(func, block, InstKind::Zext(value), Ty::int(LIMB_BITS)),
         Ty::Int { bits } if bits == LIMB_BITS => value,
         Ty::Int { .. } => emit_value(func, block, InstKind::Trunc(value), Ty::int(LIMB_BITS)),
         Ty::WideInt { .. } => {
@@ -367,12 +357,7 @@ fn limbs_of(func: &mut Function, block: Block, value: Value) -> Vec<Value> {
     let wide = wide_ty(bits);
     (0..count)
         .map(|i| {
-            let limb = emit_value(
-                func,
-                block,
-                InstKind::ExtractValue { agg: value, index: i },
-                limb_ty_of(&wide, i),
-            );
+            let limb = emit_value(func, block, InstKind::ExtractValue { agg: value, index: i }, limb_ty_of(&wide, i));
             zext_i64(func, block, limb)
         })
         .collect()
@@ -388,11 +373,7 @@ fn build_wide(func: &mut Function, block: Block, bits: u32, limbs: &[Value], res
     for (index, &limb) in limbs.iter().enumerate() {
         let elem_ty = limb_ty_of(&ty, index as u32);
         let elem = trunc_limb(func, block, limb, elem_ty);
-        let kind = InstKind::InsertValue {
-            agg,
-            elem,
-            index: index as u32,
-        };
+        let kind = InstKind::InsertValue { agg, elem, index: index as u32 };
         agg = if index == last {
             match result {
                 Some(value) => emit_as(func, block, kind, ty.clone(), value),
@@ -462,10 +443,7 @@ fn sub_limbs(func: &mut Function, block: Block, a: &[Value], b: &[Value]) -> Vec
 }
 
 fn bitwise_limbs(func: &mut Function, block: Block, a: &[Value], b: &[Value], op: fn(Value, Value) -> InstKind) -> Vec<Value> {
-    a.iter()
-        .zip(b)
-        .map(|(&x, &y)| emit_value(func, block, op(x, y), Ty::int(LIMB_BITS)))
-        .collect()
+    a.iter().zip(b).map(|(&x, &y)| emit_value(func, block, op(x, y), Ty::int(LIMB_BITS))).collect()
 }
 
 fn mul_limbs(func: &mut Function, block: Block, a: &[Value], b: &[Value]) -> Vec<Value> {
@@ -475,12 +453,11 @@ fn mul_limbs(func: &mut Function, block: Block, a: &[Value], b: &[Value]) -> Vec
     for k in 0..n {
         let mut cur = i64_const(func, 0);
         let first = k.saturating_sub(n - 1);
-        for i in first..=k {
-            let j = k - i;
+        for (&ai, &bj) in a[first..=k].iter().zip(b[..=(k - first)].iter().rev()) {
             // 64x64 -> 128 product as two 64-bit limbs, then the running
             // sum `cur + product + carry` with its carry-out.
-            let product = emit_value(func, block, InstKind::Mul(a[i], b[j]), Ty::int(LIMB_BITS));
-            let product_hi = emit_value(func, block, InstKind::Umulh(a[i], b[j]), Ty::int(LIMB_BITS));
+            let product = emit_value(func, block, InstKind::Mul(ai, bj), Ty::int(LIMB_BITS));
+            let product_hi = emit_value(func, block, InstKind::Umulh(ai, bj), Ty::int(LIMB_BITS));
             let t = emit_value(func, block, InstKind::Add(product, cur), Ty::int(LIMB_BITS));
             let t_carry = icmp_i64(func, block, IcmpPred::Ult, t, product);
             let t_hi = zext_i64(func, block, t_carry);
@@ -513,32 +490,12 @@ fn not_limbs(func: &mut Function, block: Block, a: &[Value]) -> Vec<Value> {
 fn select_limbs(func: &mut Function, block: Block, cond: Value, a: &[Value], b: &[Value]) -> Vec<Value> {
     a.iter()
         .zip(b)
-        .map(|(&x, &y)| {
-            emit_value(
-                func,
-                block,
-                InstKind::Select {
-                    cond,
-                    then_val: x,
-                    else_val: y,
-                },
-                Ty::int(LIMB_BITS),
-            )
-        })
+        .map(|(&x, &y)| emit_value(func, block, InstKind::Select { cond, then_val: x, else_val: y }, Ty::int(LIMB_BITS)))
         .collect()
 }
 
 fn select_i64(func: &mut Function, block: Block, cond: Value, a: Value, b: Value) -> Value {
-    emit_value(
-        func,
-        block,
-        InstKind::Select {
-            cond,
-            then_val: a,
-            else_val: b,
-        },
-        Ty::int(LIMB_BITS),
-    )
+    emit_value(func, block, InstKind::Select { cond, then_val: a, else_val: b }, Ty::int(LIMB_BITS))
 }
 
 fn top_limb_bits(bits: u32) -> u32 {
@@ -575,10 +532,7 @@ fn compare_limbs(func: &mut Function, block: Block, a: &[Value], b: &[Value]) ->
 }
 
 fn eval_icmp_limbs(func: &mut Function, block: Block, pred: IcmpPred, a: &[Value], b: &[Value], bits: u32) -> Value {
-    let signed = matches!(
-        pred,
-        IcmpPred::Slt | IcmpPred::Sle | IcmpPred::Sgt | IcmpPred::Sge
-    );
+    let signed = matches!(pred, IcmpPred::Slt | IcmpPred::Sle | IcmpPred::Sgt | IcmpPred::Sge);
     let mut a = a.to_vec();
     let mut b = b.to_vec();
     if signed {
@@ -602,14 +556,7 @@ fn eval_icmp_limbs(func: &mut Function, block: Block, pred: IcmpPred, a: &[Value
     }
 }
 
-fn shift_limbs(
-    func: &mut Function,
-    block: Block,
-    a: &[Value],
-    count: Value,
-    bits: u32,
-    kind: ShiftKind,
-) -> Vec<Value> {
+fn shift_limbs(func: &mut Function, block: Block, a: &[Value], count: Value, bits: u32, kind: ShiftKind) -> Vec<Value> {
     let n = a.len();
     let count = to_i64_count(func, block, count);
     let six = i64_const(func, i64::from(LIMB_BITS.trailing_zeros()));
@@ -729,11 +676,7 @@ fn extend_to_limbs(func: &mut Function, block: Block, value: Value, target_bits:
         }
         other => panic!("cannot extend {other:?} to a wide integer"),
     };
-    let fill = if sext {
-        sign_mask(func, block, &limbs, source_bits)
-    } else {
-        i64_const(func, 0)
-    };
+    let fill = if sext { sign_mask(func, block, &limbs, source_bits) } else { i64_const(func, 0) };
     while limbs.len() < target_count as usize {
         limbs.push(fill);
     }
@@ -752,7 +695,15 @@ fn udiv_limbs(func: &mut Function, block: Block, a: &[Value], b: &[Value], bits:
     let helper = helpers[&(bits, kind)];
     let a = build_wide(func, block, bits, a, None);
     let b = build_wide(func, block, bits, b, None);
-    let out = emit_value(func, block, InstKind::Call { callee: helper, args: [a, b].into_iter().collect() }, wide_ty(bits));
+    let out = emit_value(
+        func,
+        block,
+        InstKind::Call {
+            callee: helper,
+            args: [a, b].into_iter().collect(),
+        },
+        wide_ty(bits),
+    );
     limbs_of(func, block, out)
 }
 
@@ -770,12 +721,7 @@ fn sdiv_limbs(func: &mut Function, block: Block, a: &[Value], b: &[Value], bits:
     let negate_result = if remainder {
         a_neg_bool
     } else {
-        emit_value(
-            func,
-            block,
-            InstKind::Xor(a_neg_bool, b_neg_bool),
-            Ty::Bool,
-        )
+        emit_value(func, block, InstKind::Xor(a_neg_bool, b_neg_bool), Ty::Bool)
     };
     let neg_quotient = negate_limbs(func, block, &quotient);
     select_limbs(func, block, negate_result, &neg_quotient, &quotient)
@@ -794,7 +740,14 @@ fn float_from_limbs(func: &mut Function, block: Block, limbs: &[Value], bits: u3
     } else {
         (limbs.to_vec(), None)
     };
-    let mut acc = typed_const(func, f64_ty.clone(), Const::Float { kind: crate::ty::FloatKind::F64, bits: 0 });
+    let mut acc = typed_const(
+        func,
+        f64_ty.clone(),
+        Const::Float {
+            kind: crate::ty::FloatKind::F64,
+            bits: 0,
+        },
+    );
     let two64 = typed_const(
         func,
         f64_ty.clone(),
@@ -828,9 +781,7 @@ fn float_from_limbs(func: &mut Function, block: Block, limbs: &[Value], bits: u3
         crate::ty::FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
         crate::ty::FloatKind::F64 => acc,
         crate::ty::FloatKind::F32 => emit_value(func, block, InstKind::Fptrunc(acc), result_ty),
-        crate::ty::FloatKind::F80 | crate::ty::FloatKind::F128 => {
-            emit_value(func, block, InstKind::Fpext(acc), result_ty)
-        }
+        crate::ty::FloatKind::F80 | crate::ty::FloatKind::F128 => emit_value(func, block, InstKind::Fpext(acc), result_ty),
     }
 }
 
@@ -860,11 +811,7 @@ fn limbs_from_float(func: &mut Function, block: Block, value: Value, target_bits
         }
         crate::ty::FloatKind::F80 | crate::ty::FloatKind::F128 => {
             let scalar_ty = Ty::int(MAX_SCALAR_INT_BITS);
-            let kind = if signed {
-                InstKind::SFtoI(value)
-            } else {
-                InstKind::UFtoI(value)
-            };
+            let kind = if signed { InstKind::SFtoI(value) } else { InstKind::UFtoI(value) };
             let scalar = emit_value(func, block, kind, scalar_ty);
             return extend_to_limbs(func, block, scalar, target_bits, signed);
         }
@@ -1015,11 +962,7 @@ fn legalize_function(func: &mut Function, helpers: &HashMap<(u32, DivKind), Func
                     let cmp = eval_icmp_limbs(func, block, *pred, &a, &b, bits);
                     emit_as(func, block, InstKind::Bitcast(cmp), result_ty.clone(), result);
                 }
-                InstKind::Select {
-                    cond,
-                    then_val,
-                    else_val,
-                } => {
+                InstKind::Select { cond, then_val, else_val } => {
                     let bits = wide_bits(func, *then_val);
                     let a = limbs_of(func, block, *then_val);
                     let b = limbs_of(func, block, *else_val);
@@ -1100,10 +1043,7 @@ fn legalize_function(func: &mut Function, helpers: &HashMap<(u32, DivKind), Func
                     let limbs = limbs_from_float(func, block, *a, bits, signed);
                     build_wide(func, block, bits, &limbs, Some(result));
                 }
-                other => panic!(
-                    "wide integer legalization does not support {other:?} in {}",
-                    func.name
-                ),
+                other => panic!("wide integer legalization does not support {other:?} in {}", func.name),
             }
             let loc = data.loc;
             for id in first_new..func.insts.len() {
@@ -1162,10 +1102,7 @@ fn needs_limb_rewrite(kind: &InstKind) -> bool {
 fn wide_result_bits(func: &Function, result: Value, ty: &Ty) -> u32 {
     match ty {
         Ty::WideInt { bits } => *bits,
-        other => panic!(
-            "wide operation has non-wide result {} of type {other:?}",
-            func.values[result].ty.size_bytes()
-        ),
+        other => panic!("wide operation has non-wide result {} of type {other:?}", func.values[result].ty.size_bytes()),
     }
 }
 
@@ -1435,4 +1372,3 @@ fn mask_last_limb(func: &mut Function, block: Block, value: Value, bits: u32, in
 
 #[cfg(test)]
 mod tests;
-

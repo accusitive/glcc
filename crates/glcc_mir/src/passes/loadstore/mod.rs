@@ -144,4 +144,3 @@ fn same_location(func: &Function, a: Value, b: Value) -> bool {
 
 #[cfg(test)]
 mod tests;
-

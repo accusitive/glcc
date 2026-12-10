@@ -129,22 +129,13 @@ fn find_entry(sema: &Sema, interner: &Interner) -> Result<(String, PrismStage, V
             return Err("prism entry point attributes must be on functions".to_string());
         }
         let name = name_of(sema, interner, id.0);
-        if found.is_some() {
-            return Err(format!(
-                "multiple prism entry points ('{}' and '{}'): one entry point per shader",
-                found.as_ref().unwrap().0,
-                name
-            ));
+        if let Some((previous, ..)) = &found {
+            return Err(format!("multiple prism entry points ('{}' and '{}'): one entry point per shader", previous, name));
         }
         let Ty::Func { ret, params, .. } = binding.ty.unqualified() else {
             return Err(format!("'{name}' is not a function"));
         };
-        found = Some((
-            name,
-            stage,
-            params.iter().map(|p| p.unqualified().clone()).collect(),
-            ret.unqualified().clone(),
-        ));
+        found = Some((name, stage, params.iter().map(|p| p.unqualified().clone()).collect(), ret.unqualified().clone()));
     }
     found.ok_or_else(|| "no prism entry point: a shader needs [[prism::vertex]] or [[prism::fragment]]".to_string())
 }
@@ -260,10 +251,7 @@ fn collect_resources(sema: &Sema, interner: &Interner, interface: &mut Interface
         if !sema.is_prism_sampler_ty(&decl.ty, interner) {
             continue;
         }
-        let name = decl
-            .name
-            .map(|n| interner.resolve(n).unwrap_or("?").to_string())
-            .unwrap_or_else(|| "?".to_string());
+        let name = decl.name.map(|n| interner.resolve(n).unwrap_or("?").to_string()).unwrap_or_else(|| "?".to_string());
         interface.samplers.push(SamplerVar { name });
     }
     Ok(())

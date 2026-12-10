@@ -131,16 +131,14 @@ fn keeps_global_addresses_in_calling_loop() {
         then_args: Default::default(),
         else_args: Default::default(),
     });
-    let addr = emit(
-        &mut func,
-        latch,
-        InstKind::GlobalAddr { global: Global::from_usize(0) },
-        Ty::ptr(Ty::int(32)),
-    );
+    let addr = emit(&mut func, latch, InstKind::GlobalAddr { global: Global::from_usize(0) }, Ty::ptr(Ty::int(32)));
     let read = emit(
         &mut func,
         latch,
-        InstKind::Load { addr, flags: crate::ir::MemFlags::plain() },
+        InstKind::Load {
+            addr,
+            flags: crate::ir::MemFlags::plain(),
+        },
         Ty::int(32),
     );
     let one = func.push_const(Const::Int { bits: 32, value: 1 });
@@ -148,7 +146,10 @@ fn keeps_global_addresses_in_calling_loop() {
     emit(
         &mut func,
         latch,
-        InstKind::CallExtern { target: Extern::from_usize(0), args: Default::default() },
+        InstKind::CallExtern {
+            target: Extern::from_usize(0),
+            args: Default::default(),
+        },
         Ty::Void,
     );
     func.blocks[latch].term = Some(Terminator::Br {
@@ -185,16 +186,14 @@ fn hoists_global_addresses_in_call_free_loop() {
         then_args: Default::default(),
         else_args: Default::default(),
     });
-    let addr = emit(
-        &mut func,
-        latch,
-        InstKind::GlobalAddr { global: Global::from_usize(0) },
-        Ty::ptr(Ty::int(32)),
-    );
+    let addr = emit(&mut func, latch, InstKind::GlobalAddr { global: Global::from_usize(0) }, Ty::ptr(Ty::int(32)));
     let read = emit(
         &mut func,
         latch,
-        InstKind::Load { addr, flags: crate::ir::MemFlags::plain() },
+        InstKind::Load {
+            addr,
+            flags: crate::ir::MemFlags::plain(),
+        },
         Ty::int(32),
     );
     let one = func.push_const(Const::Int { bits: 32, value: 1 });
@@ -216,7 +215,8 @@ fn hoists_global_addresses_in_call_free_loop() {
 /// Division may trap: it is not pure, so it and everything reading
 /// it stay in the loop whatever their operands are.
 #[test]
-fn keeps_trapping_arithmetic_in_the_loop() {    let sig = Signature::new(vec![Ty::int(32), Ty::Bool], Ty::Void);
+fn keeps_trapping_arithmetic_in_the_loop() {
+    let sig = Signature::new(vec![Ty::int(32), Ty::Bool], Ty::Void);
     let (mut func, entry) = Function::new("f", sig);
     let x = param(&mut func, entry, Ty::int(32), 0);
     let cond = param(&mut func, entry, Ty::Bool, 1);
@@ -608,17 +608,31 @@ fn keeps_address_arithmetic_in_a_calling_loop() {
         let call = emit(
             func,
             latch,
-            InstKind::CallExtern { target: Extern::from_usize(0), args: Default::default() },
+            InstKind::CallExtern {
+                target: Extern::from_usize(0),
+                args: Default::default(),
+            },
             Ty::Void,
         );
         let _ = call;
         let addr = emit(
             func,
             latch,
-            InstKind::GetElementPtr { base: p, indices: [GepIndex::ConstIndex(1)].into_iter().collect() },
+            InstKind::GetElementPtr {
+                base: p,
+                indices: [GepIndex::ConstIndex(1)].into_iter().collect(),
+            },
             Ty::ptr(Ty::int(32)),
         );
-        let read = emit(func, latch, InstKind::Load { addr, flags: crate::ir::MemFlags::plain() }, Ty::int(32));
+        let read = emit(
+            func,
+            latch,
+            InstKind::Load {
+                addr,
+                flags: crate::ir::MemFlags::plain(),
+            },
+            Ty::int(32),
+        );
         emit(func, latch, InstKind::Add(read, read), Ty::int(32));
     });
     Licm.run(&mut func);
@@ -637,9 +651,26 @@ fn keeps_address_arithmetic_in_a_calling_loop() {
 fn keeps_single_use_work_in_a_calling_loop() {
     let (mut func, entry, latch) = calling_loop(|func, _entry, latch, x| {
         let one = func.push_const(Const::Int { bits: 32, value: 1 });
-        emit(func, latch, InstKind::CallExtern { target: Extern::from_usize(0), args: Default::default() }, Ty::Void);
+        emit(
+            func,
+            latch,
+            InstKind::CallExtern {
+                target: Extern::from_usize(0),
+                args: Default::default(),
+            },
+            Ty::Void,
+        );
         let bumped = emit(func, latch, InstKind::Add(x, one), Ty::int(32));
-        emit(func, latch, InstKind::Icmp { pred: IcmpPred::Eq, lhs: bumped, rhs: x }, Ty::Bool);
+        emit(
+            func,
+            latch,
+            InstKind::Icmp {
+                pred: IcmpPred::Eq,
+                lhs: bumped,
+                rhs: x,
+            },
+            Ty::Bool,
+        );
     });
     Licm.run(&mut func);
     assert!(verify_func(&func).is_empty());
@@ -656,7 +687,15 @@ fn keeps_single_use_work_in_a_calling_loop() {
 fn hoists_reused_work_out_of_a_calling_loop() {
     let (mut func, entry, _latch) = calling_loop(|func, _entry, latch, x| {
         let one = func.push_const(Const::Int { bits: 32, value: 1 });
-        emit(func, latch, InstKind::CallExtern { target: Extern::from_usize(0), args: Default::default() }, Ty::Void);
+        emit(
+            func,
+            latch,
+            InstKind::CallExtern {
+                target: Extern::from_usize(0),
+                args: Default::default(),
+            },
+            Ty::Void,
+        );
         let bumped = emit(func, latch, InstKind::Add(x, one), Ty::int(32));
         let twice = emit(func, latch, InstKind::Add(bumped, bumped), Ty::int(32));
         emit(func, latch, InstKind::Add(twice, bumped), Ty::int(32));

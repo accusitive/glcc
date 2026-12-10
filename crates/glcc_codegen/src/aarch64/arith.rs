@@ -57,13 +57,21 @@ pub(super) fn alu(sel: &mut FuncSel, mir: &Function, inst: Inst) {
 
 fn imm_op(sel: &mut FuncSel, mir: &Function, op: OpId, width: Width, dst: crate::machine::VReg, a: Value, c: i64) {
     let av = sel.value_vreg(mir, a);
-    sel.emit(MInst::new(op, width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Imm(c)]));
+    sel.emit(MInst::new(
+        op,
+        width,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Imm(c)],
+    ));
 }
 
 pub(super) fn rr(sel: &mut FuncSel, mir: &Function, op: OpId, width: Width, dst: crate::machine::VReg, a: Value, b: Value) {
     let av = sel.value_vreg(mir, a);
     let bv = sel.value_vreg(mir, b);
-    sel.emit(MInst::new(op, width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(bv))]));
+    sel.emit(MInst::new(
+        op,
+        width,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(bv))],
+    ));
 }
 
 fn const_of(mir: &Function, v: Value) -> Option<i64> {
@@ -162,11 +170,7 @@ pub(super) fn count_zeros(sel: &mut FuncSel, mir: &Function, inst: Inst, leading
     let bits = scalar_bits_of(mir, src);
     let (op_width, reg_bits) = if bits <= 32 { (Width::W32, 32) } else { (Width::W64, 64) };
     let narrow = bits < reg_bits;
-    let src_vr = if bits <= 32 {
-        canonicalize(sel, mir, src, false)
-    } else {
-        sel.value_vreg(mir, src)
-    };
+    let src_vr = if bits <= 32 { canonicalize(sel, mir, src, false) } else { sel.value_vreg(mir, src) };
     let reversed = if leading {
         src_vr
     } else {
@@ -175,7 +179,11 @@ pub(super) fn count_zeros(sel: &mut FuncSel, mir: &Function, inst: Inst, leading
         // the leading position) rather than the full register width.
         let scanned = if narrow {
             let sentinel = sel.alloc_vreg();
-            sel.emit(MInst::new(op_id(Op::Const64), op_width, smallvec::smallvec![Operand::Reg(Reg::V(sentinel)), Operand::Imm((1i64) << bits)]));
+            sel.emit(MInst::new(
+                op_id(Op::Const64),
+                op_width,
+                smallvec::smallvec![Operand::Reg(Reg::V(sentinel)), Operand::Imm((1i64) << bits)],
+            ));
             let marked = sel.alloc_vreg();
             sel.emit(MInst::new(
                 op_id(Op::OrRR),
@@ -187,11 +195,19 @@ pub(super) fn count_zeros(sel: &mut FuncSel, mir: &Function, inst: Inst, leading
             src_vr
         };
         let t = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::Rbit), op_width, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(scanned))]));
+        sel.emit(MInst::new(
+            op_id(Op::Rbit),
+            op_width,
+            smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(scanned))],
+        ));
         t
     };
     let leading_zeros = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Clz), op_width, smallvec::smallvec![Operand::Reg(Reg::V(leading_zeros)), Operand::Reg(Reg::V(reversed))]));
+    sel.emit(MInst::new(
+        op_id(Op::Clz),
+        op_width,
+        smallvec::smallvec![Operand::Reg(Reg::V(leading_zeros)), Operand::Reg(Reg::V(reversed))],
+    ));
     // clz over-counts a zero-extended narrow value by `reg_bits - bits`.
     let counted = if leading && narrow {
         let adjusted = sel.alloc_vreg();
@@ -221,6 +237,10 @@ pub(super) fn mulh(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         mir.insts[inst].kind.for_each_operand(&mut |v| ops.push(v));
         (ops[0], ops[1])
     };
-    let op = if matches!(mir.insts[inst].kind, InstKind::Umulh(..)) { Op::UmulhRR } else { Op::SmulhRR };
+    let op = if matches!(mir.insts[inst].kind, InstKind::Umulh(..)) {
+        Op::UmulhRR
+    } else {
+        Op::SmulhRR
+    };
     rr(sel, mir, op_id(op), Width::W64, dst, a, b);
 }

@@ -93,18 +93,22 @@ impl OptLevel {
             OptLevel::None => passes::Inline::inline_only(),
         }
     }
+}
+
+impl core::str::FromStr for OptLevel {
+    type Err = ();
 
     /// Parse Godbolt-style values: `0`, `1`, `2`, `3`, `s`, `z`,
-    /// `g`, `fast`.
-    pub fn from_str(value: &str) -> OptLevel {
-        match value.trim() {
+    /// `g`, `fast`. Unrecognized values parse as `None`.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Ok(match value.trim() {
             "1" | "g" => OptLevel::One,
             "2" => OptLevel::Speed,
             "3" | "fast" => OptLevel::Aggressive,
             "s" | "size" => OptLevel::Size,
             "z" => OptLevel::MinSize,
             _ => OptLevel::None,
-        }
+        })
     }
 }
 
@@ -153,7 +157,10 @@ impl OptConfig {
     /// both vectorizers produce, so they stay enabled. `i128` still
     /// legalizes to limbs.
     pub fn native_with_vectors() -> OptConfig {
-        OptConfig { vectorize: true, ..OptConfig::native() }
+        OptConfig {
+            vectorize: true,
+            ..OptConfig::native()
+        }
     }
 }
 
@@ -266,4 +273,3 @@ fn function_pipeline(cfg: OptConfig, level: OptLevel) -> PassManager {
 
 #[cfg(test)]
 mod tests;
-

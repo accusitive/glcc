@@ -39,7 +39,7 @@ fn main() -> ExitCode {
             }
             "-a" | "--arch" => {
                 let name = args.next().unwrap_or_else(|| usage());
-                match glasm::Arch::from_str(&name) {
+                match glasm::Arch::from_name(&name) {
                     Some(a) => arch = a,
                     None => {
                         eprintln!("glasm: unknown architecture `{name}'");

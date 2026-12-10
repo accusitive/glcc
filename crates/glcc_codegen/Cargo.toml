@@ -33,3 +33,6 @@ object = { version = "0.40.0", default-features = false, features = ["write", "s
 # The Win64 EH end-to-end test links its object with the machine's
 # mingw-w64 C++ driver when one is installed.
 glcc_toolchain = { path = "../glcc_toolchain" }
+
+[lints]
+workspace = true

@@ -157,7 +157,8 @@ pub(crate) fn has_builtin(name: &str) -> bool {
             | "__builtin_conj"
             | "__builtin_conjf"
             | "__builtin_conjl"
-    ) || legacy_sync_builtin(name) || ia32_builtin(name)
+    ) || legacy_sync_builtin(name)
+        || ia32_builtin(name)
 }
 
 /// GCC's x86 `__builtin_ia32_*` spellings with real lowering in the

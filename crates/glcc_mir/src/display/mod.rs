@@ -162,12 +162,7 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
         }
         InstKind::CallIndirect { callee, args, sig } => {
             let list: Vec<_> = args.iter().map(|a| val_name(func, *a)).collect();
-            format!(
-                "call.ind {} sig={} ({})",
-                val_name(func, *callee),
-                sig_str(sig),
-                list.join(", ")
-            )
+            format!("call.ind {} sig={} ({})", val_name(func, *callee), sig_str(sig), list.join(", "))
         }
         InstKind::Await { fut } => format!("await {}", val_name(func, *fut)),
         InstKind::AtomicLoad { addr } => format!("atomic.load {}", val_name(func, *addr)),
@@ -303,7 +298,14 @@ fn term_str(func: &Function, term: &Terminator) -> String {
             Some(v) => format!("ret {}", val_name(func, *v)),
             None => "ret void".to_string(),
         },
-        Terminator::Invoke { callee, args, sig, normal, unwind, .. } => {
+        Terminator::Invoke {
+            callee,
+            args,
+            sig,
+            normal,
+            unwind,
+            ..
+        } => {
             let list: Vec<_> = args.iter().map(|a| val_name(func, *a)).collect();
             let callee_str = match callee {
                 crate::ir::InvokeCallee::Func(f) => format!("f{}", f.index()),
@@ -331,7 +333,9 @@ fn term_str(func: &Function, term: &Terminator) -> String {
 /// Signature in the parser's spelling: `sig=(i32, ptr(void)) -> i32`.
 fn sig_str(sig: &crate::ty::Signature) -> String {
     let mut params: Vec<_> = sig.params.iter().map(ty_str).collect();
-    if sig.sret && let Some(first) = params.first_mut() {
+    if sig.sret
+        && let Some(first) = params.first_mut()
+    {
         *first = format!("sret {first}");
     }
     format!("({}) -> {}", params.join(", "), ty_str(&sig.ret))
@@ -467,4 +471,3 @@ fn dump_inits(module: &Module, out: &mut String) {
 
 #[cfg(test)]
 mod tests;
-

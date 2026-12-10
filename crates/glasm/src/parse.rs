@@ -262,7 +262,11 @@ pub(crate) fn parse_expr(t: &mut Toks, min_prec: u8) -> Result<Expr, String> {
                     ">" => CmpOp::Gt,
                     _ => CmpOp::Ge,
                 };
-                Expr::Cmp { op, l: Box::new(lhs), r: Box::new(rhs) }
+                Expr::Cmp {
+                    op,
+                    l: Box::new(lhs),
+                    r: Box::new(rhs),
+                }
             }
             "&&" => Expr::LogAnd(Box::new(lhs), Box::new(rhs)),
             "||" => Expr::LogOr(Box::new(lhs), Box::new(rhs)),
@@ -277,7 +281,11 @@ fn parse_unary(t: &mut Toks) -> Result<Expr, String> {
         // Logical not (`!e` is 1 when e is 0, else 0; comparisons
         // themselves yield -1/0 in GAS, hence the mask).
         let e = parse_unary(t)?;
-        let ne = Expr::Cmp { op: crate::expr::CmpOp::Ne, l: Box::new(e), r: Box::new(Expr::Int(0)) };
+        let ne = Expr::Cmp {
+            op: crate::expr::CmpOp::Ne,
+            l: Box::new(e),
+            r: Box::new(Expr::Int(0)),
+        };
         return Ok(Expr::Sub(Box::new(Expr::Int(1)), Box::new(Expr::And(Box::new(ne), Box::new(Expr::Int(1))))));
     }
     if t.eat_punct("-") {
@@ -460,11 +468,9 @@ fn expand_stmt_locals(stmt: &mut Stmt, parent: &str) {
         }
     }
     match stmt {
-        Stmt::Insn(insn) => {
-            if let crate::arch::Insn::X86(insn) = insn {
-                for op in &mut insn.operands {
-                    expand_operand(op, parent);
-                }
+        Stmt::Insn(crate::arch::Insn::X86(insn)) => {
+            for op in &mut insn.operands {
+                expand_operand(op, parent);
             }
         }
         Stmt::Data { items, .. } => {
@@ -775,11 +781,11 @@ fn parse_operand(t: &mut Toks) -> Result<Operand, String> {
         o.ty |= bits;
         return Ok(o);
     }
-    if let Some(Tok::Ident(n)) = t.peek() {
-        if let Some(r) = regs::lookup(&n.to_ascii_lowercase()) {
-            t.bump();
-            return Ok(Operand::reg(r as i32, regs::flags(r)));
-        }
+    if let Some(Tok::Ident(n)) = t.peek()
+        && let Some(r) = regs::lookup(&n.to_ascii_lowercase())
+    {
+        t.bump();
+        return Ok(Operand::reg(r as i32, regs::flags(r)));
     }
     Ok(Operand::imm(parse_expr(t, 0)?))
 }

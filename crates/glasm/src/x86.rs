@@ -77,13 +77,16 @@ impl Backend for X86Backend {
             let data = &mut sections[f.section].data;
             if let Err(msgs) = self.finalize_one(data, f, symbols, relocs) {
                 // Name the extern symbol when the error is about one.
-                let msgs = msgs.into_iter().map(|m| {
-                    if let (crate::expr::RValue::ExternRef { sym, .. }, false) = (&f.val, false) {
-                        m + &format!(" (symbol `{}`)", symbols[*sym].name)
-                    } else {
-                        m
-                    }
-                }).collect::<Vec<_>>();
+                let msgs = msgs
+                    .into_iter()
+                    .map(|m| {
+                        if let (crate::expr::RValue::ExternRef { sym, .. }, false) = (&f.val, false) {
+                            m + &format!(" (symbol `{}`)", symbols[*sym].name)
+                        } else {
+                            m
+                        }
+                    })
+                    .collect::<Vec<_>>();
                 errors.extend(msgs);
             }
         }
@@ -167,8 +170,8 @@ impl X86Backend {
     /// (data fields and defined symbols take plain 32).
     /// ELF relocation type for an `@suffix` (@GOTPCRELX-style) field.
     fn x86_mod_type(&self, data: &[u8], f: &Fixup, kind: crate::expr::ModKind) -> u32 {
-        use object::elf::*;
         use crate::expr::ModKind;
+        use object::elf::*;
         match kind {
             ModKind::Plt => R_X86_64_PLT32.0,
             ModKind::Gotpcrel => {
@@ -196,7 +199,13 @@ impl X86Backend {
                 }
                 R_X86_64_GOTPCREL.0
             }
-            ModKind::Got => if f.size == 8 { R_X86_64_GOT64.0 } else { R_X86_64_GOT32.0 },
+            ModKind::Got => {
+                if f.size == 8 {
+                    R_X86_64_GOT64.0
+                } else {
+                    R_X86_64_GOT32.0
+                }
+            }
             ModKind::Gotoff => R_X86_64_GOTOFF64.0,
             ModKind::Gotplt => R_X86_64_GOTPLT64.0,
             ModKind::TlsGd => R_X86_64_TLSGD.0,
@@ -213,10 +222,34 @@ impl X86Backend {
             }
             ModKind::TlsDescCall => R_X86_64_TLSDESC_CALL.0,
             ModKind::SLong32S => R_X86_64_32S.0,
-            ModKind::TlsLe => if f.size == 8 { R_X86_64_TPOFF64.0 } else { R_X86_64_TPOFF32.0 },
-            ModKind::TlsDm => if f.size == 8 { R_X86_64_DTPOFF64.0 } else { R_X86_64_DTPOFF32.0 },
-            ModKind::Tpoff => if f.size == 8 { R_X86_64_TPOFF64.0 } else { R_X86_64_TPOFF32.0 },
-            ModKind::Dtpoff => if f.size == 8 { R_X86_64_DTPOFF64.0 } else { R_X86_64_DTPOFF32.0 },
+            ModKind::TlsLe => {
+                if f.size == 8 {
+                    R_X86_64_TPOFF64.0
+                } else {
+                    R_X86_64_TPOFF32.0
+                }
+            }
+            ModKind::TlsDm => {
+                if f.size == 8 {
+                    R_X86_64_DTPOFF64.0
+                } else {
+                    R_X86_64_DTPOFF32.0
+                }
+            }
+            ModKind::Tpoff => {
+                if f.size == 8 {
+                    R_X86_64_TPOFF64.0
+                } else {
+                    R_X86_64_TPOFF32.0
+                }
+            }
+            ModKind::Dtpoff => {
+                if f.size == 8 {
+                    R_X86_64_DTPOFF64.0
+                } else {
+                    R_X86_64_DTPOFF32.0
+                }
+            }
             ModKind::Gottpoff | ModKind::Gotntpoff | ModKind::Indntpoff => {
                 let (rex2, _, _, evex) = scan_insn_prefixes(data, f);
                 if evex {
@@ -294,18 +327,14 @@ impl X86Backend {
                 // resolves to a plain PC32 section reference.
                 None
             } else {
-            // `.slong` diff expressions stay PC-relative (32S only
-            // for plain references), and the GOT symbol type wins
-            // over the `.slong` wrapper.
-            if kind == crate::expr::ModKind::SLong32S
-                && matches!(f.val, RValue::RelDiff { .. } | RValue::RelDiffExtern { .. })
-            {
-                got_sym_type
-            } else if kind == crate::expr::ModKind::SLong32S && got_sym_type.is_some() {
-                got_sym_type
-            } else {
-                Some(self.x86_mod_type(data, f, kind))
-            }
+                // `.slong` diff expressions stay PC-relative (32S only
+                // for plain references), and the GOT symbol type wins
+                // over the `.slong` wrapper.
+                if kind == crate::expr::ModKind::SLong32S && (matches!(f.val, RValue::RelDiff { .. } | RValue::RelDiffExtern { .. }) || got_sym_type.is_some()) {
+                    got_sym_type
+                } else {
+                    Some(self.x86_mod_type(data, f, kind))
+                }
             }
         } else {
             got_sym_type
@@ -364,7 +393,7 @@ impl X86Backend {
                     // Data fields against externs take plain 32;
                     // instruction immediates take 32S.
                     r_type: 0,
-                        elf_type: self.reloc_type(f, true, !data_field, false, mod_type),
+                    elf_type: self.reloc_type(f, true, !data_field, false, mod_type),
                 });
                 Ok(())
             }

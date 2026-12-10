@@ -259,7 +259,14 @@ impl Expr {
             Expr::Cmp { op, l, r } => {
                 let (kl, l) = l.strip_mod();
                 let (kr, r) = r.strip_mod();
-                (kl.or(kr), Expr::Cmp { op: *op, l: Box::new(l), r: Box::new(r) })
+                (
+                    kl.or(kr),
+                    Expr::Cmp {
+                        op: *op,
+                        l: Box::new(l),
+                        r: Box::new(r),
+                    },
+                )
             }
             Expr::LogAnd(a, b) => {
                 let (ka, a) = a.strip_mod();
@@ -404,9 +411,7 @@ impl Expr {
                 RValue::SectVal { sect, off, sym } => Ok(RValue::SectVal { sect, off: -off, sym }),
                 // `-(a - b)` reads as `b - a`: the place stands in for
                 // the other side, so the relocation flips target.
-                RValue::RelDiff { .. } | RValue::RelDiffExtern { .. } => {
-                    Err("cannot negate a cross-section difference".into())
-                }
+                RValue::RelDiff { .. } | RValue::RelDiffExtern { .. } => Err("cannot negate a cross-section difference".into()),
                 RValue::ExternRef { sym, off } => Ok(RValue::ExternRef { sym, off: -off }),
             },
             Expr::BitNot(a) => match a.eval(ctx)? {

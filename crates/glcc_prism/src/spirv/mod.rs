@@ -71,7 +71,6 @@ fn string_words(text: &str) -> Vec<u32> {
     words
 }
 
-
 // ---------------------------------------------------------------------
 // entry point
 
@@ -312,8 +311,7 @@ impl<'a> Builder<'a> {
     /// offset — the same layout the ISA targets see through c-registers.
     fn emit_uniforms(&mut self) -> Result<(), String> {
         let program = self.program;
-        let mut binding = 0u32;
-        for uniform in &program.interface.uniforms {
+        for (binding, uniform) in program.interface.uniforms.iter().enumerate() {
             let mut members = Vec::with_capacity(uniform.leaves.len());
             for leaf in &uniform.leaves {
                 members.push(self.reg_ty(leaf.ty));
@@ -327,10 +325,9 @@ impl<'a> Builder<'a> {
             let pointer = self.pointer_ty(STORAGE_UNIFORM, struct_id);
             let var = self.declare_variable(pointer, STORAGE_UNIFORM);
             self.decorations.extend(inst(OP_DECORATE, &[var, DECOR_DESCRIPTOR_SET, 0]));
-            self.decorations.extend(inst(OP_DECORATE, &[var, DECOR_BINDING, binding]));
+            self.decorations.extend(inst(OP_DECORATE, &[var, DECOR_BINDING, binding as u32]));
             self.name(var, &uniform.name);
             self.uniform_vars.push(var);
-            binding += 1;
         }
         Ok(())
     }
@@ -664,7 +661,7 @@ impl<'a> Builder<'a> {
         context.carried.iter().map(|register| self.env_get(*register)).collect()
     }
 
-    fn emit_break(&mut self, args: &[VReg], current: usize, loops: &mut Vec<LoopCtx>) -> Result<Flow, String> {
+    fn emit_break(&mut self, args: &[VReg], current: usize, loops: &mut [LoopCtx]) -> Result<Flow, String> {
         let pred = self.blocks[current].label;
         let context = loops.last_mut().ok_or_else(|| "prism spirv: break outside a loop".to_string())?;
         let carried = context.carried.iter().map(|register| self.env_get(*register)).collect::<Result<Vec<_>, _>>()?;
@@ -675,7 +672,7 @@ impl<'a> Builder<'a> {
         Ok(Flow::Dead)
     }
 
-    fn emit_continue(&mut self, args: &[VReg], current: usize, loops: &mut Vec<LoopCtx>) -> Result<Flow, String> {
+    fn emit_continue(&mut self, args: &[VReg], current: usize, loops: &mut [LoopCtx]) -> Result<Flow, String> {
         let pred = self.blocks[current].label;
         let context = loops.last_mut().ok_or_else(|| "prism spirv: continue outside a loop".to_string())?;
         let values = args.iter().map(|value| self.env_get(*value)).collect::<Result<Vec<_>, _>>()?;
@@ -1440,10 +1437,8 @@ fn check_module(words: &[u32]) -> Result<(), String> {
                     return Err(format!("prism spirv: id out of range at word {position}"));
                 }
             }
-            OP_VARIABLE | OP_PHI => {
-                if word_count < 3 || words[position + 1] >= bound || words[position + 2] >= bound {
-                    return Err(format!("prism spirv: malformed id-bearing instruction at word {position}"));
-                }
+            OP_VARIABLE | OP_PHI if (word_count < 3 || words[position + 1] >= bound || words[position + 2] >= bound) => {
+                return Err(format!("prism spirv: malformed id-bearing instruction at word {position}"));
             }
             _ => {}
         }

@@ -1,7 +1,7 @@
 //! Type DIEs: one memoized DIE tree for the MIR debug type table.
 
-use gimli::write::{AttributeValue, Unit, UnitEntryId};
 use gimli::constants::*;
+use gimli::write::{AttributeValue, Unit, UnitEntryId};
 use glcc_mir::debug::{BaseEncoding, DebugType, DebugTypeId, MemberLocation, Qualifier};
 
 use super::attrs::{set_byte_size, set_flag, set_name, set_type};

@@ -130,7 +130,7 @@ impl Make {
 
         let evals = self.opts.evals.clone();
         for (idx, eval) in evals.iter().enumerate() {
-            self.current_file = format!("<command-line>");
+            self.current_file = "<command-line>".to_string();
             self.current_line = idx + 1;
             self.parse_text("<command-line>", eval, false)?;
         }
@@ -140,10 +140,8 @@ impl Make {
 
     fn apply_cli_assignment(&mut self, a: CliAssignment) -> Result<(), String> {
         let scope = variable::Scope::default();
-        if a.conditional {
-            if self.db.lookup_ref(&a.name).is_some() {
-                return Ok(());
-            }
+        if a.conditional && self.db.lookup_ref(&a.name).is_some() {
+            return Ok(());
         }
         let (value, flavor) = if a.shell {
             let out = self.run_shell_function_cli(&a.value)?;
@@ -153,27 +151,27 @@ impl Make {
         } else {
             (a.value.clone(), Flavor::Recursive)
         };
-        if a.append {
-            if let Some(existing) = self.db.lookup_ref(&a.name).cloned() {
-                let mut new_value = existing.value;
-                if !new_value.is_empty() && !value.is_empty() {
-                    new_value.push(' ');
-                }
-                new_value.push_str(&value);
-                let flavor = existing.flavor;
-                self.db.define(
-                    &a.name,
-                    Variable {
-                        value: new_value,
-                        flavor,
-                        origin: Origin::CommandLine,
-                        export: existing.export,
-                        file: "<command-line>".to_string(),
-                        line: 0,
-                    },
-                );
-                return Ok(());
+        if a.append
+            && let Some(existing) = self.db.lookup_ref(&a.name).cloned()
+        {
+            let mut new_value = existing.value;
+            if !new_value.is_empty() && !value.is_empty() {
+                new_value.push(' ');
             }
+            new_value.push_str(&value);
+            let flavor = existing.flavor;
+            self.db.define(
+                &a.name,
+                Variable {
+                    value: new_value,
+                    flavor,
+                    origin: Origin::CommandLine,
+                    export: existing.export,
+                    file: "<command-line>".to_string(),
+                    line: 0,
+                },
+            );
+            return Ok(());
         }
         self.db.define(
             &a.name,
@@ -269,18 +267,18 @@ impl Make {
         }
 
         let mut goals = self.opts.goals.clone();
-        if goals.is_empty() {
-            if let Some(var) = self.db.lookup_ref(".DEFAULT_GOAL") {
-                let value = var.value.trim().to_string();
-                if !value.is_empty() {
-                    goals.push(value);
-                }
+        if goals.is_empty()
+            && let Some(var) = self.db.lookup_ref(".DEFAULT_GOAL")
+        {
+            let value = var.value.trim().to_string();
+            if !value.is_empty() {
+                goals.push(value);
             }
         }
-        if goals.is_empty() {
-            if let Some(goal) = &self.db.default_goal {
-                goals.push(goal.clone());
-            }
+        if goals.is_empty()
+            && let Some(goal) = &self.db.default_goal
+        {
+            goals.push(goal.clone());
         }
         if goals.is_empty() {
             if self.used_makefiles.is_empty() {

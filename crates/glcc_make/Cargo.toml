@@ -17,3 +17,6 @@ path = "src/main.rs"
 [lib]
 name = "glcc_make"
 path = "src/lib.rs"
+
+[lints]
+workspace = true

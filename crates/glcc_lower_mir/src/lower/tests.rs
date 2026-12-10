@@ -112,10 +112,9 @@ fn optimized_pipeline_if_converts_boolean_operators() {
         let func = module.funcs.iter().find(|f| f.name == name).expect("function lowered");
         let kinds: Vec<&mir::InstKind> = func.blocks.iter().flat_map(|block| block.insts.iter()).map(|inst| &func.insts[*inst].kind).collect();
         assert!(
-            kinds.iter().any(|kind| match (expected, kind) {
-                ("and", mir::InstKind::And(..)) | ("or", mir::InstKind::Or(..)) => true,
-                _ => false,
-            }),
+            kinds
+                .iter()
+                .any(|kind| matches!((expected, kind), ("and", mir::InstKind::And(..)) | ("or", mir::InstKind::Or(..)))),
             "{name} did not become a bitwise operation:\n{dump}"
         );
         assert!(!kinds.iter().any(|kind| matches!(kind, mir::InstKind::Select { .. })), "{name} kept a select:\n{dump}");
@@ -808,7 +807,15 @@ fn lower_module_stack_alloca(src: &str) -> mir::Module {
     let tokens = fe::lexer::Lexer::new(src, &mut interner).lex_all();
     let mut parser = fe::parse::Parser::new(src, tokens, sema.arena, &mut sema, &mut interner);
     let tu = parser.parse_translation_unit();
-    lower_translation_unit_with(&sema, &interner, &tu, crate::LowerOptions { naked_in_place: true, stack_alloca: true })
+    lower_translation_unit_with(
+        &sema,
+        &interner,
+        &tu,
+        crate::LowerOptions {
+            naked_in_place: true,
+            stack_alloca: true,
+        },
+    )
 }
 
 /// `lower_module` for C2y sources.
@@ -903,7 +910,12 @@ fn gnu_inline_extern_inline_definitions_stay_local() {
     let module = lower_module("extern __inline __attribute__((__gnu_inline__)) int f(void) { return 7; } int main(void) { return f(); }");
     let f = module.funcs.iter().find(|f| f.name == "f").expect("referenced body revived");
     assert!(f.local, "the revived copy is TU-local");
-    assert_eq!(jit_run_main(lower_module("extern __inline __attribute__((__gnu_inline__)) int f(void) { return 7; } int main(void) { return f(); }")), 7);
+    assert_eq!(
+        jit_run_main(lower_module(
+            "extern __inline __attribute__((__gnu_inline__)) int f(void) { return 7; } int main(void) { return f(); }"
+        )),
+        7
+    );
 
     let module = lower_module("extern __inline __attribute__((__gnu_inline__)) int f(void) { return 7; } int main(void) { return 0; }");
     assert!(!module.funcs.iter().any(|f| f.name == "f"));
@@ -985,10 +997,7 @@ fn naked_functions_emit_asm_text_and_import() {
 /// alone.
 #[test]
 fn windows_naked_text_omits_elf_symbol_directives() {
-    let (_, text) = lower_with_asm_for(
-        "__attribute__((naked)) int f(void) { __asm__(\"ret\"); }",
-        fe::target::Target::WINDOWS_X86_64,
-    );
+    let (_, text) = lower_with_asm_for("__attribute__((naked)) int f(void) { __asm__(\"ret\"); }", fe::target::Target::WINDOWS_X86_64);
     assert!(text.contains(".globl f\n"), "{text}");
     assert!(!text.contains(".type"), "{text}");
     assert!(!text.contains(".size"), "{text}");
@@ -1263,7 +1272,14 @@ fn vla_frees_at_every_return() {
 #[test]
 fn stack_alloca_emits_dynamic_alloca_instead_of_malloc() {
     let src = "int f(int n){ char *p = __builtin_alloca(n); p[0] = 1; return p[0]; } int main(){return f(3);}";
-    let has_dyn = |m: &mir::Module| m.funcs.iter().any(|f| f.blocks.iter().flat_map(|b| b.insts.iter()).any(|i| matches!(f.insts[*i].kind, mir::InstKind::DynamicAlloca { .. })));
+    let has_dyn = |m: &mir::Module| {
+        m.funcs.iter().any(|f| {
+            f.blocks
+                .iter()
+                .flat_map(|b| b.insts.iter())
+                .any(|i| matches!(f.insts[*i].kind, mir::InstKind::DynamicAlloca { .. }))
+        })
+    };
     let heap_names = |m: &mir::Module| m.externs.iter().filter(|e| e.name == "malloc" || e.name == "free").count();
 
     let stack = lower_module_stack_alloca(src);
@@ -2048,9 +2064,7 @@ fn bitfields() {
     // precision: an `int` or `unsigned` operand keeps a 40-bit
     // field at 40 bits, while `unsigned long long` widens to 64.
     assert_eq!(
-        run_main(
-            "struct W{unsigned long long u:40;}; int main(){struct W w; w.u = 2; return (unsigned long long)(w.u - 8) == 0xfffffffffaULL;}"
-        ),
+        run_main("struct W{unsigned long long u:40;}; int main(){struct W w; w.u = 2; return (unsigned long long)(w.u - 8) == 0xfffffffffaULL;}"),
         1
     );
     assert_eq!(
@@ -2058,21 +2072,15 @@ fn bitfields() {
         1
     );
     assert_eq!(
-        run_main(
-            "struct W{unsigned long long u:40;}; int main(){struct W w; w.u = 2; return (unsigned long long)(w.u - 8ULL) == 0xfffffffffffffffaULL;}"
-        ),
+        run_main("struct W{unsigned long long u:40;}; int main(){struct W w; w.u = 2; return (unsigned long long)(w.u - 8ULL) == 0xfffffffffffffffaULL;}"),
         1
     );
     assert_eq!(
-        run_main(
-            "struct W{unsigned long long u:40;}; int main(){struct W w; w.u = 2; return ((unsigned long long)(w.u - 8)) + 8 == 0x10000000002ULL;}"
-        ),
+        run_main("struct W{unsigned long long u:40;}; int main(){struct W w; w.u = 2; return ((unsigned long long)(w.u - 8)) + 8 == 0x10000000002ULL;}"),
         1
     );
     assert_eq!(
-        run_main(
-            "struct W{unsigned long long u:40;}; int main(){struct W w; w.u = 2; unsigned int eight = 8; return (unsigned long long)(w.u - eight) == 0xfffffffffaULL;}"
-        ),
+        run_main("struct W{unsigned long long u:40;}; int main(){struct W w; w.u = 2; unsigned int eight = 8; return (unsigned long long)(w.u - eight) == 0xfffffffffaULL;}"),
         1
     );
 }
@@ -2655,7 +2663,10 @@ fn global_aggregate_initializers_convert_integer_elements() {
 
     // The neighbouring scalar and local conversions keep working.
     assert_eq!(run_main("double x = 7; int main(){ return x == 7.0 ? 0 : 1; }"), 0);
-    assert_eq!(run_main("int main(){ double a[4] = {0, 1, 2, 3}; return a[0] == 0.0 && a[1] == 1.0 && a[2] == 2.0 && a[3] == 3.0 ? 0 : 1; }"), 0);
+    assert_eq!(
+        run_main("int main(){ double a[4] = {0, 1, 2, 3}; return a[0] == 0.0 && a[1] == 1.0 && a[2] == 2.0 && a[3] == 3.0 ? 0 : 1; }"),
+        0
+    );
 }
 
 #[test]
@@ -3579,7 +3590,10 @@ fn forceinline_end_to_end_through_jit() {
     // `__forceinline` callees (including multi-block bodies) execute
     // correctly, whether or not the pass inlines them here.
     assert_eq!(run_main("__forceinline int add1(int x){return x+1;} int main(){return add1(41);}"), 42);
-    assert_eq!(run_main("__forceinline int pick(int x){if(x>0) return 1; return 0;} int main(){return pick(5)*10+pick(-3);}"), 10);
+    assert_eq!(
+        run_main("__forceinline int pick(int x){if(x>0) return 1; return 0;} int main(){return pick(5)*10+pick(-3);}"),
+        10
+    );
 }
 
 #[test]
@@ -4399,40 +4413,74 @@ fn bitint_signed_comparison_uses_the_magnitude_of_the_top_limb() {
 
 #[test]
 fn vec_add_only() {
-    assert_eq!(run_main("typedef int v4si __attribute__((vector_size(16)));\n\
-        int main(void) { v4si a = {1,2,3,4}; v4si b = {10,20,30,40}; v4si c = a + b; return c[0] + c[3] - 55; }"), 0);
+    assert_eq!(
+        run_main(
+            "typedef int v4si __attribute__((vector_size(16)));\n\
+        int main(void) { v4si a = {1,2,3,4}; v4si b = {10,20,30,40}; v4si c = a + b; return c[0] + c[3] - 55; }"
+        ),
+        0
+    );
 }
 #[test]
 fn vec_mul_only() {
-    assert_eq!(run_main("typedef int v4si __attribute__((vector_size(16)));\n\
-        int main(void) { v4si a = {1,2,3,4}; v4si b = {10,20,30,40}; v4si c = a * b; return c[2] - 90; }"), 0);
+    assert_eq!(
+        run_main(
+            "typedef int v4si __attribute__((vector_size(16)));\n\
+        int main(void) { v4si a = {1,2,3,4}; v4si b = {10,20,30,40}; v4si c = a * b; return c[2] - 90; }"
+        ),
+        0
+    );
 }
 #[test]
 fn vec_div_only() {
-    assert_eq!(run_main("typedef int v4si __attribute__((vector_size(16)));\n\
-        int main(void) { v4si a = {1,2,3,4}; v4si b = {10,20,30,40}; v4si c = b / a; return c[0] + c[3] - 20; }"), 0);
+    assert_eq!(
+        run_main(
+            "typedef int v4si __attribute__((vector_size(16)));\n\
+        int main(void) { v4si a = {1,2,3,4}; v4si b = {10,20,30,40}; v4si c = b / a; return c[0] + c[3] - 20; }"
+        ),
+        0
+    );
 }
 #[test]
 fn vec_splat_scalar() {
-    assert_eq!(run_main("typedef int v4si __attribute__((vector_size(16)));\n\
-        int main(void) { v4si a = {1,2,3,4}; v4si m = a * 2; return m[0] - 2; }"), 0);
+    assert_eq!(
+        run_main(
+            "typedef int v4si __attribute__((vector_size(16)));\n\
+        int main(void) { v4si a = {1,2,3,4}; v4si m = a * 2; return m[0] - 2; }"
+        ),
+        0
+    );
 }
 #[test]
 fn vec_scalar_first() {
-    assert_eq!(run_main("typedef int v4si __attribute__((vector_size(16)));\n\
-        int main(void) { v4si a = {1,2,3,4}; v4si n = 3 + a; return n[2] - 6; }"), 0);
+    assert_eq!(
+        run_main(
+            "typedef int v4si __attribute__((vector_size(16)));\n\
+        int main(void) { v4si a = {1,2,3,4}; v4si n = 3 + a; return n[2] - 6; }"
+        ),
+        0
+    );
 }
 #[test]
 fn vec_compound_assign() {
-    assert_eq!(run_main("typedef int v4si __attribute__((vector_size(16)));\n\
-        int main(void) { v4si c = {11,22,33,44}; v4si a = {1,2,3,4}; c += a; return c[1] - 24; }"), 0);
+    assert_eq!(
+        run_main(
+            "typedef int v4si __attribute__((vector_size(16)));\n\
+        int main(void) { v4si c = {11,22,33,44}; v4si a = {1,2,3,4}; c += a; return c[1] - 24; }"
+        ),
+        0
+    );
 }
 #[test]
 fn vec_cmp_only() {
-    assert_eq!(run_main("typedef int v4si __attribute__((vector_size(16)));\n\
-        int main(void) { v4si a = {1,6,15,8}; v4si b = {3,3,51,4}; v4si m = (a < b); return (m[0] != -1) + (m[1] != 0)*2 + (m[2] != -1)*4 + (m[3] != 0)*8; }"), 0);
+    assert_eq!(
+        run_main(
+            "typedef int v4si __attribute__((vector_size(16)));\n\
+        int main(void) { v4si a = {1,6,15,8}; v4si b = {3,3,51,4}; v4si m = (a < b); return (m[0] != -1) + (m[1] != 0)*2 + (m[2] != -1)*4 + (m[3] != 0)*8; }"
+        ),
+        0
+    );
 }
-
 
 #[test]
 fn vector_sizes_and_alignments() {
@@ -4592,17 +4640,21 @@ fn mmx_sized_integer_vector_ops() {
 #[test]
 fn vec_ret_isolate() {
     assert_eq!(
-        run_main("typedef int v4si __attribute__((vector_size(16)));\n\
+        run_main(
+            "typedef int v4si __attribute__((vector_size(16)));\n\
             v4si bump(v4si a) { return a + 1; }\n\
             int main(void) { v4si a = {1,5,3,7}; v4si m = bump(a);\n\
-            return (m[0] != 2) + (m[1] != 6)*2 + (m[2] != 4)*4 + (m[3] != 8)*8; }"),
+            return (m[0] != 2) + (m[1] != 6)*2 + (m[2] != 4)*4 + (m[3] != 8)*8; }"
+        ),
         0
     );
     assert_eq!(
-        run_main("typedef int v4si __attribute__((vector_size(16)));\n\
+        run_main(
+            "typedef int v4si __attribute__((vector_size(16)));\n\
             v4si mask(v4si a, v4si b) { return a < b; }\n\
             int main(void) { v4si a = {1,5,3,7}; v4si b = {2,2,2,8}; v4si m = mask(a, b);\n\
-            return (m[0] != -1) + (m[1] != 0)*2 + (m[2] != 0)*4 + (m[3] != -1)*8; }"),
+            return (m[0] != -1) + (m[1] != 0)*2 + (m[2] != 0)*4 + (m[3] != -1)*8; }"
+        ),
         0
     );
 }

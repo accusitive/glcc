@@ -55,12 +55,10 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
 
     let mut symbol_ids = vec![None; module.symbols.len()];
     for (i, sym) in module.symbols.iter().enumerate() {
-        if !(sym.global || sym.extern_) {
-            if !needed_locals.contains(&i) {
-                continue;
-            }
-            // Local relocation target: internal label (STB_LOCAL).
+        if !(sym.global || sym.extern_) && !needed_locals.contains(&i) {
+            continue;
         }
+        // Local relocation target: internal label (STB_LOCAL).
         let is_local = !(sym.global || sym.extern_);
         let scope = if sym.common.is_some() {
             SymbolScope::Linkage
@@ -89,8 +87,7 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
             Some((csize, calign)) => (calign, csize),
             None => (sym.value as u64, 0),
         };
-        let is_tls = sym.tls
-            || matches!(sym.sect.map(|si| &module.sections[si].flags), Some(SectionFlags::TlsData | SectionFlags::TlsBss));
+        let is_tls = sym.tls || matches!(sym.sect.map(|si| &module.sections[si].flags), Some(SectionFlags::TlsData | SectionFlags::TlsBss));
         let kind = match sym.sect.map(|si| &module.sections[si]) {
             Some(section) if section.name == ".opd" => {
                 // ELFv1 PowerPC function symbols live in `.opd` but are
@@ -154,22 +151,24 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
         };
         let r_type = if r.elf_type != 0 {
             r.elf_type
-        } else { match r.r_type {
-            0 => {
-                // x86: derived from shape (pcrel, size); the other
-                // backends set r_type explicitly during finalize.
-                if backend.object_arch() != Architecture::X86_64 {
-                    return Err(format!("relocation missing r_type (pcrel={}, size={})", r.pcrel, r.size));
+        } else {
+            match r.r_type {
+                0 => {
+                    // x86: derived from shape (pcrel, size); the other
+                    // backends set r_type explicitly during finalize.
+                    if backend.object_arch() != Architecture::X86_64 {
+                        return Err(format!("relocation missing r_type (pcrel={}, size={})", r.pcrel, r.size));
+                    }
+                    match (r.pcrel, r.size) {
+                        (true, 4) => object::elf::R_X86_64_PC32.0,
+                        (false, 8) => object::elf::R_X86_64_64.0,
+                        (false, 4) => object::elf::R_X86_64_32S.0,
+                        _ => return Err(format!("unsupported relocation (pcrel={}, size={})", r.pcrel, r.size)),
+                    }
                 }
-                match (r.pcrel, r.size) {
-                    (true, 4) => object::elf::R_X86_64_PC32.0,
-                    (false, 8) => object::elf::R_X86_64_64.0,
-                    (false, 4) => object::elf::R_X86_64_32S.0,
-                    _ => return Err(format!("unsupported relocation (pcrel={}, size={})", r.pcrel, r.size)),
-                }
+                t => t,
             }
-            t => t,
-        } };
+        };
         obj.add_relocation(
             section_ids[r.section],
             Relocation {

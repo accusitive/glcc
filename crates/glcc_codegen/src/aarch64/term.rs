@@ -164,10 +164,24 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
                                     let off = addr.disp + (i as i64) * stride as i64;
                                     let tmp = sel.alloc_vreg_class(preg.class);
                                     if preg.class == crate::machine::RegClass::Vec {
-                                        let width = if stride >= 16 { Width::W128 } else if stride >= 8 { Width::W64 } else { Width::W32 };
-                                        sel.emit(MInst::new(op_id(Op::FLoad), width, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })]));
+                                        let width = if stride >= 16 {
+                                            Width::W128
+                                        } else if stride >= 8 {
+                                            Width::W64
+                                        } else {
+                                            Width::W32
+                                        };
+                                        sel.emit(MInst::new(
+                                            op_id(Op::FLoad),
+                                            width,
+                                            smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })],
+                                        ));
                                     } else {
-                                        sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })]));
+                                        sel.emit(MInst::new(
+                                            op_id(Op::Load),
+                                            Width::W64,
+                                            smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })],
+                                        ));
                                     }
                                     ops.push(Operand::FixedReg(Reg::V(tmp), *preg));
                                 }
@@ -176,7 +190,13 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
                             RetLoc::Memory => {
                                 let sret = sel.sret_loc.expect("sret return without the entry prelude");
                                 let src = sel.mem_of(mir, v);
-                                let dst = crate::machine::MemOperand { base: Some(Reg::V(sret)), index: None, scale: 0, disp: 0, sym: None };
+                                let dst = crate::machine::MemOperand {
+                                    base: Some(Reg::V(sret)),
+                                    index: None,
+                                    scale: 0,
+                                    disp: 0,
+                                    sym: None,
+                                };
                                 copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
                                 // AAPCS64: the callee returns the
                                 // indirect-result pointer in x8.
@@ -203,7 +223,13 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
             sel.emit_branch(MInst::new(OpId::JMP, Width::W64, smallvec::smallvec![]), &[dest.index() as BlockId], &[&args]);
             true
         }
-        Terminator::CondBr { cond, then_block, else_block, then_args, else_args } => {
+        Terminator::CondBr {
+            cond,
+            then_block,
+            else_block,
+            then_args,
+            else_args,
+        } => {
             let then_args: Vec<_> = then_args.iter().map(|a| sel.value_vreg(mir, *a)).collect();
             let else_args: Vec<_> = else_args.iter().map(|a| sel.value_vreg(mir, *a)).collect();
             let then_id = then_block.index() as BlockId;
@@ -222,9 +248,7 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
             let mut sorted: Vec<(u64, Block)> = cases.iter().map(|&(v, b)| (case_bits(v, width), b)).collect();
             sorted.sort_by_key(|&(bits, _)| bits);
             match dense_range(&sorted) {
-                Some((min, max)) if matches!(width, Width::W32 | Width::W64) => {
-                    jump_table(sel, scrut, width, min, max, &sorted, default.index() as BlockId)
-                }
+                Some((min, max)) if matches!(width, Width::W32 | Width::W64) => jump_table(sel, scrut, width, min, max, &sorted, default.index() as BlockId),
                 _ => switch_tree(sel, scrut, width, &sorted, default.index() as BlockId),
             }
             true

@@ -53,7 +53,11 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     let mut target_preg = None;
     match target {
         CallTarget::Direct(sym) => {
-            ops.push(Operand::Sym(SymOperand { target: sym, reloc: crate::machine::RelocKind::Plt32, addend: 0 }));
+            ops.push(Operand::Sym(SymOperand {
+                target: sym,
+                reloc: crate::machine::RelocKind::Plt32,
+                addend: 0,
+            }));
         }
         CallTarget::Indirect(v) => {
             // The callee stays an ordinary call operand; the allocator
@@ -68,32 +72,39 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     }
     let mut gp = 0usize;
     let mut fp = 0usize;
-    let mut idx = 0usize;
     let mut reg_args: smallvec::SmallVec<[PReg; 8]> = smallvec::SmallVec::new();
     reg_args.extend(target_preg);
     let mut stack: Vec<(Value, i64, glcc_mir::Ty)> = Vec::new();
     let mut stack_off = 0i64;
     let mut sret_slot: Option<u32> = None;
-    if let Some(res) = result {
-        if matches!(sel.isa.abi().ret_loc(&sig.ret), RetLoc::Memory) {
-            let ty = mir.values[res].ty.clone();
-            let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
-            let addr_vr = sel.alloc_vreg();
-            sel.emit(MInst::new(
-                op_id(Op::Lea),
-                Width::W64,
-                smallvec::smallvec![Operand::Reg(Reg::V(addr_vr)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None })],
-            ));
-            // x8 is the indirect-result register and does not come out
-            // of the x0-x7 pool.
-            ops.push(Operand::FixedReg(Reg::V(addr_vr), PReg::gpr(regs::X8)));
-            sel.set_slot(res, slot);
-            sret_slot = Some(slot);
-        }
+    if let Some(res) = result
+        && matches!(sel.isa.abi().ret_loc(&sig.ret), RetLoc::Memory)
+    {
+        let ty = mir.values[res].ty.clone();
+        let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
+        let addr_vr = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::Lea),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(addr_vr)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::FI(slot)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None
+                })
+            ],
+        ));
+        // x8 is the indirect-result register and does not come out
+        // of the x0-x7 pool.
+        ops.push(Operand::FixedReg(Reg::V(addr_vr), PReg::gpr(regs::X8)));
+        sel.set_slot(res, slot);
+        sret_slot = Some(slot);
     }
-    for arg in args.iter() {
+    for (idx, arg) in args.iter().enumerate() {
         let ty = sig.params.get(idx).unwrap_or(&mir.values[*arg].ty).clone();
-        idx += 1;
         match sel.isa.abi().param_loc(gp, fp, &ty) {
             ParamLoc::Reg(preg) => {
                 match preg.class {
@@ -109,10 +120,25 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     sel.emit(MInst::new(
                         op_id(Op::Lea),
                         Width::W64,
-                        smallvec::smallvec![Operand::Reg(Reg::V(addr_vr)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None })],
+                        smallvec::smallvec![
+                            Operand::Reg(Reg::V(addr_vr)),
+                            Operand::Mem(crate::machine::MemOperand {
+                                base: Some(Reg::FI(slot)),
+                                index: None,
+                                scale: 0,
+                                disp: 0,
+                                sym: None
+                            })
+                        ],
                     ));
                     let src = sel.mem_of(mir, *arg);
-                    let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                    let dst = crate::machine::MemOperand {
+                        base: Some(Reg::FI(slot)),
+                        index: None,
+                        scale: 0,
+                        disp: 0,
+                        sym: None,
+                    };
                     copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
                     ops.push(Operand::Reg(Reg::V(addr_vr)));
                 } else {
@@ -129,10 +155,24 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     let off = addr.disp + (i as i64) * stride as i64;
                     let tmp = sel.alloc_vreg_class(preg.class);
                     if preg.class == crate::machine::RegClass::Vec {
-                        let width = if stride >= 16 { Width::W128 } else if stride >= 8 { Width::W64 } else { Width::W32 };
-                        sel.emit(MInst::new(op_id(Op::FLoad), width, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })]));
+                        let width = if stride >= 16 {
+                            Width::W128
+                        } else if stride >= 8 {
+                            Width::W64
+                        } else {
+                            Width::W32
+                        };
+                        sel.emit(MInst::new(
+                            op_id(Op::FLoad),
+                            width,
+                            smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })],
+                        ));
                     } else {
-                        sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })]));
+                        sel.emit(MInst::new(
+                            op_id(Op::Load),
+                            Width::W64,
+                            smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Mem(crate::machine::MemOperand { disp: off, ..addr.clone() })],
+                        ));
                     }
                     match preg.class {
                         crate::machine::RegClass::Gpr => gp = preg.hw as usize + 1,
@@ -163,7 +203,13 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
         for (arg, off, ty) in stack.iter() {
             if ty.is_aggregate() {
                 let src = sel.mem_of(mir, *arg);
-                let dst = crate::machine::MemOperand { base: Some(Reg::P(sp)), index: None, scale: 0, disp: *off, sym: None };
+                let dst = crate::machine::MemOperand {
+                    base: Some(Reg::P(sp)),
+                    index: None,
+                    scale: 0,
+                    disp: *off,
+                    sym: None,
+                };
                 copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(ty).max(1).max(8) as u64);
                 continue;
             }
@@ -177,13 +223,31 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 sel.emit(MInst::new(
                     op_id(Op::FStore),
                     width,
-                    smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::P(sp)), index: None, scale: 0, disp: *off, sym: None })],
+                    smallvec::smallvec![
+                        Operand::Reg(Reg::V(v)),
+                        Operand::Mem(crate::machine::MemOperand {
+                            base: Some(Reg::P(sp)),
+                            index: None,
+                            scale: 0,
+                            disp: *off,
+                            sym: None
+                        })
+                    ],
                 ));
             } else {
                 sel.emit(MInst::new(
                     op_id(Op::Store),
                     value_width(ty),
-                    smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(crate::machine::MemOperand { base: Some(Reg::P(sp)), index: None, scale: 0, disp: *off, sym: None })],
+                    smallvec::smallvec![
+                        Operand::Reg(Reg::V(v)),
+                        Operand::Mem(crate::machine::MemOperand {
+                            base: Some(Reg::P(sp)),
+                            index: None,
+                            scale: 0,
+                            disp: *off,
+                            sym: None
+                        })
+                    ],
                 ));
             }
         }
@@ -204,10 +268,22 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
         sel.set_slot(res, slot);
         let stride = piece_stride(&ty);
         for (i, tmp) in temps.iter().enumerate().take(n as usize) {
-            let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: (i as i64) * stride as i64, sym: None };
+            let dst = crate::machine::MemOperand {
+                base: Some(Reg::FI(slot)),
+                index: None,
+                scale: 0,
+                disp: (i as i64) * stride as i64,
+                sym: None,
+            };
             let is_vec = matches!(sel.isa.abi().ret_loc(&sig.ret), RetLoc::Regs(p, _) if p[i].class == crate::machine::RegClass::Vec);
             if is_vec {
-                let width = if stride >= 16 { Width::W128 } else if stride >= 8 { Width::W64 } else { Width::W32 };
+                let width = if stride >= 16 {
+                    Width::W128
+                } else if stride >= 8 {
+                    Width::W64
+                } else {
+                    Width::W32
+                };
                 sel.emit(MInst::new(op_id(Op::FStore), width, smallvec::smallvec![Operand::Reg(Reg::V(*tmp)), Operand::Mem(dst)]));
             } else {
                 sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(*tmp)), Operand::Mem(dst)]));

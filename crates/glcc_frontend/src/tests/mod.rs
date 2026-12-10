@@ -219,7 +219,7 @@ fn block_comment_newlines_advance_lines() {
     let mut sema = Sema::leak_for_tests();
     let mut interner = Interner::new();
     let mut parser = test_parser("/* a\nb */ x", &mut sema, &mut interner);
-    let x = parser.tokens.advance().unwrap().clone();
+    let x = *parser.tokens.advance().unwrap();
     match &x.val {
         Token::Identifier(s) => assert_eq!(parser.intern.resolve(*s).unwrap(), "x"),
         other => panic!("{other:?}"),
@@ -359,7 +359,7 @@ fn literal_metadata() {
     let mut lits = Vec::new();
     while let Some(t) = parser.tokens.advance() {
         match &t.val {
-            Token::Constant(c) => lits.push(c.clone()),
+            Token::Constant(c) => lits.push(*c),
             other => panic!("expected constant, got {other:?}"),
         }
     }
@@ -448,7 +448,7 @@ fn splice_updates_location() {
     let mut sema = Sema::leak_for_tests();
     let mut interner = Interner::new();
     let mut parser = test_parser("ab\\\ncd 1.\\\n5", &mut sema, &mut interner);
-    let ident = parser.tokens.advance().unwrap().clone();
+    let ident = *parser.tokens.advance().unwrap();
     match &ident.val {
         Token::Identifier(s) => assert_eq!(parser.intern.resolve(*s).unwrap(), "abcd"),
         other => panic!("{other:?}"),
@@ -459,7 +459,7 @@ fn splice_updates_location() {
     assert_eq!(parser.tokens.position(), 1);
     let peeked = parser.tokens.peek().expect("float should be next");
     assert_eq!((peeked.loc.ln, peeked.loc.col), (2, 3));
-    let float = parser.tokens.advance().unwrap().clone();
+    let float = *parser.tokens.advance().unwrap();
     match &float.val {
         Token::Constant(Constant::Float(x)) => {
             assert_eq!(parser.intern.resolve(x.spelling).unwrap(), "1.5");
@@ -478,16 +478,16 @@ fn splice_then_partial_consume() {
     let mut sema = Sema::leak_for_tests();
     let mut interner = Interner::new();
     let mut parser = test_parser("1+\\\nx", &mut sema, &mut interner);
-    let i = parser.tokens.advance().unwrap().clone();
+    let i = *parser.tokens.advance().unwrap();
     match &i.val {
         Token::Constant(Constant::Int(v)) => {
             assert_eq!(parser.intern.resolve(v.spelling).unwrap(), "1")
         }
         other => panic!("{other:?}"),
     }
-    let plus = parser.tokens.advance().unwrap().clone();
+    let plus = *parser.tokens.advance().unwrap();
     assert!(matches!(&plus.val, Token::Punctuator(Punctuator::Plus)));
-    let x = parser.tokens.advance().unwrap().clone();
+    let x = *parser.tokens.advance().unwrap();
     match &x.val {
         Token::Identifier(s) => assert_eq!(parser.intern.resolve(*s).unwrap(), "x"),
         other => panic!("{other:?}"),
@@ -1475,8 +1475,8 @@ fn alignof_function_takes_its_alignment_attribute() {
     parser.parse_declaration();
     parser.parse_declaration();
     let expr = parser.parse_expression();
-    let checked = parser.sema.check_expr(&expr, &parser.intern).expect("check failed");
-    assert_eq!(crate::eval::eval_const(&checked, parser.sema, &parser.intern), Some(crate::eval::Value::Int(258)));
+    let checked = parser.sema.check_expr(&expr, parser.intern).expect("check failed");
+    assert_eq!(crate::eval::eval_const(&checked, parser.sema, parser.intern), Some(crate::eval::Value::Int(258)));
 }
 
 #[test]
@@ -1650,7 +1650,7 @@ fn ptr_size_attributes_set_pointer_width() {
     // `__ptr64` is the ordinary 64-bit pointer type on this target.
     assert_eq!(parser.sema.decls[q.0 as usize].ty, ptr_ty(PtrSize::Default));
     assert_eq!(parser.sema.decls[r.0 as usize].ty, ptr_ty(PtrSize::Default));
-    let size = |id: DeclId| parser.sema.type_size(&parser.sema.decls[id.0 as usize].ty, &parser.intern);
+    let size = |id: DeclId| parser.sema.type_size(&parser.sema.decls[id.0 as usize].ty, parser.intern);
     assert_eq!(size(p), Some(4));
     assert_eq!(size(q), Some(8));
     assert_eq!(size(r), Some(8));
@@ -1690,12 +1690,10 @@ fn unaligned_leading_specifier_positions_parse() {
     // leading the declaration specifiers — as a global, a statement, a
     // parameter, a typedef'd parameter, and a cast type-name. All
     // erase to the plain pointer type.
-    let plain = |pointee| {
-        Ty::Pointer {
-            qualifiers: TypeQualifiers::empty(),
-            size: PtrSize::Default,
-            pointee: Box::new(pointee),
-        }
+    let plain = |pointee| Ty::Pointer {
+        qualifiers: TypeQualifiers::empty(),
+        size: PtrSize::Default,
+        pointee: Box::new(pointee),
     };
     for src in [
         "__unaligned int *p; _unaligned int *q;",
@@ -3020,7 +3018,7 @@ fn gnu_int128_parses() {
     let mut sema = Sema::leak_for_tests();
     let mut interner = Interner::new();
     let parser = test_parser("", &mut sema, &mut interner);
-    assert_eq!(parser.sema.type_size(&Ty::Int128, &parser.intern), Some(16));
+    assert_eq!(parser.sema.type_size(&Ty::Int128, parser.intern), Some(16));
     assert_eq!(check_with(&["typedef __signed__ __int128 __s128;", "__s128 s;"], "s + 1").ty, Ty::Int128);
 }
 
@@ -3902,7 +3900,6 @@ fn builtin_va_start_end_declare_on_call() {
 // ---- constant evaluation (see `crate::eval`) ----
 
 /// Parse one `= ...` declaration and return its stored initializer.
-
 fn checked_init(src: &str) -> Initializer<'_> {
     let mut sema = Sema::leak_for_tests();
     let mut interner = Interner::new();
@@ -4336,8 +4333,8 @@ fn long_double_constant_folding() {
         let mut parser = test_parser(src, &mut sema, &mut interner);
         let expr = parser.parse_expression();
         assert!(parser.tokens.is_empty(), "trailing tokens in {src:?}");
-        let checked = parser.sema.check_expr(&expr, &parser.intern).expect("check failed");
-        eval_const(&checked, parser.sema, &parser.intern)
+        let checked = parser.sema.check_expr(&expr, parser.intern).expect("check failed");
+        eval_const(&checked, parser.sema, parser.intern)
     }
     fn fold_f80(src: &str) -> FloatValue {
         match fold(src) {
@@ -4376,7 +4373,7 @@ fn layout_of(src: &str, tag: &str) -> (StructLayout, Interner) {
     parser.parse_translation_unit();
     let sym = parser.intern.get_or_intern(tag);
     let id = parser.sema.lookup_tag(sym).expect("tag declared");
-    let layout = parser.sema.struct_layout(id, &parser.intern).expect("layout known");
+    let layout = parser.sema.struct_layout(id, parser.intern).expect("layout known");
     (layout, interner)
 }
 
@@ -4395,7 +4392,7 @@ fn layout_of_for(src: &str, tag: &str, target: crate::target::Target) -> (Struct
     parser.parse_translation_unit();
     let sym = parser.intern.get_or_intern(tag);
     let id = parser.sema.lookup_tag(sym).expect("tag declared");
-    let layout = parser.sema.struct_layout(id, &parser.intern).expect("layout known");
+    let layout = parser.sema.struct_layout(id, parser.intern).expect("layout known");
     (layout, interner)
 }
 
@@ -4419,8 +4416,8 @@ fn type_sizes_and_aligns() {
     let mut sema = Sema::leak_for_tests();
     let mut interner = Interner::new();
     let parser = test_parser("", &mut sema, &mut interner);
-    let size = |ty: &Ty| parser.sema.type_size(ty, &parser.intern);
-    let align = |ty: &Ty| parser.sema.type_align(ty, &parser.intern);
+    let size = |ty: &Ty| parser.sema.type_size(ty, parser.intern);
+    let align = |ty: &Ty| parser.sema.type_align(ty, parser.intern);
     assert_eq!((size(&Ty::Int), align(&Ty::Int)), (Some(4), Some(4)));
     assert_eq!((size(&Ty::Char), align(&Ty::Char)), (Some(1), Some(1)));
     assert_eq!((size(&Ty::Long), align(&Ty::Long)), (Some(8), Some(8)));
@@ -4459,9 +4456,9 @@ fn layout_plain_struct() {
     parser.parse_translation_unit();
     let p = parser.intern.get_or_intern("P");
     let id = parser.sema.lookup_tag(p).unwrap();
-    let layout = parser.sema.struct_layout(id, &parser.intern).unwrap();
+    let layout = parser.sema.struct_layout(id, parser.intern).unwrap();
     assert_eq!((layout.size, layout.align), (16, 8));
-    let entries = layout_entries(&parser.intern, &layout);
+    let entries = layout_entries(parser.intern, &layout);
     assert_eq!(entries, [("a", 0, None), ("b", 4, None), ("d", 8, None)]);
 }
 
@@ -4607,10 +4604,7 @@ fn layout_probed_bitfields_gcc() {
     // A bit-field records the type-aligned block holding it (so accesses
     // never overhang the struct) and the bit index of its first bit.
     let (layout, interner) = layout_of_for("struct B { char c; int x : 3; int y : 5; char d; };", "B", target);
-    assert_eq!(
-        layout_entries(&interner, &layout),
-        [("c", 0, None), ("x", 0, Some(8)), ("y", 0, Some(11)), ("d", 2, None)]
-    );
+    assert_eq!(layout_entries(&interner, &layout), [("c", 0, None), ("x", 0, Some(8)), ("y", 0, Some(11)), ("d", 2, None)]);
     let (layout, interner) = layout_of_for("struct H { char c; int x : 9; char d; };", "H", target);
     assert_eq!(layout_entries(&interner, &layout), [("c", 0, None), ("x", 0, Some(8)), ("d", 3, None)]);
     let (layout, interner) = layout_of_for("struct N { char a : 3; int b : 3; char c; };", "N", target);
@@ -4657,10 +4651,7 @@ fn layout_probed_bitfields_ms() {
         assert_eq!((layout.size, layout.align), expected, "{src}");
     }
     let (layout, interner) = layout_of_for("struct B { char c; int x : 3; int y : 5; char d; };", "B", target);
-    assert_eq!(
-        layout_entries(&interner, &layout),
-        [("c", 0, None), ("x", 4, Some(0)), ("y", 4, Some(3)), ("d", 8, None)]
-    );
+    assert_eq!(layout_entries(&interner, &layout), [("c", 0, None), ("x", 4, Some(0)), ("y", 4, Some(3)), ("d", 8, None)]);
     let (layout, interner) = layout_of_for("struct H { char c; int x : 9; char d; };", "H", target);
     assert_eq!(layout_entries(&interner, &layout), [("c", 0, None), ("x", 4, Some(0)), ("d", 8, None)]);
     let (layout, interner) = layout_of_for("struct N { char a : 3; int b : 3; char c; };", "N", target);
@@ -4676,8 +4667,8 @@ fn layout_unknown_without_hanging() {
     parser.parse_translation_unit();
     let s = parser.intern.get_or_intern("S");
     let id = parser.sema.lookup_tag(s).unwrap();
-    assert_eq!(parser.sema.struct_layout(id, &parser.intern), None);
-    assert_eq!(parser.sema.type_size(&Ty::Struct(id), &parser.intern), None);
+    assert_eq!(parser.sema.struct_layout(id, parser.intern), None);
+    assert_eq!(parser.sema.type_size(&Ty::Struct(id), parser.intern), None);
     // ... nor do recursive types (rejected by the parser, but still
     // constructible below it — layout must not hang on them).
     let mut sema = Sema::leak_for_tests();
@@ -4713,12 +4704,12 @@ fn layout_follows_a_custom_target() {
     let mut interner = Interner::new();
     let mut parser = test_parser("struct P { char c; int x; };", &mut sema, &mut interner);
     parser.parse_translation_unit();
-    assert_eq!(parser.sema.type_size(&Ty::Int, &parser.intern), Some(2));
+    assert_eq!(parser.sema.type_size(&Ty::Int, parser.intern), Some(2));
     let p = parser.intern.get_or_intern("P");
     let id = parser.sema.lookup_tag(p).unwrap();
-    let layout = parser.sema.struct_layout(id, &parser.intern).unwrap();
+    let layout = parser.sema.struct_layout(id, parser.intern).unwrap();
     assert_eq!((layout.size, layout.align), (4, 2));
-    assert_eq!(layout_entries(&parser.intern, &layout), [("c", 0, None), ("x", 2, None)]);
+    assert_eq!(layout_entries(parser.intern, &layout), [("c", 0, None), ("x", 2, None)]);
 }
 
 #[test]
@@ -5576,7 +5567,7 @@ fn string_bytes_decode_escapes() {
             prefix: StringPrefix::None,
         },
     ];
-    assert_eq!(string_bytes(&parts, &parser.intern).unwrap(), b"a\nAb");
+    assert_eq!(string_bytes(&parts, parser.intern).unwrap(), b"a\nAb");
     let w = parser.intern.get_or_intern("L\"ab\"");
     let wide = vec![StringLiteral {
         spelling: w,
@@ -5584,7 +5575,7 @@ fn string_bytes_decode_escapes() {
     }];
     // Wide literals encode each element little-endian in its width
     // (`L` is a 4-byte `wchar_t` on Linux targets).
-    assert_eq!(string_bytes(&wide, &parser.intern).unwrap(), b"a\0\0\0b\0\0\0");
+    assert_eq!(string_bytes(&wide, parser.intern).unwrap(), b"a\0\0\0b\0\0\0");
 }
 
 #[test]
@@ -5607,11 +5598,11 @@ fn wide_literals_follow_the_target_wchar() {
 
     let win = Target::WINDOWS_X86_64.wchar();
     assert_eq!(string_elem_ty_in(&wide, win), Some(Ty::UnsignedShort));
-    assert_eq!(string_bytes_in(&wide, &parser.intern, win).unwrap(), b"a\0b\0");
+    assert_eq!(string_bytes_in(&wide, parser.intern, win).unwrap(), b"a\0b\0");
 
     let lp64 = WChar { size: 4, signed: true };
     assert_eq!(string_elem_ty_in(&wide, lp64), Some(Ty::Int));
-    assert_eq!(string_bytes_in(&wide, &parser.intern, lp64).unwrap(), b"a\0\0\0b\0\0\0");
+    assert_eq!(string_bytes_in(&wide, parser.intern, lp64).unwrap(), b"a\0\0\0b\0\0\0");
 }
 
 #[test]
@@ -5659,14 +5650,14 @@ fn non_utf8_source_bytes_survive_to_data() {
         spelling: a,
         prefix: StringPrefix::None,
     }];
-    assert_eq!(string_bytes(&parts, &parser.intern).unwrap(), b"\0\xff");
+    assert_eq!(string_bytes(&parts, parser.intern).unwrap(), b"\0\xff");
     // A real multibyte source character contributes its UTF-8 bytes.
     let b = parser.intern.get_or_intern("\"\u{4e2d}\"");
     let parts = vec![StringLiteral {
         spelling: b,
         prefix: StringPrefix::None,
     }];
-    assert_eq!(string_bytes(&parts, &parser.intern).unwrap(), "\u{4e2d}".as_bytes());
+    assert_eq!(string_bytes(&parts, parser.intern).unwrap(), "\u{4e2d}".as_bytes());
 }
 
 #[test]
@@ -5691,13 +5682,13 @@ fn string_contents_decodes() {
             prefix: StringPrefix::None,
         },
     ];
-    assert_eq!(string_contents(&parts, &parser.intern).unwrap(), "a\nAb");
+    assert_eq!(string_contents(&parts, parser.intern).unwrap(), "a\nAb");
     let w = parser.intern.get_or_intern("L\"ab\"");
     let wide = vec![StringLiteral {
         spelling: w,
         prefix: StringPrefix::L,
     }];
-    assert_eq!(string_contents(&wide, &parser.intern), None);
+    assert_eq!(string_contents(&wide, parser.intern), None);
     // High-byte escapes are lossy by construction (see
     // `string_contents` docs): C's byte 0xFF is U+00FF here.
     let h = parser.intern.get_or_intern("\"\\xff\"");
@@ -5705,7 +5696,7 @@ fn string_contents_decodes() {
         spelling: h,
         prefix: StringPrefix::None,
     }];
-    assert_eq!(string_contents(&high, &parser.intern).unwrap(), "ÿ");
+    assert_eq!(string_contents(&high, parser.intern).unwrap(), "ÿ");
 }
 
 #[test]
@@ -5720,13 +5711,13 @@ fn delimited_escapes_decode() {
         spelling: a,
         prefix: StringPrefix::None,
     }];
-    assert_eq!(string_contents(&parts, &parser.intern).unwrap(), "Hello");
+    assert_eq!(string_contents(&parts, parser.intern).unwrap(), "Hello");
     let u = parser.intern.get_or_intern("\"\\u{2021}\"");
     let parts = vec![StringLiteral {
         spelling: u,
         prefix: StringPrefix::None,
     }];
-    assert_eq!(string_contents(&parts, &parser.intern).unwrap(), "‡");
+    assert_eq!(string_contents(&parts, parser.intern).unwrap(), "‡");
 
     assert_eq!(enum_value_of("enum { N = '\\x{41}' };", "N"), 65);
     assert_eq!(enum_value_of("enum { N = '\\o{101}' };", "N"), 65);
@@ -5837,8 +5828,8 @@ fn alignof_object_takes_its_alignment_attribute() {
     parser.parse_declaration();
     parser.parse_declaration();
     let expr = parser.parse_expression();
-    let checked = parser.sema.check_expr(&expr, &parser.intern).expect("check failed");
-    assert_eq!(crate::eval::eval_const(&checked, parser.sema, &parser.intern), Some(crate::eval::Value::Int(1641)));
+    let checked = parser.sema.check_expr(&expr, parser.intern).expect("check failed");
+    assert_eq!(crate::eval::eval_const(&checked, parser.sema, parser.intern), Some(crate::eval::Value::Int(1641)));
 }
 
 #[test]
@@ -6815,12 +6806,8 @@ fn builtin_object_size_unknown_matches_gcc() {
         let src = format!("__builtin_object_size((void *)0, {ty})");
         let mut parser = test_parser(&src, &mut sema, &mut interner);
         let expr = parser.parse_expression();
-        let checked = parser.sema.check_expr(&expr, &parser.intern).expect("check failed");
-        assert_eq!(
-            eval_const(&checked, parser.sema, &parser.intern),
-            Some(Value::Int(want)),
-            "type {ty}"
-        );
+        let checked = parser.sema.check_expr(&expr, parser.intern).expect("check failed");
+        assert_eq!(eval_const(&checked, parser.sema, parser.intern), Some(Value::Int(want)), "type {ty}");
     }
 }
 
@@ -7046,13 +7033,37 @@ fn ia32_builtins_check_against_arguments() {
     assert_eq!(checked.ty, Ty::Bool);
     // The SSE3 pairs, checked against `__m128`-class spellings.
     let checked = check_with(&["typedef float v4sf __attribute__((vector_size(16)));"], "__builtin_ia32_addsubps((v4sf){0}, (v4sf){0})");
-    assert_eq!(checked.ty, Ty::Vector { elem: Box::new(Ty::Float), len: 4 });
+    assert_eq!(
+        checked.ty,
+        Ty::Vector {
+            elem: Box::new(Ty::Float),
+            len: 4
+        }
+    );
     let checked = check_with(&["typedef double v2df __attribute__((vector_size(16)));"], "__builtin_ia32_haddpd((v2df){0}, (v2df){0})");
-    assert_eq!(checked.ty, Ty::Vector { elem: Box::new(Ty::Double), len: 2 });
+    assert_eq!(
+        checked.ty,
+        Ty::Vector {
+            elem: Box::new(Ty::Double),
+            len: 2
+        }
+    );
     let checked = check_with(&["typedef float v4sf __attribute__((vector_size(16)));"], "__builtin_ia32_movsldup((v4sf){0})");
-    assert_eq!(checked.ty, Ty::Vector { elem: Box::new(Ty::Float), len: 4 });
+    assert_eq!(
+        checked.ty,
+        Ty::Vector {
+            elem: Box::new(Ty::Float),
+            len: 4
+        }
+    );
     let checked = check_with(&["char buf[16];"], "__builtin_ia32_lddqu(buf)");
-    assert_eq!(checked.ty, Ty::Vector { elem: Box::new(Ty::Char), len: 16 });
+    assert_eq!(
+        checked.ty,
+        Ty::Vector {
+            elem: Box::new(Ty::Char),
+            len: 16
+        }
+    );
     assert!(check_with_err(&["int n;"], "__builtin_ia32_addsubps((void)0)").contains("takes exactly 2 arguments"));
     assert!(check_with_err(&["int n;"], "__builtin_ia32_bsrsi()").contains("takes exactly 1 argument"));
     assert!(check_with_err(&["int n;"], "__builtin_ia32_ia32_nosuch(n)").contains("unsupported builtin"));
@@ -7721,7 +7732,7 @@ fn ternary_void_ptr_mix_composes_silently() {
         let expr = parser.parse_expression();
         let checked = parser
             .sema
-            .check_expr(&expr, &parser.intern)
+            .check_expr(&expr, parser.intern)
             .unwrap_or_else(|err| panic!("check failed for {expr_src:?}: {}", err.message));
         assert_eq!(checked.ty, *want, "for {expr_src:?}");
         assert!(
@@ -9341,14 +9352,14 @@ fn expr_precedence_and_associativity() {
     let Expr::Binary { op: BinaryOp::Add, lhs, rhs, .. } = parse_one_expr("a + b * c") else {
         panic!("additive")
     };
-    assert!(matches!(&*lhs, Expr::Ident { .. }));
-    assert!(matches!(&*rhs, Expr::Binary { op: BinaryOp::Mul, .. }));
+    assert!(matches!(lhs, Expr::Ident { .. }));
+    assert!(matches!(rhs, Expr::Binary { op: BinaryOp::Mul, .. }));
 
     // `-` associates left.
     let Expr::Binary { op: BinaryOp::Sub, lhs, .. } = parse_one_expr("a - b - c") else {
         panic!("left assoc")
     };
-    assert!(matches!(&*lhs, Expr::Binary { op: BinaryOp::Sub, .. }));
+    assert!(matches!(lhs, Expr::Binary { op: BinaryOp::Sub, .. }));
 
     // `=` associates right.
     let Expr::Assign {
@@ -9357,8 +9368,8 @@ fn expr_precedence_and_associativity() {
     else {
         panic!("right assoc")
     };
-    assert!(matches!(&*lhs, Expr::Ident { .. }));
-    assert!(matches!(&*rhs, Expr::Assign { .. }));
+    assert!(matches!(lhs, Expr::Ident { .. }));
+    assert!(matches!(rhs, Expr::Assign { .. }));
 
     // `==` binds tighter than `&&`, looser than `<`.
     let Expr::Binary { op: BinaryOp::And, .. } = parse_one_expr("a == b && c") else {
@@ -9367,14 +9378,14 @@ fn expr_precedence_and_associativity() {
     let Expr::Binary { op: BinaryOp::Eq, lhs, rhs, .. } = parse_one_expr("a < b == c > d") else {
         panic!("relational")
     };
-    assert!(matches!(&*lhs, Expr::Binary { op: BinaryOp::Lt, .. }));
-    assert!(matches!(&*rhs, Expr::Binary { op: BinaryOp::Gt, .. }));
+    assert!(matches!(lhs, Expr::Binary { op: BinaryOp::Lt, .. }));
+    assert!(matches!(rhs, Expr::Binary { op: BinaryOp::Gt, .. }));
 
     // Shifts sit between additives and relationals.
     let Expr::Binary { op: BinaryOp::Shl, lhs, .. } = parse_one_expr("a + b << c") else {
         panic!("shift")
     };
-    assert!(matches!(&*lhs, Expr::Binary { op: BinaryOp::Add, .. }));
+    assert!(matches!(lhs, Expr::Binary { op: BinaryOp::Add, .. }));
 }
 
 #[test]
@@ -9382,25 +9393,25 @@ fn expr_ternary_and_comma() {
     let Expr::Ternary { cond, then, els, .. } = parse_one_expr("a ? b : c") else {
         panic!("ternary")
     };
-    assert!(matches!(&*cond, Expr::Ident { .. }));
-    assert!(matches!(&*then, Expr::Ident { .. }));
-    assert!(matches!(&*els, Expr::Ident { .. }));
+    assert!(matches!(cond, Expr::Ident { .. }));
+    assert!(matches!(then, Expr::Ident { .. }));
+    assert!(matches!(els, Expr::Ident { .. }));
 
     // The else-branch associates right; the middle allows commas.
     let Expr::Ternary { els, .. } = parse_one_expr("a ? b : c ? d : e") else {
         panic!("right assoc ternary")
     };
-    assert!(matches!(&*els, Expr::Ternary { .. }));
+    assert!(matches!(els, Expr::Ternary { .. }));
     let Expr::Ternary { then, .. } = parse_one_expr("a ? b, c : d") else {
         panic!("comma in middle")
     };
-    assert!(matches!(&*then, Expr::Binary { op: BinaryOp::Comma, .. }));
+    assert!(matches!(then, Expr::Binary { op: BinaryOp::Comma, .. }));
 
     // Top-level commas group left.
     let Expr::Binary { op: BinaryOp::Comma, lhs, .. } = parse_one_expr("a, b") else {
         panic!("comma")
     };
-    assert!(matches!(&*lhs, Expr::Ident { .. }));
+    assert!(matches!(lhs, Expr::Ident { .. }));
 }
 
 #[test]
@@ -9419,17 +9430,17 @@ fn expr_unary_forms() {
             panic!("{src:?}")
         };
         assert_eq!(found, op);
-        assert!(matches!(&*operand, Expr::Ident { .. }));
+        assert!(matches!(operand, Expr::Ident { .. }));
     }
     // `!` binds tighter than `&&`; unary nests over casts.
     let Expr::Binary { op: BinaryOp::And, lhs, .. } = parse_one_expr("!a && b") else {
         panic!("not/and")
     };
-    assert!(matches!(&*lhs, Expr::Unary { op: UnaryOp::Not, .. }));
+    assert!(matches!(lhs, Expr::Unary { op: UnaryOp::Not, .. }));
     let Expr::Unary { op: UnaryOp::Neg, operand, .. } = parse_one_expr("-(int)x") else {
         panic!("negated cast")
     };
-    assert!(matches!(&*operand, Expr::Cast { .. }));
+    assert!(matches!(operand, Expr::Cast { .. }));
 }
 
 #[test]
@@ -9461,7 +9472,7 @@ fn expr_postfix_forms() {
 fn expr_casts_and_sizeof() {
     let Expr::Cast { ty, expr, .. } = parse_one_expr("(int)x") else { panic!("cast") };
     assert_eq!(ty, Ty::Int);
-    assert!(matches!(&*expr, Expr::Ident { .. }));
+    assert!(matches!(expr, Expr::Ident { .. }));
 
     let Expr::Cast { ty, .. } = parse_one_expr("(int *)p") else { panic!("pointer cast") };
     assert!(matches!(ty, Ty::Pointer { .. }));
@@ -9470,7 +9481,7 @@ fn expr_casts_and_sizeof() {
     let Expr::Cast { expr, .. } = parse_one_expr("(int)(float)x") else {
         panic!("chained cast")
     };
-    assert!(matches!(&*expr, Expr::Cast { .. }));
+    assert!(matches!(expr, Expr::Cast { .. }));
 
     // `(x)` groups when `x` is not a type name.
     assert!(matches!(parse_one_expr("(x)"), Expr::Ident { .. }));
@@ -9665,8 +9676,8 @@ fn init_brace_lists_and_designators() {
     };
     let [first, second] = items else { panic!("{items:?}") };
     let [Designator::Field { .. }] = first.designators else { panic!("{first:?}") };
-    assert!(matches!(&*first.init, Initializer::Expr(_)));
-    assert!(matches!(&*second.init, Initializer::List { .. }));
+    assert!(matches!(first.init, Initializer::Expr(_)));
+    assert!(matches!(second.init, Initializer::List { .. }));
 }
 
 #[test]
@@ -9876,7 +9887,7 @@ fn check_with(decls: &[&str], expr_src: &str) -> CheckedExpr<'static> {
     assert!(parser.tokens.is_empty(), "trailing tokens in {expr_src:?}");
     parser
         .sema
-        .check_expr(&expr, &parser.intern)
+        .check_expr(&expr, parser.intern)
         .unwrap_or_else(|err| panic!("check failed for {expr_src:?}: {}", err.message))
 }
 
@@ -9891,7 +9902,7 @@ fn check_with_err(decls: &[&str], expr_src: &str) -> String {
     }
     let expr = parser.parse_expression();
     assert!(parser.tokens.is_empty(), "trailing tokens in {expr_src:?}");
-    parser.sema.check_expr(&expr, &parser.intern).expect_err("checking should fail").message
+    parser.sema.check_expr(&expr, parser.intern).expect_err("checking should fail").message
 }
 
 #[test]
@@ -9929,8 +9940,8 @@ fn float16_parses_checks_and_folds() {
         let mut parser = test_parser(src, &mut sema, &mut interner);
         let expr = parser.parse_expression();
         assert!(parser.tokens.is_empty(), "trailing tokens in {src:?}");
-        let checked = parser.sema.check_expr(&expr, &parser.intern).expect("check failed");
-        eval_const(&checked, parser.sema, &parser.intern)
+        let checked = parser.sema.check_expr(&expr, parser.intern).expect("check failed");
+        eval_const(&checked, parser.sema, parser.intern)
     }
     fn half(value: Option<Value>) -> f64 {
         match value {
@@ -10008,8 +10019,8 @@ fn complex_constants_fold() {
         let mut parser = test_parser(src, &mut sema, &mut interner);
         let expr = parser.parse_expression();
         assert!(parser.tokens.is_empty(), "trailing tokens in {src:?}");
-        let checked = parser.sema.check_expr(&expr, &parser.intern).expect("check failed");
-        eval_const(&checked, parser.sema, &parser.intern)
+        let checked = parser.sema.check_expr(&expr, parser.intern).expect("check failed");
+        eval_const(&checked, parser.sema, parser.intern)
     }
     fn parts(v: Value) -> (Value, Value) {
         match v {
@@ -10474,7 +10485,7 @@ fn dump_golden() {
     let mut parser = test_parser("int g = 1; int f(int x) { int y = x + 1L; if (y) { return y; } return 0; }", &mut sema, &mut interner);
     let tu = parser.parse_translation_unit();
     assert_eq!(
-        crate::dump::dump_translation_unit(parser.sema, &parser.intern, &tu),
+        crate::dump::dump_translation_unit(parser.sema, parser.intern, &tu),
         "(var g#0 :int (int 1 :int))\n\
          (func f#2 :fn(int) -> int (block (param x#3 :int) \
          (decl (var y#4 :int (convert int (+ (convert long (ident x#3 :int) :long) (int 1L :long) :long) :int))) \
@@ -10494,7 +10505,7 @@ fn dump_control_flow_and_members() {
         &mut interner,
     );
     let tu = parser.parse_translation_unit();
-    let dump = crate::dump::dump_translation_unit(parser.sema, &parser.intern, &tu);
+    let dump = crate::dump::dump_translation_unit(parser.sema, parser.intern, &tu);
     assert!(dump.contains("(goto out)"), "{dump}");
     assert!(dump.contains("(label out (return (member (ident p#"), "{dump}");
     assert!(dump.contains("m :int)))"), "{dump}");
@@ -10822,7 +10833,7 @@ fn async_attribute_without_the_flag_is_inert() {
     let mut parser = test_parser("__attribute__((async)) int f(void); f()", &mut sema, &mut interner);
     parser.parse_external_declaration();
     let expr = parser.parse_expression();
-    let checked = parser.sema.check_expr(&expr, &parser.intern).unwrap_or_else(|err| panic!("check failed: {}", err.message));
+    let checked = parser.sema.check_expr(&expr, parser.intern).unwrap_or_else(|err| panic!("check failed: {}", err.message));
     assert_eq!(checked.ty, Ty::Int);
     assert!(sema.future_handle_of(&Ty::Int).is_none(), "no handle without the flag");
 }
@@ -10899,7 +10910,7 @@ fn async_calls_are_typed_as_future_handles() {
     let mut parser = async_parser("__attribute__((async)) int f(int x); f(1)", &mut sema, &mut interner);
     parser.parse_external_declaration();
     let expr = parser.parse_expression();
-    let checked = parser.sema.check_expr(&expr, &parser.intern).unwrap_or_else(|err| panic!("check failed: {}", err.message));
+    let checked = parser.sema.check_expr(&expr, parser.intern).unwrap_or_else(|err| panic!("check failed: {}", err.message));
     let handle = parser.sema.future_handle_of(&Ty::Int).expect("handle interned");
     assert_eq!(checked.ty, handle);
 }
@@ -10914,7 +10925,7 @@ fn await_yields_the_result_and_rejects_non_futures() {
     parser.parse_external_declaration();
     parser.sema.checking_async_fn.set(true);
     let expr = parser.parse_expression();
-    let checked = parser.sema.check_expr(&expr, &parser.intern).unwrap_or_else(|err| panic!("check failed: {}", err.message));
+    let checked = parser.sema.check_expr(&expr, parser.intern).unwrap_or_else(|err| panic!("check failed: {}", err.message));
     assert_eq!(checked.ty, Ty::Int);
     assert!(matches!(checked.kind, CheckedExprKind::Await(_)));
     parser.sema.checking_async_fn.set(false);
@@ -10925,7 +10936,7 @@ fn await_yields_the_result_and_rejects_non_futures() {
     parser.parse_external_declaration();
     parser.sema.checking_async_fn.set(true);
     let expr = parser.parse_expression();
-    let err = parser.sema.check_expr(&expr, &parser.intern).expect_err("non-futures are rejected");
+    let err = parser.sema.check_expr(&expr, parser.intern).expect_err("non-futures are rejected");
     assert!(err.message.contains("is not a future"), "{}", err.message);
 }
 
@@ -11263,7 +11274,10 @@ fn recovery_reports_lexer_parser_and_sema_errors_together() {
 #[test]
 fn undeclared_identifier_suggests_a_similar_name() {
     let diagnostics = tu_diagnostics("int main(void) { int count = 1; return cout; }");
-    let err = diagnostics.iter().find(|d| d.message.contains("undeclared identifier")).expect("an undeclared identifier error");
+    let err = diagnostics
+        .iter()
+        .find(|d| d.message.contains("undeclared identifier"))
+        .expect("an undeclared identifier error");
     assert_eq!(err.code, Some(DiagCode::UndeclaredIdentifier));
     assert!(err.helps.iter().any(|help| help == "a variable with a similar name exists: `count`"), "{:#?}", err.helps);
     assert!(err.secondary.iter().any(|label| label.message == "`count` is defined here"), "{:#?}", err.secondary);
@@ -11274,8 +11288,15 @@ fn undeclared_identifier_suggests_a_similar_name() {
 #[test]
 fn undeclared_identifier_suggests_a_name_from_a_closed_scope() {
     let diagnostics = tu_diagnostics("int main(void) { { int counter = 1; } return countor; }");
-    let err = diagnostics.iter().find(|d| d.message.contains("undeclared identifier")).expect("an undeclared identifier error");
-    assert!(err.helps.iter().any(|help| help == "an out-of-scope variable with a similar name exists: `counter`"), "{:#?}", err.helps);
+    let err = diagnostics
+        .iter()
+        .find(|d| d.message.contains("undeclared identifier"))
+        .expect("an undeclared identifier error");
+    assert!(
+        err.helps.iter().any(|help| help == "an out-of-scope variable with a similar name exists: `counter`"),
+        "{:#?}",
+        err.helps
+    );
     assert!(err.secondary.iter().any(|label| label.message == "`counter` is defined here"), "{:#?}", err.secondary);
 }
 
@@ -11318,7 +11339,10 @@ fn parse_errors_spell_tokens() {
 #[test]
 fn empty_declaration_has_a_help_suggestion() {
     let diagnostics = tu_diagnostics("int;");
-    let err = diagnostics.iter().find(|d| d.message.contains("declaration does not declare anything")).expect("a declaration error");
+    let err = diagnostics
+        .iter()
+        .find(|d| d.message.contains("declaration does not declare anything"))
+        .expect("a declaration error");
     assert_eq!(err.code, Some(DiagCode::DeclarationDoesNotDeclareAnything));
     assert!(err.helps.iter().any(|help| help.contains("add a declarator")), "{:#?}", err.helps);
 }
@@ -11332,7 +11356,10 @@ fn errors_carry_stable_codes() {
     assert_eq!(err.code, Some(DiagCode::Redefinition));
 
     let diagnostics = tu_diagnostics("int main(void) { int *p; return p + p; }");
-    let err = diagnostics.iter().find(|d| d.message.contains("invalid operands to binary operator")).expect("an operand error");
+    let err = diagnostics
+        .iter()
+        .find(|d| d.message.contains("invalid operands to binary operator"))
+        .expect("an operand error");
     assert_eq!(err.code, Some(DiagCode::InvalidBinaryOperands));
 }
 
@@ -11370,21 +11397,31 @@ fn named_address_spaces_are_erased() {
     ";
     let mut parser = test_parser(src, &mut sema, &mut interner);
     parser.parse_translation_unit();
-    assert!(!parser.has_errors(), "errors: {:?}", parser.diagnostics.borrow().iter().map(|d| d.message.clone()).collect::<Vec<_>>());
+    assert!(
+        !parser.has_errors(),
+        "errors: {:?}",
+        parser.diagnostics.borrow().iter().map(|d| d.message.clone()).collect::<Vec<_>>()
+    );
     // The plain pointer type survives wherever the qualifier appeared.
-    let ptr_i32 = Ty::Pointer { qualifiers: TypeQualifiers::empty(), size: PtrSize::Default, pointee: Box::new(Ty::Int) };
+    let ptr_i32 = Ty::Pointer {
+        qualifiers: TypeQualifiers::empty(),
+        size: PtrSize::Default,
+        pointee: Box::new(Ty::Int),
+    };
     assert_eq!(parser.sema.decls[0].ty, ptr_i32);
 }
 
 #[test]
 fn named_address_spaces_require_gnu() {
-    let mut sema = gated_sema(LangOpts { gnu: false, ..LangOpts::default() });
+    let mut sema = gated_sema(LangOpts {
+        gnu: false,
+        ..LangOpts::default()
+    });
     let mut interner = Interner::new();
     let mut parser = test_parser("int __seg_gs *p;", &mut sema, &mut interner);
     parser.parse_translation_unit();
     assert!(parser.has_errors());
 }
-
 
 // ---- prism (`-fprism`) profile tests ----
 
@@ -11399,12 +11436,7 @@ fn prism_errors(src: &str) -> Vec<String> {
     let mut parser = Parser::new(src, tokens, arena, &mut sema, &mut interner);
     let tu = parser.parse_translation_unit();
     parser.prism_validate(&tu);
-    parser
-        .diagnostics()
-        .iter()
-        .filter(|d| d.is_error())
-        .map(|d| d.message.clone())
-        .collect()
+    parser.diagnostics().iter().filter(|d| d.is_error()).map(|d| d.message.clone()).collect()
 }
 
 fn prism_ok(src: &str) {
@@ -11414,10 +11446,7 @@ fn prism_ok(src: &str) {
 
 fn prism_rejects(src: &str, expected: &str) {
     let errors = prism_errors(src);
-    assert!(
-        errors.iter().any(|e| e.contains(expected)),
-        "expected an error containing {expected:?}, got: {errors:#?}"
-    );
+    assert!(errors.iter().any(|e| e.contains(expected)), "expected an error containing {expected:?}, got: {errors:#?}");
 }
 
 const PRISM_SAMPLER: &str = "typedef struct __prism_sampler2d { unsigned int o[2]; } sampler2D;";
@@ -11476,18 +11505,12 @@ fn prism_rejects_inline_asm() {
 
 #[test]
 fn prism_rejects_sampler_abuse() {
-    prism_rejects(
-        &format!("{PRISM_SAMPLER} sampler2D a; sampler2D b = a;"),
-        "must be declared without an initializer",
-    );
+    prism_rejects(&format!("{PRISM_SAMPLER} sampler2D a; sampler2D b = a;"), "must be declared without an initializer");
     prism_rejects(
         &format!("{PRISM_SAMPLER} sampler2D a; void f(void) {{ sampler2D c; }}"),
         "samplers can only be declared at file scope",
     );
-    prism_rejects(
-        &format!("{PRISM_SAMPLER} sampler2D a; sampler2D g(void) {{ return a; }}"),
-        "samplers cannot be returned",
-    );
+    prism_rejects(&format!("{PRISM_SAMPLER} sampler2D a; sampler2D g(void) {{ return a; }}"), "samplers cannot be returned");
 }
 
 #[test]
@@ -11503,9 +11526,7 @@ fn prism_entry_point_needs_semantics() {
     ));
     // The missing-semantic case: a struct member without the attribute.
     prism_rejects(
-        &format!(
-            "{PRISM_INTERFACE} struct Bad {{ float4 pos; }}; [[prism::vertex]] struct Bad vs(struct VSIn i) {{ struct Bad o; return o; }}"
-        ),
+        &format!("{PRISM_INTERFACE} struct Bad {{ float4 pos; }}; [[prism::vertex]] struct Bad vs(struct VSIn i) {{ struct Bad o; return o; }}"),
         "needs a [[prism::semantic",
     );
 }

@@ -6,12 +6,12 @@
 use glasm::assemble::{Module as AsmModule, Reloc, Section, Symbol, Target as RelocTarget};
 use glasm::insn::SectionFlags;
 
+use crate::FRAG_LOCAL;
 use crate::frame;
 use crate::isa::{EncOut, RelocReq, TargetIsa};
 use crate::machine::{BlockId, MFunction, RelocKind, SymTarget};
 use crate::ra;
 use crate::sel;
-use crate::FRAG_LOCAL;
 
 use glcc_mir::{Const, DataReloc};
 
@@ -74,7 +74,7 @@ fn pad_nops(data: &mut Vec<u8>, isa: &'static dyn TargetIsa, align: usize) {
     };
     debug_assert_eq!(data.len() % pat.len(), 0, "fixed-width target lengths stay pattern-aligned");
     let mut i = 0;
-    while data.len() % align != 0 {
+    while !data.len().is_multiple_of(align) {
         data.push(pat[i % pat.len()]);
         i += 1;
     }
@@ -99,7 +99,16 @@ impl TextBuilder {
     }
 }
 
-pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, kernel_code_model: bool, pic: bool, want_asm: bool, asm_text: &str, opt_level: glcc_mir::OptLevel) -> Result<Emitted, String> {
+pub fn emit(
+    mir: &glcc_mir::Module,
+    isa: &'static dyn TargetIsa,
+    debug: bool,
+    kernel_code_model: bool,
+    pic: bool,
+    want_asm: bool,
+    asm_text: &str,
+    opt_level: glcc_mir::OptLevel,
+) -> Result<Emitted, String> {
     // Size levels trade alignment padding for bytes: functions and
     // loop headers pack back to back with no NOP sleds.
     let func_align: u64 = if opt_level.is_size() { 1 } else { 16 };
@@ -108,7 +117,12 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     // so skip building ~11 MB of formatted text when nobody wants it.
     let want_asm = want_asm || std::env::var_os("GLCC_NATIVE_DUMP").is_some();
     let mut asm = AsmModule {
-        sections: vec![Section { name: ".text".into(), flags: SectionFlags::Text, align: func_align, data: Vec::new() }],
+        sections: vec![Section {
+            name: ".text".into(),
+            flags: SectionFlags::Text,
+            align: func_align,
+            data: Vec::new(),
+        }],
         symbols: Vec::new(),
         relocs: Vec::new(),
     };
@@ -119,7 +133,10 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     let debug = debug && !isa.coff();
     let mut debug_info = debug.then(|| {
         let mut lowered = glcc_dwarf::LoweredDebug::new();
-        lowered.frame_base = glcc_dwarf::FrameBase::Register { register: crate::debug::frame_base_register(isa), offset: 0 };
+        lowered.frame_base = glcc_dwarf::FrameBase::Register {
+            register: crate::debug::frame_base_register(isa),
+            offset: 0,
+        };
         lowered
     });
 
@@ -211,7 +228,17 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             } else {
                 asm.sections[sect].data.push(0xCC); // int3 stub
             }
-            define_function(&mut asm, sym, func_code_syms[fi.index()], sect, start, descriptors, data_reloc64, data_reloc32, isa.descriptor_bytes());
+            define_function(
+                &mut asm,
+                sym,
+                func_code_syms[fi.index()],
+                sect,
+                start,
+                descriptors,
+                data_reloc64,
+                data_reloc32,
+                isa.descriptor_bytes(),
+            );
             continue;
         };
         if want_asm {
@@ -246,7 +273,17 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
         );
         asm.sections[sect].data.extend_from_slice(&tb.text);
         asm.relocs.append(&mut tb.out_relocs);
-        define_function(&mut asm, sym, func_code_syms[fi.index()], sect, start, descriptors, data_reloc64, data_reloc32, isa.descriptor_bytes());
+        define_function(
+            &mut asm,
+            sym,
+            func_code_syms[fi.index()],
+            sect,
+            start,
+            descriptors,
+            data_reloc64,
+            data_reloc32,
+            isa.descriptor_bytes(),
+        );
         if let Some(debug) = &mut debug_info {
             crate::debug::collect_function(debug, f, &mf, mir, tb.text.len() as u32, &tb.srclocs);
         }
@@ -289,7 +326,18 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             }
             continue;
         }
-        emit_global(&mut asm, &func_syms, &mut global_syms, &extern_syms, gi.index(), g, data_reloc64, data_reloc32, isa.big_endian(), isa.coff())?;
+        emit_global(
+            &mut asm,
+            &func_syms,
+            &mut global_syms,
+            &extern_syms,
+            gi.index(),
+            g,
+            data_reloc64,
+            data_reloc32,
+            isa.big_endian(),
+            isa.coff(),
+        )?;
     }
 
     emit_init_array(&mut asm, isa, mir, &func_syms, data_reloc64);
@@ -298,7 +346,16 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     // `link.exe` pulls the XDK runtime (and the C library whose
     // startup calls `main`) without extra command-line libraries.
     if isa.xenon() {
-        let section = ensure_section(&mut asm, ".drectve", SectionFlags::Custom { write: false, exec: false, nobits: false, align: None });
+        let section = ensure_section(
+            &mut asm,
+            ".drectve",
+            SectionFlags::Custom {
+                write: false,
+                exec: false,
+                nobits: false,
+                align: None,
+            },
+        );
         asm.sections[section].data = b"   /DEFAULTLIB:\"OLDNAMES\" /DEFAULTLIB:\"LIBCMT\" /DEFAULTLIB:\"XAPILIB\" /DEFAULTLIB:\"XBOXKRNL\" ".to_vec();
     }
 
@@ -328,7 +385,10 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     } else {
         glasm::elf::write_module_elf(&asm, isa.asm_arch())?
     };
-    Ok(Emitted { object, asm: if want_asm { printer.finish() } else { String::new() } })
+    Ok(Emitted {
+        object,
+        asm: if want_asm { printer.finish() } else { String::new() },
+    })
 }
 
 fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_mir::Func, f: &glcc_mir::Function, kernel_code_model: bool, pic: bool) -> MFunction {
@@ -361,8 +421,7 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
         eprintln!("{}", p.finish());
     }
     let dump_fn = std::env::var("GLCC_DUMP_FN").ok();
-    let dump_here = std::env::var_os("GLCC_NATIVE_DUMP").is_some()
-        && dump_fn.as_deref().is_none_or(|n| n == f.name);
+    let dump_here = std::env::var_os("GLCC_NATIVE_DUMP").is_some() && dump_fn.as_deref().is_none_or(|n| n == f.name);
     if dump_here {
         let mut p = crate::printer::Printer::new();
         p.function(&mf, isa);
@@ -441,7 +500,7 @@ fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuil
                 }
             }
             for (at, target) in out.block_refs {
-                tb.block_refs.push((inst_start + at as u32, target));
+                tb.block_refs.push((inst_start + at, target));
             }
             if let Some(base) = out.table_base {
                 for (at, target) in out.table_refs {
@@ -474,13 +533,11 @@ fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuil
                         .then(|| side_names.iter().position(|name| name == section).map(|i| side_start + i))
                         .flatten()
                 });
-                tb.relocs.push((inst_start + req.at as u32, req, side_ref));
+                tb.relocs.push((inst_start + req.at, req, side_ref));
             }
         }
     }
 }
-
-
 
 /// COFF PPCBE REFHI/REFLO relocation addresses name the whole
 /// instruction; our internal field offsets name the low halfword
@@ -545,7 +602,12 @@ fn resolve_function_refs(
                 } else {
                     SectionFlags::Rodata
                 };
-                asm.sections.push(Section { name: side.name.clone(), flags, align: 1, data: Vec::new() });
+                asm.sections.push(Section {
+                    name: side.name.clone(),
+                    flags,
+                    align: 1,
+                    data: Vec::new(),
+                });
                 asm.sections.len() - 1
             }
         };
@@ -577,8 +639,7 @@ fn resolve_function_refs(
         }
         side_layout.push((idx, base));
     }
-    let side_bases: std::collections::HashMap<&str, i64> =
-        tb.sides.iter().zip(&side_layout).map(|(side, (_, base))| (side.name.as_str(), *base)).collect();
+    let side_bases: std::collections::HashMap<&str, i64> = tb.sides.iter().zip(&side_layout).map(|(side, (_, base))| (side.name.as_str(), *base)).collect();
     let side_flags = |name: &str| {
         tb.sides
             .iter()
@@ -648,15 +709,10 @@ fn resolve_function_refs(
             // section (`__attribute__((section(...)))`) it landed in.
             let (target_sect, addend) = if section == ".text" {
                 let inst_start = *field_off as i64 - req.at as i64;
-                (
-                    func_sect,
-                    func_start as i64 + inst_start + *label + req.addend,
-                )
+                (func_sect, func_start as i64 + inst_start + *label + req.addend)
             } else {
                 let target_sect = ensure_section(asm, section, side_flags(section));
-                let base = side_ref
-                    .map(|i| side_layout[i].1)
-                    .unwrap_or_else(|| *side_bases.get(section.as_str()).unwrap_or(&0));
+                let base = side_ref.map(|i| side_layout[i].1).unwrap_or_else(|| *side_bases.get(section.as_str()).unwrap_or(&0));
                 (target_sect, base + *label + req.addend)
             };
             let field_va = (func_start + *field_off) as i64 + pair_adjust(isa, req.sym.reloc);
@@ -670,7 +726,21 @@ fn resolve_function_refs(
                 r_type,
                 elf_type: 0,
             });
-            push_pair(&mut tb.out_relocs, isa, req.sym.reloc, Reloc { section: func_sect, offset: field_va, size, pcrel, addend, target: RelocTarget::Section(target_sect), r_type, elf_type: 0 });
+            push_pair(
+                &mut tb.out_relocs,
+                isa,
+                req.sym.reloc,
+                Reloc {
+                    section: func_sect,
+                    offset: field_va,
+                    size,
+                    pcrel,
+                    addend,
+                    target: RelocTarget::Section(target_sect),
+                    r_type,
+                    elf_type: 0,
+                },
+            );
             continue;
         }
         // Descriptor targets (ELFv1/PPC64, PS3): branch fields name
@@ -741,7 +811,21 @@ fn resolve_function_refs(
             r_type,
             elf_type: 0,
         });
-        push_pair(&mut tb.out_relocs, isa, req.sym.reloc, Reloc { section: func_sect, offset: field_va, size, pcrel, addend: req.addend, target: RelocTarget::Abs, r_type, elf_type: 0 });
+        push_pair(
+            &mut tb.out_relocs,
+            isa,
+            req.sym.reloc,
+            Reloc {
+                section: func_sect,
+                offset: field_va,
+                size,
+                pcrel,
+                addend: req.addend,
+                target: RelocTarget::Abs,
+                r_type,
+                elf_type: 0,
+            },
+        );
     }
     // Inline-asm side sections: relocate fields that live in those
     // sections. Fragment-local targets are rebased to their output
@@ -749,7 +833,11 @@ fn resolve_function_refs(
     for (side_idx, (side, (idx, base))) in tb.sides.iter().zip(&side_layout).enumerate() {
         for (rel, symop) in &side.relocs {
             let (target, addend) = if let Some((section, label)) = &rel.local {
-                let target_idx = if section == ".text" { func_sect } else { ensure_section(asm, section, side_flags(section)) };
+                let target_idx = if section == ".text" {
+                    func_sect
+                } else {
+                    ensure_section(asm, section, side_flags(section))
+                };
                 let target_base = if section == ".text" {
                     func_start as i64
                 } else {
@@ -760,11 +848,7 @@ fn resolve_function_refs(
                     tb.side_groups
                         .iter()
                         .find(|(start, end)| *start <= side_idx && side_idx < *end)
-                        .and_then(|(start, end)| {
-                            (*start..*end)
-                                .find(|j| &tb.sides[*j].name == section)
-                                .map(|j| side_layout[j].1)
-                        })
+                        .and_then(|(start, end)| (*start..*end).find(|j| &tb.sides[*j].name == section).map(|j| side_layout[j].1))
                         .unwrap_or_else(|| *side_bases.get(section.as_str()).unwrap_or(&0))
                 };
                 (RelocTarget::Section(target_idx), rel.addend + label + target_base)
@@ -808,7 +892,21 @@ fn resolve_function_refs(
                 r_type,
                 elf_type: 0,
             });
-            push_pair(&mut tb.out_relocs, isa, symop.reloc, Reloc { section: *idx, offset: field_va, size, pcrel, addend, target: RelocTarget::Abs, r_type, elf_type: 0 });
+            push_pair(
+                &mut tb.out_relocs,
+                isa,
+                symop.reloc,
+                Reloc {
+                    section: *idx,
+                    offset: field_va,
+                    size,
+                    pcrel,
+                    addend,
+                    target: RelocTarget::Abs,
+                    r_type,
+                    elf_type: 0,
+                },
+            );
         }
     }
 }
@@ -986,7 +1084,12 @@ fn merge_file_scope_asm(asm: &mut AsmModule, text: &str, garch: glasm::Arch) -> 
             }
             None => {
                 sect_map.push((asm.sections.len(), 0));
-                asm.sections.push(Section { name: sec.name.clone(), flags: sec.flags.clone(), align: sec.align, data: sec.data.clone() });
+                asm.sections.push(Section {
+                    name: sec.name.clone(),
+                    flags: sec.flags.clone(),
+                    align: sec.align,
+                    data: sec.data.clone(),
+                });
             }
         }
     }
@@ -1029,11 +1132,12 @@ fn merge_file_scope_asm(asm: &mut AsmModule, text: &str, garch: glasm::Arch) -> 
                 let _ = ti;
                 return Err(format!("duplicate symbol `{}` from file-scope asm", sym.name));
             }
-        } else if !sym.defined && sym.common.is_none() {
-            if let Some(ti) = find_named(asm, &sym.name, true).or_else(|| find_named(asm, &sym.name, false)) {
-                sym_map.push(ti);
-                continue;
-            }
+        } else if !sym.defined
+            && sym.common.is_none()
+            && let Some(ti) = find_named(asm, &sym.name, true).or_else(|| find_named(asm, &sym.name, false))
+        {
+            sym_map.push(ti);
+            continue;
         }
         let row = Symbol {
             name: sym.name.clone(),
@@ -1079,17 +1183,7 @@ fn merge_file_scope_asm(asm: &mut AsmModule, text: &str, garch: glasm::Arch) -> 
     Ok(())
 }
 
-fn sym_index(
-    asm: &mut AsmModule,
-    table: &mut [Option<usize>],
-    index: usize,
-    defined: bool,
-    name: &str,
-    local: bool,
-    weak: bool,
-    extern_: bool,
-    tls: bool,
-) -> usize {
+fn sym_index(asm: &mut AsmModule, table: &mut [Option<usize>], index: usize, defined: bool, name: &str, local: bool, weak: bool, extern_: bool, tls: bool) -> usize {
     if let Some(s) = table[index] {
         return s;
     }
@@ -1223,7 +1317,12 @@ fn ensure_section(asm: &mut AsmModule, name: &str, flags: SectionFlags) -> usize
     if let Some(i) = asm.sections.iter().position(|s| s.name == name) {
         return i;
     }
-    asm.sections.push(Section { name: name.to_string(), flags, align: 1, data: Vec::new() });
+    asm.sections.push(Section {
+        name: name.to_string(),
+        flags,
+        align: 1,
+        data: Vec::new(),
+    });
     asm.sections.len() - 1
 }
 
@@ -1231,13 +1330,7 @@ fn ensure_section(asm: &mut AsmModule, name: &str, flags: SectionFlags) -> usize
 /// (see [`MFunction::refptrs`]). Each slot holds one pointer-sized
 /// relocation against the external symbol, which works whether the
 /// definition ends up in another object or in a DLL.
-fn emit_refptrs(
-    asm: &mut AsmModule,
-    named_syms: &mut NamedSyms,
-    global_syms: &[Option<usize>],
-    refptrs: &[(String, glcc_mir::Global)],
-    r_type64: u32,
-) {
+fn emit_refptrs(asm: &mut AsmModule, named_syms: &mut NamedSyms, global_syms: &[Option<usize>], refptrs: &[(String, glcc_mir::Global)], r_type64: u32) {
     if refptrs.is_empty() {
         return;
     }

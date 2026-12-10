@@ -21,8 +21,8 @@ pub(crate) mod affine;
 
 use std::collections::{HashMap, HashSet};
 
-use smallvec::smallvec;
 use smallvec::SmallVec;
+use smallvec::smallvec;
 
 use crate::ir::{Block, Def, Function, IcmpPred, Inst, InstData, InstKind, MemFlags, Terminator, Value, ValueData, remap_inst};
 use crate::pass::FunctionPass;
@@ -162,7 +162,14 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
         return None;
     }
 
-    let Terminator::CondBr { cond, then_block, else_block, then_args, else_args } = func.blocks[header].term.clone()? else {
+    let Terminator::CondBr {
+        cond,
+        then_block,
+        else_block,
+        then_args,
+        else_args,
+    } = func.blocks[header].term.clone()?
+    else {
         return None;
     };
     let (body_args, exit, exit_args, cond_continues) = if then_block == latch && else_block != latch {
@@ -197,11 +204,7 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     for (index, param) in params.iter().enumerate() {
         // The induction variable must be the first parameter: `apply`
         // builds the scalar clone's exit arguments in that order.
-        let is_iv = index == 0
-            && steps_by_one(func, *param, back_args[index])
-            && lhs == *param
-            && rhs != *param
-            && matches!(continue_pred, IcmpPred::Ult | IcmpPred::Slt);
+        let is_iv = index == 0 && steps_by_one(func, *param, back_args[index]) && lhs == *param && rhs != *param && matches!(continue_pred, IcmpPred::Ult | IcmpPred::Slt);
         if is_iv {
             if iv.is_some() {
                 return None;
@@ -283,10 +286,7 @@ fn negate(pred: IcmpPred) -> Option<IcmpPred> {
 fn steps_by_one(func: &Function, param: Value, update: Value) -> bool {
     let Def::Inst(inst) = func.values[update].def else { return false };
     match &func.insts[inst].kind {
-        InstKind::Add(a, b) => {
-            (*a == param && int_const(func, *b).is_some_and(|(_, v)| v == 1))
-                || (*b == param && int_const(func, *a).is_some_and(|(_, v)| v == 1))
-        }
+        InstKind::Add(a, b) => (*a == param && int_const(func, *b).is_some_and(|(_, v)| v == 1)) || (*b == param && int_const(func, *a).is_some_and(|(_, v)| v == 1)),
         _ => false,
     }
 }
@@ -390,7 +390,7 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
         }
         let elem_ty = func.values[*val].ty.clone();
         let es = elem_ty.size_bytes();
-        let aff = affine_of(func, *addr, shape.iv, &in_loop)?;
+        let aff = affine_of(func, *addr, shape.iv, in_loop)?;
         if aff.root.is_none() && aff.root_int.is_none() {
             return None;
         }
@@ -407,7 +407,14 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
             }
         }
         let (root, root_int, abs, obj_off) = access_parts(func, &aff)?;
-        let access = Access { root, root_int, abs_off: abs, obj_off, elem_size: es, invariant: false };
+        let access = Access {
+            root,
+            root_int,
+            abs_off: abs,
+            obj_off,
+            elem_size: es,
+            invariant: false,
+        };
         value_tree(func, shape, *val, &elem_ty, &in_loop, &mut loads, &mut trees)?;
         stores.push((access, *val));
     }
@@ -433,9 +440,7 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
     // induction update) simply don't reach the vector body; their uses
     // remap to the scalar clone. Anything with side effects must.
     for &inst in &func.blocks[shape.latch].insts {
-        if func.insts[inst].result.is_some_and(|result| trees.contains_key(&result))
-            || matches!(&func.insts[inst].kind, InstKind::Store { .. })
-        {
+        if func.insts[inst].result.is_some_and(|result| trees.contains_key(&result)) || matches!(&func.insts[inst].kind, InstKind::Store { .. }) {
             continue;
         }
         if !func.insts[inst].kind.is_pure() {
@@ -544,7 +549,15 @@ fn value_tree(func: &Function, shape: &Shape, value: Value, elem: &Ty, in_loop: 
     Some(())
 }
 
-fn build_tree(func: &Function, shape: &Shape, value: Value, elem: &Ty, in_loop: &impl Fn(Value) -> bool, loads: &mut Vec<Access>, trees: &mut HashMap<Value, VNode>) -> Option<VNode> {
+fn build_tree(
+    func: &Function,
+    shape: &Shape,
+    value: Value,
+    elem: &Ty,
+    in_loop: &impl Fn(Value) -> bool,
+    loads: &mut Vec<Access>,
+    trees: &mut HashMap<Value, VNode>,
+) -> Option<VNode> {
     let Def::Inst(inst) = func.values[value].def else {
         // The induction variable and anything else carried is off
         // limits; invariants and constants never reach here.
@@ -565,12 +578,26 @@ fn build_tree(func: &Function, shape: &Shape, value: Value, elem: &Ty, in_loop: 
             let es = elem.size_bytes();
             if aff.iv_coeff == es as i64 && aff.base_off % es as i64 == 0 {
                 let (root, root_int, abs, obj_off) = access_parts(func, &aff)?;
-                loads.push(Access { root, root_int, abs_off: abs, obj_off, elem_size: es, invariant: false });
+                loads.push(Access {
+                    root,
+                    root_int,
+                    abs_off: abs,
+                    obj_off,
+                    elem_size: es,
+                    invariant: false,
+                });
                 Some(VNode::VLoad(loads.len() - 1))
             } else if aff.iv_coeff == 0 {
                 // Invariant address: read once per vector iteration.
                 let (root, root_int, abs, obj_off) = access_parts(func, &aff)?;
-                loads.push(Access { root, root_int, abs_off: abs, obj_off, elem_size: es, invariant: true });
+                loads.push(Access {
+                    root,
+                    root_int,
+                    abs_off: abs,
+                    obj_off,
+                    elem_size: es,
+                    invariant: true,
+                });
                 Some(VNode::ILoad(loads.len() - 1))
             } else {
                 None
@@ -774,8 +801,22 @@ fn apply(func: &mut Function, plan: Plan) {
         let nn = if start_is_zero {
             match pred {
                 IcmpPred::Slt => {
-                    let pos = pre.push(InstKind::Icmp { pred: IcmpPred::Sgt, lhs: bound, rhs: zero }, Ty::Bool);
-                    pre.push(InstKind::Select { cond: pos, then_val: bound, else_val: zero }, iv_ty.clone())
+                    let pos = pre.push(
+                        InstKind::Icmp {
+                            pred: IcmpPred::Sgt,
+                            lhs: bound,
+                            rhs: zero,
+                        },
+                        Ty::Bool,
+                    );
+                    pre.push(
+                        InstKind::Select {
+                            cond: pos,
+                            then_val: bound,
+                            else_val: zero,
+                        },
+                        iv_ty.clone(),
+                    )
                 }
                 _ => bound,
             }
@@ -783,17 +824,27 @@ fn apply(func: &mut Function, plan: Plan) {
             // Trip count, clamped so a loop that never runs (bound at
             // or behind the start) vectorizes to zero iterations.
             let guard_pred = if pred == IcmpPred::Slt { IcmpPred::Sgt } else { IcmpPred::Ugt };
-            let pos = pre.push(InstKind::Icmp { pred: guard_pred, lhs: bound, rhs: start }, Ty::Bool);
+            let pos = pre.push(
+                InstKind::Icmp {
+                    pred: guard_pred,
+                    lhs: bound,
+                    rhs: start,
+                },
+                Ty::Bool,
+            );
             let diff = pre.push(InstKind::Sub(bound, start), iv_ty.clone());
-            pre.push(InstKind::Select { cond: pos, then_val: diff, else_val: zero }, iv_ty.clone())
+            pre.push(
+                InstKind::Select {
+                    cond: pos,
+                    then_val: diff,
+                    else_val: zero,
+                },
+                iv_ty.clone(),
+            )
         };
         let shift = pre.iconst(iv_bits, (log2 + unroll2 as u32) as i128);
         let vec_trip = pre.push(InstKind::LShr(nn, shift), iv_ty.clone());
-        let nn64 = if iv_bits < 64 {
-            pre.push(InstKind::Zext(nn), Ty::int(64))
-        } else {
-            nn
-        };
+        let nn64 = if iv_bits < 64 { pre.push(InstKind::Zext(nn), Ty::int(64)) } else { nn };
         let start_bytes = if start_is_zero {
             None
         } else {
@@ -835,8 +886,22 @@ fn apply(func: &mut Function, plan: Plan) {
             };
             let l_range = range(&mut pre, nn64, l);
             let l_end = plus(&mut pre, l_start, l_range);
-            let ahead = pre.push(InstKind::Icmp { pred: IcmpPred::Ule, lhs: s_end, rhs: l_start }, Ty::Bool);
-            let behind = pre.push(InstKind::Icmp { pred: IcmpPred::Ule, lhs: l_end, rhs: s_start }, Ty::Bool);
+            let ahead = pre.push(
+                InstKind::Icmp {
+                    pred: IcmpPred::Ule,
+                    lhs: s_end,
+                    rhs: l_start,
+                },
+                Ty::Bool,
+            );
+            let behind = pre.push(
+                InstKind::Icmp {
+                    pred: IcmpPred::Ule,
+                    lhs: l_end,
+                    rhs: s_start,
+                },
+                Ty::Bool,
+            );
             let cond = pre.push(InstKind::Or(ahead, behind), Ty::Bool);
             alias_ok = Some(match alias_ok {
                 Some(prev) => pre.push(InstKind::And(prev, cond), Ty::Bool),
@@ -861,7 +926,14 @@ fn apply(func: &mut Function, plan: Plan) {
 
     {
         let mut vh = Emit { func, block: vec_header };
-        let more = vh.push(InstKind::Icmp { pred: IcmpPred::Ult, lhs: vec_i, rhs: vec_trip }, Ty::Bool);
+        let more = vh.push(
+            InstKind::Icmp {
+                pred: IcmpPred::Ult,
+                lhs: vec_i,
+                rhs: vec_trip,
+            },
+            Ty::Bool,
+        );
         vh.func.blocks[vec_header].term = Some(Terminator::CondBr {
             cond: more,
             then_block: vec_body,
@@ -878,11 +950,7 @@ fn apply(func: &mut Function, plan: Plan) {
     // (exact for integer ops in modular arithmetic).
     {
         let mut vb = Emit { func, block: vec_body };
-        let vec_i64 = if iv_bits < 64 {
-            vb.push(InstKind::Zext(vec_i), Ty::int(64))
-        } else {
-            vec_i
-        };
+        let vec_i64 = if iv_bits < 64 { vb.push(InstKind::Zext(vec_i), Ty::int(64)) } else { vec_i };
         let stride = vb.iconst(64, (es64 * copies) as i128);
         let swept = vb.push(InstKind::Mul(vec_i64, stride), Ty::int(64));
         let swept = match start_bytes {
@@ -901,7 +969,11 @@ fn apply(func: &mut Function, plan: Plan) {
             for (access, val) in &stores {
                 let vector = emit_tree(&mut vb, *val, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors);
                 let addr = sweep_addr(&mut vb, &root_ints, access, swept_copy, elem.clone());
-                vb.push_unit(InstKind::Store { addr, val: vector, flags: MemFlags::plain() });
+                vb.push_unit(InstKind::Store {
+                    addr,
+                    val: vector,
+                    flags: MemFlags::plain(),
+                });
             }
             for (i, red) in reductions.iter().enumerate() {
                 let varg = emit_tree(&mut vb, red.arg, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors);
@@ -912,10 +984,7 @@ fn apply(func: &mut Function, plan: Plan) {
         let incr = vb.push(InstKind::Add(vec_i, one), iv_ty.clone());
         let mut back = smallvec![incr];
         back.extend(raccs);
-        vb.func.blocks[vec_body].term = Some(Terminator::Br {
-            dest: vec_header,
-            args: back,
-        });
+        vb.func.blocks[vec_body].term = Some(Terminator::Br { dest: vec_header, args: back });
     }
 
     {
@@ -1016,7 +1085,14 @@ fn apply(func: &mut Function, plan: Plan) {
     {
         let icmp = func.insts[original_header.insts[0]].result.expect("header test has a result");
         let mut sh = Emit { func, block: scalar_header };
-        let cond = sh.push(InstKind::Icmp { pred: raw_pred, lhs: scalar_iv, rhs: bound }, Ty::Bool);
+        let cond = sh.push(
+            InstKind::Icmp {
+                pred: raw_pred,
+                lhs: scalar_iv,
+                rhs: bound,
+            },
+            Ty::Bool,
+        );
         map.insert(icmp, cond);
         let mapped: SmallVec<[Value; 4]> = exit_args.iter().map(|v| map.get(v).copied().unwrap_or(*v)).collect();
         let term = if cond_continues {
@@ -1050,11 +1126,7 @@ fn apply(func: &mut Function, plan: Plan) {
 /// The stores' and loads' access list indexed the way `alias_pairs`
 /// refers to it.
 fn pair_access<'a>(stores: &'a [(Access, Value)], loads: &'a [Access], index: usize) -> &'a Access {
-    if index < stores.len() {
-        &stores[index].0
-    } else {
-        &loads[index - stores.len()]
-    }
+    if index < stores.len() { &stores[index].0 } else { &loads[index - stores.len()] }
 }
 
 /// Range in bytes one access covers over the whole trip: one element

@@ -354,7 +354,9 @@ fn edge_arg(func: &Function, from: Block, to: Block, i: usize) -> Option<EdgeArg
         }
         // The normal edge carries the call's result first, then
         // `normal_args`; the unwind edge carries only the payload.
-        Terminator::Invoke { sig, normal, normal_args, unwind, .. } => {
+        Terminator::Invoke {
+            sig, normal, normal_args, unwind, ..
+        } => {
             if *unwind == to {
                 return Some(EdgeArg::Opaque);
             }
@@ -611,9 +613,10 @@ fn rewrite(func: &mut Function, lattice: &[Lat], executable: &[bool]) -> bool {
         for i in 0..func.blocks[block].insts.len() {
             let inst = func.blocks[block].insts[i];
             if let Some(result) = func.insts[inst].result
-                && used[result.index()] {
-                    note_value(func, &mut map, lattice, result);
-                }
+                && used[result.index()]
+            {
+                note_value(func, &mut map, lattice, result);
+            }
         }
     }
     // Decide terminators while `lattice` still covers every operand:
@@ -621,9 +624,9 @@ fn rewrite(func: &mut Function, lattice: &[Lat], executable: &[bool]) -> bool {
     // end, so indexing it with a remapped condition would go out of
     // bounds. The arguments a fold picks are still the original values
     // and get rewritten by the same sweep.
-    for block_idx in 0..func.blocks.len() {
+    for (block_idx, &is_executable) in executable.iter().enumerate() {
         let block = Block::from_usize(block_idx);
-        if !executable[block_idx] {
+        if !is_executable {
             // Never reached: dead. Instructions stay for now so that
             // SimplifyCfg has something to delete once the sweep above
             // has replaced every use, including in the dead edges'
@@ -732,4 +735,3 @@ fn value_origin(func: &Function, v: Value) -> Option<ValueOrigin> {
 
 #[cfg(test)]
 mod tests;
-

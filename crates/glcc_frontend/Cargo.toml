@@ -19,3 +19,6 @@ std = [
     "codespan-reporting/termcolor",
     "string-interner/std",
 ]
+
+[lints]
+workspace = true

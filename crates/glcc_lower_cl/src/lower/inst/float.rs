@@ -9,18 +9,18 @@
 //! operand type and target, then all results land in the same carrier
 //! form the rest of lowering expects.
 
+use cranelift_codegen::ir::Value as ClifValue;
 use cranelift_codegen::ir::condcodes::FloatCC;
 use cranelift_codegen::ir::types;
-use cranelift_codegen::ir::Value as ClifValue;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, StackSlotData, StackSlotKind};
 use cranelift_frontend::FunctionBuilder;
 use cranelift_module::{FuncId, Module};
 
 use glcc_mir as mir;
 
+use super::super::*;
 use crate::abi::Arch;
 use crate::ty::clif_ty;
-use super::super::*;
 
 #[derive(Clone, Copy)]
 pub(super) enum FloatBinOp {
@@ -52,15 +52,7 @@ fn call_out_slot<M: Module>(builder: &mut FunctionBuilder, clif: &mut M, helper:
 }
 
 impl<'m> Body<'m> {
-    pub(super) fn emit_float_binop<M: Module>(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        clif: &mut M,
-        rt: &Rt,
-        op: FloatBinOp,
-        a: mir::Value,
-        b: mir::Value,
-    ) -> ClifValue {
+    pub(super) fn emit_float_binop<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, rt: &Rt, op: FloatBinOp, a: mir::Value, b: mir::Value) -> ClifValue {
         if self.is_f80(a) {
             let f80 = rt.f80.as_ref().expect("f80 arithmetic needs x86-64");
             let helper = match op {
@@ -105,14 +97,7 @@ impl<'m> Body<'m> {
         }
     }
 
-    pub(super) fn emit_float_unop<M: Module>(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        clif: &mut M,
-        rt: &Rt,
-        op: FloatUnOp,
-        a: mir::Value,
-    ) -> ClifValue {
+    pub(super) fn emit_float_unop<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, rt: &Rt, op: FloatUnOp, a: mir::Value) -> ClifValue {
         if self.is_f80(a) {
             let missing = match op {
                 FloatUnOp::Neg => "f80 negation needs x86-64",
@@ -171,15 +156,7 @@ impl<'m> Body<'m> {
         }
     }
 
-    pub(super) fn emit_fcmp<M: Module>(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        clif: &mut M,
-        rt: &Rt,
-        pred: mir::FcmpPred,
-        lhs: mir::Value,
-        rhs: mir::Value,
-    ) -> ClifValue {
+    pub(super) fn emit_fcmp<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, rt: &Rt, pred: mir::FcmpPred, lhs: mir::Value, rhs: mir::Value) -> ClifValue {
         if self.is_f80(lhs) {
             // Ordered comparisons through the fucomip helpers: an F128
             // fcmp would read quad fields, not x87 ones. Unordered/ordered
@@ -282,7 +259,11 @@ impl<'m> Body<'m> {
                 let src_clif = clif_ty(&src_ty).expect("int source has a Clif type");
                 let (helper, wide) = if bits <= 32 {
                     let w = if src_clif.bytes() < 4 {
-                        if unsigned { builder.ins().uextend(types::I32, x) } else { builder.ins().sextend(types::I32, x) }
+                        if unsigned {
+                            builder.ins().uextend(types::I32, x)
+                        } else {
+                            builder.ins().sextend(types::I32, x)
+                        }
                     } else {
                         x
                     };
@@ -304,12 +285,20 @@ impl<'m> Body<'m> {
             } else {
                 let src_clif = clif_ty(&src_ty).expect("int source has a Clif type");
                 let w32 = if src_clif.bytes() < 4 {
-                    if unsigned { builder.ins().uextend(types::I32, x) } else { builder.ins().sextend(types::I32, x) }
+                    if unsigned {
+                        builder.ins().uextend(types::I32, x)
+                    } else {
+                        builder.ins().sextend(types::I32, x)
+                    }
                 } else {
                     x
                 };
                 let wide = if bits <= 32 {
-                    if unsigned { builder.ins().uextend(types::I64, w32) } else { builder.ins().sextend(types::I64, w32) }
+                    if unsigned {
+                        builder.ins().uextend(types::I64, w32)
+                    } else {
+                        builder.ins().sextend(types::I64, w32)
+                    }
                 } else {
                     w32
                 };
@@ -409,14 +398,7 @@ impl<'m> Body<'m> {
         }
     }
 
-    pub(super) fn emit_fptrunc<M: Module>(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        clif: &mut M,
-        rt: &Rt,
-        a: mir::Value,
-        result_ty: &Option<mir::Ty>,
-    ) -> ClifValue {
+    pub(super) fn emit_fptrunc<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, rt: &Rt, a: mir::Value, result_ty: &Option<mir::Ty>) -> ClifValue {
         let src_ty = self.func.values[a].ty.clone();
         let dst_ty = result_ty.clone().expect("fptrunc needs a result type");
         if matches!(src_ty, mir::Ty::Float(mir::FloatKind::F80)) {
@@ -464,14 +446,7 @@ impl<'m> Body<'m> {
         }
     }
 
-    pub(super) fn emit_fpext<M: Module>(
-        &mut self,
-        builder: &mut FunctionBuilder,
-        clif: &mut M,
-        rt: &Rt,
-        a: mir::Value,
-        result_ty: &Option<mir::Ty>,
-    ) -> ClifValue {
+    pub(super) fn emit_fpext<M: Module>(&mut self, builder: &mut FunctionBuilder, clif: &mut M, rt: &Rt, a: mir::Value, result_ty: &Option<mir::Ty>) -> ClifValue {
         let dst_ty = result_ty.clone().expect("fpext needs a result type");
         if matches!(dst_ty, mir::Ty::Float(mir::FloatKind::F80)) {
             if matches!(self.func.values[a].ty, mir::Ty::Float(mir::FloatKind::F128)) {

@@ -21,7 +21,7 @@
 use glcc_mir as mir;
 
 use crate::abi::Arch;
-use crate::asm::{find_reg, mode_name, table, try_parse_constraint, ty_size, Kind};
+use crate::asm::{Kind, find_reg, mode_name, table, try_parse_constraint, ty_size};
 
 /// An asm block translated for the fork's `inline_asm` instruction.
 #[derive(Debug)]
@@ -83,16 +83,15 @@ pub fn plan(block: &mir::AsmBlock, arch: Arch, func: &mir::Function) -> Result<N
                 // clobber set (the fork reserves it with regalloc); the
                 // wrapper path needs no action — the call ABI covers
                 // caller-saved xmm.
-                if let Some(suffix) = name.strip_prefix("xmm") {
-                    if let Ok(n) = suffix.parse::<u8>() {
-                        if n < 16 {
-                            let canonical = format!("xmm{n}");
-                            if !clobbers.iter().any(|c| c == &canonical) {
-                                clobbers.push(canonical);
-                            }
-                            continue;
-                        }
+                if let Some(suffix) = name.strip_prefix("xmm")
+                    && let Ok(n) = suffix.parse::<u8>()
+                    && n < 16
+                {
+                    let canonical = format!("xmm{n}");
+                    if !clobbers.iter().any(|c| c == &canonical) {
+                        clobbers.push(canonical);
                     }
+                    continue;
                 }
                 let Some(info) = find_reg(t, name) else { continue };
                 if info.q == "rsp" || info.q == "rbp" {
@@ -119,9 +118,7 @@ pub fn plan(block: &mir::AsmBlock, arch: Arch, func: &mir::Function) -> Result<N
                 // constants only; a non-constant `"Ir"`-style alternative
                 // stays on the wrapper, which can pick the register form.
                 if !crate::asm::is_int_const(func, op.value) {
-                    return Err(
-                        "immediate operand value is not a compile-time constant".into(),
-                    );
+                    return Err("immediate operand value is not a compile-time constant".into());
                 }
             }
             Kind::Mem | Kind::Reg => {}
@@ -149,12 +146,8 @@ pub fn plan(block: &mir::AsmBlock, arch: Arch, func: &mir::Function) -> Result<N
         }
         let width = ty_size(&op.ty);
         match parsed.kind {
-            Kind::Vec if width != 16 => {
-                return Err("vector register operands must be 16 bytes".into())
-            }
-            Kind::Reg if width > 8 => {
-                return Err("register operands wider than a register are not native yet".into())
-            }
+            Kind::Vec if width != 16 => return Err("vector register operands must be 16 bytes".into()),
+            Kind::Reg if width > 8 => return Err("register operands wider than a register are not native yet".into()),
             _ => {}
         }
         constraints.push(fork_constraint(&op.constraint, &parsed)?);
@@ -216,11 +209,7 @@ pub fn plan(block: &mir::AsmBlock, arch: Arch, func: &mir::Function) -> Result<N
             probe.push_str("%r11");
             continue;
         }
-        if let Some(m) = chars
-            .peek()
-            .copied()
-            .filter(|m| matches!(m, 'b' | 'w' | 'k' | 'q' | 'h'))
-        {
+        if let Some(m) = chars.peek().copied().filter(|m| matches!(m, 'b' | 'w' | 'k' | 'q' | 'h')) {
             // %<mod>N on a high ("Q") operand renders fork-side from the
             // allocated register; stand in a width-matched register.
             chars.next();
@@ -301,11 +290,7 @@ fn fork_constraint(constraint: &str, parsed: &crate::asm::Constraint) -> Result<
             'R' => 'R',
             'i' | 'n' | 'e' => 'i',
             'm' | 'o' | 'V' => 'm',
-            _ => {
-                return Err(format!(
-                    "the constraint letter '{letter}' is not native yet"
-                ))
-            }
+            _ => return Err(format!("the constraint letter '{letter}' is not native yet")),
         };
         mapped.push(fork);
     }
@@ -352,11 +337,7 @@ fn translate_template(template: &str, operands: &[NativeOperand]) -> Result<Stri
                     out.push_str(&format!("%{modifier}{index}"));
                     continue;
                 }
-                if op.fixed.is_none()
-                    && matches!(modifier, 'k' | 'q' | 'w')
-                    && op.kind == NativeKind::Reg
-                    && op.width <= 8
-                {
+                if op.fixed.is_none() && matches!(modifier, 'k' | 'q' | 'w') && op.kind == NativeKind::Reg && op.width <= 8 {
                     // The fork renders the width-selected name of the
                     // allocated register, correct for any GPR (a 32-bit
                     // value in r11 is r11d). Fixed operands keep the
@@ -366,9 +347,9 @@ fn translate_template(template: &str, operands: &[NativeOperand]) -> Result<Stri
                     out.push_str(&format!("%{modifier}{index}"));
                     continue;
                 }
-                let fixed = op.fixed.ok_or_else(|| {
-                    "the template modifier needs a fixed-register operand (a/b/c/d/S/D) on the native path".to_string()
-                })?;
+                let fixed = op
+                    .fixed
+                    .ok_or_else(|| "the template modifier needs a fixed-register operand (a/b/c/d/S/D) on the native path".to_string())?;
                 let info = find_reg(table(Arch::X86_64), fixed).expect("fixed register is known");
                 let name = match modifier {
                     'b' => info.b,
@@ -395,10 +376,7 @@ fn translate_template(template: &str, operands: &[NativeOperand]) -> Result<Stri
                     let info = find_reg(table(Arch::X86_64), fixed).expect("fixed register is known");
                     out.push_str(&format!("%{}", mode_name(info, op.width, Arch::X86_64)));
                 } else {
-                    return Err(
-                        "register operands narrower than 8 bytes need a fixed register (a/b/c/d/S/D) on the native path"
-                            .into(),
-                    );
+                    return Err("register operands narrower than 8 bytes need a fixed register (a/b/c/d/S/D) on the native path".into());
                 }
             }
             None => return Err("bad `%` in asm template".into()),
@@ -408,9 +386,7 @@ fn translate_template(template: &str, operands: &[NativeOperand]) -> Result<Stri
 }
 
 fn operand_at(operands: &[NativeOperand], index: usize) -> Result<&NativeOperand, String> {
-    operands.get(index).ok_or_else(|| {
-        format!("asm template references operand {index} which does not exist")
-    })
+    operands.get(index).ok_or_else(|| format!("asm template references operand {index} which does not exist"))
 }
 
 fn take_operand_index(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> Result<usize, String> {
@@ -523,15 +499,10 @@ mod tests {
         // The fork renders %h from the allocated Q-class register.
         // Outputs can be "Q"; "+Q" inouts fall back (the fork cannot tie
         // a Reuse def to a register-class constraint).
-        let native = Block::new("movb %b0, %h0", 1, &["=Q"])
-            .plan(&[I32])
-            .expect("native");
+        let native = Block::new("movb %b0, %h0", 1, &["=Q"]).plan(&[I32]).expect("native");
         assert_eq!(native.template, "movb %b0, %h0");
         assert_eq!(native.constraints, ["=Q"]);
-        assert!(Block::new("addb %h0, %h0", 1, &["+Q"])
-            .plan(&[I32])
-            .unwrap_err()
-            .contains("inout \"Q\""));
+        assert!(Block::new("addb %h0, %h0", 1, &["+Q"]).plan(&[I32]).unwrap_err().contains("inout \"Q\""));
     }
 
     #[test]

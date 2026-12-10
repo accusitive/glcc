@@ -702,11 +702,7 @@ fn aggregate_leaves(ty: &mir::Ty, base: u64, out: &mut Vec<(u64, u64, LeafClass)
         // A vector nested in a composite votes SSE for float lanes,
         // INTEGER for integer lanes (SysV eightbyte classes); other
         // targets' composite rules consume the same vote.
-        mir::Ty::Vector { elem, .. } => out.push((
-            base,
-            ty.size_bytes(),
-            if matches!(**elem, mir::Ty::Float(_)) { LeafClass::Sse } else { LeafClass::Int },
-        )),
+        mir::Ty::Vector { elem, .. } => out.push((base, ty.size_bytes(), if matches!(**elem, mir::Ty::Float(_)) { LeafClass::Sse } else { LeafClass::Int })),
         mir::Ty::Array { elem, len } => {
             let stride = elem.size_bytes();
             for i in 0..*len {
@@ -776,10 +772,9 @@ fn x86_aggregate(ty: &mir::Ty, size: u64, counters: &mut Counters) -> ValueClass
         if *class == LeafClass::Memory || *class == LeafClass::Quad {
             return ValueClass::Stack { bytes: size.next_multiple_of(8) };
         }
-        for i in 0..n {
+        for (i, slot) in classes.iter_mut().enumerate() {
             let start = (i * 8) as u64;
             if *off < start + 8 && off + len > start {
-                let slot = &mut classes[i];
                 // INTEGER wins ties inside one eightbyte.
                 if *class == LeafClass::Int || slot.is_none() {
                     *slot = Some(*class);
@@ -1616,9 +1611,7 @@ fn riscv_overflow_base(builder: &mut cranelift_frontend::FunctionBuilder, layout
 /// where the caller's anonymous stack area begins. Shared by the
 /// prelude and the RISC-V walking cursor, which must agree on it.
 fn overflow_skip(layout: &SigLayout, gp_regs: usize, fp_regs: usize) -> i64 {
-    layout.named_gp.saturating_sub(gp_regs) as i64 * 8
-        + layout.named_fp.saturating_sub(fp_regs) as i64 * 8
-        + layout.named_stack_bytes as i64
+    layout.named_gp.saturating_sub(gp_regs) as i64 * 8 + layout.named_fp.saturating_sub(fp_regs) as i64 * 8 + layout.named_stack_bytes as i64
 }
 
 /// Redirect a RISC-V walking `va_list` to the overflow area when the
@@ -1697,4 +1690,3 @@ pub fn emit_va_copy(target: Target, builder: &mut cranelift_frontend::FunctionBu
 
 #[cfg(test)]
 mod tests;
-

@@ -124,7 +124,7 @@ impl Ty {
     /// into 4-wide registers.
     pub fn vector_shape(elem: Ty, lanes: u32) -> Self {
         match (&elem, lanes) {
-            (Ty::Float(FloatKind::F32), 2 | 3 | 4) | (Ty::Int { bits: 32 }, 2 | 3 | 4) => {}
+            (Ty::Float(FloatKind::F32), 2..=4) | (Ty::Int { bits: 32 }, 2..=4) => {}
             _ => panic!("prism vector shapes are 2/3/4 lanes of f32 or i32, got {lanes} x {elem:?}"),
         }
         Ty::Vector { elem: Box::new(elem), lanes }
@@ -175,9 +175,7 @@ impl Ty {
             panic!("limb type of a non-wide integer");
         };
         let remaining = bits - index * LIMB_BITS;
-        Ty::Int {
-            bits: remaining.min(LIMB_BITS),
-        }
+        Ty::Int { bits: remaining.min(LIMB_BITS) }
     }
 
     pub fn is_scalar(&self) -> bool {
@@ -224,7 +222,12 @@ pub struct Signature {
 
 impl Signature {
     pub fn new(params: Vec<Ty>, ret: Ty) -> Self {
-        Signature { params, ret, variadic: false, sret: false }
+        Signature {
+            params,
+            ret,
+            variadic: false,
+            sret: false,
+        }
     }
 
     /// One step of a GEP through this type: field selection into structs,
@@ -317,4 +320,3 @@ pub fn gep_index_operands(idx: &[GepIndex]) -> SmallVec<[super::ir::Value; 4]> {
 
 #[cfg(test)]
 mod tests;
-

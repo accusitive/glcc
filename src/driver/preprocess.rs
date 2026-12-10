@@ -9,8 +9,8 @@ use glcc_frontend::target::Os;
 
 use super::edg::cpp_preprocess_text;
 use super::env::{find_glcc_include_dir, preprocessor};
-use super::job::{has_compilable, warn_unused_link_inputs, Job, Lang, OrderItem};
-use super::process::{emit_output, emit_stdout, fail, fmt_cmd, run_cmd, stem_of, Ctx, Outcome};
+use super::job::{Job, Lang, OrderItem, has_compilable, warn_unused_link_inputs};
+use super::process::{Ctx, Outcome, emit_output, emit_stdout, fail, fmt_cmd, run_cmd, stem_of};
 
 /// Whether the native `glcc_pp` preprocessor is in effect for `job`:
 /// `--pp=native|clang` wins when given. Otherwise the native
@@ -120,20 +120,15 @@ fn native_depfile(job: &Job, input: &OsStr, target: &OsStr) -> Outcome<String> {
     let (opts, sys_start) = native_pp_opts(job, input)?;
     let bytes = std::fs::read(input).map_err(|e| fail(format!("cannot read '{}': {e}", Path::new(input).display())))?;
     let text = decode_source(&bytes);
-    let (_, warnings, deps) = glcc_pp::preprocess_with_all(&text, &input.to_string_lossy(), &opts)
-        .map_err(|e| fail(format!("preprocessing '{}' failed:\n{e}", Path::new(input).display())))?;
+    let (_, warnings, deps) =
+        glcc_pp::preprocess_with_all(&text, &input.to_string_lossy(), &opts).map_err(|e| fail(format!("preprocessing '{}' failed:\n{e}", Path::new(input).display())))?;
     for warning in warnings {
         eprintln!("{warning}");
     }
     let sys_dirs = &opts.include_paths[sys_start..];
     let deps: Vec<String> = deps
         .iter()
-        .filter(|d| {
-            if job.deps_sys_excluded && sys_dirs.iter().any(|s| d.starts_with(s)) {
-                return false;
-            }
-            true
-        })
+        .filter(|d| !(job.deps_sys_excluded && sys_dirs.iter().any(|s| d.starts_with(s))))
         .map(|d| d.display().to_string().replace(' ', "\\ "))
         .collect();
     let mut out = format!("{}:", target.to_string_lossy());
@@ -262,9 +257,10 @@ pub(crate) fn run_depgen(ctx: &Ctx, job: &Job, units: &[(OsString, Option<OsStri
         let prog = preprocessor();
         let out = run_cmd(ctx, &prog, &args).map_err(|e| fail(format!("cannot run preprocessor: {e}")))?;
         if let Some(out) = out
-            && !out.status.success() {
-                return Err(fail(format!("dependency generation failed:\n{}", String::from_utf8_lossy(&out.stderr).trim_end())));
-            }
+            && !out.status.success()
+        {
+            return Err(fail(format!("dependency generation failed:\n{}", String::from_utf8_lossy(&out.stderr).trim_end())));
+        }
         return Ok(());
     }
     for (input, obj) in units {
@@ -307,9 +303,10 @@ pub(crate) fn run_depgen(ctx: &Ctx, job: &Job, units: &[(OsString, Option<OsStri
         let prog = preprocessor();
         let out = run_cmd(ctx, &prog, &args).map_err(|e| fail(format!("cannot run preprocessor: {e}")))?;
         if let Some(out) = out
-            && !out.status.success() {
-                return Err(fail(format!("dependency generation failed:\n{}", String::from_utf8_lossy(&out.stderr).trim_end())));
-            }
+            && !out.status.success()
+        {
+            return Err(fail(format!("dependency generation failed:\n{}", String::from_utf8_lossy(&out.stderr).trim_end())));
+        }
     }
     Ok(())
 }
@@ -342,7 +339,7 @@ pub(crate) fn do_preprocess(ctx: &Ctx, job: &Job) -> Outcome<()> {
                 Lang::Cpp | Lang::EdgC => {
                     let text = cpp_preprocess_text(job, input)?;
                     combined.extend(text.into_bytes())
-                },
+                }
                 _ => combined.extend(run_preprocess(ctx, job, &input.path)?),
             }
         }
@@ -422,4 +419,3 @@ pub(crate) fn do_deps(ctx: &Ctx, job: &Job) -> Outcome<()> {
         _ => emit_stdout(&out.stdout),
     }
 }
-

@@ -323,10 +323,7 @@ fn main() {
             // long-double mantissa (the x87 shape). AAPCS64 long double
             // is IEEE binary128, so conversions of negated literals went
             // through the x87 path and kept only the low 10 bytes.
-            defs.insert(
-                "TARG_LDBL_MANT_DIG_linux_aarch64".to_string(),
-                Some("113".to_string()),
-            );
+            defs.insert("TARG_LDBL_MANT_DIG_linux_aarch64".to_string(), Some("113".to_string()));
         }
     }
 
@@ -370,10 +367,7 @@ fn main() {
     // EDG's own IL structs agree between a glcpp-compiled front end and a
     // host-compiled bridge (the stage2 bootstrap depends on that).
     defs.insert("TARG_MICROSOFT_BIT_FIELD_ALLOCATION_win64".to_string(), Some("1".to_string()));
-    defs.insert(
-        "TARG_UNNAMED_BIT_FIELD_AFFECTS_STRUCT_ALIGNMENT_win64".to_string(),
-        Some("1".to_string()),
-    );
+    defs.insert("TARG_UNNAMED_BIT_FIELD_AFFECTS_STRUCT_ALIGNMENT_win64".to_string(), Some("1".to_string()));
     defs.insert("TARG_ZERO_WIDTH_BIT_FIELD_ALIGNMENT_win64".to_string(), Some("(-1)".to_string()));
 
     //In-process front end: EDG_MAIN returns the status and cleans up IL
@@ -393,10 +387,7 @@ fn main() {
     //walk the preserved object-lifetime information for cleanups. The
     //C-generating back end cannot handle that form, so it re-enables the
     //portable lowering below via its own -D (see cgen_build).
-    defs.insert(
-        "DO_FULL_PORTABLE_EH_LOWERING".to_string(),
-        Some("FALSE".to_string()),
-    );
+    defs.insert("DO_FULL_PORTABLE_EH_LOWERING".to_string(), Some("FALSE".to_string()));
     //EDG's minimal inliner requires the portable setjmp EH lowering
     //(`inline.c` has a #error otherwise) and the MIR back end does its
     //own inlining on MIR, so turn the front-end inliner off for the
@@ -559,7 +550,11 @@ fn main() {
         // not functional until a second portable-mode front end exists.
         let mut cgen_build = cc::Build::new();
         configure(&mut cgen_build, msvc);
-        cgen_build.include(&compiler_src).include(&out_dir).define("USE_CMAKE_DEFINES", None).define("back_end", Some("c_gen_be_back_end"));
+        cgen_build
+            .include(&compiler_src)
+            .include(&out_dir)
+            .define("USE_CMAKE_DEFINES", None)
+            .define("back_end", Some("c_gen_be_back_end"));
         if !use_header {
             for (k, v) in &defs {
                 // The C-generating back end requires the portable setjmp
@@ -599,8 +594,7 @@ fn main() {
     // to every downstream link automatically.
     let lib_src = workspace_root.join("edg/lib_src");
     println!("cargo:rerun-if-changed={}", lib_src.display());
-    let x86_linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
-        && matches!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64") | Ok("x86"));
+    let x86_linux = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") && matches!(env::var("CARGO_CFG_TARGET_ARCH").as_deref(), Ok("x86_64") | Ok("x86"));
     if x86_linux {
         // cpfe self-hosts its runtime (EDG compiles lib_src with itself),
         // so drive EDG's cmake target: configure once with the same preset
@@ -628,18 +622,11 @@ fn main() {
         let built = edg_build.join("lib_linux_x86_64/libC.a");
         let staged = out_dir.join("libC.a");
         let newest_input = newest_mtime(&lib_src);
-        let staged_fresh =
-            staged.exists() && mtime(&staged).is_some_and(|o| newest_input.is_none_or(|i| o >= i)) && built.exists();
+        let staged_fresh = staged.exists() && mtime(&staged).is_some_and(|o| newest_input.is_none_or(|i| o >= i)) && built.exists();
         if !staged_fresh {
             let jobs = std::thread::available_parallelism().map(|n| n.get().to_string()).unwrap_or_else(|_| "4".to_string());
             let mut build = Command::new("cmake");
-            build
-                .arg("--build")
-                .arg(&edg_build)
-                .arg("--target")
-                .arg("edg-cpp-rt-linux_x86_64")
-                .arg("-j")
-                .arg(jobs);
+            build.arg("--build").arg(&edg_build).arg("--target").arg("edg-cpp-rt-linux_x86_64").arg("-j").arg(jobs);
             if let Some(v) = &gcc_version {
                 build.env("EDG_GCC_VER_SCRAPE", v);
             }
@@ -727,15 +714,49 @@ fn build_mk_errinfo(out_dir: &Path, compiler_src: &Path, msvc: bool, defs: &BTre
 /// this script generates); keep in sync with the EDG checkout.
 fn build_runtime_with_host_cc(out_dir: &Path, lib_src: &Path, workspace_root: &Path, msvc: bool) {
     const SOURCES: &[&str] = &[
-        "array_del", "array_del_aligned", "array_new", "array_new_aligned",
-        "array_nodel", "array_nodel_aligned", "array_nonew", "array_nonew_aligned",
-        "del_virt", "delete", "delete_aligned", "delnothrow", "delnothrow_aligned",
-        "dtor_list", "edg_exit", "eh_util", "error", "exit", "guard", "main",
-        "memzero", "munch_ctors", "munch_dtors", "new", "new_aligned",
-        "newhandler", "newnothrow", "newnothrow_aligned", "pure_virt", "rtti",
-        "set_new", "sized_array_del", "sized_array_del_aligned", "sized_del",
-        "sized_del_aligned", "static_init", "stdexcept", "thread_dtor", "throw",
-        "vars", "vec_cctor", "vec_newdel", "vla_alloc",
+        "array_del",
+        "array_del_aligned",
+        "array_new",
+        "array_new_aligned",
+        "array_nodel",
+        "array_nodel_aligned",
+        "array_nonew",
+        "array_nonew_aligned",
+        "del_virt",
+        "delete",
+        "delete_aligned",
+        "delnothrow",
+        "delnothrow_aligned",
+        "dtor_list",
+        "edg_exit",
+        "eh_util",
+        "error",
+        "exit",
+        "guard",
+        "main",
+        "memzero",
+        "munch_ctors",
+        "munch_dtors",
+        "new",
+        "new_aligned",
+        "newhandler",
+        "newnothrow",
+        "newnothrow_aligned",
+        "pure_virt",
+        "rtti",
+        "set_new",
+        "sized_array_del",
+        "sized_array_del_aligned",
+        "sized_del",
+        "sized_del_aligned",
+        "static_init",
+        "stdexcept",
+        "thread_dtor",
+        "throw",
+        "vars",
+        "vec_cctor",
+        "vec_newdel",
+        "vla_alloc",
     ];
     const PREDEFINES: &[(&str, &str)] = &[
         ("__EDG_RUNTIME_USES_NAMESPACES", "1"),
@@ -813,11 +834,7 @@ fn build_runtime_with_host_cc(out_dir: &Path, lib_src: &Path, workspace_root: &P
     let eh_util_path = scratch.join("eh_util.c");
     write_if_changed(&eh_util_path, patched.as_bytes());
     for s in SOURCES {
-        build.file(if *s == "eh_util" {
-            eh_util_path.clone()
-        } else {
-            lib_src.join(format!("{s}.c"))
-        });
+        build.file(if *s == "eh_util" { eh_util_path.clone() } else { lib_src.join(format!("{s}.c")) });
     }
     build.compile("C");
 }

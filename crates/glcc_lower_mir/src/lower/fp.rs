@@ -367,7 +367,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
 
     /// The exact sum/difference/product of two 64-bit-limb values,
     /// returned as `(low, high)` limbs.
-    fn overflow_arith(&self, func: &mut mir::Function, frame: &mut Frame, op: &fe::check::OverflowOp, a: (mir::Value, mir::Value), b: (mir::Value, mir::Value)) -> (mir::Value, mir::Value) {
+    fn overflow_arith(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        op: &fe::check::OverflowOp,
+        a: (mir::Value, mir::Value),
+        b: (mir::Value, mir::Value),
+    ) -> (mir::Value, mir::Value) {
         let i64_ty = mir::Ty::int(64);
         let (a_lo, a_hi) = a;
         let (b_lo, b_hi) = b;
@@ -486,11 +493,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 fe::check::OverflowOp::Sub => self.emit(func, frame, mir::InstKind::Sub(a, b), wide.clone()),
                 fe::check::OverflowOp::Mul => self.emit(func, frame, mir::InstKind::Mul(a, b), wide.clone()),
             };
-            let unsigned_product = matches!(op, fe::check::OverflowOp::Mul)
-                && !is_signed(&lhs.ty, self.sema)
-                && !is_signed(&rhs.ty, self.sema)
-                && lhs_bits == 64
-                && rhs_bits == 64;
+            let unsigned_product = matches!(op, fe::check::OverflowOp::Mul) && !is_signed(&lhs.ty, self.sema) && !is_signed(&rhs.ty, self.sema) && lhs_bits == 64 && rhs_bits == 64;
             let overflow = if unsigned_product {
                 // A non-negative exact u128: only the result type's
                 // maximum can be exceeded, compared unsigned because the
@@ -533,5 +536,4 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         self.store(func, frame, addr, stored, false);
         self.convert_bool(func, frame, overflow, mir_ty)
     }
-
 }

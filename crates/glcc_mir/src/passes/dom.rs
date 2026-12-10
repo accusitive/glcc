@@ -54,10 +54,11 @@ impl DomInfo {
                     });
                 }
                 if let Some(new) = new
-                    && idom[block.index()] != Some(new) {
-                        idom[block.index()] = Some(new);
-                        changed = true;
-                    }
+                    && idom[block.index()] != Some(new)
+                {
+                    idom[block.index()] = Some(new);
+                    changed = true;
+                }
             }
         }
 

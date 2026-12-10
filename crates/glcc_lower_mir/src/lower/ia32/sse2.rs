@@ -34,12 +34,27 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let a = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
                 let b = self.expr_value(module, func, frame, funcs, externs, globals, &args[1]);
                 let f64 = mir::Ty::Float(mir::FloatKind::F64);
-                let v2f = mir::Ty::Vector { elem: Box::new(f64.clone()), lanes: 2 };
+                let v2f = mir::Ty::Vector {
+                    elem: Box::new(f64.clone()),
+                    lanes: 2,
+                };
                 if matches!(op, fe::check::SsOp::Min | fe::check::SsOp::Max) {
                     let pred = if matches!(op, fe::check::SsOp::Min) { mir::FcmpPred::Lt } else { mir::FcmpPred::Gt };
-                    let i64x2 = mir::Ty::Vector { elem: Box::new(mir::Ty::int(64)), lanes: 2 };
+                    let i64x2 = mir::Ty::Vector {
+                        elem: Box::new(mir::Ty::int(64)),
+                        lanes: 2,
+                    };
                     let test = self.emit(func, frame, mir::InstKind::Fcmp { pred, lhs: a, rhs: b }, i64x2);
-                    return self.emit(func, frame, mir::InstKind::Select { cond: test, then_val: a, else_val: b }, v2f);
+                    return self.emit(
+                        func,
+                        frame,
+                        mir::InstKind::Select {
+                            cond: test,
+                            then_val: a,
+                            else_val: b,
+                        },
+                        v2f,
+                    );
                 }
                 let kind = match op {
                     fe::check::SsOp::Add => mir::InstKind::FAdd(a, b),
@@ -53,10 +68,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::Ia32Op::CmpPd { ps, pred } => {
                 let a = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
                 let b = self.expr_value(module, func, frame, funcs, externs, globals, &args[1]);
-                let i64x2 = mir::Ty::Vector { elem: Box::new(mir::Ty::int(64)), lanes: 2 };
+                let i64x2 = mir::Ty::Vector {
+                    elem: Box::new(mir::Ty::int(64)),
+                    lanes: 2,
+                };
                 let mask = self.float_mask(func, frame, *pred, a, b, &i64x2);
                 if *ps {
-                    let v2si_mask = fe::parse::Ty::Vector { elem: Box::new(fe::parse::Ty::LongLong), len: 2 };
+                    let v2si_mask = fe::parse::Ty::Vector {
+                        elem: Box::new(fe::parse::Ty::LongLong),
+                        len: 2,
+                    };
                     return self.convert(func, frame, mask, &v2si_mask, fe_ty);
                 }
                 let m0 = self.emit(func, frame, mir::InstKind::ExtractLane { vec: mask, lane: 0 }, mir::Ty::int(64));
@@ -150,8 +171,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let lane = if *high { 1 } else { 0 };
                 let x = self.emit(func, frame, mir::InstKind::ExtractLane { vec: a, lane }, f64);
                 self.store(func, frame, p, x, false);
-                let undef = self.undef_value(func, mir::Ty::Void);
-                undef
+
+                self.undef_value(func, mir::Ty::Void)
             }
             fe::check::Ia32Op::MovSd => {
                 let a = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
@@ -211,13 +232,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let reg = if *width == 4 { "eax" } else { "rax" };
                 let a_slot = self.alloca(func, frame, lower_ty(&args[0].ty, self.sema, self.interner));
                 self.store(func, frame, a_slot, a, false);
-                let out = self.asm_result_in_rax(
-                    func,
-                    frame,
-                    &format!("cvtsd2si %1, %%{reg}"),
-                    vec![],
-                    vec![asm_operand(a_slot, "m", mir::Ty::int(128))],
-                );
+                let out = self.asm_result_in_rax(func, frame, &format!("cvtsd2si %1, %%{reg}"), vec![], vec![asm_operand(a_slot, "m", mir::Ty::int(128))]);
                 self.convert(func, frame, out, &fe::parse::Ty::LongLong, fe_ty)
             }
             fe::check::Ia32Op::CvtPd2Ps => {
@@ -281,7 +296,10 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::Ia32Op::CvtPd2Pi { truncate } => {
                 let a = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
                 let f64 = mir::Ty::Float(mir::FloatKind::F64);
-                let mmx_vec = fe::parse::Ty::Vector { elem: Box::new(fe::parse::Ty::Int), len: 2 };
+                let mmx_vec = fe::parse::Ty::Vector {
+                    elem: Box::new(fe::parse::Ty::Int),
+                    len: 2,
+                };
                 let image_ty = mir::Ty::int(64);
                 if *truncate {
                     let x0 = self.emit(func, frame, mir::InstKind::ExtractLane { vec: a, lane: 0 }, f64.clone());
@@ -398,10 +416,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     frame,
                     &format!("movups %1, %%xmm0\n\t{mnemonic} %%xmm0, %%xmm0\n\tmovups %%xmm0, %0"),
                     1,
-                    vec![
-                        asm_operand(out_slot, "=m", mir::Ty::int(128)),
-                        asm_operand(a_slot, "m", mir::Ty::int(128)),
-                    ],
+                    vec![asm_operand(out_slot, "=m", mir::Ty::int(128)), asm_operand(a_slot, "m", mir::Ty::int(128))],
                     &["xmm0"],
                     true,
                 );

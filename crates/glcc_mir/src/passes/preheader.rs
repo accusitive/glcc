@@ -82,27 +82,24 @@ fn insert_preheader(func: &mut Function, dom: &DomInfo, header: Block, loops: &[
     }
     // Already dedicated: a sole outside predecessor branching straight
     // in. (It dominates the header: it is the only way in.)
-    if outside.len() == 1 {
-        if let Some(Terminator::Br { dest, .. }) = &func.blocks[outside[0]].term {
-            if *dest == header {
-                return false;
-            }
-        }
+    if outside.len() == 1
+        && let Some(Terminator::Br { dest, .. }) = &func.blocks[outside[0]].term
+        && *dest == header
+    {
+        return false;
     }
     // An unwind edge into the header carries unwinder values, not
     // ordinary arguments: routing it through a forwarding block would
     // corrupt the pad's parameters.
     for &pred in &outside {
-        if let Some(Terminator::Invoke { unwind, .. }) = &func.blocks[pred].term {
-            if *unwind == header {
-                return false;
-            }
+        if let Some(Terminator::Invoke { unwind, .. }) = &func.blocks[pred].term
+            && *unwind == header
+        {
+            return false;
         }
         // Switch edges carry no arguments, so they can only forward
         // into a parameterless header.
-        if !func.blocks[header].params.is_empty()
-            && matches!(&func.blocks[pred].term, Some(Terminator::Switch { .. }))
-        {
+        if !func.blocks[header].params.is_empty() && matches!(&func.blocks[pred].term, Some(Terminator::Switch { .. })) {
             return false;
         }
     }
@@ -148,10 +145,8 @@ pub(super) fn redirect_entry(func: &mut Function, pred: Block, header: Block, pr
                 *default = preheader;
             }
         }
-        Terminator::Invoke { normal, .. } => {
-            if *normal == header {
-                *normal = preheader;
-            }
+        Terminator::Invoke { normal, .. } if *normal == header => {
+            *normal = preheader;
         }
         _ => {}
     }

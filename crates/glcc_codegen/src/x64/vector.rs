@@ -8,7 +8,7 @@
 
 use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, Ty, Value};
 
-use crate::machine::{MemOperand, MInst, Operand, Reg, RegClass, VReg, Width};
+use crate::machine::{MInst, MemOperand, Operand, Reg, RegClass, VReg, Width};
 use crate::sel::{FuncSel, ValLoc, result_vreg, single_value};
 
 use super::tables::{Op, op_id};
@@ -59,7 +59,11 @@ fn alloc_vec(sel: &mut FuncSel) -> VReg {
 }
 
 fn move_vec(sel: &mut FuncSel, dst: VReg, src: VReg) {
-    sel.emit(MInst::new(op_id(Op::MovupsL), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+    sel.emit(MInst::new(
+        op_id(Op::MovupsL),
+        VW,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))],
+    ));
 }
 
 /// Register holding a vector value. A vector parameter the convention
@@ -75,7 +79,11 @@ fn vec_reg(sel: &mut FuncSel, mir: &Function, v: Value) -> VReg {
 }
 
 fn emit2(sel: &mut FuncSel, op: Op, dst: VReg, a: VReg, b: VReg) {
-    sel.emit(MInst::new(op_id(op), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
+    sel.emit(MInst::new(
+        op_id(op),
+        VW,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))],
+    ));
 }
 
 fn emit_imm_op(sel: &mut FuncSel, op: Op, dst: VReg, src: VReg, imm: i64) {
@@ -87,19 +95,33 @@ fn emit_imm_op(sel: &mut FuncSel, op: Op, dst: VReg, src: VReg, imm: i64) {
 }
 
 fn slot_mem(slot: u32, disp: i64) -> MemOperand {
-    MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp, sym: None }
+    MemOperand {
+        base: Some(Reg::FI(slot)),
+        index: None,
+        scale: 0,
+        disp,
+        sym: None,
+    }
 }
 
 /// Copy a vector into a fresh 16-byte frame slot so individual lanes can
 /// be read as scalars.
 fn spill_vec(sel: &mut FuncSel, v: VReg) -> u32 {
     let slot = sel.slot(16, 16);
-    sel.emit(MInst::new(op_id(Op::MovupsS), VW, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(slot_mem(slot, 0))]));
+    sel.emit(MInst::new(
+        op_id(Op::MovupsS),
+        VW,
+        smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(slot_mem(slot, 0))],
+    ));
     slot
 }
 
 fn load_vec(sel: &mut FuncSel, dst: VReg, slot: u32, disp: i64) {
-    sel.emit(MInst::new(op_id(Op::MovupsL), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, disp))]));
+    sel.emit(MInst::new(
+        op_id(Op::MovupsL),
+        VW,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, disp))],
+    ));
 }
 
 /// Load one lane from a stack image as a scalar.
@@ -107,7 +129,11 @@ fn load_lane(sel: &mut FuncSel, elem: &Ty, slot: u32, disp: i64) -> VReg {
     if is_float(elem) {
         let dst = alloc_vec(sel);
         let op = if is_f64(elem) { Op::MovsdL } else { Op::MovssL };
-        sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, disp))]));
+        sel.emit(MInst::new(
+            op_id(op),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, disp))],
+        ));
         dst
     } else {
         let bits = int_bits(elem).unwrap_or(32);
@@ -124,7 +150,11 @@ fn load_lane(sel: &mut FuncSel, elem: &Ty, slot: u32, disp: i64) -> VReg {
 fn store_lane(sel: &mut FuncSel, elem: &Ty, slot: u32, disp: i64, src: VReg) {
     if is_float(elem) {
         let op = if is_f64(elem) { Op::MovsdS } else { Op::MovssS };
-        sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(slot_mem(slot, disp))]));
+        sel.emit(MInst::new(
+            op_id(op),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(slot_mem(slot, disp))],
+        ));
     } else {
         let bits = int_bits(elem).unwrap_or(32);
         sel.emit(MInst::new(
@@ -217,18 +247,12 @@ pub(super) fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let src_ty = &mir.values[src].ty;
             let dst_ty = &mir.values[mir.insts[inst].result.expect("bitcast has a result")].ty;
             if vector_ty(src_ty).is_none() || vector_ty(dst_ty).is_none() {
-                panic!(
-                    "glcc native backend: vector bitcast from {:?} to {:?} in function {}",
-                    src_ty, dst_ty, mir.name
-                );
+                panic!("glcc native backend: vector bitcast from {:?} to {:?} in function {}", src_ty, dst_ty, mir.name);
             }
             let src_v = vec_reg(sel, mir, src);
             move_vec(sel, dst, src_v);
         }
-        other => panic!(
-            "glcc native backend: vector lowering for {other:?} in function {}",
-            mir.name
-        ),
+        other => panic!("glcc native backend: vector lowering for {other:?} in function {}", mir.name),
     }
     true
 }
@@ -366,7 +390,11 @@ fn extract_lane(sel: &mut FuncSel, mir: &Function, inst: Inst, vec: Value, lane:
     if is_float(elem) {
         move_vec(sel, dst, tmp);
     } else {
-        sel.emit(MInst::new(op_id(Op::MovRR), crate::sel::value_width(&mir.values[mir.insts[inst].result.unwrap()].ty), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(tmp))]));
+        sel.emit(MInst::new(
+            op_id(Op::MovRR),
+            crate::sel::value_width(&mir.values[mir.insts[inst].result.unwrap()].ty),
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(tmp))],
+        ));
     }
 }
 
@@ -446,11 +474,7 @@ fn scalar_shift(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Valu
         sel.emit(MInst::new(
             op_id(Op::ShlCl),
             width,
-            smallvec::smallvec![
-                Operand::Reg(Reg::V(shifted)),
-                Operand::Reg(Reg::V(src)),
-                Operand::Reg(Reg::V(count)),
-            ],
+            smallvec::smallvec![Operand::Reg(Reg::V(shifted)), Operand::Reg(Reg::V(src)), Operand::Reg(Reg::V(count)),],
         ));
         store_lane(sel, elem, out, off, shifted);
     }
@@ -518,7 +542,11 @@ fn scalar_multiply(sel: &mut FuncSel, mir: &Function, inst: Inst, elem: &Ty, lan
         }
         let width = if bits <= 32 { Width::W32 } else { Width::W64 };
         let product = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::ImulRR), width, smallvec::smallvec![Operand::Reg(Reg::V(product)), Operand::Reg(Reg::V(x)), Operand::Reg(Reg::V(y))]));
+        sel.emit(MInst::new(
+            op_id(Op::ImulRR),
+            width,
+            smallvec::smallvec![Operand::Reg(Reg::V(product)), Operand::Reg(Reg::V(x)), Operand::Reg(Reg::V(y))],
+        ));
         store_lane(sel, elem, out, off, product);
     }
     let dst = result_vreg(sel, mir, inst);
@@ -539,12 +567,7 @@ fn emit_cmp_packed(sel: &mut FuncSel, op: Op, dst: VReg, a: VReg, b: VReg, imm: 
     sel.emit(MInst::new(
         op_id(op),
         VW,
-        smallvec::smallvec![
-            Operand::Reg(Reg::V(dst)),
-            Operand::Reg(Reg::V(a)),
-            Operand::Reg(Reg::V(b)),
-            Operand::Imm(imm),
-        ],
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b)), Operand::Imm(imm),],
     ));
 }
 
@@ -588,9 +611,17 @@ fn int_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::IcmpP
         let byte = sel.alloc_vreg();
         sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(byte)), Operand::Imm(cc)]));
         let wide = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::Movzx8), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(wide)), Operand::Reg(Reg::V(byte))]));
+        sel.emit(MInst::new(
+            op_id(Op::Movzx8),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(wide)), Operand::Reg(Reg::V(byte))],
+        ));
         let mask = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::Neg), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(mask)), Operand::Reg(Reg::V(wide))]));
+        sel.emit(MInst::new(
+            op_id(Op::Neg),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(mask)), Operand::Reg(Reg::V(wide))],
+        ));
         store_lane(sel, elem, out, off, mask);
     }
     let dst = result_vreg(sel, mir, inst);

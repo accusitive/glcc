@@ -208,10 +208,7 @@ pub fn parse_args(args: &[OsString]) -> Result<Job, String> {
 }
 
 pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, String> {
-    let mut job = Job {
-        flavor,
-        ..Job::default()
-    };
+    let mut job = Job { flavor, ..Job::default() };
     // `--edg-c` is position-independent (like `-o`'s last-wins, not
     // like `-x`'s running state): pre-scan so a `.c` before the flag
     // classifies the same as one after it. Stops at `--`, where
@@ -516,8 +513,6 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                 } else if s == "-B" || s.starts_with("-B") || s.starts_with("-V") || s.starts_with("-specs") {
                     // Linker search paths, version selection, specs
                     // files: nothing to honor.
-                } else if s.starts_with("-A") || s.starts_with("-d") {
-                    job.warn(format!("unrecognized option '{s}'; ignoring"));
                 } else {
                     job.warn(format!("unrecognized option '{s}'; ignoring"));
                 }
@@ -553,9 +548,7 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
 /// standard, pre-standard, and GNU spellings; EDG names its switches by
 /// release year (`--c++03`, `--c++11`, ...).
 fn cxx_std_flag(value: &str) -> Option<&'static str> {
-    let base = value
-        .strip_prefix("gnu++")
-        .or_else(|| value.strip_prefix("c++"))?;
+    let base = value.strip_prefix("gnu++").or_else(|| value.strip_prefix("c++"))?;
     match base {
         "98" | "03" => Some("--c++03"),
         "0x" | "11" => Some("--c++11"),

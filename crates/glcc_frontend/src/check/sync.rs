@@ -56,9 +56,8 @@ impl<'a> Sema<'a> {
     /// wide, and not `_Bool`.
     fn sync_op_ty(&self, pointee: &Ty, interner: &Interner, what: &str, span: Span) -> Result<Ty, CompileError> {
         let unqual = pointee.unqualified();
-        let usable = !matches!(unqual, Ty::Bool)
-            && (matches!(unqual, Ty::Pointer { .. }) || is_integer(pointee))
-            && matches!(self.type_size(pointee, interner), Some(1 | 2 | 4 | 8));
+        let usable =
+            !matches!(unqual, Ty::Bool) && (matches!(unqual, Ty::Pointer { .. }) || is_integer(pointee)) && matches!(self.type_size(pointee, interner), Some(1 | 2 | 4 | 8));
         if !usable {
             return Err(CompileError::new(
                 format!("`{what}` needs a pointer to an integer or pointer type of 1, 2, 4, or 8 bytes"),
@@ -82,7 +81,14 @@ impl<'a> Sema<'a> {
     /// "list of variables protected by the memory barrier"): checked
     /// so their side effects still happen, like the `__atomic` order
     /// operands they shadow.
-    fn sync_val_and_extras(&self, val: &Expr<'a>, extras: &[Expr<'a>], op_ty: &Ty, interner: &Interner, _what: &str) -> Result<(CheckedExpr<'a>, Vec<CheckedExpr<'a>>), CompileError> {
+    fn sync_val_and_extras(
+        &self,
+        val: &Expr<'a>,
+        extras: &[Expr<'a>],
+        op_ty: &Ty,
+        interner: &Interner,
+        _what: &str,
+    ) -> Result<(CheckedExpr<'a>, Vec<CheckedExpr<'a>>), CompileError> {
         // Pointer targets take either an integer (the documented
         // `uintptr_t` treatment, unscaled) or a pointer value: the
         // Itanium signature overloads the value to the pointed-to
@@ -91,15 +97,14 @@ impl<'a> Sema<'a> {
         let val = match op_ty.unqualified() {
             Ty::Pointer { .. } => {
                 let v = self.decay_checked(self.check_expr(val, interner)?);
-                if is_integer(&v.ty) {
-                    v
-                } else {
-                    self.convert_for_assignment(op_ty, v, interner)?
-                }
+                if is_integer(&v.ty) { v } else { self.convert_for_assignment(op_ty, v, interner)? }
             }
             _ => self.convert_for_assignment(op_ty, self.check_expr(val, interner)?, interner)?,
         };
-        let extras = extras.iter().map(|e| self.check_expr(e, interner).map(|v| self.decay_checked(v))).collect::<Result<Vec<_>, _>>()?;
+        let extras = extras
+            .iter()
+            .map(|e| self.check_expr(e, interner).map(|v| self.decay_checked(v)))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok((val, extras))
     }
 
@@ -134,7 +139,10 @@ impl<'a> Sema<'a> {
         let (ptr, op_ty) = self.sync_ptr(ptr, interner, what)?;
         let expected = self.convert_for_assignment(&op_ty, self.check_expr(expected, interner)?, interner)?;
         let desired = self.convert_for_assignment(&op_ty, self.check_expr(desired, interner)?, interner)?;
-        let extras = extras.iter().map(|e| self.check_expr(e, interner).map(|v| self.decay_checked(v))).collect::<Result<Vec<_>, _>>()?;
+        let extras = extras
+            .iter()
+            .map(|e| self.check_expr(e, interner).map(|v| self.decay_checked(v)))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(CheckedExpr {
             ty: if want_bool { Ty::Bool } else { op_ty },
             span,
@@ -173,7 +181,10 @@ impl<'a> Sema<'a> {
             return Err(CompileError::new(format!("`{what}` takes a pointer"), span));
         };
         let (ptr, _) = self.sync_ptr(ptr, interner, what)?;
-        let extras = extras.iter().map(|e| self.check_expr(e, interner).map(|v| self.decay_checked(v))).collect::<Result<Vec<_>, _>>()?;
+        let extras = extras
+            .iter()
+            .map(|e| self.check_expr(e, interner).map(|v| self.decay_checked(v)))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(CheckedExpr {
             ty: Ty::Void,
             span,
@@ -188,7 +199,10 @@ impl<'a> Sema<'a> {
     /// ignored trailing barrier list still evaluates, like the other
     /// `__sync` forms.
     fn sync_fence(&self, args: &[Expr<'a>], interner: &Interner, span: Span, _what: &str) -> Result<CheckedExpr<'a>, CompileError> {
-        let extras = args.iter().map(|e| self.check_expr(e, interner).map(|v| self.decay_checked(v))).collect::<Result<Vec<_>, _>>()?;
+        let extras = args
+            .iter()
+            .map(|e| self.check_expr(e, interner).map(|v| self.decay_checked(v)))
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(CheckedExpr {
             ty: Ty::Void,
             span,

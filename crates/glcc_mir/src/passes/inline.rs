@@ -3,7 +3,7 @@
 use crate::ir::{Block, Def, InstKind, Module, Terminator, Value};
 use crate::pass::ModulePass;
 
-use super::{licm, DomInfo};
+use super::{DomInfo, licm};
 
 /// Inline direct calls.
 ///
@@ -203,7 +203,9 @@ impl Inline {
                 // in another translation unit (the kernel's
                 // `vmemmap_set_pmd`), so the call must stay symbolic.
                 if module.funcs[callee].noinline || module.funcs[callee].returns_twice || module.funcs[callee].weak {
-                    if std::env::var_os("GLCC_INLDBG").is_some() { eprintln!("INLDBG skip noinline/rtw/weak {}", module.funcs[callee].name); }
+                    if std::env::var_os("GLCC_INLDBG").is_some() {
+                        eprintln!("INLDBG skip noinline/rtw/weak {}", module.funcs[callee].name);
+                    }
                     continue;
                 }
                 let marked = module.funcs[callee].inline;
@@ -223,21 +225,29 @@ impl Inline {
                     self.max_insts
                 };
                 if total > limit {
-                    if std::env::var_os("GLCC_INLDBG").is_some() { eprintln!("INLDBG skip budget {} total {} limit {}", module.funcs[callee].name, total, limit); }
+                    if std::env::var_os("GLCC_INLDBG").is_some() {
+                        eprintln!("INLDBG skip budget {} total {} limit {}", module.funcs[callee].name, total, limit);
+                    }
                     continue;
                 }
                 let single_block = module.funcs[callee].blocks.len() == 1;
                 if !callee_eligible(module, caller_id, callee, &args, result) {
-                    if std::env::var_os("GLCC_INLDBG").is_some() { eprintln!("INLDBG skip ineligible {} -> {}", module.funcs[caller_id].name, module.funcs[callee].name); }
+                    if std::env::var_os("GLCC_INLDBG").is_some() {
+                        eprintln!("INLDBG skip ineligible {} -> {}", module.funcs[caller_id].name, module.funcs[callee].name);
+                    }
                     continue;
                 }
                 if single_block {
                     if inline_single_block(module, caller_id, site, block, callee, &args, result) {
                         changed = true;
-                    } else if std::env::var_os("GLCC_INLDBG").is_some() { eprintln!("INLDBG single failed {}", module.funcs[callee].name); }
+                    } else if std::env::var_os("GLCC_INLDBG").is_some() {
+                        eprintln!("INLDBG single failed {}", module.funcs[callee].name);
+                    }
                 } else if inline_multi_block(module, caller_id, site, callee, &args, result) {
                     changed = true;
-                } else if std::env::var_os("GLCC_INLDBG").is_some() { eprintln!("INLDBG multi failed {}", module.funcs[callee].name); }
+                } else if std::env::var_os("GLCC_INLDBG").is_some() {
+                    eprintln!("INLDBG multi failed {}", module.funcs[callee].name);
+                }
             }
         }
         changed
@@ -319,8 +329,8 @@ pub(super) fn recursive_funcs(module: &Module) -> Vec<bool> {
         }
     }
     let mut radj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for caller in 0..n {
-        for &callee in &adj[caller] {
+    for (caller, callees) in adj.iter().enumerate() {
+        for &callee in callees {
             radj[callee].push(caller);
         }
     }
@@ -1021,7 +1031,11 @@ fn remap_simple_materialized(caller: &mut crate::ir::Function, snapshot: &crate:
         InstKind::ShuffleVector { lhs, rhs, lanes } => {
             let a = materialize_operand(caller, snapshot, map, *lhs);
             let b = materialize_operand(caller, snapshot, map, *rhs);
-            InstKind::ShuffleVector { lhs: a, rhs: b, lanes: lanes.clone() }
+            InstKind::ShuffleVector {
+                lhs: a,
+                rhs: b,
+                lanes: lanes.clone(),
+            }
         }
         InstKind::SampleImage { image, coord } => {
             let i = materialize_operand(caller, snapshot, map, *image);

@@ -28,11 +28,17 @@ pub fn next_site() -> u32 {
 // ---------------------------------------------------------------------------
 
 const GPR_Q: [&str; 16] = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"];
-const GPR_K: [&str; 16] = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"];
+const GPR_K: [&str; 16] = [
+    "eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d",
+];
 const GPR_W: [&str; 16] = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"];
-const GPR_B: [&str; 16] = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"];
+const GPR_B: [&str; 16] = [
+    "al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b",
+];
 const GPR_H: [&str; 16] = ["ah", "ch", "dh", "bh", "", "", "", "", "", "", "", "", "", "", "", ""];
-const XMM_NAMES: [&str; 16] = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"];
+const XMM_NAMES: [&str; 16] = [
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+];
 
 /// The full AT&T name of a GPR at a template modifier (`b`/`w`/`k`/`q`/`h`)
 /// or, with no modifier, at the operand's own width.
@@ -140,7 +146,16 @@ fn parse_constraint_checked(constraint: &str) -> Result<Constraint, String> {
         }
     }
     if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-        return Ok(Constraint { kind: Kind::Reg, named: None, tie: rest.parse().ok(), inout, early, reg_alt: true, mem_alt: false, abcd: false });
+        return Ok(Constraint {
+            kind: Kind::Reg,
+            named: None,
+            tie: rest.parse().ok(),
+            inout,
+            early,
+            reg_alt: true,
+            mem_alt: false,
+            abcd: false,
+        });
     }
     let mut named = None;
     let mut kind = None;
@@ -194,7 +209,9 @@ fn parse_constraint_checked(constraint: &str) -> Result<Constraint, String> {
             }
             "i" | "n" | "s" | "I" | "J" | "K" | "L" | "M" | "N" | "Z" | "e" => (Some(Kind::Imm), None),
             "f" | "t" | "u" | "y" => {
-                return Err(format!("asm constraint '{letter}' selects a floating-point register, which is not supported by the native backend"))
+                return Err(format!(
+                    "asm constraint '{letter}' selects a floating-point register, which is not supported by the native backend"
+                ));
             }
             _ => return Err(format!("unsupported asm constraint '{letter}'")),
         };
@@ -202,16 +219,23 @@ fn parse_constraint_checked(constraint: &str) -> Result<Constraint, String> {
             named = Some(n);
         }
         // Register classes beat memory, memory beats immediates.
-        if k == Some(Kind::Reg) && kind != Some(Kind::Imm) {
-            kind = k;
-        } else if k.is_some() && kind.is_none() {
+        if (k == Some(Kind::Reg) && kind != Some(Kind::Imm)) || (k.is_some() && kind.is_none()) {
             kind = k;
         }
     }
     if named.is_some() {
         kind = Some(Kind::Reg);
     }
-    Ok(Constraint { kind: kind.ok_or_else(|| "empty asm constraint".to_string())?, named, tie: None, inout, early, reg_alt, mem_alt, abcd })
+    Ok(Constraint {
+        kind: kind.ok_or_else(|| "empty asm constraint".to_string())?,
+        named,
+        tie: None,
+        inout,
+        early,
+        reg_alt,
+        mem_alt,
+        abcd,
+    })
 }
 
 /// Size in bytes of an operand's type.
@@ -241,8 +265,7 @@ fn width_of(size: u64) -> Width {
 
 fn const_int(func: &mir::Function, value: mir::Value) -> i64 {
     match &func.values[value].def {
-        mir::Def::Const(mir::Const::Int { value, .. }) => i64::try_from(*value)
-            .unwrap_or_else(|_| panic!("glcc native backend: asm immediate operand does not fit in 64 bits")),
+        mir::Def::Const(mir::Const::Int { value, .. }) => i64::try_from(*value).unwrap_or_else(|_| panic!("glcc native backend: asm immediate operand does not fit in 64 bits")),
         mir::Def::Const(mir::Const::Null) | mir::Def::Const(mir::Const::Undef) => 0,
         _ => panic!("glcc native backend: asm operand constraint requires an integer constant"),
     }
@@ -328,10 +351,7 @@ fn sym_imm_of(module: &mir::Module, func: &mir::Function, value: mir::Value) -> 
 }
 
 fn is_int_const(func: &mir::Function, value: mir::Value) -> bool {
-    matches!(
-        &func.values[value].def,
-        mir::Def::Const(mir::Const::Int { .. } | mir::Const::Null | mir::Const::Undef)
-    )
+    matches!(&func.values[value].def, mir::Def::Const(mir::Const::Int { .. } | mir::Const::Null | mir::Const::Undef))
 }
 
 /// Canonical pregs a clobber string names; `None` for `memory`/`cc` and
@@ -568,26 +588,24 @@ pub fn plan_x86_64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mo
         // read side carries the input value (selection wires that up),
         // the def carries the tie, and this slot renders the target's
         // register so GCC numbering keeps working.
-        if !is_output {
-            if let Some(tie) = constraint.tie {
-                let target = tie as usize;
-                if target >= outputs {
-                    panic!("glcc native backend: asm operand number out of range");
-                }
-                let target_slot = &slots[target];
-                slots.push(AsmSlot {
-                    kind: target_slot.kind.clone(),
-                    width: target_slot.width,
-                    is_use: false,
-                    is_def: false,
-                    early: false,
-                    pin: target_slot.pin,
-                    class: target_slot.class,
-                    rides: Some(target),
-                    name: operand.name.clone(),
-                });
-                continue;
+        if !is_output && let Some(tie) = constraint.tie {
+            let target = tie as usize;
+            if target >= outputs {
+                panic!("glcc native backend: asm operand number out of range");
             }
+            let target_slot = &slots[target];
+            slots.push(AsmSlot {
+                kind: target_slot.kind.clone(),
+                width: target_slot.width,
+                is_use: false,
+                is_def: false,
+                early: false,
+                pin: target_slot.pin,
+                class: target_slot.class,
+                rides: Some(target),
+                name: operand.name.clone(),
+            });
+            continue;
         }
         let size = ty_size(&operand.ty);
         // An operand with several alternatives (`"Ir"`) takes the
@@ -617,13 +635,9 @@ pub fn plan_x86_64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mo
             // address (+ constant offset), rendered as the symbol name.
             Kind::Imm => match sym_imm_of(module, func, operand.value) {
                 // A plain constant (the chain folded away the symbol).
-                Some((None, v)) => imm = Some(i64::try_from(v).unwrap_or_else(|_| {
-                    panic!("glcc native backend: asm immediate operand does not fit in 64 bits")
-                })),
+                Some((None, v)) => imm = Some(i64::try_from(v).unwrap_or_else(|_| panic!("glcc native backend: asm immediate operand does not fit in 64 bits"))),
                 Some((Some(sym), addend)) => {
-                    let addend = i64::try_from(addend).unwrap_or_else(|_| {
-                        panic!("glcc native backend: asm symbol offset does not fit in 64 bits")
-                    });
+                    let addend = i64::try_from(addend).unwrap_or_else(|_| panic!("glcc native backend: asm symbol offset does not fit in 64 bits"));
                     sym_imm = Some(AsmSlotKind::SymImm { sym, addend });
                 }
                 None => panic!(
@@ -675,10 +689,10 @@ TEMPLATE:
 
     let mut clobbers: Vec<PReg> = Vec::new();
     for clobber in &block.clobbers {
-        if let Some(preg) = parse_clobber(clobber) {
-            if !clobbers.contains(&preg) {
-                clobbers.push(preg);
-            }
+        if let Some(preg) = parse_clobber(clobber)
+            && !clobbers.contains(&preg)
+        {
+            clobbers.push(preg);
         }
     }
 
@@ -703,11 +717,7 @@ TEMPLATE:
     // same set. Regalloc has no class subsets, so pin each such slot to
     // a distinct register the rest of the plan leaves free.
     let mut pinned = explicit_pins;
-    let mut used: Vec<u8> = pinned
-        .iter()
-        .map(|p| p.hw)
-        .chain(clobbers.iter().map(|p| p.hw))
-        .collect();
+    let mut used: Vec<u8> = pinned.iter().map(|p| p.hw).chain(clobbers.iter().map(|p| p.hw)).collect();
     let names: Vec<Option<String>> = slots.iter().map(|s| s.name.clone()).collect();
     let mut refs = abcd_ops;
     if !hi_byte_refs(&block.template).is_empty() {
@@ -739,15 +749,22 @@ TEMPLATE:
     // A declared clobber may not name a register an operand pins.
     for pin in &pinned {
         if clobbers.contains(pin) {
-            panic!(
-                "glcc native backend: asm constraint names the clobbered register {}",
-                GPR_Q[pin.hw as usize]
-            );
+            panic!("glcc native backend: asm constraint names the clobbered register {}", GPR_Q[pin.hw as usize]);
         }
     }
 
     if !block.labels.is_empty() {
-        slots.push(AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, class: crate::machine::RegClass::Gpr, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None });
+        slots.push(AsmSlot {
+            kind: AsmSlotKind::Sel,
+            width: Width::W32,
+            class: crate::machine::RegClass::Gpr,
+            is_use: false,
+            is_def: true,
+            early: false,
+            pin: None,
+            rides: None,
+            name: None,
+        });
     }
 
     AsmPlan { slots, clobbers }
@@ -875,9 +892,12 @@ TEMPLATE:
                     }
                 }
                 let Ok(index) = digits.parse::<usize>() else {
-                    panic!("bad `%` sequence in asm template: %{}{modifier:?}
+                    panic!(
+                        "bad `%` sequence in asm template: %{}{modifier:?}
 TEMPLATE:
-{}", digits, template);
+{}",
+                        digits, template
+                    );
                 };
                 if index >= cx.slots.len() {
                     panic!("glcc native backend: asm template references operand {index} which does not exist");
@@ -967,26 +987,30 @@ pub struct FragmentSymbol {
     pub weak: bool,
 }
 
+/// An assembled fragment: `.text` bytes, its relocations, any side
+/// sections it created, and the symbols defined in `.text`.
+pub type FragmentAssembly = (Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>);
+
 /// Assemble AT&T x86-64 text into `.text` bytes, its symbol
 /// relocations, and any side sections the fragment created (the caller
 /// resolves relocation names).
-pub fn assemble_x86_64(text: &str) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
+pub fn assemble_x86_64(text: &str) -> Result<FragmentAssembly, String> {
     assemble_fragment(text, GArch::X86_64)
 }
 
-fn assemble_fragment(text: &str, arch: GArch) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
-    let stmts = glasm::gas::parse_module(text, arch)
-        .map_err(|errs| errs.iter().map(|e| format!("line {}: {}", e.line, e.msg)).collect::<Vec<_>>().join("; "))?;
-    let module = glasm::assemble::assemble_with(&stmts, arch, false)
-        .map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "))?;
+fn assemble_fragment(text: &str, arch: GArch) -> Result<FragmentAssembly, String> {
+    let stmts = glasm::gas::parse_module(text, arch).map_err(|errs| errs.iter().map(|e| format!("line {}: {}", e.line, e.msg)).collect::<Vec<_>>().join("; "))?;
+    let module = glasm::assemble::assemble_with(&stmts, arch, false).map_err(|errs| errs.iter().map(|e| e.to_string()).collect::<Vec<_>>().join("; "))?;
     let local_of = |r: &glasm::assemble::Reloc| -> Result<Option<(String, i64)>, String> {
         match &r.target {
             glasm::assemble::Target::Symbol(i) => {
                 let s = &module.symbols[*i];
-                if s.defined && !s.extern_
-                    && let Some(sect) = s.sect {
-                        return Ok(Some((module.sections[sect].name.clone(), s.value)));
-                    }
+                if s.defined
+                    && !s.extern_
+                    && let Some(sect) = s.sect
+                {
+                    return Ok(Some((module.sections[sect].name.clone(), s.value)));
+                }
                 Ok(None)
             }
             _ => Ok(None),
@@ -1020,7 +1044,15 @@ fn assemble_fragment(text: &str, arch: GArch) -> Result<(Vec<u8>, Vec<FragmentRe
             let sect = &module.sections[r.section];
             match sides.iter_mut().find(|s| s.name == sect.name) {
                 Some(side) => side.relocs.push(rel),
-                None => sides.push(FragmentSection { name: sect.name.clone(), write: false, exec: false, nobits: false, data: Vec::new(), relocs: vec![rel], symbols: Vec::new() }),
+                None => sides.push(FragmentSection {
+                    name: sect.name.clone(),
+                    write: false,
+                    exec: false,
+                    nobits: false,
+                    data: Vec::new(),
+                    relocs: vec![rel],
+                    symbols: Vec::new(),
+                }),
             }
         }
     }
@@ -1049,7 +1081,15 @@ fn assemble_fragment(text: &str, arch: GArch) -> Result<(Vec<u8>, Vec<FragmentRe
                 side.exec = exec;
                 side.nobits = nobits;
             }
-            None => sides.push(FragmentSection { name: section.name.clone(), write, exec, nobits, data: section.data.clone(), relocs: Vec::new(), symbols: Vec::new() }),
+            None => sides.push(FragmentSection {
+                name: section.name.clone(),
+                write,
+                exec,
+                nobits,
+                data: section.data.clone(),
+                relocs: Vec::new(),
+                symbols: Vec::new(),
+            }),
         }
     }
     let mut text_symbols = Vec::new();
@@ -1085,10 +1125,13 @@ pub fn blob_x86_64(
     is_goto: bool,
     unique: u32,
     preg_of: &dyn Fn(usize) -> PReg,
-) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
+) -> Result<FragmentAssembly, String> {
     let cx = RenderCx { slots, preg_of, labels, unique };
     let selector = if is_goto {
-        let slot = slots.iter().position(|slot| matches!(slot.kind, AsmSlotKind::Sel)).expect("goto block without a selector slot");
+        let slot = slots
+            .iter()
+            .position(|slot| matches!(slot.kind, AsmSlotKind::Sel))
+            .expect("goto block without a selector slot");
         Some(GPR_K[(cx.preg_of)(slot).hw as usize])
     } else {
         None
@@ -1248,15 +1291,13 @@ fn parse_constraint_ppc_checked(constraint: &str) -> Result<PpcConstraint, Strin
             "b" => return Err("asm constraint 'b' selects a condition-register bit, which is not supported by the native backend yet".to_string()),
             other => return Err(format!("unsupported asm constraint '{other}'")),
         };
-        if let Some(kc) = kc {
-            if kind != Some(Kind::Reg) {
-                class = kc;
-            }
+        if let Some(kc) = kc
+            && kind != Some(Kind::Reg)
+        {
+            class = kc;
         }
         // Register classes beat memory, memory beats immediates.
-        if k == Some(Kind::Reg) && kind != Some(Kind::Imm) {
-            kind = k;
-        } else if k.is_some() && kind.is_none() {
+        if (k == Some(Kind::Reg) && kind != Some(Kind::Imm)) || (k.is_some() && kind.is_none()) {
             kind = k;
         }
     }
@@ -1385,26 +1426,24 @@ pub fn plan_ppc64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mod
         if is_output && constraint.kind == Kind::Imm {
             panic!("glcc native backend: asm output cannot be an immediate");
         }
-        if !is_output {
-            if let Some(tie) = constraint.tie {
-                let target = tie as usize;
-                if target >= outputs {
-                    panic!("glcc native backend: asm operand number out of range");
-                }
-                let target_slot = &slots[target];
-                slots.push(AsmSlot {
-                    kind: target_slot.kind.clone(),
-                    width: target_slot.width,
-                    is_use: false,
-                    is_def: false,
-                    early: false,
-                    pin: target_slot.pin,
-                    class: target_slot.class,
-                    rides: Some(target),
-                    name: operand.name.clone(),
-                });
-                continue;
+        if !is_output && let Some(tie) = constraint.tie {
+            let target = tie as usize;
+            if target >= outputs {
+                panic!("glcc native backend: asm operand number out of range");
             }
+            let target_slot = &slots[target];
+            slots.push(AsmSlot {
+                kind: target_slot.kind.clone(),
+                width: target_slot.width,
+                is_use: false,
+                is_def: false,
+                early: false,
+                pin: target_slot.pin,
+                class: target_slot.class,
+                rides: Some(target),
+                name: operand.name.clone(),
+            });
+            continue;
         }
         let size = ty_size(&operand.ty);
         let mut kind = constraint.kind;
@@ -1417,13 +1456,9 @@ pub fn plan_ppc64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Mod
             Kind::Imm if constraint.reg_alt => kind = Kind::Reg,
             Kind::Imm if constraint.mem_alt => kind = Kind::Mem,
             Kind::Imm => match sym_imm_of(module, func, operand.value) {
-                Some((None, v)) => imm = Some(i64::try_from(v).unwrap_or_else(|_| {
-                    panic!("glcc native backend: asm immediate operand does not fit in 64 bits")
-                })),
+                Some((None, v)) => imm = Some(i64::try_from(v).unwrap_or_else(|_| panic!("glcc native backend: asm immediate operand does not fit in 64 bits"))),
                 Some((Some(sym), addend)) => {
-                    let addend = i64::try_from(addend).unwrap_or_else(|_| {
-                        panic!("glcc native backend: asm symbol offset does not fit in 64 bits")
-                    });
+                    let addend = i64::try_from(addend).unwrap_or_else(|_| panic!("glcc native backend: asm symbol offset does not fit in 64 bits"));
                     sym_imm = Some(AsmSlotKind::SymImm { sym, addend });
                 }
                 None => panic!(
@@ -1484,10 +1519,10 @@ TEMPLATE:
 
     let mut clobbers: Vec<PReg> = Vec::new();
     for clobber in &block.clobbers {
-        if let Some(preg) = parse_clobber_ppc(clobber) {
-            if !clobbers.contains(&preg) {
-                clobbers.push(preg);
-            }
+        if let Some(preg) = parse_clobber_ppc(clobber)
+            && !clobbers.contains(&preg)
+        {
+            clobbers.push(preg);
         }
     }
 
@@ -1509,15 +1544,22 @@ TEMPLATE:
 
     for pin in &explicit_pins {
         if clobbers.contains(pin) {
-            panic!(
-                "glcc native backend: asm constraint names the clobbered register {}",
-                ppc_reg_name(*pin)
-            );
+            panic!("glcc native backend: asm constraint names the clobbered register {}", ppc_reg_name(*pin));
         }
     }
 
     if !block.labels.is_empty() {
-        slots.push(AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, class: crate::machine::RegClass::Gpr, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None });
+        slots.push(AsmSlot {
+            kind: AsmSlotKind::Sel,
+            width: Width::W32,
+            class: crate::machine::RegClass::Gpr,
+            is_use: false,
+            is_def: true,
+            early: false,
+            pin: None,
+            rides: None,
+            name: None,
+        });
     }
 
     AsmPlan { slots, clobbers }
@@ -1609,9 +1651,12 @@ TEMPLATE:
                     }
                 }
                 let Ok(index) = digits.parse::<usize>() else {
-                    panic!("bad `%` sequence in asm template: %{}{modifier:?}
+                    panic!(
+                        "bad `%` sequence in asm template: %{}{modifier:?}
 TEMPLATE:
-{}", digits, template);
+{}",
+                        digits, template
+                    );
                 };
                 if index >= cx.slots.len() {
                     panic!("glcc native backend: asm template references operand {index} which does not exist");
@@ -1658,7 +1703,7 @@ fn expand_ppc64(cx: &RenderCx, index: usize, modifier: Option<char>) -> String {
 
 /// Assemble PowerPC64 text into `.text` bytes plus fragment relocs
 /// and side sections (the caller resolves relocation names).
-pub fn assemble_ppc64(text: &str, arch: GArch) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
+pub fn assemble_ppc64(text: &str, arch: GArch) -> Result<FragmentAssembly, String> {
     assemble_fragment(text, arch)
 }
 
@@ -1675,10 +1720,13 @@ pub fn blob_ppc64(
     unique: u32,
     preg_of: &dyn Fn(usize) -> PReg,
     arch: GArch,
-) -> Result<(Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>), String> {
+) -> Result<FragmentAssembly, String> {
     let cx = RenderCx { slots, preg_of, labels, unique };
     let selector = if is_goto {
-        let slot = slots.iter().position(|slot| matches!(slot.kind, AsmSlotKind::Sel)).expect("goto block without a selector slot");
+        let slot = slots
+            .iter()
+            .position(|slot| matches!(slot.kind, AsmSlotKind::Sel))
+            .expect("goto block without a selector slot");
         Some(ppc_reg_name((cx.preg_of)(slot)))
     } else {
         None
@@ -1736,7 +1784,13 @@ mod tests {
     }
 
     fn reg_operand(constraint: &str) -> mir::AsmOperand {
-        mir::AsmOperand { value: mir::Value::from_usize(0), constraint: constraint.to_string(), ty: mir::Ty::Int { bits: 64 }, tie: None, name: None }
+        mir::AsmOperand {
+            value: mir::Value::from_usize(0),
+            constraint: constraint.to_string(),
+            ty: mir::Ty::Int { bits: 64 },
+            tie: None,
+            name: None,
+        }
     }
 
     #[test]
@@ -1774,12 +1828,24 @@ mod tests {
 
     #[test]
     fn wide_ir_immediate_falls_back_to_a_register() {
-        let (mut f, val) = func_with_const(117);
-        let op = mir::AsmOperand { value: val, constraint: "Ir".to_string(), ty: mir::Ty::Int { bits: 64 }, tie: None, name: None };
+        let (f, val) = func_with_const(117);
+        let op = mir::AsmOperand {
+            value: val,
+            constraint: "Ir".to_string(),
+            ty: mir::Ty::Int { bits: 64 },
+            tie: None,
+            name: None,
+        };
         let plan = plan_x86_64(&block("bt %1, (%0)", vec![reg_operand("r"), op], 0, &[]), &f, &mir::Module::new());
         assert!(matches!(plan.slots[1].kind, AsmSlotKind::Reg), "bit 117 needs the register form to select the right word");
-        let (mut f, val) = func_with_const(31);
-        let op = mir::AsmOperand { value: val, constraint: "Ir".to_string(), ty: mir::Ty::Int { bits: 64 }, tie: None, name: None };
+        let (f, val) = func_with_const(31);
+        let op = mir::AsmOperand {
+            value: val,
+            constraint: "Ir".to_string(),
+            ty: mir::Ty::Int { bits: 64 },
+            tie: None,
+            name: None,
+        };
         let plan = plan_x86_64(&block("bt %1, (%0)", vec![reg_operand("r"), op], 0, &[]), &f, &mir::Module::new());
         assert!(matches!(plan.slots[1].kind, AsmSlotKind::Imm(31)));
     }
@@ -1823,8 +1889,28 @@ mod tests {
     fn renders_and_assembles_a_blob() {
         // Two register operands at stand-in r11: %0 is the output.
         let slots = vec![
-            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: true, is_def: true, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
-            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
+            AsmSlot {
+                kind: AsmSlotKind::Reg,
+                width: Width::W64,
+                is_use: true,
+                is_def: true,
+                early: false,
+                pin: None,
+                rides: None,
+                name: None,
+                class: crate::machine::RegClass::Gpr,
+            },
+            AsmSlot {
+                kind: AsmSlotKind::Reg,
+                width: Width::W64,
+                is_use: false,
+                is_def: false,
+                early: false,
+                pin: None,
+                rides: None,
+                name: None,
+                class: crate::machine::RegClass::Gpr,
+            },
         ];
         let (bytes, relocs, sides, _) = blob_x86_64("movq %1, %0\n\tincq %0", &slots, &[], false, false, 0, &|_| PReg::gpr(11)).expect("assembles");
         assert!(!bytes.is_empty());
@@ -1834,8 +1920,28 @@ mod tests {
     #[test]
     fn goto_blob_clears_and_sets_the_selector() {
         let slots = vec![
-            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W64, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
-            AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
+            AsmSlot {
+                kind: AsmSlotKind::Reg,
+                width: Width::W64,
+                is_use: false,
+                is_def: false,
+                early: false,
+                pin: None,
+                rides: None,
+                name: None,
+                class: crate::machine::RegClass::Gpr,
+            },
+            AsmSlot {
+                kind: AsmSlotKind::Sel,
+                width: Width::W32,
+                is_use: false,
+                is_def: true,
+                early: false,
+                pin: None,
+                rides: None,
+                name: None,
+                class: crate::machine::RegClass::Gpr,
+            },
         ];
         // The stub and merge labels resolve inside the blob; the stub
         // writes 1 and the fallthrough clears the selector.
@@ -1845,8 +1951,23 @@ mod tests {
 
     #[test]
     fn renders_immediate_modifiers() {
-        let slots = vec![AsmSlot { kind: AsmSlotKind::Imm(-3), width: Width::W32, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr }];
-        let cx = RenderCx { slots: &slots, preg_of: &|_| PReg::gpr(11), labels: &[], unique: 4 };
+        let slots = vec![AsmSlot {
+            kind: AsmSlotKind::Imm(-3),
+            width: Width::W32,
+            is_use: false,
+            is_def: false,
+            early: false,
+            pin: None,
+            rides: None,
+            name: None,
+            class: crate::machine::RegClass::Gpr,
+        }];
+        let cx = RenderCx {
+            slots: &slots,
+            preg_of: &|_| PReg::gpr(11),
+            labels: &[],
+            unique: 4,
+        };
         assert_eq!(render_x86_64("%0 %c0 %n0 %=", &cx), "$-3 -3 3 4");
     }
 
@@ -1902,16 +2023,37 @@ mod tests {
     fn ppc_plan_validates_operand_classes() {
         let (f, _) = Function::new("t", Signature::new(vec![], mir::Ty::Void));
         // `f` on an integer operand is a type error.
-        let bad = mir::AsmOperand { value: mir::Value::from_usize(0), constraint: "=f".to_string(), ty: mir::Ty::Int { bits: 64 }, tie: None, name: None };
+        let bad = mir::AsmOperand {
+            value: mir::Value::from_usize(0),
+            constraint: "=f".to_string(),
+            ty: mir::Ty::Int { bits: 64 },
+            tie: None,
+            name: None,
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan_ppc64(&block("", vec![bad], 1, &[]), &f, &mir::Module::new())));
         assert!(result.is_err(), "'f' on an integer must be rejected");
         // `r` on a float operand is a type error.
-        let bad = mir::AsmOperand { value: mir::Value::from_usize(0), constraint: "=r".to_string(), ty: mir::Ty::Float(glcc_mir::FloatKind::F64), tie: None, name: None };
+        let bad = mir::AsmOperand {
+            value: mir::Value::from_usize(0),
+            constraint: "=r".to_string(),
+            ty: mir::Ty::Float(glcc_mir::FloatKind::F64),
+            tie: None,
+            name: None,
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| plan_ppc64(&block("", vec![bad], 1, &[]), &f, &mir::Module::new())));
         assert!(result.is_err(), "'r' on a float must be rejected");
         // `v` on a 128-bit vector is fine.
-        let vec_ty = glcc_mir::Ty::Vector { elem: Box::new(mir::Ty::Float(glcc_mir::FloatKind::F32)), lanes: 4 };
-        let ok = mir::AsmOperand { value: mir::Value::from_usize(0), constraint: "=v".to_string(), ty: vec_ty, tie: None, name: None };
+        let vec_ty = glcc_mir::Ty::Vector {
+            elem: Box::new(mir::Ty::Float(glcc_mir::FloatKind::F32)),
+            lanes: 4,
+        };
+        let ok = mir::AsmOperand {
+            value: mir::Value::from_usize(0),
+            constraint: "=v".to_string(),
+            ty: vec_ty,
+            tie: None,
+            name: None,
+        };
         let plan = plan_ppc64(&block("", vec![ok], 1, &[]), &f, &mir::Module::new());
         assert!(matches!(plan.slots[0].kind, AsmSlotKind::Reg));
     }
@@ -1919,8 +2061,28 @@ mod tests {
     #[test]
     fn ppc_renders_and_assembles_cntlzw() {
         let slots = vec![
-            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W32, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
-            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W32, is_use: true, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
+            AsmSlot {
+                kind: AsmSlotKind::Reg,
+                width: Width::W32,
+                is_use: false,
+                is_def: true,
+                early: false,
+                pin: None,
+                rides: None,
+                name: None,
+                class: crate::machine::RegClass::Gpr,
+            },
+            AsmSlot {
+                kind: AsmSlotKind::Reg,
+                width: Width::W32,
+                is_use: true,
+                is_def: false,
+                early: false,
+                pin: None,
+                rides: None,
+                name: None,
+                class: crate::machine::RegClass::Gpr,
+            },
         ];
         let preg_of = |i: usize| if i == 0 { PReg::gpr(3) } else { PReg::gpr(4) };
         let (bytes, relocs, sides, _) = blob_ppc64("cntlzw %0, %1", &slots, &[], false, false, 0, &preg_of, GArch::Ppc64).expect("cntlzw assembles");
@@ -1928,25 +2090,75 @@ mod tests {
         assert_eq!(bytes, [0x7C, 0x83, 0x00, 0x34]);
         assert!(relocs.is_empty() && sides.is_empty());
         // Rendered text: registers are bare, no `$` on immediates.
-        let cx = RenderCx { slots: &slots, preg_of: &preg_of, labels: &[], unique: 9 };
+        let cx = RenderCx {
+            slots: &slots,
+            preg_of: &preg_of,
+            labels: &[],
+            unique: 9,
+        };
         assert_eq!(render_ppc64("cntlzw %0,%1 %%r5 %=", &cx), "cntlzw r3,r4 %r5 9");
     }
 
     #[test]
     fn ppc_goto_blob_assembles() {
         let slots = vec![
-            AsmSlot { kind: AsmSlotKind::Reg, width: Width::W32, is_use: true, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
-            AsmSlot { kind: AsmSlotKind::Sel, width: Width::W32, is_use: false, is_def: true, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr },
+            AsmSlot {
+                kind: AsmSlotKind::Reg,
+                width: Width::W32,
+                is_use: true,
+                is_def: false,
+                early: false,
+                pin: None,
+                rides: None,
+                name: None,
+                class: crate::machine::RegClass::Gpr,
+            },
+            AsmSlot {
+                kind: AsmSlotKind::Sel,
+                width: Width::W32,
+                is_use: false,
+                is_def: true,
+                early: false,
+                pin: None,
+                rides: None,
+                name: None,
+                class: crate::machine::RegClass::Gpr,
+            },
         ];
-        let (bytes, _, _, _) = blob_ppc64("cmpwi %0, 0\n\tbeq %l[done]", &slots, &["done".to_string()], false, true, 7, &|_| PReg::gpr(11), GArch::Ppc64).expect("goto blob assembles");
+        let (bytes, _, _, _) = blob_ppc64(
+            "cmpwi %0, 0\n\tbeq %l[done]",
+            &slots,
+            &["done".to_string()],
+            false,
+            true,
+            7,
+            &|_| PReg::gpr(11),
+            GArch::Ppc64,
+        )
+        .expect("goto blob assembles");
         assert!(!bytes.is_empty());
     }
 
     #[test]
     fn high_byte_modifier_rejects_r11() {
-        let slots = vec![AsmSlot { kind: AsmSlotKind::Reg, width: Width::W8, is_use: false, is_def: false, early: false, pin: None, rides: None, name: None , class: crate::machine::RegClass::Gpr }];
-        let cx = RenderCx { slots: &slots, preg_of: &|_| PReg::gpr(11), labels: &[], unique: 0 };
-        let cx_ref = &cx;
+        let slots = vec![AsmSlot {
+            kind: AsmSlotKind::Reg,
+            width: Width::W8,
+            is_use: false,
+            is_def: false,
+            early: false,
+            pin: None,
+            rides: None,
+            name: None,
+            class: crate::machine::RegClass::Gpr,
+        }];
+        let cx = RenderCx {
+            slots: &slots,
+            preg_of: &|_| PReg::gpr(11),
+            labels: &[],
+            unique: 0,
+        };
+        let _cx_ref = &cx;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render_x86_64("%h0", &cx)));
         assert!(result.is_err(), "%h on r11 has no high-byte form");
     }

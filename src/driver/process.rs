@@ -133,4 +133,3 @@ pub(crate) fn emit_output(path: &OsStr, bytes: &[u8]) -> Outcome<()> {
 pub(crate) fn emit_stdout(bytes: &[u8]) -> Outcome<()> {
     std::io::stdout().write_all(bytes).map_err(|e| fail(format!("cannot write to stdout: {e}")))
 }
-

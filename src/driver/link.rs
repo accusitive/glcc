@@ -9,12 +9,12 @@ use glcc_frontend::target::{Env, Os};
 
 use super::compile::do_compile;
 use super::env::{
-    find_glcc_runtime, link_driver, link_driver_implies_target, mold_available, msvc_librarian, msvc_link, msvc_linker, quad_runtime_needs_libm,
-    wants_glcc_runtime, xenon_libpaths, xenon_link,
+    find_glcc_runtime, link_driver, link_driver_implies_target, mold_available, msvc_librarian, msvc_link, msvc_linker, quad_runtime_needs_libm, wants_glcc_runtime,
+    xenon_libpaths, xenon_link,
 };
 use super::job::{Job, Lang, OrderItem};
 use super::preprocess::run_depgen;
-use super::process::{fail, fmt_cmd, run_cmd, stem_of, Ctx, Fail, Outcome, TempDir};
+use super::process::{Ctx, Fail, Outcome, TempDir, fail, fmt_cmd, run_cmd, stem_of};
 
 /// `link.exe` command line for one final link. The MSVC CRT supplies
 /// startup (`mainCRTStartup` calls `main`) and the C library, and the
@@ -198,9 +198,10 @@ pub(crate) fn decide_artifact(job: &Job) -> std::result::Result<Artifact, String
     }
     if job.shared {
         if let Some(o) = &job.output
-            && o.as_encoded_bytes().ends_with(b".a") {
-                return Err("cannot combine -shared with '.a' output".into());
-            }
+            && o.as_encoded_bytes().ends_with(b".a")
+        {
+            return Err("cannot combine -shared with '.a' output".into());
+        }
         return Ok(Artifact::Shared);
     }
     if let Some(o) = &job.output {
@@ -220,7 +221,14 @@ pub(crate) fn decide_artifact(job: &Job) -> std::result::Result<Artifact, String
 /// definitions win over the C library's; an archive runtime is appended
 /// after the objects instead, since archives are scanned in
 /// command-line order. `use_mold` is decided by the caller.
-pub(crate) fn link_command(job: &Job, objects: &dyn Fn(usize) -> OsString, out: &OsStr, use_mold: bool, runtime: Option<&OsStr>, asm_objects: &[PathBuf]) -> (OsString, Vec<OsString>) {
+pub(crate) fn link_command(
+    job: &Job,
+    objects: &dyn Fn(usize) -> OsString,
+    out: &OsStr,
+    use_mold: bool,
+    runtime: Option<&OsStr>,
+    asm_objects: &[PathBuf],
+) -> (OsString, Vec<OsString>) {
     let mut args = Vec::new();
     if !link_driver_implies_target(&job.target) {
         args.extend(job.target_args());
@@ -414,4 +422,3 @@ fn do_cc_link(ctx: &Ctx, job: &Job, produced: &[(OsString, PathBuf)], asm_object
     }
     Ok(())
 }
-

@@ -98,7 +98,16 @@ pub fn emit_module_with_options(mir: &glcc_mir::Module, arch: Arch, debug: bool,
 /// the driver needs no sidecar object for it. `opt_level` is the
 /// driver's optimization level: size levels drop function and loop
 /// alignment padding (see `object::emit`).
-pub fn emit_module_with_asm_text(mir: &glcc_mir::Module, arch: Arch, debug: bool, kernel_code_model: bool, pic: bool, want_asm: bool, asm_text: &str, opt_level: glcc_mir::OptLevel) -> Result<CodegenOutput, String> {
+pub fn emit_module_with_asm_text(
+    mir: &glcc_mir::Module,
+    arch: Arch,
+    debug: bool,
+    kernel_code_model: bool,
+    pic: bool,
+    want_asm: bool,
+    asm_text: &str,
+    opt_level: glcc_mir::OptLevel,
+) -> Result<CodegenOutput, String> {
     let isa = arch.isa();
     let emitted = object::emit(mir, isa, debug, kernel_code_model, pic, want_asm, asm_text, opt_level)?;
     Ok(CodegenOutput {

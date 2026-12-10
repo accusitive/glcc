@@ -2,17 +2,14 @@ use super::*;
 use crate::{Target, lower_module};
 use cranelift_codegen::settings::Configurable;
 use glcc_mir as mir;
-use object::{Object, ObjectSection, ObjectSymbol, SectionKind as ReadSectionKind, elf};
 use object::read::elf::SectionHeader as _;
+use object::{Object, ObjectSection, ObjectSymbol, SectionKind as ReadSectionKind, elf};
 
 fn build_product(module: &mir::Module) -> (cranelift_object::ObjectProduct, std::collections::HashMap<mir::Func, FuncId>) {
     build_product_for(module, "x86_64-unknown-linux-gnu")
 }
 
-fn build_product_for(
-    module: &mir::Module,
-    triple: &str,
-) -> (cranelift_object::ObjectProduct, std::collections::HashMap<mir::Func, FuncId>) {
+fn build_product_for(module: &mir::Module, triple: &str) -> (cranelift_object::ObjectProduct, std::collections::HashMap<mir::Func, FuncId>) {
     let mut flag_builder = cranelift_codegen::settings::builder();
     flag_builder.set("opt_level", "none").expect("flag");
     flag_builder.set("is_pic", "true").expect("flag");

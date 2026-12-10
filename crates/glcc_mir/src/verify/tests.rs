@@ -64,10 +64,9 @@ fn eh_module_parses_and_verifies() {
 
 #[test]
 fn invoke_unwind_target_must_be_lpad() {
-    let text = EH_MODULE.replace("unwind b2", "unwind b5").replace(
-        "b4():\n  resume %2, %3",
-        "b4():\n  resume %2, %3\nb5(%6:ptr(void), %7:i64):\n  ret",
-    );
+    let text = EH_MODULE
+        .replace("unwind b2", "unwind b5")
+        .replace("b4():\n  resume %2, %3", "b4():\n  resume %2, %3\nb5(%6:ptr(void), %7:i64):\n  ret");
     let err = crate::parse_module(&text).expect_err("verify failure surfaces through parse");
     assert!(err.message.contains("not a landing pad"), "{err:?}");
 }
@@ -95,8 +94,14 @@ fn lpad_takes_exactly_two_params() {
     func.blocks[entry].term = Some(Terminator::Return { val: None });
     let lpad = func.push_block(vec![Ty::ptr(Ty::Void)]);
     func.blocks[lpad].lpad = Some(smallvec::smallvec![LpadClause::CatchAll]);
-    let exn = func.values.push(ValueData { ty: Ty::ptr(Ty::Void), def: Def::Param(lpad, 0) });
-    let sel = func.values.push(ValueData { ty: Ty::int(64), def: Def::Param(lpad, 1) });
+    let exn = func.values.push(ValueData {
+        ty: Ty::ptr(Ty::Void),
+        def: Def::Param(lpad, 0),
+    });
+    let sel = func.values.push(ValueData {
+        ty: Ty::int(64),
+        def: Def::Param(lpad, 1),
+    });
     func.blocks[lpad].term = Some(Terminator::Resume { exn, sel });
     let errors = verify_func(&func);
     assert!(errors.iter().any(|e| e.contains("two payload values")), "{errors:?}");

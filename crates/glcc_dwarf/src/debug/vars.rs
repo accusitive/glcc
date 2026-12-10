@@ -1,7 +1,7 @@
 //! Variable, parameter, and lexical-block DIEs.
 
-use gimli::write::{Address, AttributeValue, Expression, FileId, Unit, UnitEntryId};
 use gimli::constants::*;
+use gimli::write::{Address, AttributeValue, Expression, FileId, Unit, UnitEntryId};
 use glcc_mir as mir;
 use glcc_mir::debug::{DebugType, DebugTypeId, Location};
 
@@ -208,7 +208,12 @@ mod tests {
     }
 
     fn scope(start: Location, end: Location) -> ScopeDebug {
-        ScopeDebug { start, end, vars: vec![], children: vec![] }
+        ScopeDebug {
+            start,
+            end,
+            vars: vec![],
+            children: vec![],
+        }
     }
 
     #[test]

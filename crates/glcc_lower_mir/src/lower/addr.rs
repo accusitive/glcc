@@ -211,7 +211,17 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// the value to the field width first. The value arrives at the
     /// declared width (callers convert); signedness is irrelevant
     /// under the mask, so stores need none.
-    pub(crate) fn bitfield_store(&self, func: &mut mir::Function, frame: &mut Frame, addr: mir::Value, unit_fe: &fe::parse::Ty, value: mir::Value, bit: u32, width: u32, vol: bool) {
+    pub(crate) fn bitfield_store(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        addr: mir::Value,
+        unit_fe: &fe::parse::Ty,
+        value: mir::Value,
+        bit: u32,
+        width: u32,
+        vol: bool,
+    ) {
         let unit_mir = self.bitfield_unit_ty(unit_fe);
         let unit_bits = int_bits(&unit_mir);
         // `_Bool` is a 1-bit value type whose registers hold a byte —
@@ -521,5 +531,4 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     pub(crate) fn rvalue_of_place(&self, func: &mut mir::Function, frame: &mut Frame, addr: mir::Value, obj_is_array: bool, mir_ty: mir::Ty, vol: bool) -> mir::Value {
         if obj_is_array { addr } else { self.load(func, frame, addr, mir_ty, vol) }
     }
-
 }

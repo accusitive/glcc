@@ -13,6 +13,9 @@ use crate::ty::{complex_component, int_bits, is_complex, is_signed, lower_ty};
 /// fold completes.
 pub(crate) type GlobalRelocs = Vec<(u64, mir::DataReloc, u32)>;
 
+/// One split address-patch list: (byte offset, relocation) pairs.
+pub(crate) type GlobalRelocList = Vec<(u64, mir::DataReloc)>;
+
 /// Width of the address patch a pointer destination needs: its own
 /// pointer width (`32` for `__ptr32`), or 64 for the integer-at-pointer-
 /// width address case.
@@ -27,7 +30,7 @@ pub(crate) fn pointer_reloc_bits(ty: &mir::Ty) -> u32 {
 /// (`__ptr32`) lists. Later initializers overwrite earlier ones at the
 /// same offset (`{ [0 ... 2] = f, [0] = g }`), so keep only the last
 /// patch per offset, in first-seen order.
-pub(crate) fn split_global_relocs(relocs: GlobalRelocs) -> (Vec<(u64, mir::DataReloc)>, Vec<(u64, mir::DataReloc)>) {
+pub(crate) fn split_global_relocs(relocs: GlobalRelocs) -> (GlobalRelocList, GlobalRelocList) {
     let mut seen = HashSet::new();
     let mut native = Vec::new();
     let mut narrow = Vec::new();
@@ -440,10 +443,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
         // backend's `ensure_global_data` on first reference.
         if binding.kind == fe::sema::BindingKind::Var && binding.linkage == fe::sema::Linkage::External && !binding.defined && !binding.tentative && binding.alias.is_none() {
             let id = fe::sema::DeclId(i as u32);
-            globals.entry(id).or_insert_with(|| {
-                let gid = lx.lower_data_extern(&mut module, id);
-                gid
-            });
+            globals.entry(id).or_insert_with(|| lx.lower_data_extern(&mut module, id));
         }
     }
     // `__attribute__((alias("a")))` declarations denote the target
@@ -629,7 +629,12 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
             .params
             .iter()
             .enumerate()
-            .map(|(index, ty)| func.values.push(mir::ValueData { ty: ty.clone(), def: mir::Def::Param(entry, index as u32) }))
+            .map(|(index, ty)| {
+                func.values.push(mir::ValueData {
+                    ty: ty.clone(),
+                    def: mir::Def::Param(entry, index as u32),
+                })
+            })
             .collect();
         func.blocks[entry].params = params.clone();
         let mut builder = mir::FunctionBuilder::new(&mut func, entry);
@@ -663,10 +668,10 @@ mod fp;
 mod function;
 mod ia32;
 mod init;
-mod vector;
-mod vla;
 #[cfg(test)]
 mod tests;
+mod vector;
+mod vla;
 
 impl<'s, 'i> Lowerer<'s, 'i> {
     pub(crate) fn symbol_name(&self, binding: &fe::sema::Binding, id: fe::sema::DeclId) -> String {
@@ -737,7 +742,6 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         sig.variadic = *variadic || (!*prototyped && (!has_body || !params.is_empty()));
         sig
     }
-
 }
 
 pub(crate) fn float_kind(ty: &mir::Ty) -> mir::FloatKind {
@@ -781,7 +785,7 @@ pub(crate) fn access_volatile(e: &fe::check::CheckedExpr, decls: &[fe::sema::Bin
         fe::check::CheckedExprKind::Member { base, arrow, decl_ty, .. } => {
             ty_is_volatile(decl_ty) || if *arrow { pointee_volatile(&base.ty) } else { access_volatile(base, decls) }
         }
-        fe::check::CheckedExprKind::Unary(op, inner) if matches!(op, fe::parse::UnaryOp::Real | fe::parse::UnaryOp::Imag) => access_volatile(inner, decls),
+        fe::check::CheckedExprKind::Unary(fe::parse::UnaryOp::Real | fe::parse::UnaryOp::Imag, inner) => access_volatile(inner, decls),
         fe::check::CheckedExprKind::Cast { expr: inner, .. } | fe::check::CheckedExprKind::Convert { expr: inner, .. } => access_volatile(inner, decls),
         _ => false,
     }

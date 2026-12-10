@@ -113,7 +113,9 @@ pub enum Ia32Op {
     /// `unsigned __builtin_ia32_crc32{qi,hi,si,di}(C crc, V v)`:
     /// one SSE4.2 CRC-32C (polynomial `0x11EDC6F41`) step over a
     /// 1/2/4/8-byte value.
-    Crc32 { width: u8 },
+    Crc32 {
+        width: u8,
+    },
     /// `unsigned char __builtin_ia32_rolqi(unsigned char, int)`:
     /// rotate left, the count masked to the width.
     Rol8,
@@ -126,27 +128,41 @@ pub enum Ia32Op {
     /// `unsigned char __builtin_ia32_addcarryx_u{32,64}(unsigned char
     /// cin, T a, T b, T *out)`: the ADX carry chain — `*out = a + b +
     /// cin`, returning the carry out.
-    AddCarry { width: u8 },
+    AddCarry {
+        width: u8,
+    },
     /// `unsigned char __builtin_ia32_sbb_u{32,64}(unsigned char cin,
     /// T a, T b, T *out)`: the borrow chain — `*out = a - b - cin`,
     /// returning the borrow out.
-    Sbb { width: u8 },
+    Sbb {
+        width: u8,
+    },
     /// `T __builtin_ia32_tzcnt_u{16,32,64}(T)`: count trailing zeros,
     /// defined as the width for zero (the BMI1 `tzcnt` contract,
     /// unlike plain `ctz`).
-    Tzcnt { width: u8 },
+    Tzcnt {
+        width: u8,
+    },
     /// `T __builtin_ia32_bextr_u{32,64}(T x, T y)`: extract
     /// `y[15:8]` bits starting at `y[7:0]`, zero-filled above.
-    Bextr { width: u8 },
+    Bextr {
+        width: u8,
+    },
     /// `T __builtin_ia32_bzhi_{si,di}(T x, T y)`: zero every bit at
     /// or above index `y & 0xff`.
-    Bzhi { width: u8 },
+    Bzhi {
+        width: u8,
+    },
     /// `T __builtin_ia32_pdep_{si,di}(T x, T mask)`: scatter the low
     /// bits of `x` into the positions `mask` sets.
-    Pdep { width: u8 },
+    Pdep {
+        width: u8,
+    },
     /// `T __builtin_ia32_pext_{si,di}(T x, T mask)`: gather the bits
     /// of `x` at the positions `mask` sets down to the low end.
-    Pext { width: u8 },
+    Pext {
+        width: u8,
+    },
     /// `unsigned long long __builtin_ia32_rdtsc(void)`: the 64-bit
     /// time-stamp counter.
     Rdtsc,
@@ -164,36 +180,55 @@ pub enum Ia32Op {
     /// order sfence guarantees.
     Sfence,
     /// `unsigned {int,long long} __builtin_ia32_readeflags_u{32,64}(void)`.
-    ReadFlags { width: u8 },
+    ReadFlags {
+        width: u8,
+    },
     /// `void __builtin_ia32_writeeflags_u{32,64}(unsigned ...)`.
-    WriteFlags { width: u8 },
+    WriteFlags {
+        width: u8,
+    },
     /// CET shadow-stack builtins (`cetintrin.h`): SSP reads and
     /// increments, token save/restore, and the WRSS/WRUS opaque
     /// stores. `Wrss` covers `wrss{d,q}` and `wruss{d,q}`.
-    RdSsp { width: u8 },
-    IncSsp { width: u8 },
+    RdSsp {
+        width: u8,
+    },
+    IncSsp {
+        width: u8,
+    },
     RstorSsp,
-    Wrss { uss: bool, width: u8 },
+    Wrss {
+        uss: bool,
+        width: u8,
+    },
     ClrSsbsy,
     /// Cache-line hints over one memory operand: `cldemote`,
     /// `clflushopt`, `clwb`, `clflush`.
-    CacheOp { mnemonic: &'static str },
+    CacheOp {
+        mnemonic: &'static str,
+    },
     /// `T __builtin_ia32_lzcnt_u{16,32,64}(T)`: leading zeros, the
     /// width for zero (the BMI1 `lzcnt` contract).
-    Lzcnt { width: u8 },
+    Lzcnt {
+        width: u8,
+    },
     /// `void __builtin_ia32_clzero(void *)`: cache-line zeroing, the
     /// address in `rax`.
     Clzero,
     /// `void __builtin_ia32_directstoreu_u{32,64}(void *, T)`:
     /// non-temporal direct store (`movdiri`).
-    DirectStore { width: u8 },
+    DirectStore {
+        width: u8,
+    },
     /// `void __builtin_ia32_movdir64b(void *, const void *)`: the
     /// 64-byte direct store.
     Movdir64b,
     /// `void __builtin_ia32_x{save,rstor,saveopt,savec,saves}{,64}(
     /// void *, long long)`: extended processor state save/restore,
     /// the bitmap's low and high halves in `eax`/`edx`.
-    XSave { mnemonic: &'static str },
+    XSave {
+        mnemonic: &'static str,
+    },
     /// `unsigned __builtin_ia32_xbegin(void)`: start an RTM
     /// transaction, the abort status (or `-1`) in `eax`.
     Xbegin,
@@ -205,7 +240,10 @@ pub enum Ia32Op {
     Senduipi,
     /// `unsigned {int,long long} __builtin_ia32_rd{fs,gs}base{32,64}(void)`
     /// and the `wr` forms: the FSGSBASE segment-base accesses.
-    FsBase { write: bool, width: u8 },
+    FsBase {
+        write: bool,
+        width: u8,
+    },
     /// `unsigned int __builtin_ia32_rdpid(void)`.
     Rdpid,
     /// `int __builtin_ia32_xtest(void)`: whether in an RTM/HTM
@@ -221,19 +259,28 @@ pub enum Ia32Op {
     UWrMsr,
     /// `void __builtin_ia32_ptwrite{32,64}(unsigned ...)`: an Intel
     /// Processor Trace payload write.
-    PtWrite { width: u8 },
+    PtWrite {
+        width: u8,
+    },
     /// The MMX integer-SIMD pairs (`padd*`, `psub*`, the packed
     /// compares/interleaves/packs, ...): `__m64` operands in
     /// `mm0`/`mm1`, staged through general registers. The frontend
     /// sees `__m64` as an 8-byte integer (`vector_size` is not
     /// modeled).
-    MmxOp { mnemonic: &'static str },
+    MmxOp {
+        mnemonic: &'static str,
+    },
     /// The MMX shifts: `psllw` takes the count in `mm1`, the
     /// `psllwi` spellings an immediate.
-    MmxShift { mnemonic: &'static str, imm: bool },
+    MmxShift {
+        mnemonic: &'static str,
+        imm: bool,
+    },
     /// `__builtin_ia32_vec_init_v{4hi,8qi}`: lane composition, done
     /// in pure MIR over the 8-byte integer the frontend sees.
-    VecInit { lanes: u8 },
+    VecInit {
+        lanes: u8,
+    },
     /// `__builtin_ia32_vec_init_v2si(int, int)`: the two 32-bit lanes
     /// of an 8-byte vector.
     VecInitV2Si,
@@ -242,7 +289,9 @@ pub enum Ia32Op {
     VecExtV2Si,
     /// The no-operand instructions (`pause`, `serialize`, `xend`,
     /// `clui`/`stui`, `wbnoinvd`, the CET land trackers).
-    NoOperand { mnemonic: &'static str },
+    NoOperand {
+        mnemonic: &'static str,
+    },
     /// `void __builtin_ia32_xsetbv(unsigned, long long)`: write an
     /// XCR register.
     XSetBv,
@@ -252,17 +301,23 @@ pub enum Ia32Op {
     /// `unsigned int __builtin_ia32_{umwait,tpause}(unsigned,
     /// unsigned long long)`: wait for a monitor or deadline; returns
     /// the wakeup reason in `eax`.
-    UWait { tpause: bool },
+    UWait {
+        tpause: bool,
+    },
     /// `int __builtin_ia32_enqcmd{s}(void *, const void *)`: enqueue
     /// a 64-byte store, reporting acceptance.
-    EnqCmd { ordered: bool },
+    EnqCmd {
+        ordered: bool,
+    },
     /// The SSE scalar-tail arithmetic pairs (`addss`, `subss`,
     /// `mulss`, `divss`, `minss`, `maxss`): lane 0 of `__v4sf`
     /// computes, lanes 1-3 pass through from the first operand. The
     /// lowering is pure MIR over extracted lanes; `min`/`max` are the
     /// select forms (a NaN first operand yields the second operand,
     /// matching `minss`/`maxss`).
-    SsBin { op: SsOp },
+    SsBin {
+        op: SsOp,
+    },
     /// `__builtin_ia32_sqrtps(__v4sf)`: square root of every lane.
     SqrtPs,
     /// `__builtin_ia32_sqrtss(__v4sf)`: square root of lane 0.
@@ -270,39 +325,60 @@ pub enum Ia32Op {
     /// `__builtin_ia32_rcpss(__v4sf)` / `rsqrtss`: the approximate
     /// reciprocal / reciprocal square root of lane 0, via inline asm
     /// over a memory operand.
-    RcpSs { rsqrt: bool },
+    RcpSs {
+        rsqrt: bool,
+    },
     /// The packed SSE1 arithmetic and min/max pairs (`addps` ..
     /// `maxps`): every lane computes, shape-generically over `__v4sf`.
-    PsBin { op: SsOp },
+    PsBin {
+        op: SsOp,
+    },
     /// The packed bitwise pairs (`andps`, `andnps`, `orps`, `xorps`):
     /// bitwise over the 128 bits regardless of the float lanes.
-    PsBitwise { op: PsBitOp },
+    PsBitwise {
+        op: PsBitOp,
+    },
     /// `__builtin_ia32_rcpps(__v4sf)` / `rsqrtps`: the approximate
     /// reciprocal / reciprocal square root of every lane, via inline
     /// asm over a memory operand.
-    RcpPs { rsqrt: bool },
+    RcpPs {
+        rsqrt: bool,
+    },
     /// The SSE compare family (`cmpeqss` .. `cmpunordps`, plus the
     /// raw `cmpss`/`cmpps` immediate forms): `ps` compares every lane
     /// and the mask is the result; `ss` compares lane 0 and passes the
     /// first operand's lanes 1-3 through.
-    Cmp { ps: bool, pred: CmpPred },
+    Cmp {
+        ps: bool,
+        pred: CmpPred,
+    },
     /// `int __builtin_ia32_(u)comi{eq,lt,le,gt,ge,neq}(__v4sf,
     /// __v4sf)`: the COMISS flag tests on lane 0, returned as 0/1.
     /// `comi` and `ucomi` differ only in QNaN signaling; the result
     /// bits are the same, so one lowering serves both.
-    Comi { pred: ComiPred, unordered: bool },
+    Comi {
+        pred: ComiPred,
+        unordered: bool,
+    },
     /// `__builtin_ia32_movss(__v4sf, __v4sf)`: lane 0 of the second
     /// operand over lane 0 of the first.
     MovSs,
     /// The SSE3 `addsub` pairs: even lanes subtract, odd lanes add.
-    AddSub { ps: bool },
+    AddSub {
+        ps: bool,
+    },
     /// The SSE3 horizontal pairs (`haddps`/`hsubps`/`haddpd`/
     /// `hsubpd`): each operand's adjacent lane pairs collapse into
     /// the result's own half.
-    HBin { add: bool, ps: bool },
+    HBin {
+        add: bool,
+        ps: bool,
+    },
     /// `__builtin_ia32_movshdup/movsldup`: the high or low lane of
     /// each adjacent pair duplicated.
-    MovDup { high: bool },
+    MovDup {
+        high: bool,
+    },
     /// `__m128i __builtin_ia32_lddqu(const char *)`: an unaligned
     /// 128-bit load, an ordinary load in our lowering.
     Lddqu,
@@ -325,41 +401,75 @@ pub enum Ia32Op {
     ShufPs,
     /// The double-precision mirror of the SSE1 set: everything above
     /// with `__v2df` lanes (SSE2's `*sd`/`*pd` spellings).
-    SdBin { op: SsOp },
-    PdBin { op: SsOp },
-    CmpPd { ps: bool, pred: CmpPred },
+    SdBin {
+        op: SsOp,
+    },
+    PdBin {
+        op: SsOp,
+    },
+    CmpPd {
+        ps: bool,
+        pred: CmpPred,
+    },
     SqrtPd,
     SqrtSd,
     ShufPd,
-    UnpckPd { high: bool },
-    LoadHalfPd { high: bool },
-    StoreHalfPd { high: bool },
+    UnpckPd {
+        high: bool,
+    },
+    LoadHalfPd {
+        high: bool,
+    },
+    StoreHalfPd {
+        high: bool,
+    },
     MovSd,
     CvtSd2Ss,
     CvtSs2Sd,
-    CvtSi2Sd { width: u8 },
-    CvtSd2Si { width: u8, truncate: bool },
+    CvtSi2Sd {
+        width: u8,
+    },
+    CvtSd2Si {
+        width: u8,
+        truncate: bool,
+    },
     CvtPd2Ps,
     CvtPs2Pd,
-    CvtPd2Dq { truncate: bool },
-    CvtPd2Pi { truncate: bool },
+    CvtPd2Dq {
+        truncate: bool,
+    },
+    CvtPd2Pi {
+        truncate: bool,
+    },
     CvtPi2Pd,
     /// The packed int↔float conversions (`cvtdq2ps`, `cvtps2dq`, ...).
-    CvtInt2Float { to: CvtfTy },
-    CvtFloat2Int { from: CvtfTy, truncate: bool },
+    CvtInt2Float {
+        to: CvtfTy,
+    },
+    CvtFloat2Int {
+        from: CvtfTy,
+        truncate: bool,
+    },
     /// `__m128 __builtin_ia32_cvtsi2ss(__v4sf, int)` /
     /// `cvtsi642ss(__v4sf, long long)`: an integer into lane 0, the
     /// first operand's lanes 1-3 through.
-    CvtSi2Ss { width: u8 },
+    CvtSi2Ss {
+        width: u8,
+    },
     /// `int/long long __builtin_ia32_(cvt|cvtt)ss2si{,64}(__v4sf)`:
     /// lane 0 to an integer, rounding to nearest (`cvt`) or
     /// truncating (`cvtt`). Rounding goes through the instruction via
     /// inline asm (MIR's float→int is truncating only).
-    CvtSs2Si { width: u8, truncate: bool },
+    CvtSs2Si {
+        width: u8,
+        truncate: bool,
+    },
     /// `__m64 __builtin_ia32_(cvt|cvtt)ps2pi(__v4sf)`: lanes 0-1 to
     /// the two 32-bit lanes of an 8-byte vector, rounding (`cvt`) or
     /// truncating (`cvtt`).
-    CvtPs2Pi { truncate: bool },
+    CvtPs2Pi {
+        truncate: bool,
+    },
     /// `__m128 __builtin_ia32_cvtpi2ps(__v4sf, __v2si)`: the two
     /// integer lanes converted to float into lanes 0-1, the first
     /// operand's lanes 2-3 through.
@@ -372,12 +482,18 @@ pub enum Ia32Op {
     MovHlPs,
     /// `unpcklps`/`unpckhps`: the interleave of one operand's low or
     /// high pair with the other's.
-    UnpckPs { high: bool },
+    UnpckPs {
+        high: bool,
+    },
     /// `loadhps`/`loadlps`: the two floats behind the pointer into the
     /// high or low half, the first operand's other half through.
-    LoadHalfPs { high: bool },
+    LoadHalfPs {
+        high: bool,
+    },
     /// `storehps`/`storelps`: the high or low half to the pointer.
-    StoreHalfPs { high: bool },
+    StoreHalfPs {
+        high: bool,
+    },
     /// LWP control: `__builtin_ia32_llwpcb(void *)` sets the
     /// asynchronous-event PCB, `slwpcb()` returns it.
     Llwpcb,
@@ -385,8 +501,12 @@ pub enum Ia32Op {
     /// MWAIT-family monitor/wait (`monitor`/`monitorx`,
     /// `mwait`/`mwaitx`): address in `eax`, extensions `ecx`, hints
     /// `edx`, with `mwaitx` adding a timer in `ebx`.
-    Monitor { extended: bool },
-    Mwait { extended: bool },
+    Monitor {
+        extended: bool,
+    },
+    Mwait {
+        extended: bool,
+    },
     /// `unsigned __builtin_ia32_rdpkru(void)` /
     /// `void wrpkru(unsigned)`: the protection-key register, `ecx`
     /// and `edx` required to be zero.
@@ -395,26 +515,46 @@ pub enum Ia32Op {
     /// `int __builtin_ia32_{rdseed,rdrand}_{hi,si,di}_step(T *)`:
     /// store a hardware random value through the pointer, returning
     /// whether the value is valid (the instruction's carry flag).
-    RdStep { rand: bool, width: u8 },
+    RdStep {
+        rand: bool,
+        width: u8,
+    },
     /// The SSE2 128-bit integer lane pairs (`padd*128`-class): every
     /// lane computes over first-class 16-byte vectors.
-    Vec128Bin { op: Vec128BinOp },
+    Vec128Bin {
+        op: Vec128BinOp,
+    },
     /// `padds*`/`paddus*`/`psubs*`/`psubus*128`: lane-wise add or sub
     /// saturating at the narrower lane's signed or unsigned range.
-    Vec128Sat { add: bool, unsigned: bool },
+    Vec128Sat {
+        add: bool,
+        unsigned: bool,
+    },
     /// `psll*`/`psrl*`/`psra*128` and the `i` immediate forms.
-    Vec128Shift { dir: Vec128ShiftDir, imm: bool },
+    Vec128Shift {
+        dir: Vec128ShiftDir,
+        imm: bool,
+    },
     /// `pcmpeq*128`/`pcmpgt*128`: lane masks of 0/`-1`.
-    Vec128Cmp { eq: bool },
+    Vec128Cmp {
+        eq: bool,
+    },
     /// `pmax*`/`pmin*128`.
-    Vec128MinMax { min: bool, signed: bool },
+    Vec128MinMax {
+        min: bool,
+        signed: bool,
+    },
     /// `pavgb128`/`pavgw128`: the unsigned rounding average.
     Vec128Avg,
     /// `packsswb128`/`packssdw128`/`packuswb128`: the operands' lanes
     /// saturate and truncate into the narrow result's halves.
-    Vec128Pack { kind: Vec128PackKind },
+    Vec128Pack {
+        kind: Vec128PackKind,
+    },
     /// `pmulhw128`/`pmulhuw128`: the high half of each lane product.
-    Vec128Mul { high: bool },
+    Vec128Mul {
+        high: bool,
+    },
     /// `pmaddwd128`: each pair's two 16-bit products summed into a
     /// 32-bit result lane.
     Vec128Madd,
@@ -425,10 +565,14 @@ pub enum Ia32Op {
     Vec128Sad,
     /// `punpck{h,l}*128`: the lane interleave of the operands'
     /// halves.
-    Vec128Unpck { high: bool },
+    Vec128Unpck {
+        high: bool,
+    },
     /// `pshufd`/`pshuflw`/`pshufhw`: the two-bit-per-lane selector
     /// over the dwords or the low/high words.
-    Vec128Shuf { mode: Vec128ShufMode },
+    Vec128Shuf {
+        mode: Vec128ShufMode,
+    },
     /// `__builtin_ia32_vec_ext_v4si(__v4si, int)`: one dword lane by
     /// constant index.
     VecExtV4Si,
@@ -445,7 +589,9 @@ pub enum Ia32Op {
     Undef,
     /// Clang `psl{,r}dqi128_byteshift`: the whole 128-bit register
     /// shifted by whole bytes, zero-filled.
-    VecByteShift { left: bool },
+    VecByteShift {
+        left: bool,
+    },
     /// `__builtin_ia32_pmovmskb128(__v16qi)`: the 16 byte sign bits.
     Pmovmskb128,
     /// `__builtin_ia32_movq128(__v2di)`: the low qword through, the
@@ -453,7 +599,9 @@ pub enum Ia32Op {
     Movq128,
     /// The `movnt*` non-temporal stores: an ordinary store in our
     /// lowering, the non-temporal hint dropped.
-    MovNt { bytes: u8 },
+    MovNt {
+        bytes: u8,
+    },
     /// `maskmovq`/`maskmovdqu`: the mask-selected bytes of the first
     /// operand stored to `[rdi]` (the third argument).
     MaskMov,
@@ -489,27 +637,21 @@ impl<'a> Sema<'a> {
                 let Ty::Pointer { pointee, .. } = ptr.ty.clone() else {
                     return Err(CompileError::new(format!("`{name}` needs a pointer argument"), ptr.span));
                 };
-                self.check_expr(&args[1], interner).and_then(|v| self.convert_for_assignment(&pointee, v, interner)).map(|value| (ptr, value))
+                self.check_expr(&args[1], interner)
+                    .and_then(|v| self.convert_for_assignment(&pointee, v, interner))
+                    .map(|value| (ptr, value))
             });
             return Some(checked.map(|(ptr, value)| CheckedExpr {
                 ty: Ty::Void,
                 span,
                 kind: CheckedExprKind::Atomic {
-                    op: AtomicOp::Rmw {
-                        op,
-                        fetch: true,
-                        sized: None,
-                    },
+                    op: AtomicOp::Rmw { op, fetch: true, sized: None },
                     args: self.alloc_slice([ptr, value]),
                 },
             }));
         }
         let (op, params, ret): (Ia32Op, Vec<Ty>, Ty) = match super::builtins::ia32::lookup(rest) {
-            Some(row) => (
-                row.op,
-                row.params.iter().map(TySpec::ty).collect(),
-                row.ret.ty(),
-            ),
+            Some(row) => (row.op, row.params.iter().map(TySpec::ty).collect(), row.ret.ty()),
             None if rest == "cmpps" || rest == "cmpss" => {
                 let ps = name == "cmpps";
                 let Ok(checked) = self.check_expr(&args[2], interner) else {
@@ -544,10 +686,7 @@ impl<'a> Sema<'a> {
         Some(checked.map(|args| CheckedExpr {
             ty: ret,
             span,
-            kind: CheckedExprKind::Ia32 {
-                op,
-                args: self.alloc_slice(args),
-            },
+            kind: CheckedExprKind::Ia32 { op, args: self.alloc_slice(args) },
         }))
     }
 
@@ -558,20 +697,15 @@ impl<'a> Sema<'a> {
     /// against `__m128`), and the lowering moves the bits whole — the
     /// MMX shapes lower as integers of the vector's size anyway.
     fn convert_ia32_arg(&self, param: &Ty, arg: CheckedExpr<'a>, interner: &Interner) -> Result<CheckedExpr<'a>, CompileError> {
-        let same_size_vector_pair = |a: &Ty, b: &Ty| {
-            (is_vector(a) || is_vector(b)) && !is_complex(a) && !is_complex(b) && self.type_size(a, interner) == self.type_size(b, interner)
-        };
+        let same_size_vector_pair =
+            |a: &Ty, b: &Ty| (is_vector(a) || is_vector(b)) && !is_complex(a) && !is_complex(b) && self.type_size(a, interner) == self.type_size(b, interner);
         let vector_retype = same_size_vector_pair(param, &arg.ty);
         match self.convert_for_assignment(param, arg.clone(), interner) {
             Ok(converted) => Ok(converted),
             Err(e) => {
                 if vector_retype {
                     let CheckedExpr { span, kind, .. } = arg;
-                    return Ok(CheckedExpr {
-                        ty: param.clone(),
-                        span,
-                        kind,
-                    });
+                    return Ok(CheckedExpr { ty: param.clone(), span, kind });
                 }
                 Err(e)
             }

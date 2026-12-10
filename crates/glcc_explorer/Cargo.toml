@@ -30,3 +30,6 @@ glcc_backend = { path = "../glcc_backend", default-features = false, features = 
 name = "glcc-explorer"
 path = "src/main.rs"
 required-features = ["server"]
+
+[lints]
+workspace = true

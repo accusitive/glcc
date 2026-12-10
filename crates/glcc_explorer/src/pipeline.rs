@@ -17,6 +17,10 @@ use glcc_frontend::target::Target as FrontendTarget;
 use crate::Options;
 use crate::util::{panic_message, temp_file};
 
+/// A lowered module plus its pre-split plain and annotated MIR dumps
+/// and the parser diagnostics JSON.
+pub(crate) type LoweredMir = (glcc_mir::Module, String, String, String);
+
 /// A front-end failure with whatever MIR was produced before it.
 pub(crate) struct MirFailure {
     pub(crate) errors: Vec<String>,
@@ -51,9 +55,7 @@ fn preprocessor_binary() -> String {
 fn use_native_pp(opts: &Options) -> bool {
     match opts.pp_native {
         Some(v) => v,
-        None => {
-            native_pp_default(std::env::var_os("GLCC_PP").as_deref()) && pp_flags_native_compatible(&opts.cpp_args)
-        }
+        None => native_pp_default(std::env::var_os("GLCC_PP").as_deref()) && pp_flags_native_compatible(&opts.cpp_args),
     }
 }
 
@@ -117,44 +119,37 @@ fn run_preprocessor(source: &str, target: FrontendTarget, extra: &[String], nati
 ///
 /// Returns the post-split module plus the pre-split MIR dumps (plain and
 /// annotated), so the raw panels can still show `await`.
-pub(crate) fn lower_to_mir(
-    source: &str,
-    target: FrontendTarget,
-    async_enabled: bool,
-    std: Option<Std>,
-) -> Result<(glcc_mir::Module, String, String, String), MirFailure> {
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-        || -> Result<(glcc_mir::Module, String, String, String), (Vec<String>, String)> {
-            let mut interner = Interner::new();
-            let arena = glcc_frontend::bumpalo::Bump::new();
-            let mut sema = Sema::with_target(target, &arena);
-            sema.async_enabled = async_enabled;
-            if let Some(std) = std {
-                sema.lang.std = std;
-            }
-            let tokens = Lexer::new(source, &mut interner).lex_all();
-            let mut parser = Parser::new(source, tokens, &arena, &mut sema, &mut interner);
-            // The explorer reports diagnostics through `Output::errors` and
-            // `Output::diagnostics`, not codespan's stderr rendering.
-            parser.emit_human = false;
-            let tu = parser.parse_translation_unit();
-            let diagnostics = parser.diagnostics_json();
-            if parser.has_errors() {
-                let errors = parser.diagnostics().into_iter().filter(|d| d.is_error()).map(|d| d.message).collect();
-                return Err((errors, diagnostics));
-            }
-            drop(parser);
-            let mut module = glcc_lower_mir::lower_translation_unit(&sema, &interner, &tu);
-            let text = glcc_mir::display::dump_module(&module);
-            let text_full = glcc_mir::display::dump_module_full(&module);
-            // Driver-equivalent ordering: coroutines become start/resume
-            // pairs before any other pass and regardless of the opt level
-            // (`await` has no lowering of its own); the dumps above stay
-            // pre-split so the raw panels show the awaits.
-            glcc_mir::pass::PassManager::new().add_module_pass(glcc_mir::coroutine::LowerCoroutines).run(&mut module);
-            Ok((module, text, text_full, diagnostics))
-        },
-    ));
+pub(crate) fn lower_to_mir(source: &str, target: FrontendTarget, async_enabled: bool, std: Option<Std>) -> Result<LoweredMir, MirFailure> {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<LoweredMir, (Vec<String>, String)> {
+        let mut interner = Interner::new();
+        let arena = glcc_frontend::bumpalo::Bump::new();
+        let mut sema = Sema::with_target(target, &arena);
+        sema.async_enabled = async_enabled;
+        if let Some(std) = std {
+            sema.lang.std = std;
+        }
+        let tokens = Lexer::new(source, &mut interner).lex_all();
+        let mut parser = Parser::new(source, tokens, &arena, &mut sema, &mut interner);
+        // The explorer reports diagnostics through `Output::errors` and
+        // `Output::diagnostics`, not codespan's stderr rendering.
+        parser.emit_human = false;
+        let tu = parser.parse_translation_unit();
+        let diagnostics = parser.diagnostics_json();
+        if parser.has_errors() {
+            let errors = parser.diagnostics().into_iter().filter(|d| d.is_error()).map(|d| d.message).collect();
+            return Err((errors, diagnostics));
+        }
+        drop(parser);
+        let mut module = glcc_lower_mir::lower_translation_unit(&sema, &interner, &tu);
+        let text = glcc_mir::display::dump_module(&module);
+        let text_full = glcc_mir::display::dump_module_full(&module);
+        // Driver-equivalent ordering: coroutines become start/resume
+        // pairs before any other pass and regardless of the opt level
+        // (`await` has no lowering of its own); the dumps above stay
+        // pre-split so the raw panels show the awaits.
+        glcc_mir::pass::PassManager::new().add_module_pass(glcc_mir::coroutine::LowerCoroutines).run(&mut module);
+        Ok((module, text, text_full, diagnostics))
+    }));
     match outcome {
         Ok(Ok((module, text, text_full, diagnostics))) => {
             let verify = glcc_mir::verify::verify_module(&module);

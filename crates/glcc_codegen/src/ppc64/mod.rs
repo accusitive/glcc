@@ -230,10 +230,6 @@ impl TargetIsa for Ppc64 {
         // reserves a second 8 bytes so the saved-LR slot below the
         // frame pointer fits the shared layout arithmetic (see
         // `abi::save_layout`).
-        if self.flavor == Flavor::Xenon {
-            16
-        } else {
-            8
-        }
+        if self.flavor == Flavor::Xenon { 16 } else { 8 }
     }
 }

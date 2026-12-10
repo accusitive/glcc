@@ -322,7 +322,12 @@ impl Parser {
                     if results.len() != joins.len() {
                         return Err(format!("an if is missing its declared join phis ({} of {})", results.len(), joins.len()));
                     }
-                    Stmt::If { pred: VReg(pred), then, els, results }
+                    Stmt::If {
+                        pred: VReg(pred),
+                        then,
+                        els,
+                        results,
+                    }
                 }
                 Region::Loop {
                     carried,
@@ -655,7 +660,12 @@ impl Parser {
                 } else {
                     Lod::Implicit
                 };
-                Ok(Stmt::Tex(Tex { dst: VReg(dst), sampler, coord, lod }))
+                Ok(Stmt::Tex(Tex {
+                    dst: VReg(dst),
+                    sampler,
+                    coord,
+                    lod,
+                }))
             }
             "setp" => {
                 self.expect_symbol('.')?;
@@ -677,11 +687,14 @@ impl Parser {
                         break;
                     }
                 }
-                Ok(Stmt::Op(Op { dst: VReg(dst), kind: Alu::Cmp(code), srcs }))
+                Ok(Stmt::Op(Op {
+                    dst: VReg(dst),
+                    kind: Alu::Cmp(code),
+                    srcs,
+                }))
             }
             word => {
-                let kind = alu_from_text(word)
-                    .ok_or_else(|| self.err(&format!("unknown operation '{word}'")))?;
+                let kind = alu_from_text(word).ok_or_else(|| self.err(&format!("unknown operation '{word}'")))?;
                 let mut srcs = SmallVec::new();
                 loop {
                     srcs.push(self.parse_src()?);
@@ -718,9 +731,7 @@ impl Parser {
 
     fn parse_cmp_code(&mut self) -> Result<CmpCode, String> {
         match self.bump() {
-            Some(Token::Ident(text)) => {
-                CmpCode::from_mnemonic(&text).ok_or_else(|| self.err(&format!("unknown comparison '{text}'")))
-            }
+            Some(Token::Ident(text)) => CmpCode::from_mnemonic(&text).ok_or_else(|| self.err(&format!("unknown comparison '{text}'"))),
             other => Err(self.err(&format!("expected a comparison, got {other:?}"))),
         }
     }
@@ -728,8 +739,16 @@ impl Parser {
     fn parse_src(&mut self) -> Result<Src, String> {
         let negate = self.eat_negate()?;
         let mut src = match self.bump() {
-            Some(Token::VReg(v)) => Src::VReg { v: VReg(v), swizzle: self.maybe_swizzle()?, negate: false },
-            Some(Token::Input(v)) => Src::Input { input: v, swizzle: self.maybe_swizzle()?, negate: false },
+            Some(Token::VReg(v)) => Src::VReg {
+                v: VReg(v),
+                swizzle: self.maybe_swizzle()?,
+                negate: false,
+            },
+            Some(Token::Input(v)) => Src::Input {
+                input: v,
+                swizzle: self.maybe_swizzle()?,
+                negate: false,
+            },
             Some(Token::Uniform(object)) => {
                 self.expect_symbol('.')?;
                 let reg = self.expect_reg(TokenClass::CReg)?;
@@ -741,7 +760,13 @@ impl Parser {
                 } else {
                     None
                 };
-                Src::Uniform { object, reg: reg as u8, swizzle: self.maybe_swizzle()?, negate: false, rel }
+                Src::Uniform {
+                    object,
+                    reg: reg as u8,
+                    swizzle: self.maybe_swizzle()?,
+                    negate: false,
+                    rel,
+                }
             }
             Some(Token::Float(f)) => Src::ConstF32(f),
             Some(Token::Int(i)) => Src::ConstI32(i),
@@ -764,13 +789,14 @@ impl Parser {
         let mut lanes = Swizzle::new();
         // The lexer folds `.xyzw` into one identifier; 1-4 lane
         // characters form the swizzle.
-        if let Some(Token::Ident(text)) = self.peek().cloned() {
-            if (1..=4).contains(&text.len()) && text.chars().all(|c| lane_from_char(c).is_some()) {
-                for c in text.chars() {
-                    lanes.push(lane_from_char(c).expect("checked a lane character"));
-                }
-                self.pos += 1;
+        if let Some(Token::Ident(text)) = self.peek().cloned()
+            && (1..=4).contains(&text.len())
+            && text.chars().all(|c| lane_from_char(c).is_some())
+        {
+            for c in text.chars() {
+                lanes.push(lane_from_char(c).expect("checked a lane character"));
             }
+            self.pos += 1;
         }
         if lanes.is_empty() {
             return Err(self.err("expected a swizzle after '.'"));
@@ -782,7 +808,19 @@ fn negate_src(src: Src) -> Src {
     match src {
         Src::VReg { v, swizzle, negate } => Src::VReg { v, swizzle, negate: !negate },
         Src::Input { input, swizzle, negate } => Src::Input { input, swizzle, negate: !negate },
-        Src::Uniform { object, reg, swizzle, negate, rel } => Src::Uniform { object, reg, swizzle, negate: !negate, rel },
+        Src::Uniform {
+            object,
+            reg,
+            swizzle,
+            negate,
+            rel,
+        } => Src::Uniform {
+            object,
+            reg,
+            swizzle,
+            negate: !negate,
+            rel,
+        },
         Src::ConstF32(value) => Src::ConstF32(-value),
         Src::ConstI32(value) => Src::ConstI32(-value),
         Src::Undef => Src::Undef,
@@ -844,10 +882,7 @@ fn lex_token(chars: &mut core::iter::Peekable<core::str::Chars<'_>>) -> Token {
             let mut text = String::new();
             text.push(first);
             while let Some(&c) = chars.peek() {
-                if c.is_ascii_alphanumeric() || c == '.' || c == '_' {
-                    text.push(c);
-                    chars.next();
-                } else if (c == '+' || c == '-') && (text.ends_with('e') || text.ends_with('E')) {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '_' || ((c == '+' || c == '-') && (text.ends_with('e') || text.ends_with('E'))) {
                     text.push(c);
                     chars.next();
                 } else {

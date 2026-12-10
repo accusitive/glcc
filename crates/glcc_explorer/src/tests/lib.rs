@@ -62,12 +62,12 @@ fn comments_compile_without_preprocessing() {
 
 #[test]
 fn opt_levels_parse() {
-    assert_eq!(OptLevel::from_str("0"), OptLevel::None);
-    assert_eq!(OptLevel::from_str("1"), OptLevel::One);
-    assert_eq!(OptLevel::from_str("2"), OptLevel::Speed);
-    assert_eq!(OptLevel::from_str("3"), OptLevel::Aggressive);
-    assert_eq!(OptLevel::from_str("s"), OptLevel::Size);
-    assert_eq!(OptLevel::from_str("z"), OptLevel::MinSize);
+    assert_eq!("0".parse::<OptLevel>(), Ok(OptLevel::None));
+    assert_eq!("1".parse::<OptLevel>(), Ok(OptLevel::One));
+    assert_eq!("2".parse::<OptLevel>(), Ok(OptLevel::Speed));
+    assert_eq!("3".parse::<OptLevel>(), Ok(OptLevel::Aggressive));
+    assert_eq!("s".parse::<OptLevel>(), Ok(OptLevel::Size));
+    assert_eq!("z".parse::<OptLevel>(), Ok(OptLevel::MinSize));
 }
 
 #[test]

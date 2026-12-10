@@ -266,10 +266,7 @@ pub(crate) fn non_escaping_stack_slots(func: &Function) -> std::collections::Has
                     escape_root(func, arg, &mut escaped);
                 }
             }
-            Terminator::Resume { .. }
-            | Terminator::Return { val: None }
-            | Terminator::Switch { .. }
-            | Terminator::Unreachable => {}
+            Terminator::Resume { .. } | Terminator::Return { val: None } | Terminator::Switch { .. } | Terminator::Unreachable => {}
         }
     }
 

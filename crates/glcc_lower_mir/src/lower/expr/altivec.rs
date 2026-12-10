@@ -25,10 +25,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         aux: Option<&[u32]>,
         mir_ty: mir::Ty,
     ) -> mir::Value {
-        let vals: Vec<mir::Value> = args
-            .iter()
-            .map(|a| self.expr_value(module, func, frame, funcs, externs, globals, a))
-            .collect();
+        let vals: Vec<mir::Value> = args.iter().map(|a| self.expr_value(module, func, frame, funcs, externs, globals, a)).collect();
         let fe_ty = &args[0].ty;
         let shape = if matches!(fe_ty.unqualified(), fe::parse::Ty::Vector { .. }) {
             Some(self.vector_shape(fe_ty))
@@ -97,9 +94,17 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     self.altivec_lane_op(module, func, frame, AltivecOp::Abs, &vals, aux, mir_ty.clone(), mir_ty.clone(), true)
                 }
             }
-            AltivecOp::Min | AltivecOp::Max | AltivecOp::Sel | AltivecOp::Ceil | AltivecOp::Floor => {
-                self.altivec_lane_op(module, func, frame, op, &vals, aux, mir_ty.clone(), lower_ty(&args[0].ty, self.sema, self.interner), altivec_elem_signed(&args[0].ty))
-            }
+            AltivecOp::Min | AltivecOp::Max | AltivecOp::Sel | AltivecOp::Ceil | AltivecOp::Floor => self.altivec_lane_op(
+                module,
+                func,
+                frame,
+                op,
+                &vals,
+                aux,
+                mir_ty.clone(),
+                lower_ty(&args[0].ty, self.sema, self.interner),
+                altivec_elem_signed(&args[0].ty),
+            ),
             AltivecOp::Splat => emit(func, frame, mir::InstKind::Splat(vals[0]), mir_ty.clone(), self),
             AltivecOp::SplatI => {
                 let imm = aux.expect("splat-immediate aux")[0] as i32 as i128;
@@ -116,32 +121,49 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 emit(
                     func,
                     frame,
-                    mir::InstKind::ShuffleVector { lhs: vals[0], rhs: vals[0], lanes: smallvec::SmallVec::from_elem(lane, lanes) },
+                    mir::InstKind::ShuffleVector {
+                        lhs: vals[0],
+                        rhs: vals[0],
+                        lanes: smallvec::SmallVec::from_elem(lane, lanes),
+                    },
                     mir_ty.clone(),
                     self,
                 )
             }
             AltivecOp::Promote => {
-                let lane = aux.expect("promote lane")[0] as u32;
+                let lane = aux.expect("promote lane")[0];
                 let lanes = shape.as_ref().map(|s| s.lanes).unwrap_or_else(|| match &mir_ty {
                     mir::Ty::Vector { lanes, .. } => *lanes,
                     _ => unreachable!(),
                 });
                 let splat = emit(func, frame, mir::InstKind::Splat(vals[0]), mir_ty.clone(), self);
-                let zero = self.altivec_zero_scalar(func, &match &mir_ty {
-                    mir::Ty::Vector { elem, .. } => (**elem).clone(),
-                    _ => unreachable!(),
-                });
+                let zero = self.altivec_zero_scalar(
+                    func,
+                    &match &mir_ty {
+                        mir::Ty::Vector { elem, .. } => (**elem).clone(),
+                        _ => unreachable!(),
+                    },
+                );
                 let zeros = emit(func, frame, mir::InstKind::Splat(zero), mir_ty.clone(), self);
                 let idx: smallvec::SmallVec<[u8; 8]> = (0..lanes).map(|i| if i == lane { 0 } else { (lanes + i) as u8 }).collect();
-                emit(func, frame, mir::InstKind::ShuffleVector { lhs: splat, rhs: zeros, lanes: idx }, mir_ty.clone(), self)
+                emit(
+                    func,
+                    frame,
+                    mir::InstKind::ShuffleVector {
+                        lhs: splat,
+                        rhs: zeros,
+                        lanes: idx,
+                    },
+                    mir_ty.clone(),
+                    self,
+                )
             }
             AltivecOp::Extract => {
                 let lane = aux.expect("extract lane")[0] as u8;
                 emit(func, frame, mir::InstKind::ExtractLane { vec: vals[0], lane }, mir_ty.clone(), self)
             }
             AltivecOp::Insert => {
-                let lane = aux.expect("insert lane")[0] as u32;
+                let lane = aux.expect("insert lane")[0];
                 let lanes = match args[1].ty.unqualified() {
                     fe::parse::Ty::Vector { len, .. } => *len,
                     _ => unreachable!(),
@@ -149,7 +171,17 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let splat = emit(func, frame, mir::InstKind::Splat(vals[0]), mir_ty.clone(), self);
                 let idx: smallvec::SmallVec<[u8; 8]> = (0..lanes).map(|i| if i == lane { (lanes + i) as u8 } else { i as u8 }).collect();
                 // lhs = existing vector, rhs = splat inserted at `lane`.
-                emit(func, frame, mir::InstKind::ShuffleVector { lhs: vals[1], rhs: splat, lanes: idx }, mir_ty.clone(), self)
+                emit(
+                    func,
+                    frame,
+                    mir::InstKind::ShuffleVector {
+                        lhs: vals[1],
+                        rhs: splat,
+                        lanes: idx,
+                    },
+                    mir_ty.clone(),
+                    self,
+                )
             }
             AltivecOp::Perm | AltivecOp::Sld => {
                 let bytes = aux.expect("perm selector bytes");
@@ -164,7 +196,17 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     idx.push((base + i) as u8);
                     idx.push((lanes + base + i) as u8);
                 }
-                emit(func, frame, mir::InstKind::ShuffleVector { lhs: vals[0], rhs: vals[1], lanes: idx }, mir_ty.clone(), self)
+                emit(
+                    func,
+                    frame,
+                    mir::InstKind::ShuffleVector {
+                        lhs: vals[0],
+                        rhs: vals[1],
+                        lanes: idx,
+                    },
+                    mir_ty.clone(),
+                    self,
+                )
             }
             AltivecOp::CmpGt | AltivecOp::CmpGe | AltivecOp::CmpEq => {
                 let elem_fe = &shape.as_ref().expect("cmp shape").elem_fe;
@@ -176,7 +218,10 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     };
                     emit(func, frame, mir::InstKind::Fcmp { pred, lhs: vals[0], rhs: vals[1] }, mir_ty.clone(), self)
                 } else {
-                    let signed = !matches!(elem_fe.unqualified(), fe::parse::Ty::UnsignedChar | fe::parse::Ty::UnsignedShort | fe::parse::Ty::UnsignedInt | fe::parse::Ty::UnsignedLong | fe::parse::Ty::UnsignedLongLong);
+                    let signed = !matches!(
+                        elem_fe.unqualified(),
+                        fe::parse::Ty::UnsignedChar | fe::parse::Ty::UnsignedShort | fe::parse::Ty::UnsignedInt | fe::parse::Ty::UnsignedLong | fe::parse::Ty::UnsignedLongLong
+                    );
                     let pred = match (op, signed) {
                         (AltivecOp::CmpGt, true) => mir::IcmpPred::Sgt,
                         (AltivecOp::CmpGt, false) => mir::IcmpPred::Ugt,
@@ -188,19 +233,33 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 }
             }
             AltivecOp::CtF => {
-                let signed = !matches!(shape.as_ref().expect("ctf shape").elem_fe.unqualified(), fe::parse::Ty::UnsignedChar | fe::parse::Ty::UnsignedShort | fe::parse::Ty::UnsignedInt | fe::parse::Ty::UnsignedLong | fe::parse::Ty::UnsignedLongLong);
+                let signed = !matches!(
+                    shape.as_ref().expect("ctf shape").elem_fe.unqualified(),
+                    fe::parse::Ty::UnsignedChar | fe::parse::Ty::UnsignedShort | fe::parse::Ty::UnsignedInt | fe::parse::Ty::UnsignedLong | fe::parse::Ty::UnsignedLongLong
+                );
                 if signed {
                     emit(func, frame, mir::InstKind::SItoF(vals[0]), mir_ty.clone(), self)
                 } else {
                     emit(func, frame, mir::InstKind::UItoF(vals[0]), mir_ty.clone(), self)
                 }
             }
-            AltivecOp::CtS | AltivecOp::CtU => {
-                self.altivec_lane_op(module, func, frame, op, &vals, aux, mir_ty.clone(), lower_ty(&args[0].ty, self.sema, self.interner), matches!(op, AltivecOp::CtS))
-            }
+            AltivecOp::CtS | AltivecOp::CtU => self.altivec_lane_op(
+                module,
+                func,
+                frame,
+                op,
+                &vals,
+                aux,
+                mir_ty.clone(),
+                lower_ty(&args[0].ty, self.sema, self.interner),
+                matches!(op, AltivecOp::CtS),
+            ),
             AltivecOp::Round => self.altivec_lane_op(module, func, frame, op, &vals, aux, mir_ty.clone(), mir_ty.clone(), true),
             AltivecOp::Trunc => {
-                let int_ty = mir::Ty::Vector { elem: Box::new(mir::Ty::int(32)), lanes: shape.as_ref().expect("trunc shape").lanes };
+                let int_ty = mir::Ty::Vector {
+                    elem: Box::new(mir::Ty::int(32)),
+                    lanes: shape.as_ref().expect("trunc shape").lanes,
+                };
                 let i = emit(func, frame, mir::InstKind::SFtoI(vals[0]), int_ty.clone(), self);
                 emit(func, frame, mir::InstKind::SItoF(i), mir_ty.clone(), self)
             }
@@ -271,22 +330,21 @@ impl<'s, 'i> Lowerer<'s, 'i> {
 
     /// `vec_lvsl`/`vec_lvsr`: fill a slot with the shuffle-control
     /// bytes for the address's low nibble and load it back.
-    fn altivec_lvceil(
-        &self,
-        _module: &mut mir::ModuleBuilder,
-        func: &mut mir::Function,
-        frame: &mut Frame,
-        addr: mir::Value,
-        op: AltivecOp,
-        mir_ty: mir::Ty,
-    ) -> mir::Value {
+    fn altivec_lvceil(&self, _module: &mut mir::ModuleBuilder, func: &mut mir::Function, frame: &mut Frame, addr: mir::Value, op: AltivecOp, mir_ty: mir::Ty) -> mir::Value {
         let bits = (self.sema.target.pointer_size * 8) as u32;
         let int_ty = mir::Ty::int(bits);
         let a = self.emit(func, frame, mir::InstKind::PtrToInt(addr), int_ty.clone());
         let fifteen = self.iconst(func, bits, 15);
         let low = self.emit(func, frame, mir::InstKind::And(a, fifteen), int_ty);
         let byte_ty = mir::Ty::int(8);
-        let slot = self.alloca(func, frame, mir::Ty::Array { elem: Box::new(byte_ty.clone()), len: 16 });
+        let slot = self.alloca(
+            func,
+            frame,
+            mir::Ty::Array {
+                elem: Box::new(byte_ty.clone()),
+                len: 16,
+            },
+        );
         for i in 0..16i128 {
             let c = self.iconst(func, bits, i);
             let v = match op {
@@ -321,7 +379,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
 
     fn altivec_st(&self, _module: &mut mir::ModuleBuilder, func: &mut mir::Function, frame: &mut Frame, vals: &[mir::Value]) {
         let byte_ty = mir::Ty::int(8);
-        let slot = self.alloca(func, frame, mir::Ty::Array { elem: Box::new(byte_ty.clone()), len: 16 });
+        let slot = self.alloca(
+            func,
+            frame,
+            mir::Ty::Array {
+                elem: Box::new(byte_ty.clone()),
+                len: 16,
+            },
+        );
         self.store(func, frame, slot, vals[0], false);
         let base = self.scaled_index_addr(func, frame, vals[2], vals[1], &fe::parse::Ty::LongLong, 1, byte_ty.clone()).0;
         for i in 0..16i128 {
@@ -357,21 +422,70 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             bits: 0,
         });
         let neg_frac = self.emit(func, frame, mir::InstKind::FNeg(frac), elem.clone());
-        let is_neg = self.emit(func, frame, mir::InstKind::Fcmp { pred: mir::FcmpPred::Lt, lhs: frac, rhs: zero_f }, mir::Ty::Bool);
-        let afrac = self.emit(func, frame, mir::InstKind::Select { cond: is_neg, then_val: neg_frac, else_val: frac }, elem.clone());
+        let is_neg = self.emit(
+            func,
+            frame,
+            mir::InstKind::Fcmp {
+                pred: mir::FcmpPred::Lt,
+                lhs: frac,
+                rhs: zero_f,
+            },
+            mir::Ty::Bool,
+        );
+        let afrac = self.emit(
+            func,
+            frame,
+            mir::InstKind::Select {
+                cond: is_neg,
+                then_val: neg_frac,
+                else_val: frac,
+            },
+            elem.clone(),
+        );
         let half = func.push_const(mir::Const::Float {
             kind: match elem {
                 mir::Ty::Float(k) => *k,
                 _ => unreachable!(),
             },
-            bits: if matches!(elem, mir::Ty::Float(glcc_mir::FloatKind::F64)) { 0.5f64.to_bits() as u128 } else { (0.5f32).to_bits() as u128 },
+            bits: if matches!(elem, mir::Ty::Float(glcc_mir::FloatKind::F64)) {
+                0.5f64.to_bits() as u128
+            } else {
+                (0.5f32).to_bits() as u128
+            },
         });
-        let gt = self.emit(func, frame, mir::InstKind::Fcmp { pred: mir::FcmpPred::Gt, lhs: afrac, rhs: half }, mir::Ty::Bool);
-        let eq = self.emit(func, frame, mir::InstKind::Fcmp { pred: mir::FcmpPred::Eq, lhs: afrac, rhs: half }, mir::Ty::Bool);
+        let gt = self.emit(
+            func,
+            frame,
+            mir::InstKind::Fcmp {
+                pred: mir::FcmpPred::Gt,
+                lhs: afrac,
+                rhs: half,
+            },
+            mir::Ty::Bool,
+        );
+        let eq = self.emit(
+            func,
+            frame,
+            mir::InstKind::Fcmp {
+                pred: mir::FcmpPred::Eq,
+                lhs: afrac,
+                rhs: half,
+            },
+            mir::Ty::Bool,
+        );
         let one_i = self.iconst(func, 32, 1);
         let odd = self.emit(func, frame, mir::InstKind::And(i, one_i), int_ty.clone());
         let zero_i = self.iconst(func, 32, 0);
-        let is_odd = self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Ne, lhs: odd, rhs: zero_i }, mir::Ty::Bool);
+        let is_odd = self.emit(
+            func,
+            frame,
+            mir::InstKind::Icmp {
+                pred: mir::IcmpPred::Ne,
+                lhs: odd,
+                rhs: zero_i,
+            },
+            mir::Ty::Bool,
+        );
         let tie_up = self.emit(func, frame, mir::InstKind::And(eq, is_odd), mir::Ty::Bool);
         let up = self.emit(func, frame, mir::InstKind::Or(gt, tie_up), mir::Ty::Bool);
         if float_result {
@@ -380,25 +494,69 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     mir::Ty::Float(k) => *k,
                     _ => unreachable!(),
                 },
-                bits: if matches!(elem, mir::Ty::Float(glcc_mir::FloatKind::F64)) { 1.0f64.to_bits() as u128 } else { (1.0f32).to_bits() as u128 },
+                bits: if matches!(elem, mir::Ty::Float(glcc_mir::FloatKind::F64)) {
+                    1.0f64.to_bits() as u128
+                } else {
+                    (1.0f32).to_bits() as u128
+                },
             });
             let neg_one = func.push_const(mir::Const::Float {
                 kind: match elem {
                     mir::Ty::Float(k) => *k,
                     _ => unreachable!(),
                 },
-                bits: if matches!(elem, mir::Ty::Float(glcc_mir::FloatKind::F64)) { (-1.0f64).to_bits() as u128 } else { (-1.0f32).to_bits() as u128 },
+                bits: if matches!(elem, mir::Ty::Float(glcc_mir::FloatKind::F64)) {
+                    (-1.0f64).to_bits() as u128
+                } else {
+                    (-1.0f32).to_bits() as u128
+                },
             });
             let up_v = self.emit(func, frame, mir::InstKind::FAdd(t, one), elem.clone());
             let down_v = self.emit(func, frame, mir::InstKind::FAdd(t, neg_one), elem.clone());
-            let bumped = self.emit(func, frame, mir::InstKind::Select { cond: is_neg, then_val: down_v, else_val: up_v }, elem.clone());
-            self.emit(func, frame, mir::InstKind::Select { cond: up, then_val: bumped, else_val: t }, elem.clone())
+            let bumped = self.emit(
+                func,
+                frame,
+                mir::InstKind::Select {
+                    cond: is_neg,
+                    then_val: down_v,
+                    else_val: up_v,
+                },
+                elem.clone(),
+            );
+            self.emit(
+                func,
+                frame,
+                mir::InstKind::Select {
+                    cond: up,
+                    then_val: bumped,
+                    else_val: t,
+                },
+                elem.clone(),
+            )
         } else {
             let neg_one_i = self.iconst(func, 32, -1);
             let up_v = self.emit(func, frame, mir::InstKind::Add(i, one_i), int_ty.clone());
             let down_v = self.emit(func, frame, mir::InstKind::Add(i, neg_one_i), int_ty.clone());
-            let bumped = self.emit(func, frame, mir::InstKind::Select { cond: is_neg, then_val: down_v, else_val: up_v }, int_ty.clone());
-            self.emit(func, frame, mir::InstKind::Select { cond: up, then_val: bumped, else_val: i }, int_ty.clone())
+            let bumped = self.emit(
+                func,
+                frame,
+                mir::InstKind::Select {
+                    cond: is_neg,
+                    then_val: down_v,
+                    else_val: up_v,
+                },
+                int_ty.clone(),
+            );
+            self.emit(
+                func,
+                frame,
+                mir::InstKind::Select {
+                    cond: up,
+                    then_val: bumped,
+                    else_val: i,
+                },
+                int_ty.clone(),
+            )
         }
     }
 
@@ -425,17 +583,22 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             _ => unreachable!(),
         };
         let elem_size = elem_mir.size_bytes();
-        let slots: Vec<mir::Value> = vals.iter().map(|&v| {
-            let s = self.alloca(func, frame, src_ty.clone());
-            self.store(func, frame, s, v, false);
-            s
-        }).collect();
+        let slots: Vec<mir::Value> = vals
+            .iter()
+            .map(|&v| {
+                let s = self.alloca(func, frame, src_ty.clone());
+                self.store(func, frame, s, v, false);
+                s
+            })
+            .collect();
         let sd = self.alloca(func, frame, mir_ty.clone());
         let is_float = matches!(elem_mir, mir::Ty::Float(_));
         for lane in 0..lanes {
             let idx = self.iconst(func, 64, lane as i128);
             let load_lane = |s: &Self, func: &mut mir::Function, frame: &mut Frame, slot: mir::Value| {
-                let a = s.scaled_index_addr(func, frame, slot, idx, &fe::parse::Ty::LongLong, src_elem.size_bytes(), src_elem.clone()).0;
+                let a = s
+                    .scaled_index_addr(func, frame, slot, idx, &fe::parse::Ty::LongLong, src_elem.size_bytes(), src_elem.clone())
+                    .0;
                 s.load(func, frame, a, src_elem.clone(), false)
             };
             let result = match op {
@@ -445,9 +608,27 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     let bv = load_lane(self, func, frame, slots[1]);
                     let zero = self.altivec_zero_scalar(func, &elem_mir);
                     let cond = if is_float {
-                        self.emit(func, frame, mir::InstKind::Fcmp { pred: mir::FcmpPred::Ne, lhs: m, rhs: zero }, mir::Ty::Bool)
+                        self.emit(
+                            func,
+                            frame,
+                            mir::InstKind::Fcmp {
+                                pred: mir::FcmpPred::Ne,
+                                lhs: m,
+                                rhs: zero,
+                            },
+                            mir::Ty::Bool,
+                        )
                     } else {
-                        self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Ne, lhs: m, rhs: zero }, mir::Ty::Bool)
+                        self.emit(
+                            func,
+                            frame,
+                            mir::InstKind::Icmp {
+                                pred: mir::IcmpPred::Ne,
+                                lhs: m,
+                                rhs: zero,
+                            },
+                            mir::Ty::Bool,
+                        )
                     };
                     self.emit(func, frame, mir::InstKind::Select { cond, then_val: av, else_val: bv }, elem_mir.clone())
                 }
@@ -472,8 +653,26 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     let av = load_lane(self, func, frame, slots[0]);
                     let neg = self.emit(func, frame, mir::InstKind::Neg(av), elem_mir.clone());
                     let zero = self.altivec_zero_scalar(func, &elem_mir);
-                    let cond = self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Slt, lhs: av, rhs: zero }, mir::Ty::Bool);
-                    self.emit(func, frame, mir::InstKind::Select { cond, then_val: neg, else_val: av }, elem_mir.clone())
+                    let cond = self.emit(
+                        func,
+                        frame,
+                        mir::InstKind::Icmp {
+                            pred: mir::IcmpPred::Slt,
+                            lhs: av,
+                            rhs: zero,
+                        },
+                        mir::Ty::Bool,
+                    );
+                    self.emit(
+                        func,
+                        frame,
+                        mir::InstKind::Select {
+                            cond,
+                            then_val: neg,
+                            else_val: av,
+                        },
+                        elem_mir.clone(),
+                    )
                 }
                 AltivecOp::Ceil | AltivecOp::Floor => {
                     let av = load_lane(self, func, frame, slots[0]);

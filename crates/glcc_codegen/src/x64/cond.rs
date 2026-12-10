@@ -45,25 +45,13 @@ pub(super) fn emit_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glc
     let a = sel.value_vreg(mir, lhs);
     match cmp_rhs(sel, mir, rhs) {
         Rhs::Imm(0) if matches!(pred, glcc_mir::IcmpPred::Eq | glcc_mir::IcmpPred::Ne) => {
-            sel.emit(MInst::new(
-                op_id(Op::TestRR),
-                width,
-                smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(a))],
-            ));
+            sel.emit(MInst::new(op_id(Op::TestRR), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(a))]));
         }
         Rhs::Imm(imm) => {
-            sel.emit(MInst::new(
-                op_id(Op::CmpI),
-                width,
-                smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Imm(imm)],
-            ));
+            sel.emit(MInst::new(op_id(Op::CmpI), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Imm(imm)]));
         }
         Rhs::Reg(b) => {
-            sel.emit(MInst::new(
-                op_id(Op::CmpRR),
-                width,
-                smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))],
-            ));
+            sel.emit(MInst::new(op_id(Op::CmpRR), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
         }
     }
     icc(pred)

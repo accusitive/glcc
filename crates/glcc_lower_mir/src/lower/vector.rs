@@ -131,7 +131,11 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     fn vec_join_int(&self, func: &mut mir::Function, frame: &mut Frame, lanes: &[mir::Value], bits: u32, image: u32) -> mir::Value {
         let mut acc: Option<mir::Value> = None;
         for (i, lane) in lanes.iter().enumerate() {
-            let truncated = if bits == 64 { *lane } else { self.emit(func, frame, mir::InstKind::Trunc(*lane), mir::Ty::int(bits)) };
+            let truncated = if bits == 64 {
+                *lane
+            } else {
+                self.emit(func, frame, mir::InstKind::Trunc(*lane), mir::Ty::int(bits))
+            };
             let widened = self.emit(func, frame, mir::InstKind::Zext(truncated), mir::Ty::int(64));
             let placed = if i == 0 {
                 widened
@@ -400,7 +404,17 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// A binary operation on a bit-punned (2/4/8-byte) vector image.
     /// Bitwise operators are lane-exact as they stand; everything else
     /// expands per lane, bitcasting float lanes through the image.
-    fn vec_image_binary(&self, func: &mut mir::Function, frame: &mut Frame, op: fe::parse::BinaryOp, x: mir::Value, y: mir::Value, shape: &VecShape, mir_ty: &mir::Ty, comparison: bool) -> mir::Value {
+    fn vec_image_binary(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        op: fe::parse::BinaryOp,
+        x: mir::Value,
+        y: mir::Value,
+        shape: &VecShape,
+        mir_ty: &mir::Ty,
+        comparison: bool,
+    ) -> mir::Value {
         use fe::parse::BinaryOp::*;
         let image = image_bits(shape);
         match (op, float_lanes(shape)) {
@@ -416,7 +430,10 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             let signed = is_signed(&shape.elem_fe, self.sema);
             let image_x = self.vec_image(func, frame, x, shape);
             let image_y = self.vec_image(func, frame, y, shape);
-            (self.vec_split_int(func, frame, image_x, bits, signed), self.vec_split_int(func, frame, image_y, bits, signed))
+            (
+                self.vec_split_int(func, frame, image_x, bits, signed),
+                self.vec_split_int(func, frame, image_y, bits, signed),
+            )
         };
         let lanes: Vec<mir::Value> = a_lanes
             .iter()
@@ -447,7 +464,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// (keeping C's zero-divisor fault), and reassemble through a
     /// scratch slot.
     #[allow(clippy::too_many_arguments)]
-    fn vector_int_divrem(&self, func: &mut mir::Function, frame: &mut Frame, op: fe::parse::BinaryOp, x: mir::Value, y: mir::Value, shape: &VecShape, mir_ty: &mir::Ty) -> mir::Value {
+    fn vector_int_divrem(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        op: fe::parse::BinaryOp,
+        x: mir::Value,
+        y: mir::Value,
+        shape: &VecShape,
+        mir_ty: &mir::Ty,
+    ) -> mir::Value {
         let signed = is_signed(&shape.elem_fe, self.sema);
         let slot = self.alloca(func, frame, mir_ty.clone());
         for lane in 0..shape.lanes {
@@ -462,7 +488,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             };
             let q = self.emit(func, frame, kind, shape.elem_mir.clone());
             let idx = self.iconst(func, 64, i128::from(lane));
-            let addr = self.scaled_index_addr(func, frame, slot, idx, &fe::parse::Ty::LongLong, shape.elem_mir.size_bytes(), shape.elem_mir.clone()).0;
+            let addr = self
+                .scaled_index_addr(func, frame, slot, idx, &fe::parse::Ty::LongLong, shape.elem_mir.size_bytes(), shape.elem_mir.clone())
+                .0;
             self.store(func, frame, addr, q, false);
         }
         self.load(func, frame, slot, mir_ty.clone(), false)
@@ -474,10 +502,15 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         if !shape.first_class {
             return self.vec_splat(func, frame, scalar, shape);
         }
-        self.emit(func, frame, mir::InstKind::Splat(scalar), mir::Ty::Vector {
-            elem: Box::new(shape.elem_mir.clone()),
-            lanes: shape.lanes,
-        })
+        self.emit(
+            func,
+            frame,
+            mir::InstKind::Splat(scalar),
+            mir::Ty::Vector {
+                elem: Box::new(shape.elem_mir.clone()),
+                lanes: shape.lanes,
+            },
+        )
     }
 
     /// Lane-wise unary minus: float lanes negate in place, integer
@@ -536,7 +569,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// The address of lane `index` of a vector object: lanes live
     /// consecutively at `base + i * elem_size`, for every shape.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn vector_lane_addr(&self, func: &mut mir::Function, frame: &mut Frame, base: mir::Value, index: mir::Value, index_ty: &fe::parse::Ty, shape: &VecShape) -> mir::Value {
-        self.scaled_index_addr(func, frame, base, index, index_ty, shape.elem_mir.size_bytes(), shape.elem_mir.clone()).0
+    pub(crate) fn vector_lane_addr(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        base: mir::Value,
+        index: mir::Value,
+        index_ty: &fe::parse::Ty,
+        shape: &VecShape,
+    ) -> mir::Value {
+        self.scaled_index_addr(func, frame, base, index, index_ty, shape.elem_mir.size_bytes(), shape.elem_mir.clone())
+            .0
     }
 }

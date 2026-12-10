@@ -290,9 +290,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             adjust_sp(sel, 112);
             true
         }
-        InstKind::FAdd(..) | InstKind::FSub(..) | InstKind::FMul(..) | InstKind::FDiv(..) | InstKind::FNeg(_)
-            if super::vmx::is_vector(&mir.values[single_value(mir, inst)].ty) =>
-        {
+        InstKind::FAdd(..) | InstKind::FSub(..) | InstKind::FMul(..) | InstKind::FDiv(..) | InstKind::FNeg(_) if super::vmx::is_vector(&mir.values[single_value(mir, inst)].ty) => {
             if matches!(kind, InstKind::FNeg(_)) {
                 super::vmx::unary_op(sel, mir, inst);
             } else {
@@ -541,7 +539,11 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             } else {
                 let v = sel.value_vreg(mir, *elem);
                 if super::vmx::is_vector(&field_ty) {
-                    sel.emit(MInst::new(op_id(Op::VStore), Width::W128, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(field_dst)]));
+                    sel.emit(MInst::new(
+                        op_id(Op::VStore),
+                        Width::W128,
+                        smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(field_dst)],
+                    ));
                 } else if matches!(field_ty, Ty::Float(_)) {
                     let width = if matches!(field_ty, Ty::Float(FloatKind::F64)) { Width::W64 } else { Width::W32 };
                     sel.emit(MInst::new(op_id(Op::FStore), width, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(field_dst)]));

@@ -105,22 +105,23 @@ impl FunctionPass for ConstFold {
                 _ => None,
             };
             if let Some(c) = folded
-                && let Some(result) = func.insts[inst].result {
-                    // The replacement stands in for `result`, so it must
-                    // carry `result`'s type: `c.ty()` loses it (`Undef` is
-                    // `Void`, `Null` is `ptr(Void)`, aggregates have none).
-                    let ty = func.values[result].ty.clone();
-                    let origin = crate::ir::ValueOrigin {
-                        pass: "const-fold",
-                        text: crate::display::inst_str(func, &kind),
-                        loc: func.insts[inst].loc,
-                    };
-                    let replacement = func.values.push(crate::ir::ValueData { ty, def: Def::Const(c) });
-                    func.origins.insert(replacement, origin);
-                    redirect.insert(result, replacement);
-                    folded_away.insert(inst);
-                    changed = true;
-                }
+                && let Some(result) = func.insts[inst].result
+            {
+                // The replacement stands in for `result`, so it must
+                // carry `result`'s type: `c.ty()` loses it (`Undef` is
+                // `Void`, `Null` is `ptr(Void)`, aggregates have none).
+                let ty = func.values[result].ty.clone();
+                let origin = crate::ir::ValueOrigin {
+                    pass: "const-fold",
+                    text: crate::display::inst_str(func, &kind),
+                    loc: func.insts[inst].loc,
+                };
+                let replacement = func.values.push(crate::ir::ValueData { ty, def: Def::Const(c) });
+                func.origins.insert(replacement, origin);
+                redirect.insert(result, replacement);
+                folded_away.insert(inst);
+                changed = true;
+            }
         }
         if !folded_away.is_empty() {
             for block in func.blocks.iter_mut() {

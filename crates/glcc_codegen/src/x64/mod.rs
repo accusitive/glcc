@@ -47,11 +47,7 @@ impl TargetIsa for X64 {
     }
 
     fn reginfo(&self) -> &'static crate::isa::RegInfo {
-        if self.win64 {
-            &tables::REGINFO_WIN64
-        } else {
-            &tables::REGINFO
-        }
+        if self.win64 { &tables::REGINFO_WIN64 } else { &tables::REGINFO }
     }
 
     fn opcodes(&self) -> &'static crate::isa::OpcodeTable {
@@ -63,11 +59,7 @@ impl TargetIsa for X64 {
     }
 
     fn abi(&self) -> &'static dyn crate::isa::AbiImpl {
-        if self.win64 {
-            &abi::Win64
-        } else {
-            &abi::SysV
-        }
+        if self.win64 { &abi::Win64 } else { &abi::SysV }
     }
 
     fn const_move_op(&self, value: i64) -> OpId {
@@ -130,14 +122,26 @@ impl TargetIsa for X64 {
             Op::Lea => {
                 let [Operand::Reg(Reg::V(dst)), Operand::Mem(m)] = &inst.ops[..] else { return None };
                 let base = m.base.filter(|_| m.sym.is_none())?;
-                Some(AddrExpr { dst: *dst, base, index: m.index, scale: m.scale, disp: m.disp })
+                Some(AddrExpr {
+                    dst: *dst,
+                    base,
+                    index: m.index,
+                    scale: m.scale,
+                    disp: m.disp,
+                })
             }
             Op::AddI | Op::SubI if inst.width == Width::W64 => {
                 let [Operand::Reg(Reg::V(dst)), Operand::Reg(base), Operand::Imm(imm)] = &inst.ops[..] else {
                     return None;
                 };
                 let disp = if op_of(inst.op) == Op::AddI { *imm } else { -*imm };
-                Some(AddrExpr { dst: *dst, base: *base, index: None, scale: 0, disp })
+                Some(AddrExpr {
+                    dst: *dst,
+                    base: *base,
+                    index: None,
+                    scale: 0,
+                    disp,
+                })
             }
             // `add a, b` is `a + b`: a memory consumer can take `a` as
             // the base and `b` as an index at scale 1, which removes the
@@ -146,7 +150,13 @@ impl TargetIsa for X64 {
                 let [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))] = &inst.ops[..] else {
                     return None;
                 };
-                Some(AddrExpr { dst: *dst, base: Reg::V(*a), index: Some(Reg::V(*b)), scale: 0, disp: 0 })
+                Some(AddrExpr {
+                    dst: *dst,
+                    base: Reg::V(*a),
+                    index: Some(Reg::V(*b)),
+                    scale: 0,
+                    disp: 0,
+                })
             }
             _ => None,
         }
@@ -169,9 +179,7 @@ impl TargetIsa for X64 {
         // `MemOperand::scale` is the ModRM shift count, not the factor.
         let shift = |k: i64| (1..=3).contains(&k).then_some(k as u8);
         match (op_of(inst.op), &inst.ops[..]) {
-            (Op::ShlI, [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(k)]) => {
-                Some((*dst, *src, shift(*k)?))
-            }
+            (Op::ShlI, [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(k)]) => Some((*dst, *src, shift(*k)?)),
             (Op::ImulI, [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(k)]) => {
                 let shift = match *k {
                     2 => 1,
@@ -358,7 +366,20 @@ impl TargetIsa for X64 {
         }
         matches!(
             op_of(op),
-            Op::Load | Op::Store | Op::MovssL | Op::MovssS | Op::MovsdL | Op::MovsdS | Op::MovupsL | Op::MovupsS | Op::Cmpxchg | Op::Xchg | Op::Push | Op::Pop | Op::MovGs58 | Op::MovFs0
+            Op::Load
+                | Op::Store
+                | Op::MovssL
+                | Op::MovssS
+                | Op::MovsdL
+                | Op::MovsdS
+                | Op::MovupsL
+                | Op::MovupsS
+                | Op::Cmpxchg
+                | Op::Xchg
+                | Op::Push
+                | Op::Pop
+                | Op::MovGs58
+                | Op::MovFs0
         )
     }
 

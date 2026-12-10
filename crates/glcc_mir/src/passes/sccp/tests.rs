@@ -351,9 +351,8 @@ fn undefs_results_only_reached_through_dead_edges() {
 
 fn returned(func: &Function) -> Value {
     for block in func.blocks.iter() {
-        match &block.term {
-            Some(Terminator::Return { val: Some(v) }) => return *v,
-            _ => {}
+        if let Some(Terminator::Return { val: Some(v) }) = &block.term {
+            return *v;
         }
     }
     panic!("no value return in {func:?}");

@@ -42,42 +42,28 @@ use crate::memflags;
 
 /// Quad exponent bias.
 /// All-ones quad exponent: infinity and NaN.
-
 /// Assemble halves into a u128.
-
 /// Split a u128 into halves.
-
 /// Pack sign/exp/fraction into halves.
-
 /// Unpack halves into sign, raw exp, and 112-bit fraction.
-
 /// Widen f64 bits to quad (exact; subnormals normalized, SNaN
 /// quieted with payload shifted into place).
-
 /// Widen f32 bits to quad (same rules).
-
 /// Integer to quad: `v` is the full 64-bit pattern (callers widen
 /// sub-word first), two's complement when signed. Every u64/i64
 /// value is exactly representable (113-bit significand).
-
 /// Integer to quad from a full 128-bit pattern (see
 /// ref_int_to_quad): magnitudes past 2^113 round half-even, with
 /// renormalization on carry (e.g. `u128::MAX` rounds up to 2^128).
-
 /// Unbiased exponent, or `None` for zero/denormal (always
 /// fraction-sized) — callers map those to zero directly.
-
 /// Quad to signed 64: saturating truncation (in-range truncates
 /// toward zero; positive overflow, +Inf, and NaN saturate to MAX;
 /// negative overflow and -Inf to MIN; denormals are zero).
-
 /// Quad to signed 32 (same rules at 32 bits).
-
 /// Quad to unsigned 64: saturating (negatives and -Inf go to 0,
 /// not to `u64::MAX` via wrapping).
-
 /// Quad to unsigned 32 (same rules at 32 bits).
-
 /// Quad to signed 128: saturating truncation (same rules at 128
 /// bits; `-2^127` is exact through the saturation path, like the
 /// 64-bit `-2^63`).
@@ -87,40 +73,29 @@ use crate::memflags;
 /// `__glcc_fixxfti` (like clang's own lowering) yields the raw bit
 /// pattern. Out-of-range float-to-int is UB in C; each flavor
 /// matches its target toolchain instead of agreeing with the other.
-
 /// Quad to unsigned 128 (same rules at 128 bits).
-
 /// Whether a quad value is NaN.
-
 /// Whether a quad value is a signed zero.
-
 /// Ordered equality: NaN never equals, signed zeros compare equal.
-
 /// Ordered less-than, by sign then magnitude.
-
 /// Ceiling as halves: smallest integral value `>= x`. NaN, infinities,
 /// signed zeros, and already-integral values return bit-identical;
 /// `|x| < 1` maps to `1`/`-0` by sign; otherwise truncate the
 /// fraction and increment positives when inexact (renormalizing on
 /// carry, e.g. `ceil(1.5) == 2`).
-
 /// Floor as halves: largest integral value `<= x`. Mirror of
 /// ref_quad_ceil: `|x| < 1` maps to `+0`/`-1`; otherwise
 /// truncate and decrement (increment the magnitude of) negatives
 /// when inexact.
-
 /// Round a 113-bit significand (with its GRS bits) to a narrower
 /// float: `kept_bits` result bits (53 for double, 24 for single),
 /// `drop` low bits discarded. Returns the rounded significand
 /// (possibly carrying into one extra bit, which the caller
 /// renormalizes).
-
 /// Quad to f64 bits: round-half-even; every NaN forces the quiet
 /// bit and truncates its payload, overflow to infinity, tiny to
 /// subnormal/zero.
-
 /// Quad to f32 bits (same rules at single precision).
-
 /// An `I64` constant as its own statement (builder borrows never
 /// nest: every statement below holds at most one builder borrow, so
 /// constants and subexpressions are hoisted to `let`s first).

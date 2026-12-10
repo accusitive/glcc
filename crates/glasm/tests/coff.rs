@@ -94,7 +94,7 @@ fn relocations_carry_their_implicit_addend() {
     let text = obj.section_by_name(".text").expect(".text");
     let data = text.data().expect(".text data");
 
-    let relocs: Vec<_> = text.relocations().map(|(off, r)| (off, r)).collect();
+    let relocs: Vec<_> = text.relocations().collect();
     // call helper (REL32), mov rax, offset_tbl (ADDR64), mov [buf] (REL32/ADDR32
     // depending on how the address is materialized).
     assert!(relocs.len() >= 2, "unexpected relocations: {relocs:?}");

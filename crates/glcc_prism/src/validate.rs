@@ -19,11 +19,7 @@ pub fn validate(program: &Program) -> Result<(), String> {
     };
     let context = LoopContext::default();
     v.body(&program.body, &context);
-    if v.errors.is_empty() {
-        Ok(())
-    } else {
-        Err(v.errors.join("\n"))
-    }
+    if v.errors.is_empty() { Ok(()) } else { Err(v.errors.join("\n")) }
 }
 
 #[derive(Default, Clone, Copy)]
@@ -50,7 +46,7 @@ impl Validator<'_> {
 
     fn ty(&mut self, v: VReg, what: &str, index: usize) -> RegTy {
         match self.reg_ty(v) {
-            Some(ty) => ty.clone(),
+            Some(ty) => *ty,
             None => {
                 self.errors.push(format!("%{v}: {what} (statement {index}) has no recorded type"));
                 RegTy::Scalar(Scalar::F32)
@@ -112,15 +108,20 @@ impl Validator<'_> {
                     self.ty(*join, "if join", index);
                 }
             }
-            Stmt::Loop { carried, body: loop_body, results } => {
+            Stmt::Loop {
+                carried,
+                body: loop_body,
+                results,
+            } => {
                 for (phi, init) in carried {
                     self.define(*phi, "carried register", index);
                     let ty = self.ty(*phi, "carried register", index);
                     self.ty(*init, "carried init", index);
-                    if let Some(init_ty) = self.reg_ty(*init) {
-                        if init_ty != &ty {
-                            self.errors.push(format!("%{phi}: carried register type {ty:?} does not match its init {init_ty:?} (statement {index})"));
-                        }
+                    if let Some(init_ty) = self.reg_ty(*init)
+                        && init_ty != &ty
+                    {
+                        self.errors
+                            .push(format!("%{phi}: carried register type {ty:?} does not match its init {init_ty:?} (statement {index})"));
                     }
                 }
                 let inner = LoopContext {
@@ -137,11 +138,8 @@ impl Validator<'_> {
                 if context.depth == 0 {
                     self.errors.push(format!("statement {index}: break outside a loop"));
                 } else if args.len() != context.results {
-                    self.errors.push(format!(
-                        "statement {index}: break carries {} values, the loop exits with {}",
-                        args.len(),
-                        context.results
-                    ));
+                    self.errors
+                        .push(format!("statement {index}: break carries {} values, the loop exits with {}", args.len(), context.results));
                 }
                 for arg in args {
                     self.ty(*arg, "break value", index);
@@ -151,11 +149,8 @@ impl Validator<'_> {
                 if context.depth == 0 {
                     self.errors.push(format!("statement {index}: continue outside a loop"));
                 } else if args.len() != context.carried {
-                    self.errors.push(format!(
-                        "statement {index}: continue carries {} values, the loop carries {}",
-                        args.len(),
-                        context.carried
-                    ));
+                    self.errors
+                        .push(format!("statement {index}: continue carries {} values, the loop carries {}", args.len(), context.carried));
                 }
                 for arg in args {
                     self.ty(*arg, "continue value", index);
@@ -171,12 +166,13 @@ impl Validator<'_> {
                     ));
                 }
                 for (position, value) in outputs.iter().enumerate() {
-                    let expected = self.program.interface.outputs.get(position).map(|leaf| leaf.ty.clone());
+                    let expected = self.program.interface.outputs.get(position).map(|leaf| leaf.ty);
                     let ty = self.ty(*value, "ret value", index);
                     if let Some(expected) = expected
                         && ty != expected
                     {
-                        self.errors.push(format!("statement {index}: output {position} is {ty:?}, the interface declares {expected:?}"));
+                        self.errors
+                            .push(format!("statement {index}: output {position} is {ty:?}, the interface declares {expected:?}"));
                     }
                 }
             }
@@ -191,27 +187,20 @@ impl Validator<'_> {
             .srcs
             .iter()
             .map(|src| {
-                self.src_reg(src)
-                    .and_then(|v| self.reg_ty(v).cloned())
-                    .or_else(|| match src {
-                        Src::ConstF32(_) => Some(RegTy::Scalar(Scalar::F32)),
-                        Src::ConstI32(_) => Some(RegTy::Scalar(Scalar::i32())),
-                        // Inline interface reads carry their leaf's type.
-                        Src::Input { input, .. } => self
-                            .program
-                            .interface
-                            .inputs
-                            .get(*input as usize)
-                            .map(|leaf| leaf.ty.clone()),
-                        Src::Uniform { object, reg, .. } => self
-                            .program
-                            .interface
-                            .uniforms
-                            .get(*object as usize)
-                            .and_then(|u| u.leaves.iter().find(|leaf| leaf.creg == *reg))
-                            .map(|leaf| leaf.ty.clone()),
-                        _ => None,
-                    })
+                self.src_reg(src).and_then(|v| self.reg_ty(v).cloned()).or_else(|| match src {
+                    Src::ConstF32(_) => Some(RegTy::Scalar(Scalar::F32)),
+                    Src::ConstI32(_) => Some(RegTy::Scalar(Scalar::i32())),
+                    // Inline interface reads carry their leaf's type.
+                    Src::Input { input, .. } => self.program.interface.inputs.get(*input as usize).map(|leaf| leaf.ty),
+                    Src::Uniform { object, reg, .. } => self
+                        .program
+                        .interface
+                        .uniforms
+                        .get(*object as usize)
+                        .and_then(|u| u.leaves.iter().find(|leaf| leaf.creg == *reg))
+                        .map(|leaf| leaf.ty),
+                    _ => None,
+                })
             })
             .collect();
         let float = dst_ty.is_f32();
@@ -222,9 +211,7 @@ impl Validator<'_> {
         let src_lanes = |position: usize| -> Option<u32> {
             let ty = src_tys[position].as_ref()?;
             let swizzle = match &op.srcs[position] {
-                Src::VReg { swizzle, .. } | Src::Input { swizzle, .. } | Src::Uniform { swizzle, .. } => {
-                    swizzle.as_ref().map(|s| s.len() as u32)
-                }
+                Src::VReg { swizzle, .. } | Src::Input { swizzle, .. } | Src::Uniform { swizzle, .. } => swizzle.as_ref().map(|s| s.len() as u32),
                 _ => None,
             };
             Some(swizzle.unwrap_or(u32::from(ty.lanes())))
@@ -237,7 +224,8 @@ impl Validator<'_> {
                     && width != 1
                     && width != u32::from(lanes)
                 {
-                    self.errors.push(format!("statement {index}: mov source width {width} does not match the {lanes}-lane result"));
+                    self.errors
+                        .push(format!("statement {index}: mov source width {width} does not match the {lanes}-lane result"));
                 }
             }
             Alu::Dp3 | Alu::Dp4 => {
@@ -255,7 +243,14 @@ impl Validator<'_> {
                 }
             }
             Alu::Cmp(_) => {
-                if !matches!(dst_ty, RegTy::Scalar(Scalar::Int { bits: 32 }) | RegTy::Vector { elem: Scalar::Int { bits: 32 }, .. }) {
+                if !matches!(
+                    dst_ty,
+                    RegTy::Scalar(Scalar::Int { bits: 32 })
+                        | RegTy::Vector {
+                            elem: Scalar::Int { bits: 32 },
+                            ..
+                        }
+                ) {
                     self.errors.push(format!("statement {index}: cmp yields i32 masks"));
                 }
                 // The operand types decide float vs integer; they must
@@ -273,7 +268,8 @@ impl Validator<'_> {
                     && width != u32::from(lanes)
                     && width != 1
                 {
-                    self.errors.push(format!("statement {index}: unary source width {width} does not match the {lanes}-lane result"));
+                    self.errors
+                        .push(format!("statement {index}: unary source width {width} does not match the {lanes}-lane result"));
                 }
             }
             Alu::IToF { .. } => {
@@ -321,13 +317,7 @@ impl Validator<'_> {
                 self.check_swizzle(swizzle, width, index, position);
             }
             Src::Input { input, swizzle, .. } => {
-                let width = self
-                    .program
-                    .interface
-                    .inputs
-                    .get(*input as usize)
-                    .map(|leaf| leaf.ty.lanes())
-                    .unwrap_or(0);
+                let width = self.program.interface.inputs.get(*input as usize).map(|leaf| leaf.ty.lanes()).unwrap_or(0);
                 self.check_swizzle(swizzle, width, index, position);
             }
             Src::Uniform { object, reg, rel, .. } => {
@@ -339,12 +329,13 @@ impl Validator<'_> {
                     }
                 };
                 if !uniform.leaves.iter().any(|leaf| leaf.creg == *reg) {
-                    self.errors.push(format!("statement {index}: operand {position} reads c{reg}, which uniform u{object} does not occupy"));
+                    self.errors
+                        .push(format!("statement {index}: operand {position} reads c{reg}, which uniform u{object} does not occupy"));
                 }
-                if let Some(rel) = rel {
-                    if self.reg_ty(*rel).map(|ty| !matches!(ty, RegTy::Scalar(Scalar::Int { .. }))).unwrap_or(true) {
-                        self.errors.push(format!("statement {index}: relative index must be an integer register"));
-                    }
+                if let Some(rel) = rel
+                    && self.reg_ty(*rel).map(|ty| !matches!(ty, RegTy::Scalar(Scalar::Int { .. }))).unwrap_or(true)
+                {
+                    self.errors.push(format!("statement {index}: relative index must be an integer register"));
                 }
             }
             Src::ConstF32(_) | Src::ConstI32(_) | Src::Undef => {}

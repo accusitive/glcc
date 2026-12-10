@@ -87,7 +87,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     SsOp::Min | SsOp::Max => {
                         let pred = if matches!(op, SsOp::Min) { mir::FcmpPred::Lt } else { mir::FcmpPred::Gt };
                         let test = self.emit(func, frame, mir::InstKind::Fcmp { pred, lhs: a0, rhs: b0 }, mir::Ty::Bool);
-                        self.emit(func, frame, mir::InstKind::Select { cond: test, then_val: a0, else_val: b0 }, f32)
+                        self.emit(
+                            func,
+                            frame,
+                            mir::InstKind::Select {
+                                cond: test,
+                                then_val: a0,
+                                else_val: b0,
+                            },
+                            f32,
+                        )
                     }
                 };
                 let r = self.vec_replace_lane0(func, frame, a, r0, fe_ty);
@@ -128,10 +137,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     frame,
                     &format!("{mnemonic} %1, %0"),
                     1,
-                    vec![
-                        asm_operand(out_slot, "=x", vec_ty.clone()),
-                        asm_operand(a, "x", vec_ty.clone()),
-                    ],
+                    vec![asm_operand(out_slot, "=x", vec_ty.clone()), asm_operand(a, "x", vec_ty.clone())],
                     &[],
                     true,
                 );
@@ -164,7 +170,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                             lanes: 4,
                         };
                         let test = self.emit(func, frame, mir::InstKind::Fcmp { pred, lhs: a, rhs: b }, i32x4);
-                        return self.emit(func, frame, mir::InstKind::Select { cond: test, then_val: a, else_val: b }, v4f);
+                        return self.emit(
+                            func,
+                            frame,
+                            mir::InstKind::Select {
+                                cond: test,
+                                then_val: a,
+                                else_val: b,
+                            },
+                            v4f,
+                        );
                     }
                 };
                 self.emit(func, frame, kind, v4f)
@@ -209,10 +224,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     frame,
                     &format!("{mnemonic} %1, %0"),
                     1,
-                    vec![
-                        asm_operand(out_slot, "=x", vec_ty.clone()),
-                        asm_operand(a, "x", vec_ty.clone()),
-                    ],
+                    vec![asm_operand(out_slot, "=x", vec_ty.clone()), asm_operand(a, "x", vec_ty.clone())],
                     &[],
                     true,
                 );
@@ -362,13 +374,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let reg = if *width == 4 { "eax" } else { "rax" };
                 let a_slot = self.alloca(func, frame, lower_ty(&args[0].ty, self.sema, self.interner));
                 self.store(func, frame, a_slot, a, false);
-                let out = self.asm_result_in_rax(
-                    func,
-                    frame,
-                    &format!("cvtss2si %1, %%{reg}"),
-                    vec![],
-                    vec![asm_operand(a_slot, "m", mir::Ty::int(128))],
-                );
+                let out = self.asm_result_in_rax(func, frame, &format!("cvtss2si %1, %%{reg}"), vec![], vec![asm_operand(a_slot, "m", mir::Ty::int(128))]);
                 // `eax` writes zero-extend into the rax slot; a 64-bit
                 // result already fills it.
                 self.convert(func, frame, out, &fe::parse::Ty::LongLong, fe_ty)
@@ -529,8 +535,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     let elem_addr = self.scaled_index_addr(func, frame, p, idx, &fe::parse::Ty::LongLong, 4, f32.clone()).0;
                     self.store(func, frame, elem_addr, x, false);
                 }
-                let undef = self.undef_value(func, mir::Ty::Void);
-                undef
+
+                self.undef_value(func, mir::Ty::Void)
             }
             // `shufps`: each result lane is a two-bit selector into
             // `a` (low half) or `b` (high half).
@@ -589,7 +595,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let elem_size = if *ps { 4 } else { 8 };
                 let vec_ty = lower_ty(fe_ty, self.sema, self.interner);
                 let slot = self.alloca(func, frame, vec_ty.clone());
-                for lane in 0..(groups * 2) as u8 {
+                for lane in 0..(groups * 2) {
                     let src = if lane < groups { a } else { b };
                     let lo = (lane % groups) * 2;
                     let x0 = self.emit(func, frame, mir::InstKind::ExtractLane { vec: src, lane: lo }, ft.clone());
@@ -648,27 +654,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             // The SSE control-status word.
             fe::check::Ia32Op::Ldmxcsr => {
                 let v = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
-                self.asm(
-                    func,
-                    frame,
-                    "ldmxcsr %0",
-                    0,
-                    vec![asm_operand(v, "r", mir::Ty::int(32))],
-                    true,
-                );
-                let undef = self.undef_value(func, mir::Ty::Void);
-                undef
+                self.asm(func, frame, "ldmxcsr %0", 0, vec![asm_operand(v, "r", mir::Ty::int(32))], true);
+
+                self.undef_value(func, mir::Ty::Void)
             }
             fe::check::Ia32Op::Stmxcsr => {
                 let slot = self.alloca(func, frame, mir::Ty::int(64));
-                self.asm(
-                    func,
-                    frame,
-                    "stmxcsr %0",
-                    0,
-                    vec![asm_operand(slot, "=m", mir::Ty::int(32))],
-                    true,
-                );
+                self.asm(func, frame, "stmxcsr %0", 0, vec![asm_operand(slot, "=m", mir::Ty::int(32))], true);
                 let r = self.load(func, frame, slot, mir::Ty::int(32), false);
                 self.convert(func, frame, r, &fe::parse::Ty::LongLong, fe_ty)
             }
@@ -712,10 +704,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     frame,
                     "movd %k1, %%mm0\n\tmovd %k2, %%mm1\n\tpunpckldq %%mm1, %%mm0\n\tpmovmskb %%mm0, %%eax",
                     vec![],
-                    vec![
-                        asm_operand(v_lo, "r", mir::Ty::int(32)),
-                        asm_operand(v_hi, "r", mir::Ty::int(32)),
-                    ],
+                    vec![asm_operand(v_lo, "r", mir::Ty::int(32)), asm_operand(v_hi, "r", mir::Ty::int(32))],
                 );
                 self.convert(func, frame, out, &fe::parse::Ty::LongLong, fe_ty)
             }

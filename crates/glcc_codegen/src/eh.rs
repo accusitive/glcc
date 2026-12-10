@@ -192,7 +192,12 @@ fn ensure_section(asm: &mut AsmModule, name: &str, flags: SectionFlags, align: u
     let index = match asm.sections.iter().position(|s| s.name == name) {
         Some(index) => index,
         None => {
-            asm.sections.push(Section { name: name.to_string(), flags, align, data: Vec::new() });
+            asm.sections.push(Section {
+                name: name.to_string(),
+                flags,
+                align,
+                data: Vec::new(),
+            });
             asm.sections.len() - 1
         }
     };
@@ -203,14 +208,7 @@ fn ensure_section(asm: &mut AsmModule, name: &str, flags: SectionFlags, align: u
 /// An absolute-pointer slot (`DW.ref.<name>`) for an indirect pcrel-sdata4
 /// reference: PIE links cannot carry direct pcrel relocations against
 /// preemptible libstdc++ symbols, so readers dereference the slot instead.
-fn dwref_slot(
-    asm: &mut AsmModule,
-    section: &mut Option<usize>,
-    cache: &mut HashMap<String, usize>,
-    isa: &'static dyn TargetIsa,
-    name: &str,
-    target: usize,
-) -> usize {
+fn dwref_slot(asm: &mut AsmModule, section: &mut Option<usize>, cache: &mut HashMap<String, usize>, isa: &'static dyn TargetIsa, name: &str, target: usize) -> usize {
     if let Some(&symbol) = cache.get(name) {
         return symbol;
     }
@@ -263,13 +261,7 @@ fn patch_length(data: &mut [u8], start: usize) {
     data[start..start + 4].copy_from_slice(&len.to_le_bytes());
 }
 
-fn write_cie(
-    data: &mut Vec<u8>,
-    relocs: &mut Vec<Reloc>,
-    section: usize,
-    isa: &'static dyn TargetIsa,
-    personality: Option<usize>,
-) -> u32 {
+fn write_cie(data: &mut Vec<u8>, relocs: &mut Vec<Reloc>, section: usize, isa: &'static dyn TargetIsa, personality: Option<usize>) -> u32 {
     align_to(data, 8);
     let start = data.len();
     data.extend_from_slice(&[0; 4]); // length
@@ -314,13 +306,7 @@ fn write_cie(
     start as u32
 }
 
-pub(crate) fn emit(
-    asm: &mut AsmModule,
-    isa: &'static dyn TargetIsa,
-    mir: &glcc_mir::Module,
-    global_syms: &[Option<usize>],
-    frames: &mut [FuncFrame],
-) -> Result<(), String> {
+pub(crate) fn emit(asm: &mut AsmModule, isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, global_syms: &[Option<usize>], frames: &mut [FuncFrame]) -> Result<(), String> {
     if isa.name() != "x86_64" || frames.is_empty() {
         return Ok(());
     }
@@ -388,10 +374,7 @@ pub(crate) fn emit(
         let cie_field = data.len() as u32;
         let (cie, has_lsda) = match &frame.eh {
             Some(eh) if !eh.sites.is_empty() => {
-                let (_, cie) = personalities
-                    .iter()
-                    .find(|(name, _)| *name == eh.personality_name)
-                    .ok_or("missing personality CIE")?;
+                let (_, cie) = personalities.iter().find(|(name, _)| *name == eh.personality_name).ok_or("missing personality CIE")?;
                 (*cie, true)
             }
             _ => (plain_cie, false),
@@ -477,13 +460,7 @@ const UWOP_ALLOC_SMALL: u8 = 2;
 /// `__gxx_personality_seh0` dispatcher, and the same Itanium LSDA bytes
 /// the ELF path builds (libgcc's `_GCC_specific_handler` feeds them to
 /// `__gxx_personality_v0` unchanged).
-fn emit_seh(
-    asm: &mut AsmModule,
-    isa: &'static dyn TargetIsa,
-    mir: &glcc_mir::Module,
-    global_syms: &[Option<usize>],
-    frames: &mut [FuncFrame],
-) -> Result<(), String> {
+fn emit_seh(asm: &mut AsmModule, isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, global_syms: &[Option<usize>], frames: &mut [FuncFrame]) -> Result<(), String> {
     let _text_section = ensure_section(asm, ".text", SectionFlags::Text, 16);
     let pdata_section = ensure_section(asm, ".pdata", SectionFlags::Rodata, 4);
     let xdata_section = ensure_section(asm, ".xdata", SectionFlags::Rodata, 4);
@@ -530,7 +507,7 @@ fn emit_seh(
                 codes.push((end, UWOP_ALLOC_LARGE, 1, vec![(n & 0xffff) as u16, (n >> 16) as u16]));
             }
         }
-        codes.sort_by(|a, b| b.0.cmp(&a.0));
+        codes.sort_by_key(|a| std::cmp::Reverse(a.0));
 
         let mut code_bytes: Vec<u8> = Vec::new();
         // Slot count excludes the even-length padding: the unwinder

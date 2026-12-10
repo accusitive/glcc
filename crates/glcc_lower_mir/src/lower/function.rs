@@ -184,18 +184,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             self.lower_init(module, func, frame, funcs, externs, globals, slot, &binding.ty, init);
         }
         if let Some(cleanup) = binding.cleanup {
-            frame
-                .cleanup_scopes
-                .last_mut()
-                .expect("cleanup object outside a cleanup scope")
-                .push((id, cleanup));
+            frame.cleanup_scopes.last_mut().expect("cleanup object outside a cleanup scope").push((id, cleanup));
         }
     }
 
     /// Emit the `cleanup(fn)` calls for one scope, last declaration first.
     fn emit_cleanups(
         &self,
-        module: &mut mir::ModuleBuilder,
+        _module: &mut mir::ModuleBuilder,
         func: &mut mir::Function,
         frame: &mut Frame,
         funcs: &HashMap<fe::sema::DeclId, mir::Func>,
@@ -209,9 +205,15 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         for (var, cleanup) in scope.into_iter().rev() {
             let addr = self.place_of_var(func, frame, globals, var);
             let kind = if let Some(&callee) = funcs.get(&cleanup) {
-                mir::InstKind::Call { callee, args: [addr].into_iter().collect() }
+                mir::InstKind::Call {
+                    callee,
+                    args: [addr].into_iter().collect(),
+                }
             } else if let Some(&target) = externs.get(&cleanup) {
-                mir::InstKind::CallExtern { target, args: [addr].into_iter().collect() }
+                mir::InstKind::CallExtern {
+                    target,
+                    args: [addr].into_iter().collect(),
+                }
             } else {
                 continue;
             };
@@ -590,9 +592,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let val = if result_ty.is_void() {
                     None
                 } else {
-                    Some(val.unwrap_or_else(|| {
-                        self.undef_value(func, result_ty)
-                    }))
+                    Some(val.unwrap_or_else(|| self.undef_value(func, result_ty)))
                 };
                 let scopes = frame.cleanup_scopes.clone();
                 for scope in scopes.into_iter().rev() {
@@ -1230,5 +1230,4 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         let pointee = lower_ty(&self.sema.decls[id.0 as usize].ty, self.sema, self.interner);
         self.emit(func, frame, mir::InstKind::GlobalAddr { global: *global }, mir::Ty::ptr(pointee))
     }
-
 }

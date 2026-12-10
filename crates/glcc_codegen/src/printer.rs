@@ -23,7 +23,8 @@ impl Printer {
         let reginfo = isa.reginfo();
         for (bi, block) in f.blocks.iter().enumerate() {
             let params = block.params.iter().map(|v| format!("v{}", v.0)).collect::<Vec<_>>().join(", ");
-            self.out.push_str(&format!(".L{}_{bi}{}:\n", f.name, if params.is_empty() { String::new() } else { format!("({params})") }));
+            self.out
+                .push_str(&format!(".L{}_{bi}{}:\n", f.name, if params.is_empty() { String::new() } else { format!("({params})") }));
             for inst in &block.insts {
                 let name = if inst.op.is_pseudo() {
                     match inst.op {
@@ -36,12 +37,8 @@ impl Printer {
                             match &inst.asm {
                                 Some(blob) => {
                                     let clobbers = blob.clobbers.iter().map(|p| reginfo.info(*p).name).collect::<Vec<_>>().join(",");
-                                    self.out.push_str(&format!(
-                                        "    asm {:?} {}  ; clobbers {clobbers}, goto {}\n",
-                                        blob.template,
-                                        ops.join(", "),
-                                        blob.is_goto
-                                    ));
+                                    self.out
+                                        .push_str(&format!("    asm {:?} {}  ; clobbers {clobbers}, goto {}\n", blob.template, ops.join(", "), blob.is_goto));
                                 }
                                 None => self.out.push_str("    asm\n"),
                             }
@@ -72,15 +69,18 @@ impl Printer {
                     })
                     .unwrap_or_default();
                 if let Some(table) = &inst.jump_table {
-                    branch_text.push_str(&format!(
-                        " table {:?}",
-                        table.entries.iter().map(|t| format!(".L{t}")).collect::<Vec<_>>()
-                    ));
+                    branch_text.push_str(&format!(" table {:?}", table.entries.iter().map(|t| format!(".L{t}")).collect::<Vec<_>>()));
                 }
                 self.out.push_str(&format!("    {name}{ops_text}{branch_text}\n"));
             }
         }
         self.out.push('\n');
+    }
+}
+
+impl Default for Printer {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

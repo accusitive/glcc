@@ -62,12 +62,23 @@ fn sext_of_select_distributes_over_arms() {
     let x = param(&mut func, entry, Ty::int(32), 0);
     let c = param(&mut func, entry, Ty::Bool, 1);
     let neg1 = iconst(&mut func, 32, -1);
-    let sel = emit(&mut func, entry, InstKind::Select { cond: c, then_val: x, else_val: neg1 }, Ty::int(32));
+    let sel = emit(
+        &mut func,
+        entry,
+        InstKind::Select {
+            cond: c,
+            then_val: x,
+            else_val: neg1,
+        },
+        Ty::int(32),
+    );
     let wide = emit(&mut func, entry, InstKind::Sext(sel), Ty::int(64));
     func.blocks[entry].term = Some(Terminator::Return { val: Some(wide) });
     assert!(run(&mut func));
     let ret = returned(&func);
-    let Def::Inst(inst) = func.values[ret].def else { panic!("return is not a rebuilt inst") };
+    let Def::Inst(inst) = func.values[ret].def else {
+        panic!("return is not a rebuilt inst")
+    };
     let InstKind::Select { then_val, else_val, .. } = func.insts[inst].kind else {
         panic!("expected select, got {:?}", func.insts[inst].kind);
     };
@@ -623,12 +634,7 @@ fn fptrunc_of_a_select_over_constants_narrows_the_arms() {
     assert!(run(&mut func));
     let r = returned(&func);
     let inst = def_inst(&func, r).expect("narrowed select defines the result");
-    let InstKind::Select {
-        then_val,
-        else_val,
-        ..
-    } = &func.insts[inst].kind
-    else {
+    let InstKind::Select { then_val, else_val, .. } = &func.insts[inst].kind else {
         panic!("expected a select, got {:?}", func.insts[inst].kind);
     };
     assert_eq!(
@@ -1820,16 +1826,16 @@ fn magic_division_covers_the_wider_widths_at_the_boundaries() {
         (64, true, (1i128 << 63) - 1),
     ];
     for (bits, signed, divisor) in cases {
-        let (mut func, _, _, out) = division_func(bits, signed, divisor, false);
+        let (mut func, _, _, _out) = division_func(bits, signed, divisor, false);
         assert!(run(&mut func), "{bits}-bit division by {divisor} should rewrite");
         let out = returned(&func);
         let span = 1u128 << bits;
         let half = 1i128 << (bits - 1);
         let d = divisor as u128 & (span - 1);
         let unsigned_edges = [0u128, 1, d, d + 1, 2 * d, span / 2, span / 2 + 1, span - 1, span - 2];
-        let signed_edges = [0i128, 1, -1, half - 1, -half, half / (divisor as i128) * (divisor as i128), -half + 1];
+        let signed_edges = [0i128, 1, -1, half - 1, -half, half / divisor * divisor, -half + 1];
         let mut inputs = unsigned_edges.to_vec();
-        inputs.extend(signed_edges.iter().map(|v| (*v as i128) as u128 & (span - 1)));
+        inputs.extend(signed_edges.iter().map(|v| *v as u128 & (span - 1)));
         for raw in inputs {
             let raw = raw & (span - 1);
             let got = evaluate(&func, out, raw);

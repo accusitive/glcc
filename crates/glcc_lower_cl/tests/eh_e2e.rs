@@ -9,7 +9,6 @@
 
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_object::{ObjectBuilder, ObjectModule};
-use cranelift_module::Module;
 
 const MIR: &str = r#"
 .extern @__cxa_allocate_exception sig=(i64) -> ptr(void)
@@ -60,28 +59,13 @@ fn eh_object_pipeline_unwinds_end_to_end() {
     let mut flag_builder = settings::builder();
     flag_builder.set("opt_level", "speed").expect("opt level");
     let flags = settings::Flags::new(flag_builder);
-    let isa = cranelift_native::builder()
-        .expect("host features")
-        .finish(flags)
-        .expect("host isa");
+    let isa = cranelift_native::builder().expect("host features").finish(flags).expect("host isa");
     // EH modules own `.eh_frame` (personality CIE + LSDAs).
-    let mut builder = ObjectBuilder::new(
-        isa.clone(),
-        "glcc_eh_e2e".to_string(),
-        cranelift_module::default_libcall_names(),
-    )
-    .expect("object builder");
+    let mut builder = ObjectBuilder::new(isa.clone(), "glcc_eh_e2e".to_string(), cranelift_module::default_libcall_names()).expect("object builder");
     builder.unwind_info(false);
     let mut obj = ObjectModule::new(builder);
     let mut eh = Vec::new();
-    glcc_lower_cl::lower_module_collecting(
-        &module,
-        &mut obj,
-        glcc_lower_cl::Target::native(),
-        &mut String::new(),
-        &mut Vec::new(),
-        &mut eh,
-    );
+    glcc_lower_cl::lower_module_collecting(&module, &mut obj, glcc_lower_cl::Target::native(), &mut String::new(), &mut Vec::new(), &mut eh);
     let mut product = obj.finish();
     assert!(eh.iter().any(|f| f.eh), "EH functions collected");
     let names: Vec<String> = module.globals.iter().map(|g| g.name.clone()).collect();
@@ -94,11 +78,7 @@ fn eh_object_pipeline_unwinds_end_to_end() {
     std::fs::write(out_dir.join("main.cpp"), MAIN_CPP).unwrap();
     let run = |cmd: &mut std::process::Command| {
         let out = cmd.output().expect("spawn");
-        assert!(
-            out.status.success(),
-            "{cmd:?} failed:\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        assert!(out.status.success(), "{cmd:?} failed:\n{}", String::from_utf8_lossy(&out.stderr));
         out
     };
     run(std::process::Command::new("g++")

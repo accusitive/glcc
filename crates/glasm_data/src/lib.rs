@@ -5,4 +5,5 @@
 //! through `glasm_data::insns_gen` by glasm.
 
 #[allow(clippy::all)]
+#[rustfmt::skip]
 pub mod insns_gen;

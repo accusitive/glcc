@@ -113,7 +113,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                         (false, false) => mir::IcmpPred::Ugt,
                     };
                     let test = self.emit(func, frame, mir::InstKind::Icmp { pred, lhs: x, rhs: y }, mir::Ty::Bool);
-                    self.emit(func, frame, mir::InstKind::Select { cond: test, then_val: x, else_val: y }, mir::Ty::int(64))
+                    self.emit(
+                        func,
+                        frame,
+                        mir::InstKind::Select {
+                            cond: test,
+                            then_val: x,
+                            else_val: y,
+                        },
+                        mir::Ty::int(64),
+                    )
                 });
                 self.convert(func, frame, r, &args[0].ty, fe_ty)
             }
@@ -232,10 +241,28 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                         let y = self.emit(func, frame, mir::InstKind::ExtractLane { vec: b, lane: 8 * g + i }, byte.clone());
                         let x = self.lane_widen(func, frame, x, false);
                         let y = self.lane_widen(func, frame, y, false);
-                        let ge = self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Uge, lhs: x, rhs: y }, mir::Ty::Bool);
+                        let ge = self.emit(
+                            func,
+                            frame,
+                            mir::InstKind::Icmp {
+                                pred: mir::IcmpPred::Uge,
+                                lhs: x,
+                                rhs: y,
+                            },
+                            mir::Ty::Bool,
+                        );
                         let d1 = self.emit(func, frame, mir::InstKind::Sub(x, y), mir::Ty::int(64));
                         let d2 = self.emit(func, frame, mir::InstKind::Sub(y, x), mir::Ty::int(64));
-                        let d = self.emit(func, frame, mir::InstKind::Select { cond: ge, then_val: d1, else_val: d2 }, mir::Ty::int(64));
+                        let d = self.emit(
+                            func,
+                            frame,
+                            mir::InstKind::Select {
+                                cond: ge,
+                                then_val: d1,
+                                else_val: d2,
+                            },
+                            mir::Ty::int(64),
+                        );
                         sum = self.emit(func, frame, mir::InstKind::Add(sum, d), mir::Ty::int(64));
                     }
                     let idx = self.iconst(func, 64, i128::from(g));
@@ -367,8 +394,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 self.store(func, frame, slot, v, false);
                 let img = self.load(func, frame, slot, lower_ty(&args[0].ty, self.sema, self.interner), false);
                 self.store(func, frame, p, img, false);
-                let undef = self.undef_value(func, mir::Ty::Void);
-                undef
+
+                self.undef_value(func, mir::Ty::Void)
             }
             // An undefined vector.
             fe::check::Ia32Op::Undef => self.undef_value(func, lower_ty(fe_ty, self.sema, self.interner)),
@@ -443,8 +470,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 self.store(func, frame, slot, v, false);
                 let img = self.load(func, frame, slot, mir::Ty::int(bits), false);
                 self.store(func, frame, p, img, false);
-                let undef = self.undef_value(func, mir::Ty::Void);
-                undef
+
+                self.undef_value(func, mir::Ty::Void)
             }
             // `maskmovdqu`/`maskmovq`: the mask-selected bytes of the
             // first operand go to `[rdi]`; the instruction's AT&T form
@@ -477,8 +504,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     &["xmm0", "xmm1"],
                     true,
                 );
-                let undef = self.undef_value(func, mir::Ty::Void);
-                undef
+
+                self.undef_value(func, mir::Ty::Void)
             }
             _ => unreachable!("packed_int ia32 operation routed to the wrong family"),
         }

@@ -61,7 +61,12 @@ fn rewrites_wide_addition_into_limbs() {
     assert!(func.values.iter().all(|v| !ty_has_legalizable_int(&v.ty)));
     assert!(func.insts.iter().any(|i| matches!(&i.kind, InstKind::InsertValue { .. })));
     assert!(func.insts.iter().any(|i| matches!(&i.kind, InstKind::Icmp { pred: IcmpPred::Ult, .. })));
-    assert!(!func.insts.iter().any(|i| matches!(&i.kind, InstKind::Add(..)) && i.result.is_some_and(|r| func.values[r].ty == Ty::int(256))));
+    assert!(
+        !func
+            .insts
+            .iter()
+            .any(|i| matches!(&i.kind, InstKind::Add(..)) && i.result.is_some_and(|r| func.values[r].ty == Ty::int(256)))
+    );
 }
 
 #[test]

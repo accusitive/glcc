@@ -27,7 +27,10 @@ use crate::{
     diag::{DiagCode, did_you_mean},
     ext,
     lang::Std,
-    lexer::{pack_directive_from_string, Constant, IntLiteral, IntSuffix, Interner, Keyword, Located, Location, PackDirective, Punctuator, Radix, StringLiteral, StringPrefix, Token, TokenStream},
+    lexer::{
+        Constant, IntLiteral, IntSuffix, Interner, Keyword, Located, Location, PackDirective, Punctuator, Radix, StringLiteral, StringPrefix, Token, TokenStream,
+        pack_directive_from_string,
+    },
     sema::{Binding, BindingKind, DeclId, EnumId, Enumerator, Linkage, Member, Sema, StructId},
     span::{CompileError, HasSpan, Span, byte_range},
 };
@@ -40,11 +43,7 @@ pub const MAX_BITINT_WIDTH: u32 = 8_388_608;
 /// removed (C17 §6.10.9.1 destringizing).
 fn destringized_pragma(spelling: &str) -> String {
     let inner = spelling.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(spelling);
-    if inner.contains('\\') {
-        inner.replace('\\', "")
-    } else {
-        inner.to_owned()
-    }
+    if inner.contains('\\') { inner.replace('\\', "") } else { inner.to_owned() }
 }
 
 /// The preprocessed TU viewed as many files sharing one buffer.
@@ -1138,7 +1137,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             let sym = *sym;
             if self.is_typedef_name(sym) || self.is_gnu_type_keyword(sym) {
                 let span = self.peek_span();
-                return self.fail(span, format!("expected external declaration, got {}", self.describe_token(self.tokens.peek().map(|t| t.val))));
+                return self.fail(
+                    span,
+                    format!("expected external declaration, got {}", self.describe_token(self.tokens.peek().map(|t| t.val))),
+                );
             }
             // C89 implicit `int` (`main () { ... }`, `f (x, y) { ... }`):
             // a bare identifier that is neither a typedef name nor a
@@ -1156,7 +1158,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
         } else {
             let span = self.peek_span();
-            return self.fail(span, format!("expected external declaration, got {}", self.describe_token(self.tokens.peek().map(|t| t.val))));
+            return self.fail(
+                span,
+                format!("expected external declaration, got {}", self.describe_token(self.tokens.peek().map(|t| t.val))),
+            );
         };
         if matches!(self.tokens.peek_val(), Some(Token::Punctuator(Punctuator::Semi))) {
             self.tokens.advance();
@@ -1350,7 +1355,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 // driver (vague linkage for EDG-lowered COMDAT inline
                 // functions, which lose their `extern` on the
                 // definition); see `Sema::weak_extern_inline`.
-                weak: attrs.is_weak() || specifiers.attrs.is_weak() || self.weak_annotation || (self.sema.weak_extern_inline && specifiers.is_inline() && !specifiers.has_storage(StorageClass::Static)),
+                weak: attrs.is_weak()
+                    || specifiers.attrs.is_weak()
+                    || self.weak_annotation
+                    || (self.sema.weak_extern_inline && specifiers.is_inline() && !specifiers.has_storage(StorageClass::Static)),
                 alias: None,
                 cleanup: None,
                 naked,
@@ -1522,9 +1530,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         loop {
             for suffix in &d.direct.suffixes {
                 if let DirectSuffix::Function(f) = suffix
-                    && f.is_old_style == old_style {
-                        found = Some(f);
-                    }
+                    && f.is_old_style == old_style
+                {
+                    found = Some(f);
+                }
             }
             match &d.direct.base {
                 DirectBase::Paren(inner) => d = inner,
@@ -1552,9 +1561,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         loop {
             for suffix in &mut d.direct.suffixes {
                 if let DirectSuffix::Function(f) = suffix
-                    && f.is_old_style {
-                        found = Some(f as *mut FunctionDeclarator);
-                    }
+                    && f.is_old_style
+                {
+                    found = Some(f as *mut FunctionDeclarator);
+                }
             }
             match &mut d.direct.base {
                 DirectBase::Paren(inner) => d = inner,
@@ -1809,18 +1819,16 @@ impl<'a, 'b> Parser<'a, 'b> {
         let index = self.tokens.pos();
         self.tokens.advance();
         self.tokens.advance();
-        if is_pragma {
-            if let Some((end, directive)) = self.peek_pack_pragma_tokens(index + 2) {
-                self.tokens.record_pack(index, directive);
-                while self.tokens.pos() < end {
-                    self.tokens.advance();
-                }
-                // The operand's closing paren: `__pragma(pack(...))`.
-                if self.token_is(end, Punctuator::RParen) {
-                    self.tokens.advance();
-                }
-                return;
+        if is_pragma && let Some((end, directive)) = self.peek_pack_pragma_tokens(index + 2) {
+            self.tokens.record_pack(index, directive);
+            while self.tokens.pos() < end {
+                self.tokens.advance();
             }
+            // The operand's closing paren: `__pragma(pack(...))`.
+            if self.token_is(end, Punctuator::RParen) {
+                self.tokens.advance();
+            }
+            return;
         }
         let mut depth = 1usize;
         while depth > 0 {
@@ -1912,7 +1920,9 @@ impl<'a, 'b> Parser<'a, 'b> {
         if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
             return None;
         }
-        digits.chars().try_fold(0u64, |acc, c| acc.checked_mul(u64::from(radix))?.checked_add(u64::from(c.to_digit(radix).unwrap())))
+        digits
+            .chars()
+            .try_fold(0u64, |acc, c| acc.checked_mul(u64::from(radix))?.checked_add(u64::from(c.to_digit(radix).unwrap())))
     }
 
     /// One block item: a declaration if one can start here (including a
@@ -2052,9 +2062,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         self.expect_punct(Punctuator::Semi);
         for input in &inputs {
             if let Some(tie) = input.tie()
-                && tie >= outputs.len() {
-                    return self.fail(input.span, "asm operand number out of range");
-                }
+                && tie >= outputs.len()
+            {
+                return self.fail(input.span, "asm operand number out of range");
+            }
         }
         for output in &outputs {
             if !output.constraint.starts_with('=') && !output.constraint.starts_with('+') {
@@ -2892,21 +2903,21 @@ impl<'a, 'b> Parser<'a, 'b> {
                 }
             }
             Stmt::Empty { .. } => {}
-            Stmt::Expr { expr, .. } => self.check_flow_expr(expr, labels, gotos, scope, fv),
+            Stmt::Expr { expr, .. } => self.check_flow_expr(expr, gotos, scope, fv),
             Stmt::Return { expr, .. } => {
                 if let Some(expr) = expr {
-                    self.check_flow_expr(expr, labels, gotos, scope, fv);
+                    self.check_flow_expr(expr, gotos, scope, fv);
                 }
             }
             Stmt::If { cond, then, els, .. } => {
-                self.check_flow_expr(cond, labels, gotos, scope, fv);
+                self.check_flow_expr(cond, gotos, scope, fv);
                 self.check_flow_stmt(then, ctx, labels, gotos, scope, fv);
                 if let Some(els) = els {
                     self.check_flow_stmt(els, ctx, labels, gotos, scope, fv);
                 }
             }
             Stmt::While { cond, body, .. } | Stmt::DoWhile { body, cond, .. } => {
-                self.check_flow_expr(cond, labels, gotos, scope, fv);
+                self.check_flow_expr(cond, gotos, scope, fv);
                 self.check_flow_stmt(body, ctx.in_loop(), labels, gotos, scope, fv);
             }
             Stmt::For { init, cond, step, body, .. } => {
@@ -2921,19 +2932,19 @@ impl<'a, 'b> Parser<'a, 'b> {
                             self.check_flow_decl_init(*id, gotos, fscope, fv);
                         }
                     }
-                    ForInit::Expr(expr) => self.check_flow_expr(expr, labels, gotos, fscope, fv),
+                    ForInit::Expr(expr) => self.check_flow_expr(expr, gotos, fscope, fv),
                     ForInit::Empty => {}
                 }
                 if let Some(cond) = cond {
-                    self.check_flow_expr(cond, labels, gotos, fscope, fv);
+                    self.check_flow_expr(cond, gotos, fscope, fv);
                 }
                 if let Some(step) = step {
-                    self.check_flow_expr(step, labels, gotos, fscope, fv);
+                    self.check_flow_expr(step, gotos, fscope, fv);
                 }
                 self.check_flow_stmt(body, ctx.in_loop(), labels, gotos, fscope, fv);
             }
             Stmt::Switch { cond, body, .. } => {
-                self.check_flow_expr(cond, labels, gotos, scope, fv);
+                self.check_flow_expr(cond, gotos, scope, fv);
                 // The dispatch jumps over anything declared before a
                 // case: model each case as a goto from here.
                 let dispatch = fv.bump();
@@ -2958,10 +2969,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                 gotos.push((*label, *span));
                 fv.record_goto(*label, *span);
             }
-            Stmt::GotoComputed { expr, .. } => self.check_flow_expr(expr, labels, gotos, scope, fv),
+            Stmt::GotoComputed { expr, .. } => self.check_flow_expr(expr, gotos, scope, fv),
             Stmt::Asm(asm) => {
                 for op in asm.outputs.iter().chain(asm.inputs) {
-                    self.check_flow_expr(&op.expr, labels, gotos, scope, fv);
+                    self.check_flow_expr(&op.expr, gotos, scope, fv);
                 }
                 for label in asm.labels {
                     gotos.push((*label, asm.span));
@@ -2996,7 +3007,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// and fails as undefined).
     fn check_flow_init(&self, init: &Initializer<'a>, gotos: &mut Vec<(SymbolU32, Span)>, scope: usize, fv: &mut FlowVla) {
         match init {
-            Initializer::Expr(expr) => self.check_flow_expr(expr, &mut Vec::new(), gotos, scope, fv),
+            Initializer::Expr(expr) => self.check_flow_expr(expr, gotos, scope, fv),
             Initializer::List { items, .. } => {
                 for item in *items {
                     self.check_flow_init(item.init, gotos, scope, fv);
@@ -3006,7 +3017,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     }
     /// Control flow inside an expression: only statement expressions
     /// hold statements, each with a fresh label scope.
-    fn check_flow_expr(&self, expr: &CheckedExpr<'a>, labels: &mut Vec<(SymbolU32, Span)>, gotos: &mut Vec<(SymbolU32, Span)>, scope: usize, fv: &mut FlowVla) {
+    fn check_flow_expr(&self, expr: &CheckedExpr<'a>, gotos: &mut Vec<(SymbolU32, Span)>, scope: usize, fv: &mut FlowVla) {
         match &expr.kind {
             CheckedExprKind::Ident(_)
             | CheckedExprKind::Int(_)
@@ -3024,16 +3035,16 @@ impl<'a, 'b> Parser<'a, 'b> {
             // prism swizzles hold no statements, but their base (and a
             // swizzle store's rhs, and a sample's coordinates) may be a
             // statement expression.
-            CheckedExprKind::Swizzle { base, .. } => self.check_flow_expr(base, labels, gotos, scope, fv),
+            CheckedExprKind::Swizzle { base, .. } => self.check_flow_expr(base, gotos, scope, fv),
             CheckedExprKind::SwizzleStore { base, rhs, .. } => {
-                self.check_flow_expr(base, labels, gotos, scope, fv);
-                self.check_flow_expr(rhs, labels, gotos, scope, fv);
+                self.check_flow_expr(base, gotos, scope, fv);
+                self.check_flow_expr(rhs, gotos, scope, fv);
             }
-            CheckedExprKind::PrismSample { coord, .. } => self.check_flow_expr(coord, labels, gotos, scope, fv),
-            CheckedExprKind::Splat { expr } => self.check_flow_expr(expr, labels, gotos, scope, fv),
+            CheckedExprKind::PrismSample { coord, .. } => self.check_flow_expr(coord, gotos, scope, fv),
+            CheckedExprKind::Splat { expr } => self.check_flow_expr(expr, gotos, scope, fv),
             CheckedExprKind::Altivec { args, .. } => {
                 for a in *args {
-                    self.check_flow_expr(a, labels, gotos, scope, fv);
+                    self.check_flow_expr(a, gotos, scope, fv);
                 }
             }
             // Taking a label's address is a use of it, checked exactly
@@ -3047,94 +3058,94 @@ impl<'a, 'b> Parser<'a, 'b> {
             | CheckedExprKind::CountofExpr(operand)
             | CheckedExprKind::AlignofExpr(operand)
             | CheckedExprKind::VaArg { ap: operand, .. } => {
-                self.check_flow_expr(operand, labels, gotos, scope, fv);
+                self.check_flow_expr(operand, gotos, scope, fv);
             }
             CheckedExprKind::Binary(_, lhs, rhs) | CheckedExprKind::Assign(_, lhs, rhs) | CheckedExprKind::Subscript { base: lhs, index: rhs } => {
-                self.check_flow_expr(lhs, labels, gotos, scope, fv);
-                self.check_flow_expr(rhs, labels, gotos, scope, fv);
+                self.check_flow_expr(lhs, gotos, scope, fv);
+                self.check_flow_expr(rhs, gotos, scope, fv);
             }
             CheckedExprKind::Shuffle { args } => {
                 for arg in *args {
-                    self.check_flow_expr(arg, labels, gotos, scope, fv);
+                    self.check_flow_expr(arg, gotos, scope, fv);
                 }
             }
             CheckedExprKind::ShuffleVector { args, .. } => {
                 for arg in *args {
-                    self.check_flow_expr(arg, labels, gotos, scope, fv);
+                    self.check_flow_expr(arg, gotos, scope, fv);
                 }
             }
             CheckedExprKind::CompoundAssign { lhs, rhs, .. } => {
-                self.check_flow_expr(lhs, labels, gotos, scope, fv);
-                self.check_flow_expr(rhs, labels, gotos, scope, fv);
+                self.check_flow_expr(lhs, gotos, scope, fv);
+                self.check_flow_expr(rhs, gotos, scope, fv);
             }
             CheckedExprKind::Ternary { cond, then, els } => {
-                self.check_flow_expr(cond, labels, gotos, scope, fv);
-                self.check_flow_expr(then, labels, gotos, scope, fv);
-                self.check_flow_expr(els, labels, gotos, scope, fv);
+                self.check_flow_expr(cond, gotos, scope, fv);
+                self.check_flow_expr(then, gotos, scope, fv);
+                self.check_flow_expr(els, gotos, scope, fv);
             }
             CheckedExprKind::Elvis { cond, els } => {
-                self.check_flow_expr(cond, labels, gotos, scope, fv);
-                self.check_flow_expr(els, labels, gotos, scope, fv);
+                self.check_flow_expr(cond, gotos, scope, fv);
+                self.check_flow_expr(els, gotos, scope, fv);
             }
             CheckedExprKind::Call { func, args } => {
-                self.check_flow_expr(func, labels, gotos, scope, fv);
+                self.check_flow_expr(func, gotos, scope, fv);
                 for arg in *args {
-                    self.check_flow_expr(arg, labels, gotos, scope, fv);
+                    self.check_flow_expr(arg, gotos, scope, fv);
                 }
             }
             CheckedExprKind::Atomic { args, .. } => {
                 for arg in *args {
-                    self.check_flow_expr(arg, labels, gotos, scope, fv);
+                    self.check_flow_expr(arg, gotos, scope, fv);
                 }
             }
             CheckedExprKind::Ia32 { args, .. } => {
                 for arg in *args {
-                    self.check_flow_expr(arg, labels, gotos, scope, fv);
+                    self.check_flow_expr(arg, gotos, scope, fv);
                 }
             }
             CheckedExprKind::Overflow { lhs, rhs, res, .. } => {
-                self.check_flow_expr(lhs, labels, gotos, scope, fv);
-                self.check_flow_expr(rhs, labels, gotos, scope, fv);
-                self.check_flow_expr(res, labels, gotos, scope, fv);
+                self.check_flow_expr(lhs, gotos, scope, fv);
+                self.check_flow_expr(rhs, gotos, scope, fv);
+                self.check_flow_expr(res, gotos, scope, fv);
             }
             CheckedExprKind::Alloca { size } => {
-                self.check_flow_expr(size, labels, gotos, scope, fv);
+                self.check_flow_expr(size, gotos, scope, fv);
             }
             CheckedExprKind::FrameAddress { .. } => {}
             CheckedExprKind::Clz { arg, fallback, .. } => {
-                self.check_flow_expr(arg, labels, gotos, scope, fv);
+                self.check_flow_expr(arg, gotos, scope, fv);
                 if let Some(fb) = fallback {
-                    self.check_flow_expr(fb, labels, gotos, scope, fv);
+                    self.check_flow_expr(fb, gotos, scope, fv);
                 }
             }
             CheckedExprKind::Rotate { arg, count, .. } => {
-                self.check_flow_expr(arg, labels, gotos, scope, fv);
-                self.check_flow_expr(count, labels, gotos, scope, fv);
+                self.check_flow_expr(arg, gotos, scope, fv);
+                self.check_flow_expr(count, gotos, scope, fv);
             }
             CheckedExprKind::Bswap { arg, .. } => {
-                self.check_flow_expr(arg, labels, gotos, scope, fv);
+                self.check_flow_expr(arg, gotos, scope, fv);
             }
             CheckedExprKind::FpClass { arg, .. } => {
-                self.check_flow_expr(arg, labels, gotos, scope, fv);
+                self.check_flow_expr(arg, gotos, scope, fv);
             }
             CheckedExprKind::FpClassify { codes, arg } => {
                 for code in codes {
-                    self.check_flow_expr(code, labels, gotos, scope, fv);
+                    self.check_flow_expr(code, gotos, scope, fv);
                 }
-                self.check_flow_expr(arg, labels, gotos, scope, fv);
+                self.check_flow_expr(arg, gotos, scope, fv);
             }
             CheckedExprKind::Member { base, .. } => {
-                self.check_flow_expr(base, labels, gotos, scope, fv);
+                self.check_flow_expr(base, gotos, scope, fv);
             }
             CheckedExprKind::Generic { ctrl, assocs, .. } => {
-                self.check_flow_expr(ctrl, labels, gotos, scope, fv);
+                self.check_flow_expr(ctrl, gotos, scope, fv);
                 for (_, expr) in *assocs {
-                    self.check_flow_expr(expr, labels, gotos, scope, fv);
+                    self.check_flow_expr(expr, gotos, scope, fv);
                 }
             }
             CheckedExprKind::GenericTy { assocs, .. } => {
                 for (_, expr) in *assocs {
-                    self.check_flow_expr(expr, labels, gotos, scope, fv);
+                    self.check_flow_expr(expr, gotos, scope, fv);
                 }
             }
             CheckedExprKind::CompoundLiteral { init, .. } => {
@@ -3209,19 +3220,19 @@ impl<'a, 'b> Parser<'a, 'b> {
                 | Keyword::_Atomic
                 | Keyword::_Noreturn,
             )) => true,
-                // A typedef name may open a declaration (`Arg a;`), as may
-                // the alternate `inline` spellings (`__inline__ int f();`
-                // and `__forceinline int f();`) and the GNU qualifier
-                // spellings (`__const char *`).
-                Some(Token::Identifier(sym)) => {
-                    // `t :` in a block is a label named like a typedef
-                    // (C17 §6.8.1): the colon of a member bit-field only
-                    // follows a struct member core declarator (C17
-                    // §6.7.2.1), so a declaration cannot open at this shape.
-                    if matches!(self.tokens.peek_nth(1).map(|located| &located.val), Some(Token::Punctuator(Punctuator::Colon))) {
-                        return false;
-                    }
-                    self.is_typedef_name(*sym)
+            // A typedef name may open a declaration (`Arg a;`), as may
+            // the alternate `inline` spellings (`__inline__ int f();`
+            // and `__forceinline int f();`) and the GNU qualifier
+            // spellings (`__const char *`).
+            Some(Token::Identifier(sym)) => {
+                // `t :` in a block is a label named like a typedef
+                // (C17 §6.8.1): the colon of a member bit-field only
+                // follows a struct member core declarator (C17
+                // §6.7.2.1), so a declaration cannot open at this shape.
+                if matches!(self.tokens.peek_nth(1).map(|located| &located.val), Some(Token::Punctuator(Punctuator::Colon))) {
+                    return false;
+                }
+                self.is_typedef_name(*sym)
                         || self.is_gnu_type_keyword(*sym)
                         || self.peek_ext("__vector")
                         || self.peek_ext("__pixel")
@@ -3623,8 +3634,12 @@ impl<'a, 'b> Parser<'a, 'b> {
             } else {
                 format!("implicit declaration of function '{text}'; {assumption}")
             };
-            let err = if strict { CompileError::new(message, span) } else { CompileError::warning(message, span) }
-                .with_help("declare the function before its first use");
+            let err = if strict {
+                CompileError::new(message, span)
+            } else {
+                CompileError::warning(message, span)
+            }
+            .with_help("declare the function before its first use");
             self.report_warning(err);
         }
         let declared = self.sema.declare_global(
@@ -4028,11 +4043,12 @@ impl<'a, 'b> Parser<'a, 'b> {
                 // appear, so there is nothing to visit. (The clone
                 // dodges a borrow of `self` against the map below.)
                 if self.function_return.is_some()
-                    && let Some(init) = self.sema.inits.get(&id).cloned() {
-                        let mut pending = mem::take(&mut self.pending_gotos);
-                        self.check_flow_init(&init, &mut pending, 0, &mut FlowVla::new());
-                        self.pending_gotos = pending;
-                    }
+                    && let Some(init) = self.sema.inits.get(&id).cloned()
+                {
+                    let mut pending = mem::take(&mut self.pending_gotos);
+                    self.check_flow_init(&init, &mut pending, 0, &mut FlowVla::new());
+                    self.pending_gotos = pending;
+                }
             }
             ids.push(id);
             if matches!(self.tokens.peek_val(), Some(Token::Punctuator(Punctuator::Comma))) {
@@ -4239,7 +4255,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             if linkage != Linkage::NoLinkage {
                 return self.fail(span, "variably modified object with linkage");
             }
-            if (block_static || specifiers.thread_local) && self.sema.is_vla_type(&ty, self.intern) {
+            if (block_static || specifiers.thread_local) && self.sema.is_vla_type(&ty) {
                 return self.fail(span, "variably modified object with static storage duration");
             }
         }
@@ -4344,7 +4360,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 span,
             },
         );
-        
+
         let id = self.unwrap_diag(declared);
         if kind == BindingKind::Func && defined && specifiers.is_extern() && specifiers.is_inline() {
             self.sema.extern_inline_defs.borrow_mut().insert(id);
@@ -4433,9 +4449,10 @@ impl<'a, 'b> Parser<'a, 'b> {
         loop {
             for suf in d.direct.suffixes.iter() {
                 if let DirectSuffix::Function(f) = suf
-                    && f.is_old_style {
-                        return true;
-                    }
+                    && f.is_old_style
+                {
+                    return true;
+                }
             }
             match &d.direct.base {
                 DirectBase::Paren(inner) => d = inner,
@@ -4822,21 +4839,24 @@ impl<'a, 'b> Parser<'a, 'b> {
         DirectDeclarator { base, suffixes, span }
     }
     /// Whether a type is variably modified (see
-    /// `Sema::is_variably_modified`): a parser-side shorthand threading
-    /// the interner.
+    /// `Sema::is_variably_modified`): a parser-side shorthand.
     fn ty_is_variably_modified(&self, ty: &Ty) -> bool {
-        self.sema.is_variably_modified(ty, self.intern)
+        self.sema.is_variably_modified(ty)
     }
     pub fn parse_array_suffix(&mut self) -> ArrayDeclarator {
         // Entry is just past the consumed `[` (the caller merges its span
         // in), so mark here and let the caller extend the range.
         let start = self.mark();
-        let mut suffix = ArrayDeclarator::default();
-        suffix.qualifiers = self.parse_type_qualifier_list();
+        let mut suffix = ArrayDeclarator {
+            qualifiers: self.parse_type_qualifier_list(),
+            ..Default::default()
+        };
         // `[*]`: a `*` closed immediately by `]` marks an unspecified
         // variable-length bound (C17 §6.7.6.2p2). Any other `*` (e.g. the
         // `*p` in `[ *p ]`) starts an assignment expression instead.
-        if let (Some(Token::Punctuator(Punctuator::Star)), Some(Token::Punctuator(Punctuator::RBracket))) = (self.tokens.peek().map(|x| &x.val), self.tokens.peek_nth(1).map(|x| &x.val)) {
+        if let (Some(Token::Punctuator(Punctuator::Star)), Some(Token::Punctuator(Punctuator::RBracket))) =
+            (self.tokens.peek().map(|x| &x.val), self.tokens.peek_nth(1).map(|x| &x.val))
+        {
             self.tokens.advance();
             self.tokens.advance();
             // `[*]` lives only in prototype scope (C17 §6.7.6p3).
@@ -4946,7 +4966,10 @@ impl<'a, 'b> Parser<'a, 'b> {
                     }
                     other => {
                         let span = self.peek_span();
-                        return self.fail(span, format!("expected identifier in identifier list, got {}", self.describe_token(other.map(|located| located.val))));
+                        return self.fail(
+                            span,
+                            format!("expected identifier in identifier list, got {}", self.describe_token(other.map(|located| located.val))),
+                        );
                     }
                 }
                 if matches!(self.tokens.peek_val(), Some(Token::Punctuator(Punctuator::Comma))) {
@@ -5592,7 +5615,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             None
         };
-        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
+        {
+            let trailing = self.parse_gnu_annotations();
+            self.section_annotation = self.section_annotation.or(trailing.section);
+            attrs.merge(trailing);
+        }
         if !matches!(self.tokens.peek_val(), Some(Token::Punctuator(Punctuator::LBrace))) {
             // Anonymous types must carry a body to describe (C17 §6.7.2.3).
             let Some((tag, tag_span)) = tag else {
@@ -5616,7 +5643,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             None => self.sema.new_anonymous_struct(is_union, kw_span),
         };
-        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
+        {
+            let trailing = self.parse_gnu_annotations();
+            self.section_annotation = self.section_annotation.or(trailing.section);
+            attrs.merge(trailing);
+        }
         self.expect_punct(Punctuator::LBrace);
         // The `#pragma pack` in effect at the opening brace applies to
         // the whole definition. Pragmas *inside* the body never reach
@@ -5631,7 +5662,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         // verified against GCC, these apply to the type even when a
         // declarator follows (only attributes *after* the declarator
         // belong to the declaration, which layout never sees).
-        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
+        {
+            let trailing = self.parse_gnu_annotations();
+            self.section_annotation = self.section_annotation.or(trailing.section);
+            attrs.merge(trailing);
+        }
         self.check_struct_members_complete(is_union, &members);
         let completed = self.sema.complete_tag(id, members);
         self.unwrap_diag(completed);
@@ -5733,10 +5768,8 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// parameter name: `f(__attribute__((unused)) int x)`.
     fn peek_gnu_annotation_start(&self) -> bool {
         self.peek_std_attributes()
-            || ((self.peek_ext("__attribute__") || self.peek_ext("__attribute"))
-                && matches!(self.tokens.peek_nth(1).map(|t| &t.val), Some(Token::Punctuator(Punctuator::LParen))))
-            || (self.peek_is_asm_keyword()
-                && matches!(self.tokens.peek_nth(1).map(|t| &t.val), Some(Token::Punctuator(Punctuator::LParen))))
+            || ((self.peek_ext("__attribute__") || self.peek_ext("__attribute")) && matches!(self.tokens.peek_nth(1).map(|t| &t.val), Some(Token::Punctuator(Punctuator::LParen))))
+            || (self.peek_is_asm_keyword() && matches!(self.tokens.peek_nth(1).map(|t| &t.val), Some(Token::Punctuator(Punctuator::LParen))))
             || self.peek_ext("__extension__")
             || ["__cdecl", "__stdcall", "__fastcall", "__thiscall", "__vectorcall", "__clrcall"]
                 .into_iter()
@@ -6366,7 +6399,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             None
         };
-        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
+        {
+            let trailing = self.parse_gnu_annotations();
+            self.section_annotation = self.section_annotation.or(trailing.section);
+            attrs.merge(trailing);
+        }
         // In a `_Generic` association the colon after `enum E` is the
         // association separator, not a fixed underlying type. A fixed
         // type always begins with a type-name token, so `enum E: 1`
@@ -6387,7 +6424,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             None
         };
-        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
+        {
+            let trailing = self.parse_gnu_annotations();
+            self.section_annotation = self.section_annotation.or(trailing.section);
+            attrs.merge(trailing);
+        }
         if !matches!(self.tokens.peek_val(), Some(Token::Punctuator(Punctuator::LBrace))) {
             // Anonymous types must carry a body to describe (C17 §6.7.2.3).
             let Some((tag, tag_span)) = tag else {
@@ -6417,7 +6458,11 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             None => self.sema.new_anonymous_enum(kw_span),
         };
-        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
+        {
+            let trailing = self.parse_gnu_annotations();
+            self.section_annotation = self.section_annotation.or(trailing.section);
+            attrs.merge(trailing);
+        }
         self.expect_punct(Punctuator::LBrace);
         let (enumerators, repr, min_value, max_value) = self.parse_enumerator_list(fixed.as_ref());
         if !self.cancelled() {
@@ -6426,7 +6471,11 @@ impl<'a, 'b> Parser<'a, 'b> {
         // Trailing attributes (`enum E {...} __attribute__((packed))`),
         // mirroring the struct specifier: they apply to the type even
         // when a declarator follows.
-        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
+        {
+            let trailing = self.parse_gnu_annotations();
+            self.section_annotation = self.section_annotation.or(trailing.section);
+            attrs.merge(trailing);
+        }
         // GNU packed enums shrink below the C23 ladder to the smallest
         // type holding every value (verified against GCC: unsigned when
         // every value is non-negative, signed otherwise). A fixed
@@ -6445,7 +6494,12 @@ impl<'a, 'b> Parser<'a, 'b> {
     // the unparsed-ladder representation, kept when even `long` is too
     // small (packed cannot shrink past it).
     fn packed_enum_repr(&self, min: i128, max: i128, fallback: Ty) -> Ty {
-        const RUNGS: [(Ty, Ty); 4] = [(Ty::UnsignedChar, Ty::SignedChar), (Ty::UnsignedShort, Ty::Short), (Ty::UnsignedInt, Ty::Int), (Ty::UnsignedLong, Ty::Long)];
+        const RUNGS: [(Ty, Ty); 4] = [
+            (Ty::UnsignedChar, Ty::SignedChar),
+            (Ty::UnsignedShort, Ty::Short),
+            (Ty::UnsignedInt, Ty::Int),
+            (Ty::UnsignedLong, Ty::Long),
+        ];
         for (unsigned, signed) in RUNGS {
             if min >= 0 && self.enum_value_fits(max, &unsigned) {
                 return unsigned;
@@ -6905,10 +6959,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     fn parse_binary_expression(&mut self, min_prec: u8) -> Expr<'a> {
         let start = self.mark();
         let mut lhs = self.parse_cast_expression();
-        loop {
-            let Some(prec) = self.peek_binary_prec() else {
-                break;
-            };
+        while let Some(prec) = self.peek_binary_prec() {
             if prec < min_prec {
                 break;
             }
@@ -7282,15 +7333,16 @@ impl<'a, 'b> Parser<'a, 'b> {
         // b` still parses as logical and (the `&&` there is consumed
         // by the binary loop, never seen here).
         if matches!(self.tokens.peek_val(), Some(Token::Punctuator(Punctuator::AmpAmp)))
-            && let Some(Token::Identifier(label)) = self.tokens.peek_nth(1).map(|located| &located.val) {
-                let label = *label;
-                self.tokens.advance();
-                self.tokens.advance();
-                return Expr::LabelAddr {
-                    label: self.resolve_label(label),
-                    span: self.span_since(start),
-                };
-            }
+            && let Some(Token::Identifier(label)) = self.tokens.peek_nth(1).map(|located| &located.val)
+        {
+            let label = *label;
+            self.tokens.advance();
+            self.tokens.advance();
+            return Expr::LabelAddr {
+                label: self.resolve_label(label),
+                span: self.span_since(start),
+            };
+        }
         if self.peek_is_static_assert_expression() {
             let span = self.parse_static_assert_condition();
             return Expr::StaticAssert { span };
@@ -7471,21 +7523,20 @@ impl<'a, 'b> Parser<'a, 'b> {
                     // only): drop the call, keep the value. The other
                     // arguments are still evaluated, so they become
                     // comma operands: `(c, x)`.
-                    if matches!(&expr, Expr::Ident { name, .. } if self.intern.resolve(*name) == Some("__builtin_expect"))
-                        && !args.is_empty() {
-                            let mut value = args.remove(0);
-                            for side in args.drain(..) {
-                                let span = side.span().merge(value.span());
-                                value = Expr::Binary {
-                                    op: BinaryOp::Comma,
-                                    lhs: self.alloc(side),
-                                    rhs: self.alloc(value),
-                                    span,
-                                };
-                            }
-                            expr = value;
-                            continue;
+                    if matches!(&expr, Expr::Ident { name, .. } if self.intern.resolve(*name) == Some("__builtin_expect")) && !args.is_empty() {
+                        let mut value = args.remove(0);
+                        for side in args.drain(..) {
+                            let span = side.span().merge(value.span());
+                            value = Expr::Binary {
+                                op: BinaryOp::Comma,
+                                lhs: self.alloc(side),
+                                rhs: self.alloc(value),
+                                span,
+                            };
                         }
+                        expr = value;
+                        continue;
+                    }
                     // `__builtin_unreachable()` is abnormal termination
                     // if ever reached: `abort()`. A trap would do as
                     // well, but a call needs no block-terminator
@@ -7510,27 +7561,25 @@ impl<'a, 'b> Parser<'a, 'b> {
                     // below (and its clear "undeclared" error until a
                     // real lowering exists).
                     if let Expr::Ident { name, .. } = &expr
-                        && let Some(text) = self.intern.resolve(*name) {
-                            let target = text
-                                .strip_prefix("__builtin_")
-                                .filter(|libc| {
-                                    crate::check::builtins::builtin_class(text).is_none()
-                                        && Self::libc_prototype(libc, &self.sema.target.size_type()).is_some()
-                                })
-                                .map(str::to_owned)
-                                .or_else(|| {
-                                    Self::RUNTIME_BUILTIN_NAMES
-                                        .iter()
-                                        .find(|(builtin, _)| *builtin == text)
-                                        .map(|(_, symbol)| (*symbol).to_owned())
-                                });
-                            if let Some(target) = target {
-                                let span = expr.span();
-                                let id = self.intern.get_or_intern(&target);
-                                expr = Expr::Ident { name: id, span };
-                                rewritten = true;
-                            }
+                        && let Some(text) = self.intern.resolve(*name)
+                    {
+                        let target = text
+                            .strip_prefix("__builtin_")
+                            .filter(|libc| crate::check::builtins::builtin_class(text).is_none() && Self::libc_prototype(libc, &self.sema.target.size_type()).is_some())
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                Self::RUNTIME_BUILTIN_NAMES
+                                    .iter()
+                                    .find(|(builtin, _)| *builtin == text)
+                                    .map(|(_, symbol)| (*symbol).to_owned())
+                            });
+                        if let Some(target) = target {
+                            let span = expr.span();
+                            let id = self.intern.get_or_intern(&target);
+                            expr = Expr::Ident { name: id, span };
+                            rewritten = true;
                         }
+                    }
                     // Implicit GCC builtins behind <stdarg.h> (`va_start`
                     // expands to `__builtin_va_start`, ...): declare on
                     // first call so the later check resolves. Anything
@@ -7821,19 +7870,18 @@ impl<'a, 'b> Parser<'a, 'b> {
         // like GCC rejects them there).
         if let Some(Token::Identifier(sym)) = self.tokens.peek_val() {
             let predefined = matches!(self.intern.resolve(*sym), Some("__func__" | "__FUNCTION__" | "__PRETTY_FUNCTION__"));
-            if predefined
-                && let Some(func) = self.function_name {
-                    let text = self.intern.resolve(func).unwrap_or("?").to_string();
-                    let spelling = self.intern.get_or_intern(format!("\"{text}\""));
-                    self.tokens.advance();
-                    return Expr::Str {
-                        parts: self.alloc_slice([StringLiteral {
-                            spelling,
-                            prefix: StringPrefix::None,
-                        }]),
-                        span: self.span_since(start),
-                    };
-                }
+            if predefined && let Some(func) = self.function_name {
+                let text = self.intern.resolve(func).unwrap_or("?").to_string();
+                let spelling = self.intern.get_or_intern(format!("\"{text}\""));
+                self.tokens.advance();
+                return Expr::Str {
+                    parts: self.alloc_slice([StringLiteral {
+                        spelling,
+                        prefix: StringPrefix::None,
+                    }]),
+                    span: self.span_since(start),
+                };
+            }
         }
         // A statement expression opens `({` — unambiguous, since
         // neither casts, calls, nor groupings start that way.
@@ -7920,7 +7968,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let Some(elem_size) = self.sema.type_size(&elem, self.intern) else {
             return self.fail(span, "attribute `vector_size` applies to a type of known size");
         };
-        if (n as u64) % elem_size != 0 {
+        if !(n as u64).is_multiple_of(elem_size) {
             let msg = format!("vector size {n} is not a multiple of the element size {elem_size}");
             return self.fail(span, msg);
         }
@@ -7967,10 +8015,33 @@ impl<'a, 'b> Parser<'a, 'b> {
             };
             let elem = elem.unqualified().clone();
             match self.sema.type_size(&elem, self.intern) {
-                Some(elem_size) if elem_size > 0 && 16 % elem_size == 0 && matches!(elem, Ty::Bool | Ty::Char | Ty::SignedChar | Ty::UnsignedChar | Ty::Short | Ty::UnsignedShort | Ty::Int | Ty::UnsignedInt | Ty::Long | Ty::UnsignedLong | Ty::LongLong | Ty::UnsignedLongLong | Ty::Float | Ty::Double | Ty::Float16) => Ty::Vector {
-                    elem: Box::new(elem),
-                    len: (16 / elem_size) as u32,
-                },
+                Some(elem_size)
+                    if elem_size > 0
+                        && 16 % elem_size == 0
+                        && matches!(
+                            elem,
+                            Ty::Bool
+                                | Ty::Char
+                                | Ty::SignedChar
+                                | Ty::UnsignedChar
+                                | Ty::Short
+                                | Ty::UnsignedShort
+                                | Ty::Int
+                                | Ty::UnsignedInt
+                                | Ty::Long
+                                | Ty::UnsignedLong
+                                | Ty::LongLong
+                                | Ty::UnsignedLongLong
+                                | Ty::Float
+                                | Ty::Double
+                                | Ty::Float16
+                        ) =>
+                {
+                    Ty::Vector {
+                        elem: Box::new(elem),
+                        len: (16 / elem_size) as u32,
+                    }
+                }
                 _ => return self.fail(span, "`__vector` applies to an integer or floating-point type that fills 16 bytes"),
             }
         } else {
@@ -8081,6 +8152,10 @@ impl FlowCtx {
 /// modified object's scope to inside it — past its declaration — is a
 /// constraint violation (C11 §6.8.6.1p1); without the diagnostic the
 /// backend would free storage that never allocated.
+/// One `switch` dispatch's case positions: (scope, sequence, span)
+/// per `case`/`default`.
+type SwitchCases = Vec<(usize, u64, Span)>;
+
 struct FlowVla {
     /// Parent scope per scope id; scope 0 is the walk root.
     parents: Vec<Option<usize>>,
@@ -8095,7 +8170,7 @@ struct FlowVla {
     /// `case`/`default` position (scope, sequence, span), checked when
     /// the switch walk completes (the dispatch jumps over anything
     /// declared before a case).
-    switches: Vec<(u64, Vec<(usize, u64, Span)>)>,
+    switches: Vec<(u64, SwitchCases)>,
     seq: u64,
 }
 
@@ -9373,8 +9448,10 @@ impl HasSpan for Compound<'_> {
 }
 
 /// One thing inside `{ ... }`: either a declaration (parsed for real) or
-/// a statement.
+/// a statement. `Stmt` is deliberately unboxed: `BlockItem::Stmt(Stmt::...)`
+/// pattern matching is used throughout the frontend and its tests.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum BlockItem<'a> {
     Decl { ids: &'a [DeclId], span: Span },
     Stmt(Stmt<'a>),
@@ -9630,11 +9707,10 @@ fn fold_constant_if<'a>(cond: &CheckedExpr<'a>, then: &mut Stmt<'a>, els: &mut O
             }
         }
         // The then arm is never taken; the else stays where it is.
-        Some(crate::eval::Value::Int(_))
-            if !stmt_has_label(then) => {
-                let span = then.span();
-                *then = Stmt::Empty { span };
-            }
+        Some(crate::eval::Value::Int(_)) if !stmt_has_label(then) => {
+            let span = then.span();
+            *then = Stmt::Empty { span };
+        }
         _ => {}
     }
 }
@@ -9703,7 +9779,10 @@ pub enum Ty {
     /// in total. Size-N alignment (up to 16) is load-bearing for the
     /// SSE calling conventions. Only 8- and 16-byte shapes are
     /// supported (see `Parser::apply_vector_size`).
-    Vector { elem: Box<Ty>, len: u32 },
+    Vector {
+        elem: Box<Ty>,
+        len: u32,
+    },
     Pointer {
         qualifiers: TypeQualifiers,
         size: PtrSize,

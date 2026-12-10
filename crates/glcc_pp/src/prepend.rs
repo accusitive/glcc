@@ -17,11 +17,7 @@ where
     type Item = I::Item;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(item) = self.queue.pop_front() {
-            Some(item)
-        } else {
-            self.inner.next()
-        }
+        if let Some(item) = self.queue.pop_front() { Some(item) } else { self.inner.next() }
     }
 }
 

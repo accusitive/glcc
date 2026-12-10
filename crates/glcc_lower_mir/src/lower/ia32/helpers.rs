@@ -23,18 +23,31 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// [`Self::asm`] with a clobber list: registers named here are
     /// reserved with the register allocator, so a literal `%%xmmN`
     /// scratch in the template cannot hold a live value.
-    pub(crate) fn asm_with_clobbers(&self, func: &mut mir::Function, frame: &mut Frame, template: &str, outputs: u32, operands: Vec<mir::AsmOperand>, clobbers: &[&str], volatile: bool) {
-        self.emit_unit(func, frame, mir::InstKind::InlineAsm {
-            block: Box::new(mir::AsmBlock {
-                template: template.into(),
-                operands,
-                outputs,
-                clobbers: clobbers.iter().map(|c| c.to_string()).collect(),
-                labels: vec![],
-                is_volatile: volatile,
-                is_basic: false,
-            }),
-        });
+    pub(crate) fn asm_with_clobbers(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        template: &str,
+        outputs: u32,
+        operands: Vec<mir::AsmOperand>,
+        clobbers: &[&str],
+        volatile: bool,
+    ) {
+        self.emit_unit(
+            func,
+            frame,
+            mir::InstKind::InlineAsm {
+                block: Box::new(mir::AsmBlock {
+                    template: template.into(),
+                    operands,
+                    outputs,
+                    clobbers: clobbers.iter().map(|c| c.to_string()).collect(),
+                    labels: vec![],
+                    is_volatile: volatile,
+                    is_basic: false,
+                }),
+            },
+        );
     }
 
     /// Run an asm template whose result lands in `rax` (the `=a`
@@ -55,7 +68,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             SsOp::Min | SsOp::Max => {
                 let pred = if matches!(op, SsOp::Min) { mir::FcmpPred::Lt } else { mir::FcmpPred::Gt };
                 let test = self.emit(func, frame, mir::InstKind::Fcmp { pred, lhs: a, rhs: b }, mir::Ty::Bool);
-                self.emit(func, frame, mir::InstKind::Select { cond: test, then_val: a, else_val: b }, elem.clone())
+                self.emit(
+                    func,
+                    frame,
+                    mir::InstKind::Select {
+                        cond: test,
+                        then_val: a,
+                        else_val: b,
+                    },
+                    elem.clone(),
+                )
             }
         }
     }
@@ -64,9 +86,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// OR in the unordered mask).
     pub(crate) fn float_mask(&self, func: &mut mir::Function, frame: &mut Frame, pred: fe::check::CmpPred, a: mir::Value, b: mir::Value, mask_ty: &mir::Ty) -> mir::Value {
         use fe::check::CmpPred;
-        let fcmp = |pred: mir::FcmpPred, func: &mut mir::Function, frame: &mut Frame| {
-            self.emit(func, frame, mir::InstKind::Fcmp { pred, lhs: a, rhs: b }, mask_ty.clone())
-        };
+        let fcmp = |pred: mir::FcmpPred, func: &mut mir::Function, frame: &mut Frame| self.emit(func, frame, mir::InstKind::Fcmp { pred, lhs: a, rhs: b }, mask_ty.clone());
         match pred {
             CmpPred::Eq => fcmp(mir::FcmpPred::Eq, func, frame),
             CmpPred::Lt => fcmp(mir::FcmpPred::Lt, func, frame),
@@ -106,10 +126,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             _ => unreachable!("vector zero"),
         };
         let zero = if matches!(elem, mir::Ty::Float(_)) {
-            func.push_const(mir::Const::Float {
-                kind: float_kind(&elem),
-                bits: 0,
-            })
+            func.push_const(mir::Const::Float { kind: float_kind(&elem), bits: 0 })
         } else {
             self.iconst(func, int_bits(&elem), 0)
         };
@@ -118,7 +135,15 @@ impl<'s, 'i> Lowerer<'s, 'i> {
 
     /// Round-to-nearest packed float→int through the instruction (MIR
     /// has no rounding conversion): one asm stub per site.
-    pub(crate) fn round_cvt_packed(&self, func: &mut mir::Function, frame: &mut Frame, mnemonic: &str, in_fe_ty: &fe::parse::Ty, a: mir::Value, fe_ty: &fe::parse::Ty) -> mir::Value {
+    pub(crate) fn round_cvt_packed(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        mnemonic: &str,
+        in_fe_ty: &fe::parse::Ty,
+        a: mir::Value,
+        fe_ty: &fe::parse::Ty,
+    ) -> mir::Value {
         let a_slot = self.alloca(func, frame, lower_ty(in_fe_ty, self.sema, self.interner));
         self.store(func, frame, a_slot, a, false);
         let out_slot = self.alloca(func, frame, mir::Ty::int(128));
@@ -127,10 +152,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             frame,
             &format!("movups %1, %%xmm0\n\t{mnemonic} %%xmm0, %%xmm0\n\tmovups %%xmm0, %0"),
             1,
-            vec![
-                asm_operand(out_slot, "=m", mir::Ty::int(128)),
-                asm_operand(a_slot, "m", mir::Ty::int(128)),
-            ],
+            vec![asm_operand(out_slot, "=m", mir::Ty::int(128)), asm_operand(a_slot, "m", mir::Ty::int(128))],
             &["xmm0"],
             true,
         );
@@ -168,13 +190,28 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         self.load(func, frame, slot, vec_ty, false)
     }
 
-    pub(crate) fn asm_result_in_rax(&self, func: &mut mir::Function, frame: &mut Frame, template: &str, extra_outputs: Vec<mir::AsmOperand>, inputs: Vec<mir::AsmOperand>) -> mir::Value {
+    pub(crate) fn asm_result_in_rax(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        template: &str,
+        extra_outputs: Vec<mir::AsmOperand>,
+        inputs: Vec<mir::AsmOperand>,
+    ) -> mir::Value {
         self.asm_result_in_rax_with_clobbers(func, frame, template, extra_outputs, inputs, &[])
     }
 
     /// [`Self::asm_result_in_rax`] with a clobber list (see
     /// [`Self::asm_with_clobbers`]).
-    pub(crate) fn asm_result_in_rax_with_clobbers(&self, func: &mut mir::Function, frame: &mut Frame, template: &str, extra_outputs: Vec<mir::AsmOperand>, inputs: Vec<mir::AsmOperand>, clobbers: &[&str]) -> mir::Value {
+    pub(crate) fn asm_result_in_rax_with_clobbers(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        template: &str,
+        extra_outputs: Vec<mir::AsmOperand>,
+        inputs: Vec<mir::AsmOperand>,
+        clobbers: &[&str],
+    ) -> mir::Value {
         let slot = self.alloca(func, frame, mir::Ty::int(64));
         let outputs = 1 + extra_outputs.len() as u32;
         let mut operands = vec![asm_operand(slot, "=a", mir::Ty::int(64))];
@@ -209,11 +246,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// The FE type matching a u32/u64 builtin width: the `eflags` and
     /// SSP reads convert to their declared result type.
     pub(crate) fn args_ty_of_width(&self, width: u8) -> fe::parse::Ty {
-        if width == 4 {
-            fe::parse::Ty::UnsignedInt
-        } else {
-            fe::parse::Ty::UnsignedLongLong
-        }
+        if width == 4 { fe::parse::Ty::UnsignedInt } else { fe::parse::Ty::UnsignedLongLong }
     }
 
     /// `min(a, b)` over unsigned MIR integers.
@@ -228,16 +261,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             },
             mir::Ty::Bool,
         );
-        self.emit(
-            func,
-            frame,
-            mir::InstKind::Select {
-                cond,
-                then_val: a,
-                else_val: b,
-            },
-            ty,
-        )
+        self.emit(func, frame, mir::InstKind::Select { cond, then_val: a, else_val: b }, ty)
     }
 
     // ---- SSE2 128-bit integer lanes ----
@@ -290,7 +314,16 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// Per-lane binary map over two integer vectors of the result's
     /// shape.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn vec128_bin_map(&self, func: &mut mir::Function, frame: &mut Frame, a: mir::Value, b: mir::Value, signed: bool, fe_ty: &fe::parse::Ty, f: &mut dyn FnMut(&mut mir::Function, &mut Frame, mir::Value, mir::Value) -> mir::Value) -> mir::Value {
+    pub(crate) fn vec128_bin_map(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        a: mir::Value,
+        b: mir::Value,
+        signed: bool,
+        fe_ty: &fe::parse::Ty,
+        f: &mut dyn FnMut(&mut mir::Function, &mut Frame, mir::Value, mir::Value) -> mir::Value,
+    ) -> mir::Value {
         let (vec_ty, elem, lanes) = self.vec128_result(fe_ty);
         let (a, a_slot, a_class) = self.vec_stage(func, frame, a, fe_ty);
         let (b, b_slot, b_class) = self.vec_stage(func, frame, b, fe_ty);
@@ -316,19 +349,51 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         };
         let lo = self.iconst(func, 64, min);
         let hi = self.iconst(func, 64, max);
-        let below = self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Slt, lhs: v, rhs: lo }, mir::Ty::Bool);
-        let v = self.emit(func, frame, mir::InstKind::Select { cond: below, then_val: lo, else_val: v }, mir::Ty::int(64));
-        let above = self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Sgt, lhs: v, rhs: hi }, mir::Ty::Bool);
-        self.emit(func, frame, mir::InstKind::Select { cond: above, then_val: hi, else_val: v }, mir::Ty::int(64))
+        let below = self.emit(
+            func,
+            frame,
+            mir::InstKind::Icmp {
+                pred: mir::IcmpPred::Slt,
+                lhs: v,
+                rhs: lo,
+            },
+            mir::Ty::Bool,
+        );
+        let v = self.emit(
+            func,
+            frame,
+            mir::InstKind::Select {
+                cond: below,
+                then_val: lo,
+                else_val: v,
+            },
+            mir::Ty::int(64),
+        );
+        let above = self.emit(
+            func,
+            frame,
+            mir::InstKind::Icmp {
+                pred: mir::IcmpPred::Sgt,
+                lhs: v,
+                rhs: hi,
+            },
+            mir::Ty::Bool,
+        );
+        self.emit(
+            func,
+            frame,
+            mir::InstKind::Select {
+                cond: above,
+                then_val: hi,
+                else_val: v,
+            },
+            mir::Ty::int(64),
+        )
     }
 }
 
 /// The MIR float lane type of an SSE packed shape: `ps` spellings
 /// carry `f32` lanes, `pd` spellings `f64`.
 pub(super) fn packed_float_ty(ps: bool) -> mir::Ty {
-    if ps {
-        mir::Ty::Float(mir::FloatKind::F32)
-    } else {
-        mir::Ty::Float(mir::FloatKind::F64)
-    }
+    if ps { mir::Ty::Float(mir::FloatKind::F32) } else { mir::Ty::Float(mir::FloatKind::F64) }
 }

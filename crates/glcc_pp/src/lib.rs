@@ -568,9 +568,10 @@ impl Ctx {
         }
         for (i, p) in self.opts.include_paths.iter().enumerate() {
             if let Some(s) = start
-                && i < s {
-                    continue;
-                }
+                && i < s
+            {
+                continue;
+            }
             if matches!(after, Some(FoundKind::QuoterDir)) && p == dir {
                 continue;
             }
@@ -583,10 +584,7 @@ impl Ctx {
                 return Ok((cand, FoundKind::Index(i)));
             }
         }
-        if self.opts.embedded_headers
-            && !matches!(after, Some(FoundKind::Embedded))
-            && embedded::lookup(name).is_some()
-        {
+        if self.opts.embedded_headers && !matches!(after, Some(FoundKind::Embedded)) && embedded::lookup(name).is_some() {
             let cand = embedded::path(name);
             self.deps.push(cand.clone());
             return Ok((cand, FoundKind::Embedded));
@@ -642,7 +640,6 @@ pub(crate) fn push_marker(out: &mut String, s: &str) {
 /// the adjoining characters are `(digit-or-dot, +, -, .)` or
 /// `(+, -, +, -)`. This keeps `W+1` as `11 +1` (never merging `++`,
 /// `--`, exponents, or floats) while `(W)+1` stays `(11)+1`.
-
 fn push_joined(opts: &mut PpOptions, flag: &str, val: &str) {
     match flag {
         "-D" => {
@@ -831,12 +828,9 @@ pub fn preprocess_with_all(source: &str, filename: &str, opts: &PpOptions) -> Re
 /// `-dM`: every macro defined at the end of preprocessing, as
 /// `#define` lines sorted by name (clang's ordering).
 fn dump_macros(interner: &Interner, macros: &HashMap<SymbolU32, MacroDef>) -> String {
-    use substitute::render_raw;
     use std::fmt::Write as _;
-    let mut defs: Vec<(String, &MacroDef)> = macros
-        .iter()
-        .map(|(sym, def)| (interner.resolve(*sym).unwrap_or("").to_string(), def))
-        .collect();
+    use substitute::render_raw;
+    let mut defs: Vec<(String, &MacroDef)> = macros.iter().map(|(sym, def)| (interner.resolve(*sym).unwrap_or("").to_string(), def)).collect();
     defs.sort_by(|a, b| a.0.cmp(&b.0));
     let mut out = String::new();
     for (name, def) in defs {
@@ -849,7 +843,12 @@ fn dump_macros(interner: &Interner, macros: &HashMap<SymbolU32, MacroDef>) -> St
                 }
                 out.push('\n');
             }
-            MacroDef::Func { params, variadic, named_variadic, body } => {
+            MacroDef::Func {
+                params,
+                variadic,
+                named_variadic,
+                body,
+            } => {
                 let mut params = params.join(", ");
                 if *variadic {
                     if *named_variadic {
@@ -987,4 +986,3 @@ fn run_source(
 
 #[cfg(test)]
 mod tests;
-

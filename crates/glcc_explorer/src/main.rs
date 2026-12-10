@@ -293,7 +293,11 @@ fn handle_conn(stream: std::net::TcpStream, wasm: Option<PathBuf>) {
         let name = &path_owned[1..];
         match capstone_file(name) {
             Some(bytes) => {
-                let content_type = if name.ends_with(".wasm") { "application/wasm" } else { "text/javascript; charset=utf-8" };
+                let content_type = if name.ends_with(".wasm") {
+                    "application/wasm"
+                } else {
+                    "text/javascript; charset=utf-8"
+                };
                 respond(&mut stream, "200 OK", content_type, &bytes);
             }
             None => respond(
@@ -348,10 +352,10 @@ fn read_http_request(reader: &mut impl BufRead) -> Option<(String, String, Vec<u
             break;
         }
         let trimmed = line.trim_end();
-        if let Some((name, value)) = trimmed.split_once(':') {
-            if name.eq_ignore_ascii_case("Content-Length") {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
+        if let Some((name, value)) = trimmed.split_once(':')
+            && name.eq_ignore_ascii_case("Content-Length")
+        {
+            content_length = value.trim().parse().unwrap_or(0);
         }
     }
     // Read the POST body through the same buffered reader: headers and

@@ -153,7 +153,9 @@ mod tests {
             if d.count_ones() == 1 {
                 continue;
             }
-            let Some((m, shift)) = narrow_signed_magic(d, 8) else { panic!("no narrow magic for {d}") };
+            let Some((m, shift)) = narrow_signed_magic(d, 8) else {
+                panic!("no narrow magic for {d}")
+            };
             for x in -(1i128 << 7)..(1i128 << 7) {
                 assert_eq!(run_narrow_signed(x, m, shift, 8), x.wrapping_div(d), "{x} / {d}");
             }
@@ -165,7 +167,9 @@ mod tests {
         let divisors = [3i128, 7, 10, 1000, (1i128 << 62) - 1, (1i128 << 62) + 1, (1i128 << 63) - 1];
         let half = i128::from(i64::MIN);
         for d in divisors {
-            let Some((m, shift)) = narrow_signed_magic(d, 64) else { panic!("no narrow magic for {d}") };
+            let Some((m, shift)) = narrow_signed_magic(d, 64) else {
+                panic!("no narrow magic for {d}")
+            };
             let edges = [0, 1, -1, d - 1, d, d + 1, half, half + 1, i128::from(i64::MAX), -d, -d - 1];
             for x in edges {
                 let x = x as i64 as i128;

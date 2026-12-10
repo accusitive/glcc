@@ -14,3 +14,6 @@ edition = "2024"
 glcc_mir = { path = "../glcc_mir" }
 gimli = { version = "0.33.0", default-features = false, features = ["read", "write"] }
 object = { version = "0.40.0", default-features = false, features = ["read_core", "elf", "write", "std"] }
+
+[lints]
+workspace = true

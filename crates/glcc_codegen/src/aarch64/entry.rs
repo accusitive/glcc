@@ -32,7 +32,11 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // NOT consume one of the x0-x7 argument slots.
     if matches!(sel.isa.abi().ret_loc(&mir.sig.ret), RetLoc::Memory) {
         let vr = sel.alloc_vreg();
-        sel.emit(MInst::new(OpId::MOVE, Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(PReg::gpr(regs::X8)))]));
+        sel.emit(MInst::new(
+            OpId::MOVE,
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::P(PReg::gpr(regs::X8)))],
+        ));
         sel.sret_loc = Some(vr);
     }
     // Pre-pass: stack offsets in signature order.
@@ -165,7 +169,13 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // must not be merged into it by the post-RA resolver.
     sel.emit(MInst::new(OpId::NOP, Width::W64, smallvec::smallvec![]));
     for (pv, class, stride, slot, off, _float) in piece_stores {
-        let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: off as i64, sym: None };
+        let dst = crate::machine::MemOperand {
+            base: Some(Reg::FI(slot)),
+            index: None,
+            scale: 0,
+            disp: off as i64,
+            sym: None,
+        };
         // HFA members store at member width; integer chunks whole.
         let (op, width) = match class {
             crate::machine::RegClass::Vec if stride == 4 => (Op::FStore, Width::W32),
@@ -181,23 +191,37 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         if ty.is_aggregate() {
             let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
             sel.set_slot(p, slot);
-            let src = crate::machine::MemOperand { base: Some(Reg::P(PReg::gpr(regs::X29))), index: None, scale: 0, disp: 16 + off, sym: None };
-            let dst = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+            let src = crate::machine::MemOperand {
+                base: Some(Reg::P(PReg::gpr(regs::X29))),
+                index: None,
+                scale: 0,
+                disp: 16 + off,
+                sym: None,
+            };
+            let dst = crate::machine::MemOperand {
+                base: Some(Reg::FI(slot)),
+                index: None,
+                scale: 0,
+                disp: 0,
+                sym: None,
+            };
             copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
         } else {
             let vr = sel.value_vreg(mir, p);
             let is_float = matches!(ty, Ty::Float(_));
-            let (op, width) = if is_float {
-                (Op::FLoad, float_width(mir, p))
-            } else {
-                (Op::Load, value_width(&ty))
-            };
+            let (op, width) = if is_float { (Op::FLoad, float_width(mir, p)) } else { (Op::Load, value_width(&ty)) };
             sel.emit(MInst::new(
                 op_id(op),
                 width,
                 smallvec::smallvec![
                     Operand::Reg(Reg::V(vr)),
-                    Operand::Mem(crate::machine::MemOperand { base: Some(Reg::P(PReg::gpr(regs::X29))), index: None, scale: 0, disp: 16 + off, sym: None }),
+                    Operand::Mem(crate::machine::MemOperand {
+                        base: Some(Reg::P(PReg::gpr(regs::X29))),
+                        index: None,
+                        scale: 0,
+                        disp: 16 + off,
+                        sym: None
+                    }),
                 ],
             ));
         }
@@ -225,7 +249,6 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
 
 /// Byte stride of one register-classed aggregate piece: HFAs step at
 /// member width, integer chunks at 8.
-
 fn spill_save_area(sel: &mut FuncSel, save_slot: u32, disp: i64, vr: crate::machine::VReg, float: bool) {
     // FP slots are 16 bytes wide in the save area: store the whole
     // register so quad arguments survive; S/D readers only take
@@ -236,10 +259,15 @@ fn spill_save_area(sel: &mut FuncSel, save_slot: u32, disp: i64, vr: crate::mach
         width,
         smallvec::smallvec![
             Operand::Reg(Reg::V(vr)),
-            Operand::Mem(crate::machine::MemOperand { base: Some(Reg::FI(save_slot)), index: None, scale: 0, disp, sym: None }),
+            Operand::Mem(crate::machine::MemOperand {
+                base: Some(Reg::FI(save_slot)),
+                index: None,
+                scale: 0,
+                disp,
+                sym: None
+            }),
         ],
     ));
 }
 
 // -- instructions ----------------------------------------------------------
-

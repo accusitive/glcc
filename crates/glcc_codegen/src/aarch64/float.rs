@@ -1,6 +1,6 @@
 use glcc_mir::{Def, FloatKind, Function, Inst, InstKind, Ty, Value};
 
-use crate::machine::{MemOperand, MInst, Operand, PReg, Reg, SymOperand, SymTarget, VReg, Width};
+use crate::machine::{MInst, MemOperand, Operand, PReg, Reg, SymOperand, SymTarget, VReg, Width};
 use crate::sel::{FuncSel, result_vreg, scalar_bits_of, single_operand, single_value};
 
 use super::cond::cond_cc;
@@ -72,9 +72,17 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     };
     if let Some(cc2) = cc2 {
         let t1 = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(t1)), Operand::Imm(cc1 as i64)]));
+        sel.emit(MInst::new(
+            op_id(Op::Cset),
+            Width::W32,
+            smallvec::smallvec![Operand::Reg(Reg::V(t1)), Operand::Imm(cc1 as i64)],
+        ));
         let t2 = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(t2)), Operand::Imm(cc2 as i64)]));
+        sel.emit(MInst::new(
+            op_id(Op::Cset),
+            Width::W32,
+            smallvec::smallvec![Operand::Reg(Reg::V(t2)), Operand::Imm(cc2 as i64)],
+        ));
         let logic = if pred == Ne { Op::OrRR } else { Op::AndRR };
         sel.emit(MInst::new(
             op_id(logic),
@@ -83,7 +91,11 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         ));
         return;
     }
-    sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc1 as i64)]));
+    sel.emit(MInst::new(
+        op_id(Op::Cset),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc1 as i64)],
+    ));
 }
 
 // -- quad (F128) libcalls ---------------------------------------------------
@@ -107,17 +119,31 @@ pub(super) fn check_no_f80(ty: &Ty) {
 }
 
 fn slot_mem(slot: u32, disp: i64) -> MemOperand {
-    MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp, sym: None }
+    MemOperand {
+        base: Some(Reg::FI(slot)),
+        index: None,
+        scale: 0,
+        disp,
+        sym: None,
+    }
 }
 
 fn spill_quad(sel: &mut FuncSel, v: VReg) -> u32 {
     let slot = sel.slot(16, 16);
-    sel.emit(MInst::new(op_id(Op::FStore), Width::W128, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(slot_mem(slot, 0))]));
+    sel.emit(MInst::new(
+        op_id(Op::FStore),
+        Width::W128,
+        smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(slot_mem(slot, 0))],
+    ));
     slot
 }
 
 fn load_quad(sel: &mut FuncSel, dst: VReg, slot: u32) {
-    sel.emit(MInst::new(op_id(Op::FLoad), Width::W128, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, 0))]));
+    sel.emit(MInst::new(
+        op_id(Op::FLoad),
+        Width::W128,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, 0))],
+    ));
 }
 
 /// Emit a helper call: `result` pins the returned value to a fixed
@@ -128,7 +154,11 @@ fn call_helper(sel: &mut FuncSel, name: &'static str, result: Option<(VReg, PReg
     if let Some((dst, preg)) = result {
         ops.push(Operand::FixedReg(Reg::V(dst), preg));
     }
-    ops.push(Operand::Sym(SymOperand { target: SymTarget::Named(name), reloc: crate::machine::RelocKind::Plt32, addend: 0 }));
+    ops.push(Operand::Sym(SymOperand {
+        target: SymTarget::Named(name),
+        reloc: crate::machine::RelocKind::Plt32,
+        addend: 0,
+    }));
     let mut pregs: smallvec::SmallVec<[PReg; 8]> = smallvec::SmallVec::new();
     for (v, preg) in args {
         ops.push(Operand::Reg(Reg::V(*v)));
@@ -177,13 +207,29 @@ pub(super) fn quad_fneg(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let src = single_operand(sel, mir, inst);
     let slot = spill_quad(sel, src);
     let hi = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(hi)), Operand::Mem(slot_mem(slot, 8))]));
+    sel.emit(MInst::new(
+        op_id(Op::Load),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(hi)), Operand::Mem(slot_mem(slot, 8))],
+    ));
     let sign = sel.alloc_vreg();
     let bits = 0x8000_0000_0000_0000u64 as i64;
-    sel.emit(MInst::new(sel.isa.const_move_op(bits), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(sign)), Operand::Imm(bits)]));
+    sel.emit(MInst::new(
+        sel.isa.const_move_op(bits),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(sign)), Operand::Imm(bits)],
+    ));
     let flipped = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::EorRR), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(flipped)), Operand::Reg(Reg::V(hi)), Operand::Reg(Reg::V(sign))]));
-    sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(flipped)), Operand::Mem(slot_mem(slot, 8))]));
+    sel.emit(MInst::new(
+        op_id(Op::EorRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(flipped)), Operand::Reg(Reg::V(hi)), Operand::Reg(Reg::V(sign))],
+    ));
+    sel.emit(MInst::new(
+        op_id(Op::Store),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(flipped)), Operand::Mem(slot_mem(slot, 8))],
+    ));
     load_quad(sel, dst, slot);
 }
 
@@ -210,7 +256,11 @@ fn quad_fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::Fcmp
     call_helper(sel, cc.1, Some((cmp, sel.isa.abi().ret_reg())), &[(av, vargs[0]), (bv, vargs[1])]);
     sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(cmp)), Operand::Imm(0)]));
     let dst = result_vreg(sel, mir, inst);
-    sel.emit(MInst::new(op_id(Op::Cset), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc.0 as i64)]));
+    sel.emit(MInst::new(
+        op_id(Op::Cset),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc.0 as i64)],
+    ));
 }
 
 /// Integer/float conversions involving a quad, through the vendored
@@ -288,16 +338,28 @@ pub(super) fn quad_select(sel: &mut FuncSel, mir: &Function, inst: Inst, then_vr
     let out_slot = sel.slot(16, 16);
     for disp in [0i64, 8] {
         let t = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Mem(slot_mem(then_slot, disp))]));
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Mem(slot_mem(then_slot, disp))],
+        ));
         let e = sel.alloc_vreg();
-        sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(e)), Operand::Mem(slot_mem(else_slot, disp))]));
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(e)), Operand::Mem(slot_mem(else_slot, disp))],
+        ));
         let chosen = sel.alloc_vreg();
         sel.emit(MInst::new(
             op_id(Op::Csel),
             Width::W64,
             smallvec::smallvec![Operand::Reg(Reg::V(chosen)), Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(e)), Operand::Imm(cc as i64)],
         ));
-        sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(chosen)), Operand::Mem(slot_mem(out_slot, disp))]));
+        sel.emit(MInst::new(
+            op_id(Op::Store),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(chosen)), Operand::Mem(slot_mem(out_slot, disp))],
+        ));
     }
     load_quad(sel, dst, out_slot);
 }

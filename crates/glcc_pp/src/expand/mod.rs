@@ -450,9 +450,11 @@ impl<'a, 'b> Expander<'a, 'b> {
         };
         // Directly adjacent in one buffer: nothing to keep apart.
         if let (Some((preg, poff, plen)), Some((creg, coff, _))) = (prev.spell, cur.spell)
-            && preg == creg && poff + plen == coff {
-                return false;
-            }
+            && preg == creg
+            && poff + plen == coff
+        {
+            return false;
+        }
         let kind = concat_kind(prev);
         let mut info = concat_info(kind);
         if info == 0 {
@@ -467,11 +469,7 @@ impl<'a, 'b> Expander<'a, 'b> {
         if info == 0 {
             return false;
         }
-        let first = if info & ACI_CUSTOM != 0 {
-            None
-        } else {
-            render_tok(cur, self.interner).chars().next()
-        };
+        let first = if info & ACI_CUSTOM != 0 { None } else { render_tok(cur, self.interner).chars().next() };
         let first_is = |c: char| first == Some(c);
         match kind {
             ConcatKind::Ident => {
@@ -589,9 +587,10 @@ impl<'a, 'b> Expander<'a, 'b> {
         // runs its directive too.
         if let PpToken::Ident(sym) = t.tok
             && self.spelling(sym) == "_Pragma"
-                && let Some(out) = self.expand_pragma_operator(&t)? {
-                    return Ok(out);
-                }
+            && let Some(out) = self.expand_pragma_operator(&t)?
+        {
+            return Ok(out);
+        }
         // A pending empty-macro propagation reaches the next token: a
         // `TokenLexer` token ORs the flags in, while a fresh file token
         // takes its own whitespace/newline flags from the source layout
@@ -1103,9 +1102,11 @@ impl<'a, 'b> Expander<'a, 'b> {
                     // read does not let it expand later (C99 6.10.3.4p2,
                     // PR3927).
                     if let PpToken::Ident(sym) = x.tok
-                        && self.macros.contains_key(&sym) && self.expanding.contains(&sym) {
-                            x.noexpand = true;
-                        }
+                        && self.macros.contains_key(&sym)
+                        && self.expanding.contains(&sym)
+                    {
+                        x.noexpand = true;
+                    }
                     arg_toks.push(x);
                 }
                 other => {
@@ -1168,7 +1169,7 @@ impl<'a, 'b> Expander<'a, 'b> {
         // expand inside-out.
         let mut map: ArgMap = HashMap::new();
         for (i, p) in params.iter().enumerate().take(fixed) {
-            let raw: Vec<Tok> = trim_tokens(pieces[i]).iter().cloned().collect();
+            let raw: Vec<Tok> = trim_tokens(pieces[i]).to_vec();
             let cooked = self.expand_arg(raw.clone())?;
             map.insert(
                 p.clone(),
@@ -1180,7 +1181,7 @@ impl<'a, 'b> Expander<'a, 'b> {
         }
         let mut extras = Vec::new();
         for piece in pieces.iter().skip(fixed) {
-            let raw: Vec<Tok> = trim_tokens(piece).iter().cloned().collect();
+            let raw: Vec<Tok> = trim_tokens(piece).to_vec();
             let cooked = self.expand_arg(raw.clone())?;
             extras.push(MacroArgument {
                 unexpanded: raw,
@@ -1418,7 +1419,6 @@ impl<'a, 'b> Expander<'a, 'b> {
         }
         s
     }
-
 }
 
 /// Trim leading/trailing whitespace tokens (for call arguments).

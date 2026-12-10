@@ -5,8 +5,8 @@
 //! abbreviation table from that order, so these must be called in the
 //! same sequence the raw `set` calls would appear in.
 
-use gimli::write::{AttributeValue, FileId, Unit, UnitEntryId};
 use gimli::constants::*;
+use gimli::write::{AttributeValue, FileId, Unit, UnitEntryId};
 use glcc_mir::debug::Location;
 
 pub(super) fn set_name(unit: &mut Unit, id: UnitEntryId, name: &str) {

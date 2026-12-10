@@ -4,8 +4,7 @@
 //! directly — they only describe their opcodes.
 
 use regalloc2::{
-    Allocation, Edit, Function as RaFunctionTrait, Inst as RaInst, InstRange, MachineEnv,
-    Operand as RaOperand, OperandConstraint, OperandKind, OperandPos, PReg as RaPReg,
+    Allocation, Edit, Function as RaFunctionTrait, Inst as RaInst, InstRange, MachineEnv, Operand as RaOperand, OperandConstraint, OperandKind, OperandPos, PReg as RaPReg,
     PRegSet, RegClass as RaRegClass, RegallocOptions, VReg as RaVReg,
 };
 use smallvec::SmallVec;
@@ -40,9 +39,11 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     let remats = rematerializable_values(f, isa);
     let out = {
         let ra = Adapter::new(f, isa, &remats);
-        let mut options = RegallocOptions::default();
-        options.verbose_log = std::env::var("GLCC_RA_VERBOSE").is_ok_and(|v| v == "*" || f.name == v);
-        options.validate_ssa = cfg!(debug_assertions) || std::env::var_os("GLCC_RA_VALIDATE").is_some();
+        let options = RegallocOptions {
+            verbose_log: std::env::var("GLCC_RA_VERBOSE").is_ok_and(|v| v == "*" || f.name == v),
+            validate_ssa: cfg!(debug_assertions) || std::env::var_os("GLCC_RA_VALIDATE").is_some(),
+            ..Default::default()
+        };
         match regalloc2::run(&ra, &env, &options) {
             Ok(out) => out,
             Err(e) => {
@@ -320,11 +321,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                             _ => None,
                                         };
                                         let Some(spill) = spill else { continue };
-                                        let (is_use, is_def) = if slot.is_use && slot.is_def {
-                                            (k == 0, k == 1)
-                                        } else {
-                                            (slot.is_use, slot.is_def)
-                                        };
+                                        let (is_use, is_def) = if slot.is_use && slot.is_def { (k == 0, k == 1) } else { (slot.is_use, slot.is_def) };
                                         let idx = cursor + k;
                                         match groups.iter_mut().find(|g| g.slot == spill) {
                                             Some(group) => {
@@ -332,7 +329,13 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                                 group.is_def |= is_def;
                                                 group.ops.push(idx);
                                             }
-                                            None => groups.push(SpillGroup { slot: spill, slot_idx, is_use, is_def, ops: vec![idx] }),
+                                            None => groups.push(SpillGroup {
+                                                slot: spill,
+                                                slot_idx,
+                                                is_use,
+                                                is_def,
+                                                ops: vec![idx],
+                                            }),
                                         }
                                     }
                                     cursor += nops;
@@ -363,9 +366,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                 let mut spare = 0u32;
                                 for group in &groups {
                                     let class = blob.slots[group.slot_idx].class;
-                                    let free = |p: &PReg, scratches: &Vec<(PReg, Option<u32>)>| {
-                                        !used.contains(p) && !scratches.iter().any(|(q, _)| q == p)
-                                    };
+                                    let free = |p: &PReg, scratches: &Vec<(PReg, Option<u32>)>| !used.contains(p) && !scratches.iter().any(|(q, _)| q == p);
                                     let mut picked: Option<(PReg, Option<u32>)> = None;
                                     if class == crate::machine::RegClass::Gpr {
                                         if let Some(s) = reginfo.scratch[class as usize]
@@ -375,10 +376,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                         }
                                         if picked.is_none() {
                                             for info in reginfo.pregs.iter().filter(|p| {
-                                                p.preg.class == crate::machine::RegClass::Gpr
-                                                    && !p.allocatable
-                                                    && p.preg != reginfo.stack_ptr
-                                                    && p.preg != reginfo.frame_ptr
+                                                p.preg.class == crate::machine::RegClass::Gpr && !p.allocatable && p.preg != reginfo.stack_ptr && p.preg != reginfo.frame_ptr
                                             }) {
                                                 if free(&info.preg, &scratches) {
                                                     picked = Some((info.preg, None));
@@ -496,72 +494,69 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     // source). The moves' sources and targets are physical post-RA.
     let reginfo = isa.reginfo();
     let resolve_run = |pending: &mut Vec<(Reg, Reg)>| -> Vec<(Reg, Reg)> {
-        resolve_parallel(pending, |src| match reginfo.scratch[match src {
-            Reg::P(p) => p.class as usize,
-            _ => RegClass::Gpr as usize,
-        }] {
-            Some(p) => p,
-            None => panic!("glcc native backend: no scratch register for call-arg move cycle"),
+        resolve_parallel(pending, |src| {
+            match reginfo.scratch[match src {
+                Reg::P(p) => p.class as usize,
+                _ => RegClass::Gpr as usize,
+            }] {
+                Some(p) => p,
+                None => panic!("glcc native backend: no scratch register for call-arg move cycle"),
+            }
         })
     };
     if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
         eprintln!("TRACE: inserting argmoves {}", f.name);
     }
     if std::env::var_os("GLCC_NO_ARGMOVES").is_none() {
-    for plan in &mut plans {
-        let mut out: Vec<MInst> = Vec::with_capacity(plan.len() + 8);
-        for mut inst in plan.drain(..) {
-            if let Some(pregs) = &inst.call_args {
-                let positions: Vec<usize> = inst
-                    .ops
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, o)| matches!(o, Operand::Reg(Reg::P(_))).then_some(i))
-                    .collect();
-                let arg_positions = &positions[positions.len() - pregs.len()..];
-                let args: Vec<Reg> = arg_positions
-                    .iter()
-                    .map(|&i| match inst.ops[i] {
-                        Operand::Reg(r) => r,
-                        _ => unreachable!(),
-                    })
-                    .collect();
-                let mut pending: Vec<(Reg, Reg)> = Vec::new();
-                for (arg, preg) in args.iter().zip(pregs.iter()) {
-                    if *arg != Reg::P(*preg) {
-                        pending.push((Reg::P(*preg), *arg));
+        for plan in &mut plans {
+            let mut out: Vec<MInst> = Vec::with_capacity(plan.len() + 8);
+            for mut inst in plan.drain(..) {
+                if let Some(pregs) = &inst.call_args {
+                    let positions: Vec<usize> = inst.ops.iter().enumerate().filter_map(|(i, o)| matches!(o, Operand::Reg(Reg::P(_))).then_some(i)).collect();
+                    let arg_positions = &positions[positions.len() - pregs.len()..];
+                    let args: Vec<Reg> = arg_positions
+                        .iter()
+                        .map(|&i| match inst.ops[i] {
+                            Operand::Reg(r) => r,
+                            _ => unreachable!(),
+                        })
+                        .collect();
+                    let mut pending: Vec<(Reg, Reg)> = Vec::new();
+                    for (arg, preg) in args.iter().zip(pregs.iter()) {
+                        if *arg != Reg::P(*preg) {
+                            pending.push((Reg::P(*preg), *arg));
+                        }
                     }
-                }
-                if pending.len() == 1 {
-                    out.push(MInst::new(
-                        OpId::MOVE,
-                        crate::machine::Width::W64,
-                        smallvec::smallvec![Operand::Reg(pending[0].0), Operand::Reg(pending[0].1)],
-                    ));
-                } else if pending.len() > 1 {
-                    for (dst, src) in resolve_run(&mut pending) {
+                    if pending.len() == 1 {
                         out.push(MInst::new(
                             OpId::MOVE,
                             crate::machine::Width::W64,
-                            smallvec::smallvec![Operand::Reg(dst), Operand::Reg(src)],
+                            smallvec::smallvec![Operand::Reg(pending[0].0), Operand::Reg(pending[0].1)],
                         ));
+                    } else if pending.len() > 1 {
+                        for (dst, src) in resolve_run(&mut pending) {
+                            out.push(MInst::new(
+                                OpId::MOVE,
+                                crate::machine::Width::W64,
+                                smallvec::smallvec![Operand::Reg(dst), Operand::Reg(src)],
+                            ));
+                        }
+                    }
+                    // The moves above leave each argument in its ABI
+                    // register; record that on the call itself. This matters
+                    // for the indirect callee, whose encoding uses this
+                    // operand as the branch target.
+                    for (&pos, preg) in arg_positions.iter().zip(pregs.iter()) {
+                        inst.ops[pos] = Operand::Reg(Reg::P(*preg));
                     }
                 }
-                // The moves above leave each argument in its ABI
-                // register; record that on the call itself. This matters
-                // for the indirect callee, whose encoding uses this
-                // operand as the branch target.
-                for (&pos, preg) in arg_positions.iter().zip(pregs.iter()) {
-                    inst.ops[pos] = Operand::Reg(Reg::P(*preg));
-                }
+                out.push(inst);
             }
-            out.push(inst);
+            *plan = out;
         }
-        *plan = out;
-    }
-    if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
-        eprintln!("TRACE: argmoves done {}", f.name);
-    }
+        if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
+            eprintln!("TRACE: argmoves done {}", f.name);
+        }
     }
 
     for (bi, plan) in plans.into_iter().enumerate() {
@@ -594,13 +589,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
 /// their previous values saved in the spare spill slots (the second
 /// element is that slot). `used` lists registers the instruction itself
 /// pins or clobbers.
-fn scratch_registers(
-    reginfo: &crate::isa::RegInfo,
-    used: &[PReg],
-    count: usize,
-    spare_base: u32,
-    spare_count: u32,
-) -> Vec<(PReg, Option<u32>)> {
+fn scratch_registers(reginfo: &crate::isa::RegInfo, used: &[PReg], count: usize, spare_base: u32, spare_count: u32) -> Vec<(PReg, Option<u32>)> {
     let mut out: Vec<(PReg, Option<u32>)> = Vec::new();
     fn claim(out: &mut Vec<(PReg, Option<u32>)>, used: &[PReg], preg: PReg, save: Option<u32>) {
         if !used.contains(&preg) && !out.iter().any(|(p, _)| *p == preg) {
@@ -625,7 +614,12 @@ fn scratch_registers(
         }
     }
     let mut spare = 0u32;
-    for preg in reginfo.pregs.iter().filter(|p| p.preg.class == crate::machine::RegClass::Gpr && p.allocatable).map(|p| p.preg) {
+    for preg in reginfo
+        .pregs
+        .iter()
+        .filter(|p| p.preg.class == crate::machine::RegClass::Gpr && p.allocatable)
+        .map(|p| p.preg)
+    {
         if spare >= spare_count {
             break;
         }
@@ -690,12 +684,14 @@ fn resolve_parallel(pending: &mut Vec<(Reg, Reg)>, scratch_of: impl Fn(Reg) -> c
 fn resolve_entry_pins(plan: &mut Vec<MInst>, isa: &'static dyn TargetIsa) {
     let reginfo = isa.reginfo();
     let resolve_run = |pending: &mut Vec<(Reg, Reg)>| -> Vec<(Reg, Reg)> {
-        resolve_parallel(pending, |src| match reginfo.scratch[match src {
-            Reg::P(p) => p.class as usize,
-            _ => RegClass::Gpr as usize,
-        }] {
-            Some(p) => p,
-            None => panic!("glcc native backend: no scratch register for move cycle"),
+        resolve_parallel(pending, |src| {
+            match reginfo.scratch[match src {
+                Reg::P(p) => p.class as usize,
+                _ => RegClass::Gpr as usize,
+            }] {
+                Some(p) => p,
+                None => panic!("glcc native backend: no scratch register for move cycle"),
+            }
         })
     };
 
@@ -717,23 +713,13 @@ fn resolve_entry_pins(plan: &mut Vec<MInst>, isa: &'static dyn TargetIsa) {
     // the dead range the same register): emitting it would clobber
     // the live incoming value, so drop it. Self-moves themselves emit
     // nothing.
-    let claimed: Vec<Reg> = raw.iter().map(|(dst, src)| (*dst == *src).then_some(*dst)).flatten().collect();
-    let mut pending: Vec<(Reg, Reg)> = raw
-        .iter()
-        .copied()
-        .filter(|(dst, src)| dst != src && !claimed.contains(dst))
-        .collect();
+    let claimed: Vec<Reg> = raw.iter().filter_map(|(dst, src)| (*dst == *src).then_some(*dst)).collect();
+    let mut pending: Vec<(Reg, Reg)> = raw.iter().copied().filter(|(dst, src)| dst != src && !claimed.contains(dst)).collect();
     if pending.len() >= 2 || pending.len() != raw.len() {
         let encoded: Vec<MInst> = resolve_run(&mut pending)
             .into_iter()
             .filter(|(dst, src)| dst != src)
-            .map(|(dst, src)| {
-                MInst::new(
-                    OpId::MOVE,
-                    crate::machine::Width::W64,
-                    smallvec::smallvec![Operand::Reg(dst), Operand::Reg(src)],
-                )
-            })
+            .map(|(dst, src)| MInst::new(OpId::MOVE, crate::machine::Width::W64, smallvec::smallvec![Operand::Reg(dst), Operand::Reg(src)]))
             .collect();
         let tail = plan.split_off(run_end);
         plan.clear();
@@ -813,13 +799,10 @@ fn rematerializable_values(f: &MFunction, isa: &'static dyn TargetIsa) -> std::c
                 None
             } else {
                 let spec = isa.opcodes().spec(inst.op);
-                spec.slots
-                    .iter()
-                    .zip(&inst.ops)
-                    .find_map(|(slot, op)| match op {
-                        Operand::Reg(Reg::V(v)) if slot.def => Some(*v),
-                        _ => None,
-                    })
+                spec.slots.iter().zip(&inst.ops).find_map(|(slot, op)| match op {
+                    Operand::Reg(Reg::V(v)) if slot.def => Some(*v),
+                    _ => None,
+                })
             };
             if let Some(v) = def {
                 note(v, isa.rematerialize(inst));
@@ -848,11 +831,7 @@ fn remat_reloads(out: &regalloc2::Output) -> std::collections::HashMap<u32, Vec<
 /// The allocator's edits name only the allocation, so the value comes
 /// from the location metadata; a slot reused by overlapping ranges is
 /// ambiguous, and the edit then stays a plain load.
-fn reload_vreg_at(
-    reloads: &std::collections::HashMap<u32, Vec<(regalloc2::ProgPoint, regalloc2::ProgPoint, VReg)>>,
-    slot: u32,
-    point: regalloc2::ProgPoint,
-) -> Option<VReg> {
+fn reload_vreg_at(reloads: &std::collections::HashMap<u32, Vec<(regalloc2::ProgPoint, regalloc2::ProgPoint, VReg)>>, slot: u32, point: regalloc2::ProgPoint) -> Option<VReg> {
     let mut found: Option<VReg> = None;
     for &(from, to, v) in reloads.get(&slot)? {
         if from <= point && point <= to {
@@ -1274,9 +1253,7 @@ impl<'a> Adapter<'a> {
                             // def too is the only way it keeps them
                             // together. Plain `+` inouts reuse the use.
                             match pin {
-                                Some(preg) if cpuid && tied_targets[slot_index] => {
-                                    OperandConstraint::FixedReg(RaPReg::new(preg.hw as usize, ra_class(preg.class)))
-                                }
+                                Some(preg) if cpuid && tied_targets[slot_index] => OperandConstraint::FixedReg(RaPReg::new(preg.hw as usize, ra_class(preg.class))),
                                 Some(_) | None => OperandConstraint::Reuse(ra_index - 1),
                             }
                         } else if let Some(preg) = pin {
@@ -1530,7 +1507,10 @@ mod parallel_move_tests {
     /// that every destination ends up with its original source value.
     fn check(pending: &[(Reg, Reg)], scratch_hw: u8) {
         let mut emitted = pending.to_vec();
-        let moves = resolve_parallel(&mut emitted, |_| PReg { hw: scratch_hw, class: RegClass::Gpr });
+        let moves = resolve_parallel(&mut emitted, |_| PReg {
+            hw: scratch_hw,
+            class: RegClass::Gpr,
+        });
         let mut state: Vec<Option<u8>> = vec![None; 16];
         for (i, slot) in state.iter_mut().enumerate() {
             *slot = Some(i as u8);
@@ -1540,8 +1520,13 @@ mod parallel_move_tests {
             _ => None,
         };
         // Snapshot the sources before any move executes.
-        let expected: Vec<(u8, Option<u8>)> =
-            pending.iter().filter_map(|(d, s)| match d { Reg::P(p) => Some((p.hw, value(&state, *s))), _ => None }).collect();
+        let expected: Vec<(u8, Option<u8>)> = pending
+            .iter()
+            .filter_map(|(d, s)| match d {
+                Reg::P(p) => Some((p.hw, value(&state, *s))),
+                _ => None,
+            })
+            .collect();
         for (d, s) in &moves {
             let Reg::P(dp) = *d else { continue };
             let v = value(&state, *s);
@@ -1580,13 +1565,7 @@ mod parallel_move_tests {
     #[test]
     fn entry_pins_preserve_self_move_source() {
         use crate::machine::{MInst, Operand, Width};
-        let mov = |dst: u8, src: u8| {
-            MInst::new(
-                OpId::MOVE,
-                Width::W64,
-                smallvec::smallvec![Operand::Reg(preg(dst)), Operand::Reg(preg(src))],
-            )
-        };
+        let mov = |dst: u8, src: u8| MInst::new(OpId::MOVE, Width::W64, smallvec::smallvec![Operand::Reg(preg(dst)), Operand::Reg(preg(src))]);
         // x86 hw: rdx=2, rsi=6, rdi=7. A dead first parameter pinned
         // into rsi, the live second parameter already home in rsi
         // (self-move), and the third in rdi: the dead pin must not

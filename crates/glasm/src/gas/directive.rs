@@ -54,11 +54,46 @@ const IGNORED_DIRECTIVES: &[&str] = &[
 /// GNU as.
 fn data_directives(arch: Arch) -> &'static [(&'static str, u8)] {
     match arch {
-        Arch::X86_64 => &[("byte", 1), ("half", 2), ("word", 2), ("short", 2), ("value", 2), ("2byte", 2), ("long", 4), ("int", 4), ("4byte", 4), ("quad", 8), ("8byte", 8)],
+        Arch::X86_64 => &[
+            ("byte", 1),
+            ("half", 2),
+            ("word", 2),
+            ("short", 2),
+            ("value", 2),
+            ("2byte", 2),
+            ("long", 4),
+            ("int", 4),
+            ("4byte", 4),
+            ("quad", 8),
+            ("8byte", 8),
+        ],
         // GNU as calls the 2-byte directive `.hword` on AArch64 and
         // `.half` on RISC-V.
-        Arch::Aarch64 => &[("byte", 1), ("hword", 2), ("half", 2), ("short", 2), ("value", 2), ("word", 4), ("long", 4), ("int", 4), ("quad", 8), ("xword", 8)],
-        _ => &[("byte", 1), ("half", 2), ("hword", 2), ("short", 2), ("value", 2), ("word", 4), ("long", 4), ("int", 4), ("quad", 8), ("llong", 8), ("xword", 8)],
+        Arch::Aarch64 => &[
+            ("byte", 1),
+            ("hword", 2),
+            ("half", 2),
+            ("short", 2),
+            ("value", 2),
+            ("word", 4),
+            ("long", 4),
+            ("int", 4),
+            ("quad", 8),
+            ("xword", 8),
+        ],
+        _ => &[
+            ("byte", 1),
+            ("half", 2),
+            ("hword", 2),
+            ("short", 2),
+            ("value", 2),
+            ("word", 4),
+            ("long", 4),
+            ("int", 4),
+            ("quad", 8),
+            ("llong", 8),
+            ("xword", 8),
+        ],
     }
 }
 
@@ -281,10 +316,7 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
             Ok(Stmt::IntelSyntax(name == "intel_syntax", noprefix, line_no))
         }
         "bundle_lock" => {
-            let on = match t.bump() {
-                Some(GTok::Ident(w)) if w == "off" => false,
-                _ => true,
-            };
+            let on = !matches!(t.bump(), Some(GTok::Ident(w)) if w == "off");
             Ok(Stmt::BundleLock(on, line_no))
         }
         "bundle_unlock" => Ok(Stmt::BundleLock(false, line_no)),
@@ -345,7 +377,6 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
                 && matches!(t.g.get(t.pos + 3), Some(GTok::Punct(")")))
             {
                 let GTok::Int(n) = t.g[t.pos + 2] else { unreachable!() };
-                t.pos += 4;
                 Expr::Sym(format!("st{n}"))
             } else {
                 t.expr(lineno, numlabels)?
@@ -661,7 +692,7 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
             let count = t.expr(lineno, numlabels)?;
             let fill = if t.eat_punct(",") {
                 match t.bump() {
-                    Some(GTok::Int(v)) => *v as i64,
+                    Some(GTok::Int(v)) => *v,
                     _ => return Err("expected fill value".into()),
                 }
             } else {
@@ -732,12 +763,11 @@ fn parse_section(t: &mut GToks) -> Result<crate::insn::SectionSpec, String> {
                 }
             }
         }
-        if t.eat_punct(",") {
-            if let Some(GTok::Ident(ty)) = t.bump() {
-                if ty.contains("nobits") || ty.contains("NOBITS") {
-                    nobits = true;
-                }
-            }
+        if t.eat_punct(",")
+            && let Some(GTok::Ident(ty)) = t.bump()
+            && (ty.contains("nobits") || ty.contains("NOBITS"))
+        {
+            nobits = true;
         }
     }
     let base = name.split('.').nth(1).unwrap_or("");
@@ -748,9 +778,7 @@ fn parse_section(t: &mut GToks) -> Result<crate::insn::SectionSpec, String> {
         exec = true;
     } else if name.starts_with(".rodata") {
         // read-only data
-    } else if name.starts_with(".data") {
-        write = true;
-    } else if base.is_empty() {
+    } else if name.starts_with(".data") || base.is_empty() {
         write = true;
     }
     let align = None;
@@ -763,7 +791,11 @@ fn parse_section(t: &mut GToks) -> Result<crate::insn::SectionSpec, String> {
     } else {
         crate::insn::SectionFlags::Custom { write, exec, nobits, align }
     };
-    Ok(crate::insn::SectionSpec { name: name.clone(), flags, align: None })
+    Ok(crate::insn::SectionSpec {
+        name: name.clone(),
+        flags,
+        align: None,
+    })
 }
 
 // ---------------------------------------------------------------------
@@ -904,7 +936,11 @@ fn insn_decorators(t: &mut GToks, deco: &mut RawDeco) -> Result<(), String> {
 }
 
 fn parse_insn_operand_att(t: &mut GToks, lineno: usize, numlabels: &NumLabels) -> Result<(RawOp, RawDeco), String> {
-    let mut deco = RawDeco { mask: -1, round: -1, ..Default::default() };
+    let mut deco = RawDeco {
+        mask: -1,
+        round: -1,
+        ..Default::default()
+    };
     let mut seg: i32 = -1;
     if let (Some(GTok::Reg(name)), Some(GTok::Punct(":"))) = (t.g.get(t.pos), t.g.get(t.pos + 1))
         && ["es", "cs", "ss", "ds", "fs", "gs"].contains(&name.as_str())
@@ -969,7 +1005,16 @@ fn parse_insn_operand_att(t: &mut GToks, lineno: usize, numlabels: &NumLabels) -
             }
         }
         let _ = (had_paren_group, indirect);
-        RawOp::Mem { base, index, scale, seg, disp, rel, force_sib, size: 0 }
+        RawOp::Mem {
+            base,
+            index,
+            scale,
+            seg,
+            disp,
+            rel,
+            force_sib,
+            size: 0,
+        }
     };
     insn_decorators(t, &mut deco)?;
     // A segment override only rides on memory; the caller recomputes
@@ -1090,7 +1135,16 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
         Some(GTok::Ident(name)) if name.to_ascii_lowercase().starts_with("vex.") || name.to_ascii_lowercase().starts_with("evex.") => {
             let lower = name.to_ascii_lowercase();
             let evex = lower.starts_with("evex.");
-            let mut s = VexSpec { evex, xop: false, ll: 0, ll_set: false, pp: 0, map: 1, w: WKind::Ww, nd: false };
+            let mut s = VexSpec {
+                evex,
+                xop: false,
+                ll: 0,
+                ll_set: false,
+                pp: 0,
+                map: 1,
+                w: WKind::Ww,
+                nd: false,
+            };
             for part in lower.split('.').skip(1) {
                 match part {
                     "l0" | "128" | "lz" => {
@@ -1177,8 +1231,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
     while t.pos < t.g.len() {
         if matches!(t.peek(), Some(GTok::Punct("{"))) {
             // `{scc=..., dfv=...}` scalar-condition decorators.
-            let is_scc_dfv = matches!(t.g.get(t.pos + 1), Some(GTok::Ident(n)) if n == "scc" || n == "dfv")
-                && matches!(t.g.get(t.pos + 2), Some(GTok::Punct("=")));
+            let is_scc_dfv = matches!(t.g.get(t.pos + 1), Some(GTok::Ident(n)) if n == "scc" || n == "dfv") && matches!(t.g.get(t.pos + 2), Some(GTok::Punct("=")));
             if is_scc_dfv {
                 t.bump(); // `{`
                 let mut first = true;
@@ -1223,8 +1276,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
                                 // Stop before the separator when the
                                 // next item is another assignment.
                                 if matches!(t.g.get(t.pos), Some(GTok::Punct(","))) {
-                                    let next_is_assign = matches!(t.g.get(t.pos + 1), Some(GTok::Ident(_)))
-                                        && matches!(t.g.get(t.pos + 2), Some(GTok::Punct("=")));
+                                    let next_is_assign = matches!(t.g.get(t.pos + 1), Some(GTok::Ident(_))) && matches!(t.g.get(t.pos + 2), Some(GTok::Punct("=")));
                                     if next_is_assign {
                                         break;
                                     }
@@ -1252,7 +1304,11 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
         }
         let (op, deco) = if intel {
             let o = super::x86::parse_intel_operand(t, lineno, numlabels, &super::RegAliases::new(), &super::EquDefs::new(), false, None, &mut false)?;
-            let mut deco = RawDeco { mask: -1, round: -1, ..Default::default() };
+            let mut deco = RawDeco {
+                mask: -1,
+                round: -1,
+                ..Default::default()
+            };
             insn_decorators(t, &mut deco)?;
             let (raw, _) = op_to_raw(&o);
             (raw, deco)
@@ -1369,7 +1425,10 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
                 _ => None,
             })
             .collect();
-        if front_regs.len() == 1 && front_imm.len() == 1 && let Expr::Int(v) = front_imm[0].0 {
+        if front_regs.len() == 1
+            && front_imm.len() == 1
+            && let Expr::Int(v) = front_imm[0].0
+        {
             let packed = (((reg_val(front_regs[0]) & 0xF) as i64) << 4) | (v & 0xF);
             imm.push((Expr::Int(packed), front_imm[0].1.or(Some(1))));
         } else {
@@ -1415,45 +1474,15 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
     {
         seg_byte = Some(seg_prefix_byte(*seg));
     }
-    // Operand-size scan for implied 66/67/REX.W.
-    let mut any16 = false;
-    let mut any64 = false;
+    // Address-size scan: a 32-bit-only base/index register implies 67.
     let mut any32_addr = false;
-    let mut all_regs: Vec<i32> = Vec::new();
-    let collect = |op: &RawOp, all: &mut Vec<i32>, a32: &mut bool| {
-        match op {
-            RawOp::Reg(id) => all.push(*id),
-            RawOp::Mem { base, index, .. } => {
-                for r in [*base, *index].into_iter().flatten() {
-                    all.push(r);
-                    let f = regs::flags(r as usize);
-                    if f & op::BITS32 != 0 && f & op::BITS64 == 0 {
-                        *a32 = true;
-                    }
-                }
+    if let Some((RawOp::Mem { base, index, .. }, _)) = &rm {
+        for r in [*base, *index].into_iter().flatten() {
+            let f = regs::flags(r as usize);
+            if f & op::BITS32 != 0 && f & op::BITS64 == 0 {
+                any32_addr = true;
             }
-            RawOp::Imm(_) => {}
         }
-    };
-    if let Some((op, _)) = &rm {
-        collect(op, &mut all_regs, &mut any32_addr);
-    }
-    if let Some((id, _)) = dest {
-        all_regs.push(id);
-    }
-    if let Some((id, _)) = vvvv {
-        all_regs.push(id);
-    }
-    if let Some(id) = plus_r_reg {
-        all_regs.push(id);
-    }
-    for id in &all_regs {
-        if !is_gpr(*id) {
-            continue;
-        }
-        let f = regs::flags(*id as usize);
-        any16 |= f & op::BITS16 != 0;
-        any64 |= f & op::BITS64 != 0;
     }
     let mut prefix: Vec<u8> = Vec::new();
     if let Some(b) = seg_byte {
@@ -1470,9 +1499,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
     // with the other prefixes (after segment/addr-size, before
     // operand-size/lock/rep and any generated REX), as in GAS.
     if spec.is_none() {
-        while opcode.len() > 1
-            && matches!(opcode[0], 0xf0 | 0xf2 | 0xf3 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0x66 | 0x67)
-        {
+        while opcode.len() > 1 && matches!(opcode[0], 0xf0 | 0xf2 | 0xf3 | 0x2e | 0x36 | 0x3e | 0x26 | 0x64 | 0x65 | 0x66 | 0x67) {
             prefix.push(opcode.remove(0));
         }
     }
@@ -1498,7 +1525,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
     let mut rel16 = false;
     let mut rel32 = false;
     let mut rel64 = false;
-    let mut scan_rel = |id: i32, a: &mut bool, b: &mut bool, c: &mut bool| match rel_width(id) {
+    let scan_rel = |id: i32, a: &mut bool, b: &mut bool, c: &mut bool| match rel_width(id) {
         16 => *a = true,
         32 => *b = true,
         64 => *c = true,
@@ -1527,7 +1554,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
     let dest_val = dest.map(|(id, _)| reg_val(id)).unwrap_or(0);
     let vvvv_val = vvvv.map(|(id, _)| reg_val(id)).unwrap_or(0);
     let (base_val, index_val, rm_reg_val) = match &rm {
-        Some((RawOp::Mem { base, index, .. }, _)) => (base.map_or(0, |id| reg_val(id)), index.map_or(0, |id| reg_val(id)), 0),
+        Some((RawOp::Mem { base, index, .. }, _)) => (base.map_or(0, reg_val), index.map_or(0, reg_val), 0),
         Some((RawOp::Reg(id), _)) => (0, 0, reg_val(*id)),
         _ => (0, 0, 0),
     };
@@ -1541,8 +1568,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
             // Ww follows the destination (or r/m register) width.
             WKind::Ww => {
                 dest.is_some_and(|(id, _)| is_gpr(id) && regs::flags(id as usize) & op::BITS64 != 0)
-                    || (dest.is_none()
-                        && matches!(&rm, Some((RawOp::Reg(id), _)) if is_gpr(*id) && regs::flags(*id as usize) & op::BITS64 != 0))
+                    || (dest.is_none() && matches!(&rm, Some((RawOp::Reg(id), _)) if is_gpr(*id) && regs::flags(*id as usize) & op::BITS64 != 0))
             }
         };
         // Without an explicit L field, the vector length follows the
@@ -1629,10 +1655,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
                 _ => None,
             };
             let is_vec = |id: i32| regs::flags(id as usize) & op::REG_CLASS_VECTOR != 0;
-            let vec_known = s.ll_set
-                || dest.is_some_and(|(id, _)| is_vec(id))
-                || vvvv.is_some_and(|(id, _)| is_vec(id))
-                || matches!(&rm, Some((RawOp::Reg(id), _)) if is_vec(*id));
+            let vec_known = s.ll_set || dest.is_some_and(|(id, _)| is_vec(id)) || vvvv.is_some_and(|(id, _)| is_vec(id)) || matches!(&rm, Some((RawOp::Reg(id), _)) if is_vec(*id));
             evex_disp_shift = match mem_size {
                 Some(sz) => Some(sz.trailing_zeros()),
                 None if vec_known => narrow(4 + eff_ll as u32),
@@ -1651,19 +1674,22 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
                 eff_ll
             } else if let Some(sz) = mem_size {
                 let t = sz * rm_deco.filter(|d| d.bcast_n != 0).map(|d| d.bcast_n).unwrap_or(1);
-                let m = if t >= 64 { 2 } else if t >= 32 { 1 } else { 0 };
+                let m = if t >= 64 {
+                    2
+                } else if t >= 32 {
+                    1
+                } else {
+                    0
+                };
                 m.max(hint_ll)
             } else {
                 eff_ll.max(hint_ll)
             };
-            if evex_disp_shift.is_none()
-                && rm_deco.and_then(|d| d.disp_shift).is_none()
-                && matches!(&rm, Some((RawOp::Mem { .. }, _)))
-            {
+            if evex_disp_shift.is_none() && rm_deco.and_then(|d| d.disp_shift).is_none() && matches!(&rm, Some((RawOp::Mem { .. }, _))) {
                 force_disp32 = true;
             }
             let mut ll = eff_ll;
-            let mut b = bcast || round >= 0 || sae;
+            let b = bcast || round >= 0 || sae;
             if round >= 0 {
                 ll = round as u8;
             }
@@ -1725,9 +1751,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
         // REX.W follows the ModRM reg-field / +r / rm-register
         // operand width, not the base/index registers.
         let reg64 = |id: i32| is_gpr(id) && regs::flags(id as usize) & op::BITS64 != 0;
-        let w64 = dest.is_some_and(|(id, _)| reg64(id))
-            || plus_r_reg.is_some_and(reg64)
-            || matches!(&rm, Some((RawOp::Reg(id), _)) if reg64(*id));
+        let w64 = dest.is_some_and(|(id, _)| reg64(id)) || plus_r_reg.is_some_and(reg64) || matches!(&rm, Some((RawOp::Reg(id), _)) if reg64(*id));
         let w_bit = rex_bits & 8 != 0 || w64;
         let mut rex = 0u8;
         if w_bit {
@@ -1742,15 +1766,10 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
         if ext_b {
             rex |= 1;
         }
-        let plus_val = plus_r_reg.map_or(0, |id| reg_val(id));
+        let plus_val = plus_r_reg.map_or(0, reg_val);
         // REX2 is emitted for an explicit {rex2} or whenever an
         // operand register needs the extended numbering.
-        let use_rex2 = force_rex2
-            || dest_val >= 16
-            || index_val >= 16
-            || base_val >= 16
-            || rm_reg_val >= 16
-            || plus_val >= 16;
+        let use_rex2 = force_rex2 || dest_val >= 16 || index_val >= 16 || base_val >= 16 || rm_reg_val >= 16 || plus_val >= 16;
         if use_rex2 {
             // REX2: D5 + extension byte (R4/X4/B4 in bits 6/5/4,
             // W/R/X/B in bits 3..0); GAS also sets bit 7 when the
@@ -1779,7 +1798,22 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
     let disp_shift = rm.as_ref().and_then(|(_, d)| d.disp_shift).or(evex_disp_shift).unwrap_or(0);
     let raw_rm = rm.map(|(op, _)| match op {
         RawOp::Reg(id) => RawRm::Reg(id),
-        RawOp::Mem { base, index, scale, disp, rel, force_sib, .. } => RawRm::Mem { base, index, scale, disp, rel, force_sib },
+        RawOp::Mem {
+            base,
+            index,
+            scale,
+            disp,
+            rel,
+            force_sib,
+            ..
+        } => RawRm::Mem {
+            base,
+            index,
+            scale,
+            disp,
+            rel,
+            force_sib,
+        },
         RawOp::Imm(_) => unreachable!(),
     });
     Ok(Stmt::InsnRaw {
@@ -1794,5 +1828,3 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
         line: line_no,
     })
 }
-
-

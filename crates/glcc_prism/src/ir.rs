@@ -181,8 +181,12 @@ pub enum Alu {
     Mad,
     /// Integer division/remainder. Float division is `rcp` + `mul`
     /// (era ISAs have no divide).
-    IDiv { unsigned: bool },
-    IRem { unsigned: bool },
+    IDiv {
+        unsigned: bool,
+    },
+    IRem {
+        unsigned: bool,
+    },
     Rcp,
     Rsq,
     Sqrt,
@@ -206,8 +210,12 @@ pub enum Alu {
     Trunc,
     /// Float↔integer conversions (C cast semantics: truncation toward
     /// zero, out-of-range undefined).
-    IToF { unsigned: bool },
-    FToI { unsigned: bool },
+    IToF {
+        unsigned: bool,
+    },
+    FToI {
+        unsigned: bool,
+    },
     /// Same-width reinterpretation (union punning).
     Bitcast,
     And,
@@ -215,14 +223,18 @@ pub enum Alu {
     Xor,
     Not,
     Shl,
-    Shr { arithmetic: bool },
+    Shr {
+        arithmetic: bool,
+    },
     /// `dst = src0 ? src1 : src2` (`src0` is an i32 0/1 scalar).
     Sel,
     /// Lane permutation over up to two same-element sources, MIR
     /// `ShuffleVector` semantics: lane `i` takes `lanes[i]` of the
     /// concatenated operands; a scalar second source acts as one lane
     /// (out-of-range indices select it).
-    Shuffle { lanes: SmallVec<[u8; 8]> },
+    Shuffle {
+        lanes: SmallVec<[u8; 8]>,
+    },
 }
 
 /// One ALU instruction: `dst = kind(srcs)`.

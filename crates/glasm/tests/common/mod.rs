@@ -2,6 +2,9 @@
 //! as and glasm; .text bytes and relocation tables must match exactly.
 //! Cases are skipped quietly when the reference assembler is missing.
 
+// Each test binary uses only one of the two runner flavours.
+#![allow(dead_code)]
+
 use object::read::{Object, ObjectSection, ObjectSymbol};
 use std::process::Command;
 
@@ -85,7 +88,13 @@ pub fn check_case_ref(arch: glasm::Arch, argv: &[&str], name: &str, src: &str) {
     std::fs::write(&s_path, src).expect("write source");
 
     let ref_path = dir.join(format!("{id}-ref.o"));
-    let out = Command::new(argv[0]).args(&argv[1..]).args(["-o"]).arg(&ref_path).arg(&s_path).output().expect("run reference assembler");
+    let out = Command::new(argv[0])
+        .args(&argv[1..])
+        .args(["-o"])
+        .arg(&ref_path)
+        .arg(&s_path)
+        .output()
+        .expect("run reference assembler");
     assert!(out.status.success(), "reference assembler failed on {name}: {}", String::from_utf8_lossy(&out.stderr));
     let ref_obj = read_obj(&std::fs::read(&ref_path).unwrap());
 

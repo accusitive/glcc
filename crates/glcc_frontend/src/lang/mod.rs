@@ -159,4 +159,3 @@ impl LangOpts {
 
 #[cfg(test)]
 mod tests;
-

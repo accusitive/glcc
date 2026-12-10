@@ -141,24 +141,52 @@ pub(super) fn divide(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             (true, false) => Op::DivDu,
         };
         let q = if want_rem { sel.alloc_vreg() } else { dst };
-        sel.emit(MInst::new(op_id(div_op), width, vec![Operand::Reg(Reg::V(q)), Operand::Reg(Reg::V(a_vr)), Operand::Reg(Reg::V(b_vr))]));
+        sel.emit(MInst::new(
+            op_id(div_op),
+            width,
+            vec![Operand::Reg(Reg::V(q)), Operand::Reg(Reg::V(a_vr)), Operand::Reg(Reg::V(b_vr))],
+        ));
         sel.emit(MInst::new(op_id(Op::TrapLeZ), width, vec![Operand::Reg(Reg::V(b_vr))]));
         if signed {
             let t1 = sel.alloc_vreg();
             let rot = if wide { Op::RotlI64 } else { Op::RotlI32 };
-            sel.emit(MInst::new(op_id(rot), Width::W64, vec![Operand::Reg(Reg::V(t1)), Operand::Reg(Reg::V(a_vr)), Operand::Imm(1)]));
+            sel.emit(MInst::new(
+                op_id(rot),
+                Width::W64,
+                vec![Operand::Reg(Reg::V(t1)), Operand::Reg(Reg::V(a_vr)), Operand::Imm(1)],
+            ));
             let t2 = sel.alloc_vreg();
-            sel.emit(MInst::new(op_id(Op::AddI), Width::W64, vec![Operand::Reg(Reg::V(t2)), Operand::Reg(Reg::V(t1)), Operand::Imm(-1)]));
+            sel.emit(MInst::new(
+                op_id(Op::AddI),
+                Width::W64,
+                vec![Operand::Reg(Reg::V(t2)), Operand::Reg(Reg::V(t1)), Operand::Imm(-1)],
+            ));
             let t3 = sel.alloc_vreg();
-            sel.emit(MInst::new(op_id(Op::AndcRR), Width::W64, vec![Operand::Reg(Reg::V(t3)), Operand::Reg(Reg::V(b_vr)), Operand::Reg(Reg::V(t2))]));
+            sel.emit(MInst::new(
+                op_id(Op::AndcRR),
+                Width::W64,
+                vec![Operand::Reg(Reg::V(t3)), Operand::Reg(Reg::V(b_vr)), Operand::Reg(Reg::V(t2))],
+            ));
             sel.emit(MInst::new(op_id(Op::TrapGeM1), width, vec![Operand::Reg(Reg::V(t3))]));
         }
         if want_rem {
             let t = sel.alloc_vreg();
-            sel.emit(MInst::new(op_id(Op::MulRR), width, vec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(q)), Operand::Reg(Reg::V(b_vr))]));
+            sel.emit(MInst::new(
+                op_id(Op::MulRR),
+                width,
+                vec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(q)), Operand::Reg(Reg::V(b_vr))],
+            ));
             let rem = sel.alloc_vreg();
-            sel.emit(MInst::new(op_id(Op::SubRR), width, vec![Operand::Reg(Reg::V(rem)), Operand::Reg(Reg::V(a_vr)), Operand::Reg(Reg::V(t))]));
-            sel.emit(MInst::new(crate::machine::OpId::MOVE, Width::W64, vec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(rem))]));
+            sel.emit(MInst::new(
+                op_id(Op::SubRR),
+                width,
+                vec![Operand::Reg(Reg::V(rem)), Operand::Reg(Reg::V(a_vr)), Operand::Reg(Reg::V(t))],
+            ));
+            sel.emit(MInst::new(
+                crate::machine::OpId::MOVE,
+                Width::W64,
+                vec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(rem))],
+            ));
         }
         return;
     }

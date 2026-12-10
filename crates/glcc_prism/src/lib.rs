@@ -27,7 +27,6 @@
 //! target renders it. The ISA text target is [`isa`] and the binary
 //! Vulkan target is [`spirv`]; RSX and Xenos follow.
 
-
 #[cfg(test)]
 mod tests;
 
