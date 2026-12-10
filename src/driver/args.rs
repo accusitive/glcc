@@ -376,12 +376,18 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     job.no_sse = false;
                 } else if s == "-O0" {
                     job.opt_level = OptLevel::None;
-                } else if s == "-Os" || s == "-Oz" {
+                } else if s == "-Os" {
                     job.opt_level = OptLevel::Size;
-                } else if s.starts_with("-O") || s == "-G" {
-                    // `-O1`/`-O2`/`-O3`/`-Og`/`-Ofast`/bare `-O` (and
-                    // legacy `-G`): optimized. Last `-O*` wins.
+                } else if s == "-Oz" {
+                    job.opt_level = OptLevel::MinSize;
+                } else if s == "-O2" {
                     job.opt_level = OptLevel::Speed;
+                } else if s.starts_with("-O") || s == "-G" {
+                    // `-O3`/`-Ofast`: aggressive. Bare `-O`, `-O1`,
+                    // and `-Og`: One. Anything else starting with
+                    // `-O` (spurious spellings) stays One, as before.
+                    // Last `-O*` wins.
+                    job.opt_level = if s == "-O3" || s == "-Ofast" { OptLevel::Aggressive } else { OptLevel::One };
                 } else if s.starts_with("-g") {
                     // Debug knobs: `-g` (any level but `-g0`) emits
                     // DWARF; `-g0` disables it again (last wins, like gcc).

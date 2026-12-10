@@ -28,6 +28,11 @@ pub struct Inline {
     pub max_hot_insts: usize,
     pub max_single_insts: usize,
     pub max_inline_insts: usize,
+    /// Restrict the single-call-site budget to internal callees.
+    /// Inlining an external single-use callee duplicates its body
+    /// (the standalone copy must stay), which only pays at speed
+    /// levels; size levels set this so their budget cannot grow code.
+    pub single_local_only: bool,
 }
 
 impl Default for Inline {
@@ -43,6 +48,56 @@ impl Inline {
             max_hot_insts: 96,
             max_single_insts: 192,
             max_inline_insts: 256,
+            single_local_only: false,
+        }
+    }
+
+    /// `-O1` budgets: modest heuristic inlining, no hot allowance.
+    pub fn one() -> Self {
+        Inline {
+            max_insts: 32,
+            max_hot_insts: 48,
+            max_single_insts: 96,
+            max_inline_insts: 128,
+            single_local_only: false,
+        }
+    }
+
+    /// `-O3` budgets: roughly double `-O2` across the board.
+    pub fn large() -> Self {
+        Inline {
+            max_insts: 128,
+            max_hot_insts: 192,
+            max_single_insts: 384,
+            max_inline_insts: 512,
+            single_local_only: false,
+        }
+    }
+
+    /// `-Os` budgets: only tiny bodies duplicate across sites, and
+    /// the single-call-site budget applies to internal callees whose
+    /// standalone copy the dead-item sweep then removes.
+    pub fn size() -> Self {
+        Inline {
+            max_insts: 12,
+            max_hot_insts: 0,
+            max_single_insts: 192,
+            max_inline_insts: 64,
+            single_local_only: true,
+        }
+    }
+
+    /// `-Oz` budgets: tighter duplication budgets than `-Os`, but a
+    /// larger single-use budget -- inlining an internal callee used
+    /// once cannot grow the module (its copy is swept), so spending
+    /// there is free at any size level.
+    pub fn min_size() -> Self {
+        Inline {
+            max_insts: 8,
+            max_hot_insts: 0,
+            max_single_insts: 384,
+            max_inline_insts: 32,
+            single_local_only: true,
         }
     }
 
@@ -55,6 +110,7 @@ impl Inline {
             max_hot_insts: 0,
             max_single_insts: 0,
             max_inline_insts: 256,
+            single_local_only: false,
         }
     }
 }
@@ -159,7 +215,7 @@ impl Inline {
                     usize::MAX
                 } else if marked {
                     self.max_inline_insts
-                } else if call_counts[callee.index()] == 1 {
+                } else if call_counts[callee.index()] == 1 && !(self.single_local_only && !module.funcs[callee].local) {
                     self.max_single_insts
                 } else if hot_blocks.contains(&block) {
                     self.max_hot_insts

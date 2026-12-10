@@ -276,12 +276,15 @@ pub fn backend_from_flag(flags: u32) -> Backend {
     if flags & (1 << 4) != 0 { Backend::Native } else { Backend::Cranelift }
 }
 
-/// Optimization code used across the wasm ABI: 0 = -O0, 1 = -O2-ish
-/// (`speed`), 2 = -Oz-ish (`size`).
+/// Optimization code used across the wasm ABI: 0 = -O0, 1 = -O2,
+/// 2 = -Oz, 3 = -O1, 4 = -Os, 5 = -O3.
 pub fn opt_from_code(code: u32) -> OptLevel {
     match code {
         1 => OptLevel::Speed,
-        2 => OptLevel::Size,
+        2 => OptLevel::MinSize,
+        3 => OptLevel::One,
+        4 => OptLevel::Size,
+        5 => OptLevel::Aggressive,
         _ => OptLevel::None,
     }
 }

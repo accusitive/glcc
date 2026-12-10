@@ -30,9 +30,29 @@ const MAX_TRIP_COUNT: usize = 8;
 /// left rolled even when the trip count is small.
 const MAX_LOOP_INSTS: usize = 64;
 
-/// Fully unroll counted natural loops.
-#[derive(Default)]
-pub struct LoopUnroll;
+/// Fully unroll counted natural loops, within the size budgets the
+/// caller chose: loops with more than `max_trip_count` trips or more
+/// than `max_loop_insts` instructions stay rolled.
+#[derive(Clone, Copy)]
+pub struct LoopUnroll {
+    pub max_trip_count: usize,
+    pub max_loop_insts: usize,
+}
+
+impl Default for LoopUnroll {
+    fn default() -> Self {
+        LoopUnroll {
+            max_trip_count: MAX_TRIP_COUNT,
+            max_loop_insts: MAX_LOOP_INSTS,
+        }
+    }
+}
+
+impl LoopUnroll {
+    pub fn with_limits(max_trip_count: usize, max_loop_insts: usize) -> Self {
+        LoopUnroll { max_trip_count, max_loop_insts }
+    }
+}
 
 impl FunctionPass for LoopUnroll {
     fn name(&self) -> &'static str {
@@ -51,7 +71,7 @@ impl FunctionPass for LoopUnroll {
         // outer one would expand the same body once per outer iteration.
         loops.sort_by_key(|(header, blocks)| (blocks.len(), header.index()));
         for (header, blocks) in loops {
-            let Some(counted) = analyze(func, &dom, header, &blocks) else {
+            let Some(counted) = analyze(func, &dom, header, &blocks, self.max_trip_count, self.max_loop_insts) else {
                 continue;
             };
             unroll(func, &counted);
@@ -74,7 +94,7 @@ struct CountedLoop {
     trip_count: usize,
 }
 
-fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) -> Option<CountedLoop> {
+fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, max_trip_count: usize, max_loop_insts: usize) -> Option<CountedLoop> {
     if set.len() < 2 || func.returns_twice {
         return None;
     }
@@ -129,7 +149,7 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     if init_args.len() != header_params.len() || back_args.len() != header_params.len() {
         return None;
     }
-    if set.iter().map(|block| func.blocks[*block].insts.len()).sum::<usize>() > MAX_LOOP_INSTS {
+    if set.iter().map(|block| func.blocks[*block].insts.len()).sum::<usize>() > max_loop_insts {
         return None;
     }
 
@@ -140,8 +160,8 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     let trip_count = header_params
         .iter()
         .enumerate()
-        .find_map(|(index, param)| trip_count(func, *param, pred, lhs, rhs, init_args[index], back_args[index], cond_continues))
-        .filter(|count| *count <= MAX_TRIP_COUNT)?;
+        .find_map(|(index, param)| trip_count(func, *param, pred, lhs, rhs, init_args[index], back_args[index], cond_continues, max_trip_count))
+        .filter(|count| *count <= max_trip_count)?;
 
     let order = loop_order(func, header, set)?;
     let mut loop_blocks: Vec<Block> = set.iter().copied().collect();
@@ -218,7 +238,7 @@ fn icmp_of_cond(func: &Function, header: Block, cond: Value) -> Option<(IcmpPred
 /// it is the exit test (the body is the else-successor), the simulated
 /// condition is negated. The simulation stops at the unroll cap, so a
 /// non-terminating update is rejected.
-fn trip_count(func: &Function, param: Value, pred: IcmpPred, lhs: Value, rhs: Value, init: Value, back: Value, cond_continues: bool) -> Option<usize> {
+fn trip_count(func: &Function, param: Value, pred: IcmpPred, lhs: Value, rhs: Value, init: Value, back: Value, cond_continues: bool, max_trip_count: usize) -> Option<usize> {
     let step = update_step(func, param, back)?;
     let (bits, mut iv) = int_const(func, init)?;
     let (_, bound) = if lhs == param {
@@ -240,7 +260,7 @@ fn trip_count(func: &Function, param: Value, pred: IcmpPred, lhs: Value, rhs: Va
             return Some(count);
         }
         count += 1;
-        if count > MAX_TRIP_COUNT {
+        if count > max_trip_count {
             return None;
         }
         iv = super::wrap(bits, iv.wrapping_add(step));

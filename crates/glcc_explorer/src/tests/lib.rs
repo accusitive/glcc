@@ -63,8 +63,11 @@ fn comments_compile_without_preprocessing() {
 #[test]
 fn opt_levels_parse() {
     assert_eq!(OptLevel::from_str("0"), OptLevel::None);
+    assert_eq!(OptLevel::from_str("1"), OptLevel::One);
     assert_eq!(OptLevel::from_str("2"), OptLevel::Speed);
-    assert_eq!(OptLevel::from_str("z"), OptLevel::Size);
+    assert_eq!(OptLevel::from_str("3"), OptLevel::Aggressive);
+    assert_eq!(OptLevel::from_str("s"), OptLevel::Size);
+    assert_eq!(OptLevel::from_str("z"), OptLevel::MinSize);
 }
 
 #[test]
@@ -252,7 +255,10 @@ fn compile_object_skips_disassembly_but_keeps_the_object() {
 fn wasm_codes_map_to_opts_and_targets() {
     assert_eq!(opt_from_code(0), OptLevel::None);
     assert_eq!(opt_from_code(1), OptLevel::Speed);
-    assert_eq!(opt_from_code(2), OptLevel::Size);
+    assert_eq!(opt_from_code(2), OptLevel::MinSize);
+    assert_eq!(opt_from_code(3), OptLevel::One);
+    assert_eq!(opt_from_code(4), OptLevel::Size);
+    assert_eq!(opt_from_code(5), OptLevel::Aggressive);
     assert_eq!(target_from_code(0), FrontendTarget::X86_64);
     assert_eq!(target_from_code(1), FrontendTarget::AARCH64);
     assert_eq!(target_from_code(2), FrontendTarget::RISCV64);

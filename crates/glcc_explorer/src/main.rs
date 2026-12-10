@@ -69,8 +69,11 @@ fn main() {
                 want_mir_raw_full = false;
             }
             "-O0" => opt = OptLevel::None,
-            "-O1" | "-O2" | "-O3" | "-O" => opt = OptLevel::Speed,
-            "-Os" | "-Oz" => opt = OptLevel::Size,
+            "-O1" | "-Og" | "-O" => opt = OptLevel::One,
+            "-O2" => opt = OptLevel::Speed,
+            "-O3" | "-Ofast" => opt = OptLevel::Aggressive,
+            "-Os" => opt = OptLevel::Size,
+            "-Oz" => opt = OptLevel::MinSize,
             "-fglcc-async" => async_enabled = true,
             "-ansi" => std = Some(glcc_frontend::lang::Std::C89),
             s if s.starts_with("-std=") || s.starts_with("--std=") => {

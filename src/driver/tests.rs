@@ -594,7 +594,7 @@ fn no_sse_suppresses_vectorized_stores() {
         }
     "#;
     let compile = |no_sse: bool| {
-        compile_source_with_model(src, Flavor::C, Target::LP64, false, false, true, no_sse, OptLevel::Size, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        compile_source_with_model(src, Flavor::C, Target::LP64, false, false, true, no_sse, OptLevel::Speed, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
             .expect("compiles")
             .0
     };
@@ -1108,18 +1108,50 @@ fn opt_flags() {
     // Default is `-O0`.
     assert_eq!(parse(&["a.c"]).opt_level, OptLevel::None);
     assert_eq!(parse(&["-O0", "a.c"]).opt_level, OptLevel::None);
-    assert_eq!(parse(&["-O", "a.c"]).opt_level, OptLevel::Speed);
-    assert_eq!(parse(&["-O1", "a.c"]).opt_level, OptLevel::Speed);
+    assert_eq!(parse(&["-O", "a.c"]).opt_level, OptLevel::One);
+    assert_eq!(parse(&["-O1", "a.c"]).opt_level, OptLevel::One);
     assert_eq!(parse(&["-O2", "a.c"]).opt_level, OptLevel::Speed);
-    assert_eq!(parse(&["-O3", "a.c"]).opt_level, OptLevel::Speed);
-    assert_eq!(parse(&["-Og", "a.c"]).opt_level, OptLevel::Speed);
-    assert_eq!(parse(&["-Ofast", "a.c"]).opt_level, OptLevel::Speed);
+    assert_eq!(parse(&["-O3", "a.c"]).opt_level, OptLevel::Aggressive);
+    assert_eq!(parse(&["-Og", "a.c"]).opt_level, OptLevel::One);
+    assert_eq!(parse(&["-Ofast", "a.c"]).opt_level, OptLevel::Aggressive);
     assert_eq!(parse(&["-Os", "a.c"]).opt_level, OptLevel::Size);
-    assert_eq!(parse(&["-Oz", "a.c"]).opt_level, OptLevel::Size);
+    assert_eq!(parse(&["-Oz", "a.c"]).opt_level, OptLevel::MinSize);
     // Last wins, like gcc.
     assert_eq!(parse(&["-O2", "-O0", "a.c"]).opt_level, OptLevel::None);
     assert_eq!(parse(&["-O0", "-O2", "a.c"]).opt_level, OptLevel::Speed);
     assert_eq!(parse(&["-O2", "-Os", "a.c"]).opt_level, OptLevel::Size);
+}
+
+#[test]
+fn opt_levels_produce_different_code_sizes() {
+    // A constant-trip loop (unrolled at `-O2`, rolled at `-O1`/`-Os`)
+    // plus a runtime-trip loop the vectorizer claims at `-O2`.
+    let src = r#"
+        static int twice(int x) { return x + x; }
+        static int thrice(int x) { return x + x + x; }
+        int work(int *a, int n) {
+            int s = 0;
+            for (int i = 0; i < 8; i++) s += twice(a[i]) + thrice(a[i]);
+            for (int i = 0; i < n; i++) a[i] = a[i] * 2 + 1;
+            for (int i = 0; i < n; i++) s += a[i];
+            return s + twice(s) + thrice(s);
+        }
+    "#;
+    let text_size = |level: OptLevel| {
+        let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, level, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+            .expect("compiles")
+            .0;
+        use object::{Object as _, ObjectSection as _};
+        let obj = object::File::parse(&bytes[..]).expect("object parses");
+        obj.section_by_name(".text").expect(".text section").size()
+    };
+    let o1 = text_size(OptLevel::One);
+    let o2 = text_size(OptLevel::Speed);
+    let os = text_size(OptLevel::Size);
+    let oz = text_size(OptLevel::MinSize);
+    assert_ne!(o1, o2, "-O1 and -O2 must not produce identical code ({o1} vs {o2})");
+    assert!(os < o2, "-Os (.text {os}) must be smaller than -O2 (.text {o2})");
+    assert!(oz <= os, "-Oz (.text {oz}) must not exceed -Os (.text {os})");
 }
 
 #[test]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::{Block, Const, Def, Function, Inst, InstData, InstKind, Terminator, Value, ValueData};
+use crate::ir::{Block, Const, Def, Func, Function, Inst, InstData, InstKind, Terminator, Value, ValueData};
 use crate::ty::{Signature, Ty};
 
 fn emit(func: &mut Function, block: Block, kind: InstKind, ty: Ty) -> Value {
@@ -54,6 +54,99 @@ fn pipeline_composes_constants_and_strength_reduction() {
     assert_eq!(module.funcs[0].name, "read_twice");
     assert!(module.globals.is_empty(), "the constant was fully propagated");
     assert_eq!(module.funcs[0].const_value(returned(&module.funcs[0])), Some(&Const::Int { bits: 32, value: 8 }));
+    assert!(crate::verify::verify_module(&module).is_empty());
+}
+
+/// Caller invoking `helper` (a chain of `insts` adds) `calls`
+/// times; `local` marks the helper internal-linkage.
+fn inline_case(insts: usize, calls: usize, local: bool) -> (Module, Func, Func) {
+    let mut module = Module::new();
+    let sig = Signature::new(vec![Ty::int(32)], Ty::int(32));
+
+    let (mut helper, helper_entry) = Function::new("helper", sig.clone());
+    let mut value = helper.values.push(ValueData {
+        ty: Ty::int(32),
+        def: Def::Param(helper_entry, 0),
+    });
+    helper.blocks[helper_entry].params.push(value);
+    for _ in 0..insts {
+        let one = helper.push_const(Const::Int { bits: 32, value: 1 });
+        value = emit(&mut helper, helper_entry, InstKind::Add(value, one), Ty::int(32));
+    }
+    helper.blocks[helper_entry].term = Some(Terminator::Return { val: Some(value) });
+    helper.local = local;
+    let helper_id = module.push_func(helper);
+
+    let (mut caller, caller_entry) = Function::new("caller", Signature::new(vec![], Ty::int(32)));
+    let arg = caller.push_const(Const::Int { bits: 32, value: 41 });
+    let mut results = Vec::new();
+    for _ in 0..calls {
+        let call = emit(
+            &mut caller,
+            caller_entry,
+            InstKind::Call {
+                callee: helper_id,
+                args: [arg].into_iter().collect(),
+            },
+            Ty::int(32),
+        );
+        results.push(call);
+    }
+    let sum = results
+        .into_iter()
+        .reduce(|a, b| emit(&mut caller, caller_entry, InstKind::Add(a, b), Ty::int(32)))
+        .expect("calls");
+    caller.blocks[caller_entry].term = Some(Terminator::Return { val: Some(sum) });
+    let caller_id = module.push_func(caller);
+    (module, helper_id, caller_id)
+}
+
+fn calls_helper(module: &Module, caller: Func, helper: Func) -> bool {
+    let func = &module.funcs[caller];
+    func.blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .any(|inst| matches!(func.insts[*inst].kind, InstKind::Call { callee, .. } if callee == helper))
+}
+
+#[test]
+fn inline_budgets_differ_by_level() {
+    // A 20-instruction helper called twice: inside the `-O1`
+    // budget (32) and `-O2` (64), outside the `-Os` multi-site
+    // budget (12).
+    for (level, inlines) in [(OptLevel::One, true), (OptLevel::Speed, true), (OptLevel::Size, false), (OptLevel::MinSize, false)] {
+        let (mut module, helper, caller) = inline_case(20, 2, false);
+        optimize(&mut module, level);
+        assert_eq!(!calls_helper(&module, caller, helper), inlines, "{level:?}");
+        assert!(crate::verify::verify_module(&module).is_empty(), "{level:?}");
+    }
+}
+
+#[test]
+fn size_levels_do_not_duplicate_external_single_use_callees() {
+    // One call site, 100 instructions: `-O2` inlines it, but the
+    // size levels only spend the single-site budget on internal
+    // callees, so an external body is not duplicated.
+    let (mut module, helper, caller) = inline_case(100, 1, false);
+    optimize(&mut module, OptLevel::Speed);
+    assert!(!calls_helper(&module, caller, helper), "-O2 inlines the single-use body");
+
+    let (mut module, helper, caller) = inline_case(100, 1, false);
+    optimize(&mut module, OptLevel::Size);
+    assert!(calls_helper(&module, caller, helper), "-Os keeps the external call");
+
+    // The internal twin does inline at `-Os` (and is then swept,
+    // shifting function indices, so look the caller up by name).
+    let (mut module, _helper, _caller) = inline_case(100, 1, true);
+    optimize(&mut module, OptLevel::Size);
+    let caller = module.funcs.iter().find(|func| func.name == "caller").expect("caller survives");
+    let calls = caller
+        .blocks
+        .iter()
+        .flat_map(|block| block.insts.iter())
+        .filter(|inst| matches!(caller.insts[**inst].kind, InstKind::Call { .. }))
+        .count();
+    assert_eq!(calls, 0, "-Os inlines the internal single-use body");
     assert!(crate::verify::verify_module(&module).is_empty());
 }
 

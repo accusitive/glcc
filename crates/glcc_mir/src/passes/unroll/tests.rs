@@ -87,7 +87,7 @@ fn counted_loop_with(start: i128, bound: i128, body_on_true: bool) -> (Module, F
 #[test]
 fn a_small_counted_loop_folds_to_its_sum() {
     let (mut module, func) = counted_loop(100, 2);
-    optimize(&mut module, OptLevel::Speed);
+    optimize(&mut module, OptLevel::Aggressive);
     let main = &module.funcs[func];
     let Terminator::Return { val: Some(value) } = main.blocks[main.entry].term.clone().unwrap() else {
         panic!("expected a value return");
@@ -99,7 +99,7 @@ fn a_small_counted_loop_folds_to_its_sum() {
 #[test]
 fn a_counted_loop_whose_header_tests_the_exit_folds_to_its_sum() {
     let (mut module, func) = counted_loop_with(100, 2, false);
-    optimize(&mut module, OptLevel::Speed);
+    optimize(&mut module, OptLevel::Aggressive);
     let main = &module.funcs[func];
     let Terminator::Return { val: Some(value) } = main.blocks[main.entry].term.clone().unwrap() else {
         panic!("expected a value return");
@@ -108,10 +108,34 @@ fn a_counted_loop_whose_header_tests_the_exit_folds_to_its_sum() {
     assert!(crate::verify::verify_module(&module).is_empty());
 }
 
+fn folds_to_102(module: &Module, func: Func) -> bool {
+    let main = &module.funcs[func];
+    main.blocks.iter().any(|block| match &block.term {
+        Some(Terminator::Return { val: Some(value) }) => main.const_value(*value) == Some(&Const::Int { bits: 32, value: 102 }),
+        _ => false,
+    })
+}
+
+#[test]
+fn a_small_counted_loop_stays_rolled_at_o1_and_os() {
+    // `-O1` and the size levels do not unroll: the folded constant
+    // is the unroller's signature, so its absence shows the loop
+    // survived as a loop.
+    for level in [OptLevel::One, OptLevel::Size, OptLevel::MinSize] {
+        let (mut module, func) = counted_loop(100, 2);
+        optimize(&mut module, level);
+        assert!(!folds_to_102(&module, func), "{level:?} must not unroll");
+        assert!(crate::verify::verify_module(&module).is_empty(), "{level:?}");
+    }
+    let (mut module, func) = counted_loop(100, 2);
+    optimize(&mut module, OptLevel::Aggressive);
+    assert!(folds_to_102(&module, func), "-O3 unrolls");
+}
+
 #[test]
 fn a_large_counted_loop_stays_rolled() {
     let (mut module, func) = counted_loop(0, 100);
-    let mut pass = LoopUnroll;
+    let mut pass = LoopUnroll::default();
     assert!(!pass.run(&mut module.funcs[func]));
     assert!(crate::verify::verify_module(&module).is_empty());
 }

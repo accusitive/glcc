@@ -9,24 +9,43 @@ use crate::pass::PassManager;
 use crate::passes;
 
 /// Optimization selector shared by every consumer.
+///
+/// The levels differ in which code-growing passes run and how large
+/// the inlining budget is, not just in the backend flag:
+///
+/// - `-O1`: shrinking passes only -- no unrolling, no vectorizing.
+/// - `-O2`: full speed pipeline at the default budgets.
+/// - `-O3`/`-Ofast`: `-O2` with larger inlining/unrolling budgets.
+/// - `-Os`/`-Oz`: shrinking passes plus a tight inlining budget; no
+///   unrolling, vectorizing, or loop rotation, so the output stays
+///   smaller than the speed levels'.
+///
+/// `-Og` maps to `One` and bare `-O` to `One`, matching GCC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OptLevel {
     /// `-O0` (default): no optimization, best debug fidelity.
     #[default]
     None,
-    /// `-O1`/`-O2`/`-O3`/`-Og`/`-Ofast`/bare `-O`: optimized.
+    /// `-O1`/`-Og`/bare `-O`: cheap optimization, no code growth.
+    One,
+    /// `-O2`: optimized for speed.
     Speed,
-    /// `-Os`/`-Oz`: optimize for size.
+    /// `-O3`/`-Ofast`: optimized for speed, aggressively.
+    Aggressive,
+    /// `-Os`: optimized for size.
     Size,
+    /// `-Oz`: optimized aggressively for size.
+    MinSize,
 }
 
 impl OptLevel {
-    /// Cranelift `opt_level` setting value.
+    /// Cranelift `opt_level` setting value. Cranelift has only three
+    /// levels, so the finer MIR distinctions collapse onto them.
     pub fn flag(self) -> &'static str {
         match self {
             OptLevel::None => "none",
-            OptLevel::Speed => "speed",
-            OptLevel::Size => "speed_and_size",
+            OptLevel::One | OptLevel::Speed | OptLevel::Aggressive => "speed",
+            OptLevel::Size | OptLevel::MinSize => "speed_and_size",
         }
     }
 
@@ -35,11 +54,48 @@ impl OptLevel {
         self != OptLevel::None
     }
 
-    /// Parse Godbolt-style values: `0`, `1`, `2`, `3`, `s`, `z`, `fast`.
+    /// Whether vectorizing passes may run (subject to the backend
+    /// capability in [`OptConfig::vectorize`]).
+    fn vectorizes(self) -> bool {
+        matches!(self, OptLevel::Speed | OptLevel::Aggressive)
+    }
+
+    /// `(max trip count, max loop instructions)` for full unrolling,
+    /// or `None` where unrolling is off.
+    fn unroll_limits(self) -> Option<(usize, usize)> {
+        match self {
+            OptLevel::Speed => Some((8, 64)),
+            OptLevel::Aggressive => Some((16, 128)),
+            _ => None,
+        }
+    }
+
+    /// Whether loop rotation may run; it duplicates the exit test.
+    fn rotates(self) -> bool {
+        matches!(self, OptLevel::One | OptLevel::Speed | OptLevel::Aggressive)
+    }
+
+    /// Inlining budgets for this level.
+    fn inline(self) -> passes::Inline {
+        match self {
+            OptLevel::One => passes::Inline::one(),
+            OptLevel::Speed => passes::Inline::small(),
+            OptLevel::Aggressive => passes::Inline::large(),
+            OptLevel::Size => passes::Inline::size(),
+            OptLevel::MinSize => passes::Inline::min_size(),
+            OptLevel::None => passes::Inline::inline_only(),
+        }
+    }
+
+    /// Parse Godbolt-style values: `0`, `1`, `2`, `3`, `s`, `z`,
+    /// `g`, `fast`.
     pub fn from_str(value: &str) -> OptLevel {
         match value.trim() {
-            "1" | "2" | "3" | "fast" => OptLevel::Speed,
-            "s" | "z" | "size" => OptLevel::Size,
+            "1" | "g" => OptLevel::One,
+            "2" => OptLevel::Speed,
+            "3" | "fast" => OptLevel::Aggressive,
+            "s" | "size" => OptLevel::Size,
+            "z" => OptLevel::MinSize,
             _ => OptLevel::None,
         }
     }
@@ -114,7 +170,7 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
         return report;
     }
     let mut module_passes = PassManager::new()
-        .add_module_pass(passes::Inline::small())
+        .add_module_pass(level.inline())
         // Before LoopVec (in the function pipeline) claims copy
         // loops for vectorization, and before LowerLibcMemory so
         // constant-length results can still become `Memcpy` insts.
@@ -124,7 +180,7 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
         .add_module_pass(passes::MergeReadOnlyGlobals)
         .add_module_pass(passes::DeadModuleItems);
     report.extend(module_passes.run(module));
-    report.extend(function_pipeline(cfg).run(module));
+    report.extend(function_pipeline(cfg, level).run(module));
     // Function passes turn aggregate loads and stores into copies, so
     // give module-level propagation another look at the settled IR. A
     // copied read-only global can then expose its field initializers.
@@ -136,7 +192,7 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
         if !changed {
             break;
         }
-        report.extend(function_pipeline(cfg).run(module));
+        report.extend(function_pipeline(cfg, level).run(module));
     }
     // Function passes can orphan the last reference to an internal
     // object (a load that `GlobalConstProp` replaced, a call `Inline`
@@ -149,8 +205,11 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
     // vectorizer's analysis cannot recognize, so running them
     // inside the rerun loop would block LoopVec from ever firing
     // on loops it did not reach in an earlier iteration.
-    let mut late = PassManager::new()
-        .add_func_pass(passes::RotateLoops)
+    let mut late = PassManager::new();
+    if level.rotates() {
+        late = late.add_func_pass(passes::RotateLoops);
+    }
+    late = late
         .add_func_pass(passes::StrengthReduce)
         // Rotation/strength-reduce clone exit-only arithmetic into
         // loop bodies; sink those computations onto the exit edge.
@@ -162,49 +221,40 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
     report
 }
 
-fn function_pipeline(cfg: OptConfig) -> PassManager {
-    let pm = PassManager::new();
-    // Conditional members break the builder chain, so the two shapes
-    // are spelled out: vectorize adds LoopVec and Slp.
-    if cfg.vectorize {
+fn function_pipeline(cfg: OptConfig, level: OptLevel) -> PassManager {
+    // Every optimized level runs the shrinking passes. The passes
+    // that trade code size for speed -- LoopVec/Slp (a vector loop
+    // plus a scalar epilogue) and LoopUnroll (one body copy per
+    // trip) -- run only where the level asks for speed.
+    let vectorize = cfg.vectorize && level.vectorizes();
+    let mut pm = PassManager::new().add_func_pass(passes::InsertPreheaders);
+    if vectorize {
         // LICM first: hoisting invariant address roots (global
         // addresses defined in the body) into the preheader is what
         // lets LoopVec's affine analysis recognize the accesses.
-        pm.add_func_pass(passes::InsertPreheaders)
-            .add_func_pass(passes::Licm)
-            .add_func_pass(passes::LoopVec)
-            .add_func_pass(passes::Sroa)
-            .add_func_pass(passes::Mem2Reg)
-            .add_func_pass(passes::ConstFold)
-            .add_func_pass(passes::Sccp)
-            .add_func_pass(passes::LoopUnroll)
-            .add_func_pass(passes::ForwardAggregateCopy)
-            .add_func_pass(passes::DeadStoreElim)
-            .add_func_pass(passes::LoadStoreForward)
-            .add_func_pass(passes::InstCombine)
-            .add_func_pass(passes::Slp)
-            .add_func_pass(passes::ConstMerge)
-            .add_func_pass(passes::Cse)
-            .add_func_pass(passes::Licm)
-            .add_func_pass(passes::SimplifyCfg)
-            .add_func_pass(passes::DeadCodeElim)
-    } else {
-        pm.add_func_pass(passes::InsertPreheaders)
-            .add_func_pass(passes::Sroa)
-            .add_func_pass(passes::Mem2Reg)
-            .add_func_pass(passes::ConstFold)
-            .add_func_pass(passes::Sccp)
-            .add_func_pass(passes::LoopUnroll)
-            .add_func_pass(passes::ForwardAggregateCopy)
-            .add_func_pass(passes::DeadStoreElim)
-            .add_func_pass(passes::LoadStoreForward)
-            .add_func_pass(passes::InstCombine)
-            .add_func_pass(passes::ConstMerge)
-            .add_func_pass(passes::Cse)
-            .add_func_pass(passes::Licm)
-            .add_func_pass(passes::SimplifyCfg)
-            .add_func_pass(passes::DeadCodeElim)
+        pm = pm.add_func_pass(passes::Licm).add_func_pass(passes::LoopVec);
     }
+    pm = pm
+        .add_func_pass(passes::Sroa)
+        .add_func_pass(passes::Mem2Reg)
+        .add_func_pass(passes::ConstFold)
+        .add_func_pass(passes::Sccp);
+    if let Some((max_trip_count, max_loop_insts)) = level.unroll_limits() {
+        pm = pm.add_func_pass(passes::LoopUnroll::with_limits(max_trip_count, max_loop_insts));
+    }
+    pm = pm
+        .add_func_pass(passes::ForwardAggregateCopy)
+        .add_func_pass(passes::DeadStoreElim)
+        .add_func_pass(passes::LoadStoreForward)
+        .add_func_pass(passes::InstCombine);
+    if vectorize {
+        pm = pm.add_func_pass(passes::Slp);
+    }
+    pm.add_func_pass(passes::ConstMerge)
+        .add_func_pass(passes::Cse)
+        .add_func_pass(passes::Licm)
+        .add_func_pass(passes::SimplifyCfg)
+        .add_func_pass(passes::DeadCodeElim)
 }
 
 #[cfg(test)]

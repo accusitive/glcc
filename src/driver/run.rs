@@ -122,9 +122,10 @@ Language:
 {cpp_feature_help}
 Code generation:
   -O0                 no optimization (default)
-  -O, -O1..-O3, -Og, -Ofast
-                      optimized
-  -Os, -Oz            optimized for size (last -O* wins for all)
+  -O, -O1, -Og        optimize, without unrolling or vectorizing code
+  -O2                 optimize for speed (unroll + vectorize)
+  -O3, -Ofast         optimize for speed, aggressively
+  -Os, -Oz            optimize for size (last -O* wins for all)
   -g                  debug info (default); -g0 disables it.
                       Any other -g* enables it; last -g* wins
   -fpic/-fPIC/-fpie/-fPIE, -fno-pic/-fno-PIC/-fno-pie/-fno-PIE

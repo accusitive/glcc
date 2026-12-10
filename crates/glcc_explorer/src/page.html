@@ -24,7 +24,7 @@
 <header>
   <h1>glcc explorer</h1>
   <span class="tag" title="the compiler and disassembler both run here, in wasm">glcc-in-wasm</span>
-  <label>opt <select id="opt"><option value="0">-O0</option><option value="1">-O2</option><option value="2">-Oz</option></select></label>
+  <label>opt <select id="opt"><option value="0">-O0</option><option value="3">-O1</option><option value="1">-O2</option><option value="5">-O3</option><option value="4">-Os</option><option value="2">-Oz</option></select></label>
   <label>target <select id="target"><option value="0" selected>x86_64</option><option value="1">aarch64</option><option value="2">riscv64</option><option value="3">ppc64</option></select></label>
   <label title="code generator: cranelift (production; no ppc64) or the in-repo native backend (x86_64, aarch64, ppc64; not riscv64)">backend <select id="backend"><option value="0" selected>cranelift</option><option value="1">native</option></select></label>
   <label title="-std=: parser dialect and __STDC_VERSION__">std <select id="std"><option value="0" selected>default</option><option value="1">c89</option><option value="2">c99</option><option value="3">c11</option><option value="4">c17</option><option value="5">c23</option><option value="6">c2y</option></select></label>
