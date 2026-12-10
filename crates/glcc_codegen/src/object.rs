@@ -58,13 +58,14 @@ struct TextBuilder {
     prologue_ends: Vec<u32>,
 }
 
-/// Pad `data` with NOPs to a 16-byte boundary. Hot loops are
-/// short; whether one straddles a fetch block decides how fast the
-/// front end feeds it, an effect worth tens of percent on
-/// loop-buffer-bound code. Fixed-width targets keep their
-/// instruction alignment (their lengths are multiples of the
-/// pattern size by construction).
-fn pad_nops(data: &mut Vec<u8>, isa: &'static dyn TargetIsa) {
+/// Pad `data` with NOPs to an `align`-byte boundary. At speed
+/// levels `align` is 16: hot loops are short, and whether one
+/// straddles a fetch block decides how fast the front end feeds
+/// it, an effect worth tens of percent on loop-buffer-bound code.
+/// Size levels pass 1 and skip the padding entirely. Fixed-width
+/// targets keep their instruction alignment (their lengths are
+/// multiples of the pattern size by construction).
+fn pad_nops(data: &mut Vec<u8>, isa: &'static dyn TargetIsa, align: usize) {
     let pat: &[u8] = match isa.name() {
         "x86_64" => &[0x90],
         "aarch64" => &[0x1f, 0x20, 0x03, 0xd5],
@@ -73,7 +74,7 @@ fn pad_nops(data: &mut Vec<u8>, isa: &'static dyn TargetIsa) {
     };
     debug_assert_eq!(data.len() % pat.len(), 0, "fixed-width target lengths stay pattern-aligned");
     let mut i = 0;
-    while data.len() % 16 != 0 {
+    while data.len() % align != 0 {
         data.push(pat[i % pat.len()]);
         i += 1;
     }
@@ -98,13 +99,16 @@ impl TextBuilder {
     }
 }
 
-pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, kernel_code_model: bool, pic: bool, want_asm: bool, asm_text: &str) -> Result<Emitted, String> {
+pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, kernel_code_model: bool, pic: bool, want_asm: bool, asm_text: &str, opt_level: glcc_mir::OptLevel) -> Result<Emitted, String> {
+    // Size levels trade alignment padding for bytes: functions and
+    // loop headers pack back to back with no NOP sleds.
+    let func_align: u64 = if opt_level.is_size() { 1 } else { 16 };
     // The printer's text is only wanted by humans (GLCC_NATIVE_DUMP)
     // or by callers that asked for it; the driver path throws it away,
     // so skip building ~11 MB of formatted text when nobody wants it.
     let want_asm = want_asm || std::env::var_os("GLCC_NATIVE_DUMP").is_some();
     let mut asm = AsmModule {
-        sections: vec![Section { name: ".text".into(), flags: SectionFlags::Text, align: 16, data: Vec::new() }],
+        sections: vec![Section { name: ".text".into(), flags: SectionFlags::Text, align: func_align, data: Vec::new() }],
         symbols: Vec::new(),
         relocs: Vec::new(),
     };
@@ -196,7 +200,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             Some(name) => ensure_section(&mut asm, name, SectionFlags::Text),
             None => 0,
         };
-        asm.sections[sect].align = asm.sections[sect].align.max(16);
+        asm.sections[sect].align = asm.sections[sect].align.max(func_align);
         func_sections[fi.index()] = Some(sect);
         let Some(mf) = lowered else {
             let sym = func_syms[fi.index()].expect("function symbol");
@@ -214,14 +218,14 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             printer.function(&mf, isa);
         }
         let sym = func_syms[fi.index()].expect("function symbol");
-        // Functions start 16-byte aligned so the per-loop padding in
-        // `encode_function` (offsets relative to the function) is
-        // also absolute alignment in the section.
-        pad_nops(&mut asm.sections[sect].data, isa);
+        // Functions start aligned (16 bytes at speed levels) so the
+        // per-loop padding in `encode_function` (offsets relative
+        // to the function) is also absolute alignment in the section.
+        pad_nops(&mut asm.sections[sect].data, isa, func_align as usize);
         let start = asm.sections[sect].data.len() as u32;
         func_text_offset[fi.index()] = Some(start);
         let mut tb = TextBuilder::new();
-        encode_function(isa, &mf, &mut tb);
+        encode_function(isa, &mf, &mut tb, func_align as usize);
         emit_refptrs(&mut asm, &mut named_syms, &global_syms, &mf.refptrs, data_reloc64);
         resolve_function_refs(
             isa,
@@ -400,12 +404,12 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
     mf
 }
 
-fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuilder) {
+fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuilder, align: usize) {
     let prologue_len = f.frame.prologue_len as usize;
     // A block with a successor edge from itself or a later block is
-    // a loop header in layout order; align those to 16 bytes (see
-    // `pad_nops`). The entry block is never padded (the function
-    // symbol must point at its first instruction).
+    // a loop header in layout order; align those to `align` bytes
+    // (see `pad_nops`). The entry block is never padded (the
+    // function symbol must point at its first instruction).
     let mut is_header = vec![false; f.blocks.len()];
     for (j, b) in f.blocks.iter().enumerate() {
         for &s in &b.succs {
@@ -416,7 +420,7 @@ fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuil
     }
     for (block_index, block) in f.blocks.iter().enumerate() {
         if block_index > 0 && is_header[block_index] {
-            pad_nops(&mut tb.text, isa);
+            pad_nops(&mut tb.text, isa, align);
         }
         tb.block_offsets.push(tb.text.len() as u32);
         for (inst_index, inst) in block.insts.iter().enumerate() {

@@ -54,6 +54,13 @@ impl OptLevel {
         self != OptLevel::None
     }
 
+    /// Whether this level targets size rather than speed. Backends
+    /// use it for layout choices the MIR pipeline does not make,
+    /// such as dropping function/loop alignment padding.
+    pub fn is_size(self) -> bool {
+        matches!(self, OptLevel::Size | OptLevel::MinSize)
+    }
+
     /// Whether vectorizing passes may run (subject to the backend
     /// capability in [`OptConfig::vectorize`]).
     fn vectorizes(self) -> bool {

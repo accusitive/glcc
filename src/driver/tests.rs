@@ -1155,6 +1155,31 @@ fn opt_levels_produce_different_code_sizes() {
 }
 
 #[test]
+fn size_levels_drop_function_alignment_padding() {
+    // The native backend 16-byte-aligns functions at speed levels,
+    // padding a 6-byte `add` with 10 nops before `main`. Size
+    // levels pack functions back to back instead.
+    let src = "int add(int a, int b) { return a + b; }\nint main(void) { return add(2, 3); }\n";
+    let layout = |level: OptLevel| {
+        let bytes = compile_source(src, Flavor::C, Target::LP64, false, false, level, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+            .expect("compiles")
+            .0;
+        use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+        let obj = object::File::parse(&bytes[..]).expect("object parses");
+        let text = obj.section_by_name(".text").expect(".text section").size();
+        let main = obj.symbols().find(|s| s.name().ok() == Some("main")).expect("main symbol").address();
+        (text, main)
+    };
+    let (speed_text, speed_main) = layout(OptLevel::Speed);
+    assert_eq!(speed_main % 16, 0, "speed levels keep 16-byte function alignment");
+    for level in [OptLevel::Size, OptLevel::MinSize] {
+        let (text, main) = layout(level);
+        assert_ne!(main % 16, 0, "{level:?} must not 16-byte-align functions (main at {main})");
+        assert!(text < speed_text, "{level:?} .text ({text}) must be smaller than -O2 ({speed_text})");
+    }
+}
+
+#[test]
 fn pic_flags_last_wins() {
     // PIC is the default for PIE/shared links.
     assert!(parse(&["a.c"]).pic);
