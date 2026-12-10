@@ -2,6 +2,8 @@
 //! system assembler's behavior, plus the asm glcc's own driver emits.
 
 use object::read::{Object, ObjectSection, ObjectSymbol};
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+use std::process::Command;
 
 fn assemble(src: &str, obj: &std::path::Path) -> Result<(), String> {
     let bytes = glasm::gas::assemble_to_elf(src, glasm::Arch::X86_64).map_err(|errs| errs.iter().map(|e| format!("line {}: {}", e.line, e.msg)).collect::<Vec<_>>().join("\n"))?;
@@ -12,7 +14,7 @@ fn assemble(src: &str, obj: &std::path::Path) -> Result<(), String> {
 /// programs exit through Linux syscalls and link as ELF, so this is
 /// only meaningful on a Linux x86_64 host (another arch's `ld` cannot
 /// link the objects, another OS has no `syscall` ABI at all).
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run_exit(src: &str, name: &str) -> Option<i32> {
     if Command::new("ld").arg("--version").output().is_err() {
         return None;

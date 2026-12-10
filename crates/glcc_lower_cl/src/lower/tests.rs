@@ -1475,7 +1475,8 @@ fn f128_arith_executes_x86_64() {
         fn __divtf3(a: u128, b: u128) -> u128;
     }
     // (op, helper symbol, a as f64, b as f64, expected as f64).
-    let cases: &[(fn(mir::Value, mir::Value) -> mir::InstKind, &str, f64, f64, f64)] = &[
+    type ArithCase = (fn(mir::Value, mir::Value) -> mir::InstKind, &'static str, f64, f64, f64);
+    let cases: &[ArithCase] = &[
         (mir::InstKind::FAdd, "__glcc_addtf3", 1.5, 2.5, 4.0),
         (mir::InstKind::FSub, "__glcc_subtf3", 1.0, 3.0, -2.0),
         (mir::InstKind::FMul, "__glcc_multf3", 2.0, 1.5, 3.0),
@@ -1589,7 +1590,8 @@ fn f80_trunc_executes() {
         }
     }
     // (quad lo/hi, expected low 10 x87 bytes or `None` for NaN).
-    let cases: &[((u64, u64), Option<[u8; 10]>)] = &[
+    type TruncCase = ((u64, u64), Option<[u8; 10]>);
+    let cases: &[TruncCase] = &[
         ((0, 0x3fff_0000_0000_0000), Some([0, 0, 0, 0, 0, 0, 0, 0x80, 0xff, 0x3f])), // 1.0
         (crate::quad::ref_f64_to_quad(0xbff8_0000_0000_0000), Some([0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0xbf])), // -1.5
         ((0, 0x3bcd_0000_0000_0000), Some([0, 0, 0, 0, 0, 0, 0, 0x80, 0xcd, 0x3b])), // 2^-1074, exact in x87
