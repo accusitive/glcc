@@ -117,6 +117,10 @@ pub struct Job {
     pub pic: bool,
     /// `-mcmodel=kernel`: 32-bit sign-extended absolute global addresses.
     pub kernel_code_model: bool,
+    /// `-mno-sse*`: no SSE instructions may be emitted (the early-boot
+    /// kernel runs before CR4.OSFXSR is set). Gates the MIR
+    /// vectorizers; also seeded from `GLCC_NO_SSE=1`.
+    pub no_sse: bool,
     /// `-fintegrated-as` / `-integrated-as`: assemble raw `.s` inputs and
     /// generated asm text with the built-in glasm assembler instead of
     /// spawning `as` (x86-64 ELF targets only). Default off like gcc.
@@ -285,6 +289,7 @@ impl Default for Job {
             opt_level: OptLevel::None,
             pic: true,
             kernel_code_model: false,
+            no_sse: std::env::var_os("GLCC_NO_SSE").is_some_and(|v| v == "1"),
             integrated_as: false,
             backend: Backend::Native,
             backend_explicit: false,

@@ -441,6 +441,15 @@ fn foldable_copy(f: &MFunction, isa: &'static dyn TargetIsa, bi: usize, i: usize
     let mut last_use = i;
     for (b, block) in f.blocks.iter().enumerate() {
         for (j, inst) in block.insts.iter().enumerate() {
+            // A RET operand must hold its value in the ABI return
+            // register at the ret: after RA it reads as an ordinary
+            // physical use, but renaming it to the copy's source
+            // would leave the return value in the wrong register.
+            if inst.op == crate::machine::OpId::RET
+                && inst.ops.iter().any(|op| matches!(op, Operand::Reg(Reg::P(p)) | Operand::FixedReg(Reg::P(p), _) if *p == dst))
+            {
+                return None;
+            }
             for (k, op) in inst.ops.iter().enumerate() {
                 match op {
                     Operand::Reg(Reg::P(p)) if *p == dst => {

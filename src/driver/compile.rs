@@ -82,6 +82,7 @@ pub(crate) fn lower_source_to_mir(
     error_format: ErrorFormat,
     backend: Backend,
     memcpy_idiom: bool,
+    no_sse: bool,
 ) -> std::result::Result<(glcc_mir::Module, String), ()> {
     let arena = glcc_frontend::bumpalo::Bump::new();
     let (sema, interner, tu) = parse_source(src, &arena, flavor, target, async_enabled, lang, error_format)?;
@@ -128,6 +129,12 @@ pub(crate) fn lower_source_to_mir(
         _ => glcc_mir::OptConfig::default(),
     };
     config.memcpy_idiom = memcpy_idiom;
+    // SSE is unavailable where -mno-sse* says so (early-boot code runs
+    // before CR4.OSFXSR exists): the vectorizers must not mint
+    // `Ty::Vector` values the x86-64 selection would emit as xmm ops.
+    if no_sse {
+        config.vectorize = false;
+    }
     glcc_mir::optimize_with(&mut mir_module, opt_level, config);
     let errors = glcc_mir::verify::verify_module(&mir_module);
     if !errors.is_empty() {
@@ -160,7 +167,8 @@ pub(crate) fn compile_source(
     error_format: ErrorFormat,
     backend: Backend,
 ) -> std::result::Result<(Vec<u8>, String), ()> {
-    compile_source_with_model(src, flavor, target, debug, pic, false, opt_level, async_enabled, lang, error_format, backend)
+    let no_sse = std::env::var_os("GLCC_NO_SSE").is_some_and(|v| v == "1");
+    compile_source_with_model(src, flavor, target, debug, pic, false, no_sse, opt_level, async_enabled, lang, error_format, backend)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -171,6 +179,7 @@ pub(crate) fn compile_source_with_model(
     debug: bool,
     pic: bool,
     kernel_code_model: bool,
+    no_sse: bool,
     opt_level: OptLevel,
     async_enabled: bool,
     lang: LangOpts,
@@ -182,7 +191,7 @@ pub(crate) fn compile_source_with_model(
         // source never had; freestanding/kernel builds (kernel code
         // model, PS3) may have no memcpy to link against.
         let memcpy_idiom = !kernel_code_model && target.os != glcc_frontend::target::Os::Ps3;
-        let (mir_module, asm_text) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend, memcpy_idiom)?;
+        let (mir_module, asm_text) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend, memcpy_idiom, no_sse)?;
         emit_object(mir_module, asm_text, target, debug, pic, kernel_code_model, opt_level, backend)
     }));
     match outcome {
@@ -208,7 +217,7 @@ pub(crate) fn dump_mir_source(
     full: bool,
 ) -> std::result::Result<String, ()> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let (module, _) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend, true)?;
+        let (module, _) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend, true, std::env::var_os("GLCC_NO_SSE").is_some_and(|v| v == "1"))?;
         Ok::<String, ()>(if full {
             glcc_mir::display::dump_module_full(&module)
         } else {
@@ -401,6 +410,7 @@ fn compile_edg_input(ctx: &Ctx, job: &Job, input: &Input, idx: usize, out: &Path
         job.debug,
         job.pic,
         job.kernel_code_model,
+        job.no_sse,
         job.opt_level,
         job.async_enabled,
         language(job),
@@ -493,6 +503,7 @@ fn compile_input_to_bytes(ctx: &Ctx, job: &Job, input: &Input, obj_out: Option<&
         job.debug,
         job.pic,
         job.kernel_code_model,
+        job.no_sse,
         job.opt_level,
         job.async_enabled,
         language(job),

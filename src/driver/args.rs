@@ -370,6 +370,10 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     job.kernel_code_model = true;
                 } else if s.starts_with("-mcmodel=") {
                     job.kernel_code_model = false;
+                } else if s.starts_with("-mno-sse") || s.starts_with("-mno-avx") {
+                    job.no_sse = true;
+                } else if s.starts_with("-msse") || s.starts_with("-mavx") {
+                    job.no_sse = false;
                 } else if s == "-O0" {
                     job.opt_level = OptLevel::None;
                 } else if s == "-Os" || s == "-Oz" {
