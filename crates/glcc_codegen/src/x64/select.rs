@@ -29,6 +29,92 @@ pub(super) fn is_load_value(mir: &Function, v: Value) -> bool {
     matches!(&mir.values[v].def, Def::Inst(i) if matches!(mir.insts[*i].kind, InstKind::Load { .. }))
 }
 
+/// The displacement `v` contributes if it is an integer constant that
+/// fits a disp32 field at `width`: any 32-bit constant (wrapped) for a
+/// 32-bit add, a sign-extended i32-range constant for a 64-bit one.
+/// `Outer::None` means `v` is not a constant; `Inner::None` means it is
+/// one but cannot be a displacement.
+fn lea_disp(mir: &Function, v: Value, width: Width) -> Option<Option<i64>> {
+    match &mir.values[v].def {
+        Def::Const(Const::Int { value, .. }) => Some(if width == Width::W32 {
+            Some((*value as u32 as i32) as i64)
+        } else if *value >= i32::MIN as i128 && *value <= i32::MAX as i128 {
+            Some(*value as i64)
+        } else {
+            None
+        }),
+        Def::Const(Const::Null) => Some(Some(0)),
+        _ => None,
+    }
+}
+
+/// `a + b` (or `a - const`) as one `lea`, when the shape permits. The
+/// ALU patterns tie the destination to the left operand, so a register
+/// add often costs a copy the allocator cannot forward away; `lea`
+/// computes the sum in the destination register directly and frees the
+/// allocation. The low bits of a sum depend only on the low bits of its
+/// inputs, so the 32-bit form is exact even when the upper halves of
+/// the operand registers hold garbage.
+///
+/// Returns false where the pattern forms win or `lea` cannot express
+/// the operation: results narrower than 32 bits (no narrow `lea`), a
+/// constant outside disp32 range, two constants, a register
+/// subtrahend, or a single-use load operand (the peephole folds that
+/// load into the `add`'s memory operand instead).
+fn add_via_lea(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Value, sub: bool) -> bool {
+    let width = result_width(mir, inst);
+    if !matches!(width, Width::W32 | Width::W64) {
+        return false;
+    }
+    let result = mir.insts[inst].result.expect("add/sub has a result");
+    if !matches!(mir.values[result].ty, glcc_mir::Ty::Int { .. } | glcc_mir::Ty::Ptr { .. }) {
+        return false;
+    }
+    for v in [a, b] {
+        if !matches!(mir.values[v].ty, glcc_mir::Ty::Int { .. } | glcc_mir::Ty::Ptr { .. }) {
+            return false;
+        }
+        if is_load_value(mir, v) && sel.use_count(v) == 1 {
+            return false;
+        }
+    }
+    let a_disp = lea_disp(mir, a, width);
+    let b_disp = lea_disp(mir, b, width);
+    // A slot address serves directly as the lea base; anything else
+    // (including a slot address in the index) goes through a vreg.
+    let base_reg = |sel: &mut FuncSel, v: Value| match sel.value_loc(mir, v) {
+        crate::sel::ValLoc::Slot(s) => Reg::FI(s),
+        crate::sel::ValLoc::Reg(vr) => Reg::V(vr),
+    };
+    let mem = if sub {
+        let (Some(Some(disp)), None) = (b_disp, a_disp) else { return false };
+        let disp = if width == Width::W32 {
+            (disp as i32).wrapping_neg() as i64
+        } else if disp == i32::MIN as i64 {
+            return false;
+        } else {
+            -disp
+        };
+        crate::machine::MemOperand { base: Some(base_reg(sel, a)), index: None, scale: 0, disp, sym: None }
+    } else {
+        match (a_disp, b_disp) {
+            (None, None) => crate::machine::MemOperand {
+                base: Some(base_reg(sel, a)),
+                index: Some(Reg::V(sel.value_vreg(mir, b))),
+                scale: 0,
+                disp: 0,
+                sym: None,
+            },
+            (None, Some(Some(disp))) => crate::machine::MemOperand { base: Some(base_reg(sel, a)), index: None, scale: 0, disp, sym: None },
+            (Some(Some(disp)), None) => crate::machine::MemOperand { base: Some(base_reg(sel, b)), index: None, scale: 0, disp, sym: None },
+            _ => return false,
+        }
+    };
+    let dst = result_vreg(sel, mir, inst);
+    sel.emit(MInst::new(op_id(Op::Lea), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+    true
+}
+
 pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     if super::vector::handles(mir, inst) {
         return super::vector::select(sel, mir, inst);
@@ -630,6 +716,8 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             }
             true
         }
+        InstKind::Add(a, b) => add_via_lea(sel, mir, inst, *a, *b, false),
+        InstKind::Sub(a, b) => add_via_lea(sel, mir, inst, *a, *b, true),
         // Everything else (ALU, load, store, shifts, ...) goes through
         // the pattern table.
         _ => false,

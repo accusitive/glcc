@@ -260,6 +260,101 @@ b0:
 }
 
 #[test]
+fn register_add_selects_a_single_lea() {
+    let asm = listing(
+        r#"
+.func @add_rp sig=(i32, i32) -> i32
+.params %0:i32, %1:i32
+b0:
+  %2:i32 = add %0, %1
+  ret %2
+"#,
+    );
+    let lea = asm.lines().find(|l| l.contains("lea ")).expect("a lea:\n{asm}");
+    assert!(lea.contains('+'), "expected a base+index lea:\n{asm}");
+    assert!(!asm.contains("add "), "the destructive add and its copy should be gone:\n{asm}");
+}
+
+#[test]
+fn register_add64_selects_a_single_lea() {
+    let asm = listing(
+        r#"
+.func @add64 sig=(i64, i64) -> i64
+.params %0:i64, %1:i64
+b0:
+  %2:i64 = add %0, %1
+  ret %2
+"#,
+    );
+    assert!(asm.contains("lea "), "expected a lea:\n{asm}");
+    assert!(!asm.contains("add "), "the destructive add should be gone:\n{asm}");
+}
+
+#[test]
+fn add_of_a_constant_selects_a_displaced_lea() {
+    for body in ["add %0, 5", "add 5, %0"] {
+        let asm = listing(&format!(
+            r#"
+.func @addc sig=(i32) -> i32
+.params %0:i32
+b0:
+  %1:i32 = {body}
+  ret %1
+"#
+        ));
+        let lea = asm.lines().find(|l| l.contains("lea ")).expect("a lea:\n{asm}");
+        assert!(lea.contains("5("), "expected a displaced lea:\n{asm}");
+        assert!(!asm.contains("add "), "the add-immediate should be gone:\n{asm}");
+    }
+}
+
+#[test]
+fn sub_of_a_constant_selects_a_displaced_lea() {
+    let asm = listing(
+        r#"
+.func @subc sig=(i32) -> i32
+.params %0:i32
+b0:
+  %1:i32 = sub %0, 5
+  ret %1
+"#,
+    );
+    let lea = asm.lines().find(|l| l.contains("lea ")).expect("a lea:\n{asm}");
+    assert!(lea.contains("-5("), "expected a negatively displaced lea:\n{asm}");
+    assert!(!asm.contains("sub "), "the sub-immediate should be gone:\n{asm}");
+}
+
+#[test]
+fn narrow_add_stays_an_add() {
+    let asm = listing(
+        r#"
+.func @add8 sig=(i8, i8) -> i8
+.params %0:i8, %1:i8
+b0:
+  %2:i8 = add %0, %1
+  ret %2
+"#,
+    );
+    assert!(!asm.contains("lea "), "an 8-bit add has no narrow lea:\n{asm}");
+    assert!(asm.contains("add"), "expected an add instruction:\n{asm}");
+}
+
+#[test]
+fn add64_of_an_out_of_range_constant_stays_an_add() {
+    let asm = listing(
+        r#"
+.func @addbig sig=(i64) -> i64
+.params %0:i64
+b0:
+  %1:i64 = add %0, 5000000000
+  ret %1
+"#,
+    );
+    assert!(!asm.contains("lea "), "a constant beyond disp32 cannot be a lea displacement:\n{asm}");
+    assert!(asm.contains("add "), "expected an add instruction:\n{asm}");
+}
+
+#[test]
 fn call_argument_reads_the_incoming_register_directly() {
     let asm = listing(
         r#"

@@ -734,11 +734,13 @@ pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
 /// index is one `lea`, which the address fold then absorbs into the
 /// consumer's memory operand. Every use of the scaled value must be
 /// such an add (the common two-array loop scales once for two bases);
-/// then each add becomes a scaled `lea` and the scaling dies.
+/// then each add becomes a scaled `lea` and the scaling dies. A `lea`
+/// selection already emitted over the scaled value absorbs the
+/// scaling the same way.
 fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
     // Every non-definition use site of each vreg, plus the set of
-    // vregs used somewhere a scaled lea cannot rewrite (memory
-    // operands, branch arguments, fixed-register pins).
+    // vregs used somewhere a scaled lea cannot rewrite (branch
+    // arguments, fixed-register pins).
     let mut use_sites: HashMap<VReg, Vec<(usize, usize)>> = HashMap::new();
     let mut poisoned: HashSet<VReg> = HashSet::new();
     for (bi, block) in f.blocks.iter().enumerate() {
@@ -754,9 +756,13 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
                         poisoned.insert(*v);
                     }
                     Operand::Mem(m) => {
+                        // Memory uses are recorded as sites like any
+                        // other: a `lea` over the scaled value (as base
+                        // or index) can absorb the scaling (below), and
+                        // any other memory use fails its site check.
                         for r in [m.base, m.index] {
                             if let Some(Reg::V(v)) = r {
-                                poisoned.insert(v);
+                                use_sites.entry(v).or_default().push((bi, ii));
                             }
                         }
                     }
@@ -779,6 +785,7 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
         base: VReg,
         index: VReg,
         scale: u8,
+        disp: i64,
         scale_at: (usize, usize),
     }
     let mut rewrites: Vec<Rewrite> = Vec::new();
@@ -800,18 +807,6 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
             let mut pending: Vec<Rewrite> = Vec::new();
             let mut ok = true;
             for &(ubi, uii) in sites {
-                let Some((dst, a, b)) = isa.address_add(&f.blocks[ubi].insts[uii]) else {
-                    ok = false;
-                    break;
-                };
-                let base = if a == scaled && b != scaled {
-                    b
-                } else if b == scaled && a != scaled {
-                    a
-                } else {
-                    ok = false;
-                    break;
-                };
                 if claimed.contains(&(ubi, uii)) {
                     ok = false;
                     break;
@@ -819,7 +814,41 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
                 if pending.iter().any(|r: &Rewrite| r.at == (ubi, uii)) {
                     continue;
                 }
-                pending.push(Rewrite { at: (ubi, uii), dst, base, index: source, scale, scale_at: (bi, ii) });
+                let site = &f.blocks[ubi].insts[uii];
+                let rewrite = if let Some((dst, a, b)) = isa.address_add(site) {
+                    let base = if a == scaled && b != scaled {
+                        b
+                    } else if b == scaled && a != scaled {
+                        a
+                    } else {
+                        ok = false;
+                        break;
+                    };
+                    Rewrite { at: (ubi, uii), dst, base, index: source, scale, disp: 0, scale_at: (bi, ii) }
+                } else if site.width == Width::W64 {
+                    // Selection already emits some adds as a `lea`
+                    // (`base + scaled`): absorb the scaling into that
+                    // lea's index instead (the roles swap when the
+                    // scaled value is the base). A lea that already
+                    // carries a scale keeps its one scaling.
+                    let Some(expr) = isa.addr_expr(site) else {
+                        ok = false;
+                        break;
+                    };
+                    let (base, index) = match (expr.base, expr.index) {
+                        (Reg::V(base), Some(Reg::V(idx))) if expr.scale == 0 && idx == scaled && base != scaled => (base, source),
+                        (Reg::V(old_base), Some(Reg::V(idx))) if expr.scale == 0 && old_base == scaled && idx != scaled => (idx, source),
+                        _ => {
+                            ok = false;
+                            break;
+                        }
+                    };
+                    Rewrite { at: (ubi, uii), dst: expr.dst, base, index, scale, disp: expr.disp, scale_at: (bi, ii) }
+                } else {
+                    ok = false;
+                    break;
+                };
+                pending.push(rewrite);
             }
             if ok {
                 claimed.extend(pending.iter().map(|r| r.at));
@@ -843,7 +872,7 @@ fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
                     base: Some(Reg::V(rewrite.base)),
                     index: Some(Reg::V(rewrite.index)),
                     scale: rewrite.scale,
-                    disp: 0,
+                    disp: rewrite.disp,
                     sym: None,
                 })
             ],
