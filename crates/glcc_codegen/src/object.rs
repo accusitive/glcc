@@ -98,7 +98,7 @@ impl TextBuilder {
     }
 }
 
-pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, kernel_code_model: bool, want_asm: bool, asm_text: &str) -> Result<Emitted, String> {
+pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, kernel_code_model: bool, pic: bool, want_asm: bool, asm_text: &str) -> Result<Emitted, String> {
     // The printer's text is only wanted by humans (GLCC_NATIVE_DUMP)
     // or by callers that asked for it; the driver path throws it away,
     // so skip building ~11 MB of formatted text when nobody wants it.
@@ -170,7 +170,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
         let lowered = if census {
             let prev = std::panic::take_hook();
             std::panic::set_hook(Box::new(|_| {}));
-            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lower_function(isa, mir, fi, f, kernel_code_model)));
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lower_function(isa, mir, fi, f, kernel_code_model, pic)));
             std::panic::set_hook(prev);
             match r {
                 Ok(mf) => Some(mf),
@@ -189,7 +189,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
                 }
             }
         } else {
-            Some(lower_function(isa, mir, fi, f, kernel_code_model))
+            Some(lower_function(isa, mir, fi, f, kernel_code_model, pic))
         };
         let Some(mf) = lowered else {
             let sym = func_syms[fi.index()].expect("function symbol");
@@ -317,12 +317,12 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     Ok(Emitted { object, asm: if want_asm { printer.finish() } else { String::new() } })
 }
 
-fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_mir::Func, f: &glcc_mir::Function, kernel_code_model: bool) -> MFunction {
+fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_mir::Func, f: &glcc_mir::Function, kernel_code_model: bool, pic: bool) -> MFunction {
     let trace = std::env::var_os("GLCC_NATIVE_TRACE").is_some();
     if trace {
         eprintln!("TRACE: select {}", f.name);
     }
-    let mut mf = sel::select_function(isa, mir, Some(fi), f, kernel_code_model);
+    let mut mf = sel::select_function(isa, mir, Some(fi), f, kernel_code_model, pic);
     // Fragment-local label relocations resolve against the enclosing
     // function's own symbol: the fragment's text lands inside its body.
     for block in &mut mf.blocks {

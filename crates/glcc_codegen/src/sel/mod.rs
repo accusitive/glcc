@@ -150,10 +150,13 @@ pub struct FuncSel<'a> {
     cur_loc: Option<glcc_mir::Location>,
     /// `-mcmodel=kernel`: use 32-bit absolute symbol addresses.
     pub kernel_code_model: bool,
+    /// Position-independent code: external data addresses come from
+    /// the GOT where the target supports it (x86-64 ELF).
+    pub pic: bool,
 }
 
 impl<'a> FuncSel<'a> {
-    fn new(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool) -> Self {
+    fn new(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool, pic: bool) -> Self {
         let mut eh_type_table = Vec::new();
         for block in mir.blocks.iter() {
             let Some(clauses) = &block.lpad else { continue };
@@ -240,6 +243,7 @@ impl<'a> FuncSel<'a> {
             use_counts,
             cur_loc: None,
             kernel_code_model,
+            pic,
         }
     }
 
@@ -724,8 +728,8 @@ impl<'a> FuncSel<'a> {
 }
 
 /// Select a whole MIR function into machine IR.
-pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool) -> MFunction {
-    let mut sel = FuncSel::new(isa, module, func_id, mir, kernel_code_model);
+pub fn select_function<'a>(isa: &'static dyn TargetIsa, module: &'a glcc_mir::Module, func_id: Option<glcc_mir::Func>, mir: &Function, kernel_code_model: bool, pic: bool) -> MFunction {
+    let mut sel = FuncSel::new(isa, module, func_id, mir, kernel_code_model, pic);
 
     // Block parameters: every MIR block param gets a vreg up front, so
     // uses never depend on block walk order. Entry params are excluded:

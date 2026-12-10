@@ -46,6 +46,10 @@ pub(super) fn divide(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         (false, true) => Op::RemQU,
         (true, true) => Op::RemQS,
     };
+    // The divide writes both halves; the trailing slot is a
+    // throwaway def of the half this form does not return, so the
+    // allocator reloads anything else living there across it.
+    let clobber = sel.alloc_vreg();
     sel.emit(MInst::new(
         op_id(div_op),
         Width::W64,
@@ -54,6 +58,7 @@ pub(super) fn divide(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             Operand::Reg(Reg::V(scratch)),
             Operand::Reg(Reg::V(a_vr)),
             Operand::Reg(Reg::V(b_vr)),
+            Operand::Reg(Reg::V(clobber)),
         ],
     ));
 }

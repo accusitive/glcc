@@ -152,6 +152,9 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
     let mut late = PassManager::new()
         .add_func_pass(passes::RotateLoops)
         .add_func_pass(passes::StrengthReduce)
+        // Rotation/strength-reduce clone exit-only arithmetic into
+        // loop bodies; sink those computations onto the exit edge.
+        .add_func_pass(passes::SinkBranchArgs)
         .add_func_pass(passes::DeadCodeElim);
     report.extend(late.run(module));
     let mut settle = PassManager::new().add_module_pass(passes::DeadModuleItems);

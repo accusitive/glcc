@@ -700,20 +700,30 @@ fn resolve_entry_pins(plan: &mut Vec<MInst>, isa: &'static dyn TargetIsa) {
     };
 
     // The pins are the leading run of reg-to-reg MOVEs.
-    let mut pending: Vec<(Reg, Reg)> = Vec::new();
+    let mut raw: Vec<(Reg, Reg)> = Vec::new();
     let mut run_end = 0usize;
     while run_end < plan.len() && plan[run_end].op == OpId::MOVE {
         match (&plan[run_end].ops[0], &plan[run_end].ops[1]) {
             (Operand::Reg(dst), Operand::Reg(Reg::P(src))) => {
-                if *dst != Reg::P(*src) {
-                    pending.push((*dst, Reg::P(*src)));
-                }
+                raw.push((*dst, Reg::P(*src)));
                 run_end += 1;
             }
             _ => break,
         }
     }
-    if pending.len() >= 2 {
+    // A self-move pin (parameter already in its home register) claims
+    // that register for the incoming ABI value. Another pin with the
+    // same destination is a dead parameter's pin (the allocator gave
+    // the dead range the same register): emitting it would clobber
+    // the live incoming value, so drop it. Self-moves themselves emit
+    // nothing.
+    let claimed: Vec<Reg> = raw.iter().map(|(dst, src)| (*dst == *src).then_some(*dst)).flatten().collect();
+    let mut pending: Vec<(Reg, Reg)> = raw
+        .iter()
+        .copied()
+        .filter(|(dst, src)| dst != src && !claimed.contains(dst))
+        .collect();
+    if pending.len() >= 2 || pending.len() != raw.len() {
         let encoded: Vec<MInst> = resolve_run(&mut pending)
             .into_iter()
             .filter(|(dst, src)| dst != src)
@@ -1074,9 +1084,24 @@ impl<'a> Adapter<'a> {
         // Label the rematerializable values for the whole function: the
         // allocator then reports which one lives in each spill slot at
         // each program point, which is what a reload edit needs to know.
+        // Block parameters are labeled too: a parameter coalesced with
+        // a branch argument shares the argument's allocation range, so
+        // without its own label a reload of the parameter looks like a
+        // reload of the (rematerializable) argument from the one edge
+        // that supplies it, and gets rematerialized with that edge's
+        // value on every edge. Two labels on the range make the reload
+        // ambiguous, which falls back to a plain reload.
         let num_insts = a.inst_loc.len();
         let mut remat_vregs: Vec<VReg> = remats.keys().copied().collect();
+        for block in &f.blocks {
+            for &p in &block.params {
+                if !remats.contains_key(&p) && !remat_vregs.contains(&p) {
+                    remat_vregs.push(p);
+                }
+            }
+        }
         remat_vregs.sort_by_key(|v| v.0);
+        remat_vregs.dedup();
         a.debug_labels = remat_vregs
             .iter()
             .map(|v| (RaVReg::new(v.0 as usize, a.vclass(*v)), RaInst::new(0), RaInst::new(num_insts), v.0))
@@ -1550,6 +1575,36 @@ mod parallel_move_tests {
         }
         permute(&mut Vec::new(), &[0, 1, 2], &regs, 0);
         permute(&mut Vec::new(), &[0, 1, 2, 3], &[0, 1, 2, 3], 0);
+    }
+
+    #[test]
+    fn entry_pins_preserve_self_move_source() {
+        use crate::machine::{MInst, Operand, Width};
+        let mov = |dst: u8, src: u8| {
+            MInst::new(
+                OpId::MOVE,
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(preg(dst)), Operand::Reg(preg(src))],
+            )
+        };
+        // x86 hw: rdx=2, rsi=6, rdi=7. A dead first parameter pinned
+        // into rsi, the live second parameter already home in rsi
+        // (self-move), and the third in rdi: the dead pin must not
+        // clobber the live rsi value.
+        let mut plan = vec![mov(6, 7), mov(6, 6), mov(7, 2)];
+        resolve_entry_pins(&mut plan, &crate::x64::X64_ISA);
+        let mut state = [0u8; 16];
+        state[7] = 10; // rdi: dead first parameter
+        state[6] = 20; // rsi: live second parameter
+        state[2] = 30; // rdx: third parameter
+        for inst in &plan {
+            let (Operand::Reg(Reg::P(d)), Operand::Reg(Reg::P(s))) = (&inst.ops[0], &inst.ops[1]) else {
+                continue;
+            };
+            state[d.hw as usize] = state[s.hw as usize];
+        }
+        assert_eq!(state[6], 20, "live parameter in rsi clobbered: {plan:?}");
+        assert_eq!(state[7], 30, "third parameter not pinned into rdi: {plan:?}");
     }
 
     #[test]

@@ -4928,6 +4928,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         if matches!(self.tokens.peek_val(), Some(Token::Identifier(_)))
             && !self.token_starts_type_name(self.tokens.peek_val())
             && self.peek_gnu_qualifier().is_none()
+            && !self.peek_gnu_annotation_start()
         {
             let mut idents = Vec::new();
             loop {
@@ -5719,6 +5720,25 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// assembler symbol name, and bare `__extension__` markers advance.
     fn parse_gnu_annotations(&mut self) -> GnuAttributes {
         self.parse_gnu_annotations_impl(true)
+    }
+
+    /// Whether the next tokens start a GNU annotation (the set
+    /// `parse_gnu_annotations_impl` consumes). Used where a leading
+    /// identifier would otherwise be misread as an old-style
+    /// parameter name: `f(__attribute__((unused)) int x)`.
+    fn peek_gnu_annotation_start(&self) -> bool {
+        self.peek_std_attributes()
+            || ((self.peek_ext("__attribute__") || self.peek_ext("__attribute"))
+                && matches!(self.tokens.peek_nth(1).map(|t| &t.val), Some(Token::Punctuator(Punctuator::LParen))))
+            || (self.peek_is_asm_keyword()
+                && matches!(self.tokens.peek_nth(1).map(|t| &t.val), Some(Token::Punctuator(Punctuator::LParen))))
+            || self.peek_ext("__extension__")
+            || ["__cdecl", "__stdcall", "__fastcall", "__thiscall", "__vectorcall", "__clrcall"]
+                .into_iter()
+                .any(|kw| self.peek_ext(kw))
+            || self.peek_msvc_operator("__pragma")
+            || self.peek_msvc_operator("__declspec")
+            || self.peek_msvc_operator("_declspec")
     }
 
     fn peek_std_attributes(&self) -> bool {

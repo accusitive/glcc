@@ -1,7 +1,7 @@
 //! CFG simplification: branch folding, block merging/threading,
 //! if-conversion, and sinking pure instructions to their sole user.
 
-use crate::ir::{Block, Def, Function, Inst, InstData, InstKind, Terminator, Value, ValueData, remap_inst};
+use crate::ir::{Block, Def, Function, Inst, InstData, InstKind, Terminator, Value, ValueData, remap_inst, remap_term};
 use crate::pass::FunctionPass;
 use crate::ty::Ty;
 
@@ -853,9 +853,13 @@ fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::coll
     // parameters: ones the header edge already passes through use
     // those, and the rest get fresh body parameters (the body has no
     // other predecessors in a two-block loop, and both rotated edges
-    // — preheader and latch — will supply them). Any other
-    // out-of-header use — the exit block, other blocks, or the test
-    // result used anywhere but the header branch — bails.
+    // — preheader and latch — will supply them). Header-parameter
+    // uses in the exit block get the same treatment when the header
+    // is the exit's only predecessor (the usual counted-loop shape:
+    // the exit block still reads the induction variable), so both
+    // rotated edges pass them through as fresh exit parameters. Any
+    // other out-of-header use — other blocks, or the test result
+    // used anywhere but the header branch — bails.
     let mut body_remap: std::collections::HashMap<Value, Value> = std::collections::HashMap::new();
     for (j, &arg) in body_args.iter().enumerate() {
         if param_index.contains_key(&arg) {
@@ -863,18 +867,46 @@ fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::coll
         }
     }
     let needs_param: Vec<Value> = params.iter().copied().filter(|p| !body_remap.contains_key(p)).collect();
+    let mut exit_only_from_header = false;
+    {
+        let mut seen = false;
+        for (idx, block) in func.blocks.iter().enumerate() {
+            if let Some(term) = &block.term {
+                for succ in term.successors() {
+                    if succ == exit {
+                        seen = true;
+                        if Block::from_usize(idx) != header {
+                            exit_only_from_header = false;
+                            break;
+                        }
+                        exit_only_from_header = true;
+                    }
+                }
+            }
+            if seen && !exit_only_from_header {
+                break;
+            }
+        }
+        exit_only_from_header = seen && exit_only_from_header;
+    }
+    let mut exit_used_params: std::collections::HashSet<Value> = std::collections::HashSet::new();
     for (idx, block) in func.blocks.iter().enumerate() {
         let b = Block::from_usize(idx);
         if b == header {
             continue;
         }
         let mut bad = false;
-        let check = |v: Value, bad: &mut bool| {
+        let mut check = |v: Value, bad: &mut bool| {
             if header_defined.contains(&v) {
                 *bad = true;
             }
-            if param_index.contains_key(&v) && b != latch {
-                *bad = true;
+            if param_index.contains_key(&v) {
+                if b == latch {
+                } else if b == exit && exit_only_from_header {
+                    exit_used_params.insert(v);
+                } else {
+                    *bad = true;
+                }
             }
         };
         for &inst in &block.insts {
@@ -899,6 +931,33 @@ fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::coll
         func.blocks[latch].params.push(np);
         body_remap.insert(p, np);
         body_args.push(p);
+    }
+
+    // Synthesize exit parameters for the header values the exit block
+    // reads directly, extending the exit edge arguments with the
+    // header parameters themselves (finish_rotate maps them through
+    // the preheader and latch clones like the other exit arguments).
+    let mut exit_args = exit_args;
+    let mut exit_remap: std::collections::HashMap<Value, Value> = std::collections::HashMap::new();
+    for &p in &params {
+        if exit_used_params.contains(&p) {
+            let idx = func.blocks[exit].params.len() as u32;
+            let ty = func.values[p].ty.clone();
+            let np = func.values.push(ValueData { ty, def: Def::Param(exit, idx) });
+            func.blocks[exit].params.push(np);
+            exit_remap.insert(p, np);
+            exit_args.push(p);
+        }
+    }
+    if !exit_remap.is_empty() {
+        for &inst in &func.blocks[exit].insts.clone() {
+            let kind = remap_inst(&func.insts[inst].kind, |v| exit_remap.get(&v).copied().unwrap_or(v));
+            func.insts[inst].kind = kind;
+        }
+        if let Some(term) = &func.blocks[exit].term.clone() {
+            let term = remap_term(term, |v| exit_remap.get(&v).copied().unwrap_or(v));
+            func.blocks[exit].term = Some(term);
+        }
     }
 
     // Rewrite the body's direct header-parameter uses to the body
@@ -966,10 +1025,15 @@ fn finish_rotate(
     });
 
     // Latch: cloned header instructions on the back-edge values, same arms.
+    // The latch's own parameters correspond to `body_args` (extended
+    // with synthesized parameters), not to the header's: the
+    // self-edge re-supplies them mapped through the back-edge clone,
+    // exactly like the preheader edge maps them through its clone.
+    debug_assert_eq!(body_args.len(), func.blocks[latch].params.len());
     let (then_block, then_args, else_block, else_args) = if continues_then {
-        (latch, to_small(back_args, &|v| v), exit, to_small(exit_args, &map_back))
+        (latch, to_small(body_args, &map_back), exit, to_small(exit_args, &map_back))
     } else {
-        (exit, to_small(exit_args, &map_back), latch, to_small(back_args, &|v| v))
+        (exit, to_small(exit_args, &map_back), latch, to_small(body_args, &map_back))
     };
     func.blocks[latch].term = Some(Terminator::CondBr {
         cond: map_back_map[&test_result],
@@ -1005,6 +1069,143 @@ fn push_mir_inst(func: &mut Function, block: Block, kind: InstKind, ty: Ty) -> V
     func.values[result].def = Def::Inst(inst);
     func.blocks[block].insts.push(inst);
     result
+}
+
+/// Sink pure computations that feed only one conditional arm's
+/// arguments into a fresh block on that edge.
+///
+/// Loop rotation clones the header's exit-argument arithmetic
+/// (the outer accumulator's `s += t`, say) into the latch, where
+/// it then runs on every iteration although only the exit edge
+/// consumes it. Splitting the exit edge and recomputing there
+/// pays the arithmetic once per loop exit. Only values whose
+/// sole use in the function is that one arm argument move, the
+/// clones keep the original block order, and every operand is
+/// already available on the edge (the new block is dominated by
+/// the branching block).
+#[derive(Default)]
+pub struct SinkBranchArgs;
+
+impl FunctionPass for SinkBranchArgs {
+    fn name(&self) -> &'static str {
+        "sink-branch-args"
+    }
+
+    fn run(&mut self, func: &mut Function) -> bool {
+        let mut changed = false;
+        // Sinking one edge cannot create new candidates on other
+        // edges (the clones' only use is the fresh block's branch),
+        // so one sweep per newly created block layer is enough;
+        // the bound is a safety net.
+        for _ in 0..16 {
+            if !sink_one_round(func) {
+                return changed;
+            }
+            changed = true;
+        }
+        changed
+    }
+}
+
+fn sink_one_round(func: &mut Function) -> bool {
+    // Use counts over block insts and terminators.
+    let mut uses: Vec<u32> = vec![0; func.values.len()];
+    for block in func.blocks.iter() {
+        for &inst in &block.insts {
+            func.insts[inst].kind.for_each_operand(&mut |v| uses[v.index()] += 1);
+        }
+        if let Some(term) = &block.term {
+            term.for_each_operand(&mut |v| uses[v.index()] += 1);
+        }
+    }
+    let mut changed = false;
+    let nblocks = func.blocks.len();
+    for idx in 0..nblocks {
+        let block = Block::from_usize(idx);
+        let Some(Terminator::CondBr { cond, then_block, else_block, then_args, else_args }) = func.blocks[block].term.clone() else {
+            continue;
+        };
+        if then_block == else_block {
+            continue;
+        }
+        // Only the exit arm of a self-loop latch: the other arm
+        // loops back to this block, so the sunk computation runs
+        // once per loop exit instead of once per iteration.
+        // Sinkable arms on ordinary branches would only reshuffle
+        // block layout for no frequency win.
+        let arms: [(bool, Block, &smallvec::SmallVec<[Value; 4]>); 2] = [(true, then_block, &then_args), (false, else_block, &else_args)];
+        if !arms.iter().any(|(_, dest, _)| *dest == block) {
+            continue;
+        }
+        for (is_then, dest, args) in arms {
+            if dest == block {
+                continue;
+            }
+            if dest == block || dest == func.entry || func.blocks[dest].lpad.is_some() || args.is_empty() {
+                continue;
+            }
+            // Candidates: pure insts defined in `block` whose only
+            // use anywhere is this arm's argument list.
+            let mut candidate_insts: Vec<Inst> = Vec::new();
+            let mut is_candidate = |func: &Function, v: Value| -> Option<Inst> {
+                if uses[v.index()] != 1 {
+                    return None;
+                }
+                let Def::Inst(inst) = func.values[v].def else { return None };
+                if func.insts[inst].block != block || !func.insts[inst].kind.is_pure() {
+                    return None;
+                }
+                Some(inst)
+            };
+            for &arg in args.iter() {
+                if let Some(inst) = is_candidate(func, arg) {
+                    if !candidate_insts.contains(&inst) {
+                        candidate_insts.push(inst);
+                    }
+                }
+            }
+            if candidate_insts.is_empty() {
+                continue;
+            }
+            // A candidate may depend on another candidate defined
+            // later in the block only through SSA back-references,
+            // which cannot occur; block order is a valid schedule.
+            let edge = func.push_block(vec![]);
+            let mut map: std::collections::HashMap<Value, Value> = std::collections::HashMap::new();
+            for &inst in &func.blocks[block].insts.clone() {
+                if !candidate_insts.contains(&inst) {
+                    continue;
+                }
+                let data = func.insts[inst].clone();
+                let Some(old) = data.result else { continue };
+                let kind = remap_inst(&data.kind, |v| map.get(&v).copied().unwrap_or(v));
+                let new = push_mir_inst(func, edge, kind, func.values[old].ty.clone());
+                // push_mir_inst stamps no loc; keep the original.
+                let fresh = func.values[new].def.clone();
+                if let Def::Inst(fresh_inst) = fresh {
+                    func.insts[fresh_inst].loc = data.loc;
+                }
+                map.insert(old, new);
+            }
+            let new_args: smallvec::SmallVec<[Value; 4]> = args.iter().map(|&v| map.get(&v).copied().unwrap_or(v)).collect();
+            func.blocks[edge].term = Some(Terminator::Br { dest, args: new_args });
+            // The branching arm now enters the edge block with no
+            // arguments (it has no parameters); every other value
+            // it referenced still dominates the edge block.
+            if let Some(Terminator::CondBr { then_block, else_block, then_args, else_args, .. }) = &mut func.blocks[block].term {
+                if is_then {
+                    *then_block = edge;
+                    then_args.clear();
+                } else {
+                    *else_block = edge;
+                    else_args.clear();
+                }
+                let _ = cond;
+            }
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

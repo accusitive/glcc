@@ -326,6 +326,7 @@ impl TargetIsa for X64 {
                 | Op::ShlI
                 | Op::ShrI
                 | Op::SarI
+                | Op::RolI
                 | Op::ShlCl
                 | Op::ShrCl
                 | Op::SarCl
@@ -403,6 +404,7 @@ impl TargetIsa for X64 {
             K::PcRel32 => (object::elf::R_X86_64_PC32.0, true, 4),
             K::Plt32 => (object::elf::R_X86_64_PLT32.0, true, 4),
             K::GotTpOff => (object::elf::R_X86_64_GOTTPOFF.0, true, 4),
+            K::GotPcRel => (object::elf::R_X86_64_GOTPCREL.0, true, 4),
             K::Abs64 => (object::elf::R_X86_64_64.0, false, 8),
             K::Abs32 => (object::elf::R_X86_64_32.0, false, 4),
             K::Abs32S => (object::elf::R_X86_64_32S.0, false, 4),

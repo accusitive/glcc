@@ -645,7 +645,7 @@ fn emit_mem(f: &MFunction, inst: &MInst, out: &mut EncOut, opcode: &[u8], reg: u
                     if let Some(sym) = &m.sym {
                         let (pcrel, addend) = match sym.reloc {
                             crate::machine::RelocKind::SecRel32 => (false, sym.addend),
-                            crate::machine::RelocKind::PcRel32 | crate::machine::RelocKind::Plt32 | crate::machine::RelocKind::GotTpOff => (true, sym.addend - 4),
+                            crate::machine::RelocKind::PcRel32 | crate::machine::RelocKind::Plt32 | crate::machine::RelocKind::GotTpOff | crate::machine::RelocKind::GotPcRel => (true, sym.addend - 4),
                             kind => panic!("glcc native backend: {kind:?} field with a base on x86-64"),
                         };
                         out.relocs.push(RelocReq { at, size: 4, pcrel, addend, local: None, sym: sym.clone() });
@@ -672,7 +672,7 @@ fn emit_sym_disp(out: &mut EncOut, m: &crate::machine::MemOperand) {
         // `R_X86_64_GOTTPOFF` is PC-relative with the usual -4 addend;
         // the COFF SECREL field is section-relative, no adjustment.
         let (pcrel, addend) = match sym.reloc {
-            crate::machine::RelocKind::PcRel32 | crate::machine::RelocKind::Plt32 | crate::machine::RelocKind::GotTpOff => (true, -4),
+            crate::machine::RelocKind::PcRel32 | crate::machine::RelocKind::Plt32 | crate::machine::RelocKind::GotTpOff | crate::machine::RelocKind::GotPcRel => (true, -4),
             crate::machine::RelocKind::SecRel32 => (false, 0),
             crate::machine::RelocKind::Abs64 => panic!("glcc native backend: 64-bit absolute in a disp32 field"),
             // AArch64-only field shapes never reach the x86-64 encoder.

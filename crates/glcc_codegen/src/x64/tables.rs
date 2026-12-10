@@ -160,9 +160,12 @@ pub enum Op {
     MovGs58,
     /// `mov r, fs:0`: the ELF thread pointer.
     MovFs0,
+    /// Rotate left by an immediate (`rol`), used for the 16-bit
+    /// byte swap `BSWAP r16` cannot express.
+    RolI,
 }
 
-pub const OP_COUNT: u32 = Op::MovFs0 as u32 + 1;
+pub const OP_COUNT: u32 = Op::RolI as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -303,10 +306,14 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         // high-half scratch in RDX and pins the dividend in RAX; the
         // divide holds both with an early fixed use while writing the
         // result (RAX quotient / RDX remainder) at the late point.
-        spec("div.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg)], OpFlags::default()),   // DivQU
-        spec("div.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg)], OpFlags::default()),   // DivQS
-        spec("rem.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg)], OpFlags::default()),   // RemQU
-        spec("rem.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg)], OpFlags::default()),   // RemQS
+        // The trailing slot is the half the divide writes but this
+        // form does not return (remainder for div, quotient for
+        // rem): a throwaway def so the allocator reloads anything
+        // living in that register across the instruction.
+        spec("div.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RDX)))], OpFlags::default()),   // DivQU
+        spec("div.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RDX)))], OpFlags::default()),   // DivQS
+        spec("rem.q", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()),   // RemQU
+        spec("rem.s", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))), reg(false, Constraint::Reg), reg(true, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()),   // RemQS
         spec("cqo", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX)))], OpFlags::default()), // Cqo: scratch <- sext(rax)
         spec("xor.rdx", vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX)))], OpFlags::default()),  // XorRdx: scratch <- 0
         // SSE scalar float family. Load forms (F3/F2 0F 10) also cover
@@ -399,6 +406,7 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("xchg", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg), mem_slot()]), // Xchg
         plain("mov.gs58", vec![reg(true, Constraint::Reg)]),   // MovGs58
         plain("mov.fs0", vec![reg(true, Constraint::Reg)]),    // MovFs0
+        plain("rol.i", alu_i()),                               // RolI
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -673,5 +681,6 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
         Enc::LockRmPlain { opc: 0x87, opc8: 0x86, dir: Dir::ToRm, reg_slot: 1, rm_slot: 2 }, // Xchg
         Enc::SegSelf { seg: 0x65, disp: 0x58, reg_slot: 0 },                                // MovGs58
         Enc::SegSelf { seg: 0x64, disp: 0, reg_slot: 0 },                                   // MovFs0
+        Enc::ShiftI { digit: 0, rm_slot: 0, imm_slot: 2 },                                   // RolI
     ]
 });

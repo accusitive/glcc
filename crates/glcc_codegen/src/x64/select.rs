@@ -98,6 +98,17 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             sel.emit(MInst::new(op_id(Op::MovRR), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
             true
         }
+        // `BSWAP r16` (66 0F C8+r) does not swap the low word on
+        // x86 — it zeroes it — so the 16-bit byte swap is a rotate
+        // by 8, matching what GCC emits for `__builtin_bswap16`.
+        InstKind::Bswap(_) if result_width(mir, inst) == Width::W16 => {
+            let dst = result_vreg(sel, mir, inst);
+            let src = single_operand(sel, mir, inst);
+            let tmp = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::MovRR), Width::W16, smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Reg(Reg::V(src))]));
+            sel.emit(MInst::new(op_id(Op::RolI), Width::W16, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(tmp)), Operand::Imm(8)]));
+            true
+        }
         InstKind::Zext(_) => {
             let dst = result_vreg(sel, mir, inst);
             let src = single_operand(sel, mir, inst);

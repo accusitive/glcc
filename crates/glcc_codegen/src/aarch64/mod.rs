@@ -149,7 +149,7 @@ impl TargetIsa for A64 {
                 unreachable!("PowerPC relocation on aarch64")
             }
             K::Abs32S | K::Abs32NB => panic!("glcc native backend: aarch64 has no sign-extended or image-relative 32-bit absolute relocation"),
-            K::GotTpOff | K::SecRel32 => panic!("glcc native backend: x86-64 TLS relocation on aarch64"),
+            K::GotTpOff | K::SecRel32 | K::GotPcRel => panic!("glcc native backend: x86-64-only relocation on aarch64"),
         }
     }
 

@@ -69,6 +69,32 @@ pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTar
             }
         }
     }
+    // ELF PIC: an external data symbol may be interposed or defined
+    // in another shared object, so its address comes from its GOT
+    // slot instead of a plain RIP-relative reference (which the
+    // linker rejects for shared libraries against COPY symbols).
+    if sel.pic
+        && !sel.kernel_code_model
+        && !sel.isa.coff()
+        && let SymTarget::Global(g) = target
+        && sel.module.globals[g].external
+    {
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: None,
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: Some(SymOperand { target, reloc: crate::machine::RelocKind::GotPcRel, addend: 0 }),
+                })
+            ],
+        ));
+        return;
+    }
     // Function addresses use PLT32 like direct calls do: under PIE a
     // plain PC32 against an undefined function symbol (the linker does
     // not create a PLT entry for it) fails to link. The linker resolves

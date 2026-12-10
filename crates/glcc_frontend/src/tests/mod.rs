@@ -2634,6 +2634,18 @@ fn gnu_attribute_is_ignored() {
     let id = parse_decl(&mut parser);
     assert!(matches!(parser.sema.decls[id.0 as usize].ty, Ty::Func { .. }));
 
+    // An annotation before the first parameter's type is not an
+    // old-style identifier list (`__attribute__` is not a name).
+    let mut sema = Sema::leak_for_tests();
+    let mut interner = Interner::new();
+    let mut parser = test_parser(
+        "static int f(__attribute__ ((unused)) const int *p, int x) { return x; } int g(void) { return f(0, 3); }",
+        &mut sema,
+        &mut interner,
+    );
+    let tu = parser.parse_translation_unit();
+    assert_eq!(tu.external_declarations.len(), 2);
+
     // A prefix annotation on its own line, as in <X11/Xlib.h>.
     let mut sema = Sema::leak_for_tests();
     let mut interner = Interner::new();

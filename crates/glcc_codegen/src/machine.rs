@@ -176,6 +176,10 @@ pub enum RelocKind {
     /// GOT slot (ELF `R_X86_64_GOTTPOFF`): loading it yields the
     /// symbol's thread-pointer offset.
     GotTpOff,
+    /// 32-bit RIP-relative field naming a symbol's GOT slot (ELF
+    /// `R_X86_64_GOTPCREL`): loading it yields the symbol's address,
+    /// for external data in position-independent code.
+    GotPcRel,
     /// 32-bit section-relative field (COFF `IMAGE_REL_AMD64_SECREL`):
     /// the offset of a symbol within its section, as Windows native
     /// TLS addressing needs it.
