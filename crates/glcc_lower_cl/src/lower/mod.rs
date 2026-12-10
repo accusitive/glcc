@@ -160,6 +160,18 @@ pub(crate) fn lower_module_impl<M: Module>(
     define_func: &dyn Fn(&str) -> bool,
     define_data: &dyn Fn(&str) -> bool,
 ) -> (HashMap<mir::Func, FuncId>, Vec<NarrowReloc>) {
+    // Cranelift's object writer concatenates every function into a
+    // single `.text` section; there is no per-function section to
+    // honor. Fail loudly rather than silently emit the function
+    // into the wrong section (the native backend honors it).
+    for func in mir_module.funcs.iter() {
+        if let Some(section) = &func.section {
+            panic!(
+                "glcc cranelift backend: function {} has __attribute__((section(\"{section}\"))) which cranelift cannot honor; use -fbackend=native",
+                func.name
+            );
+        }
+    }
     let mut wrappers = Wrappers::default();
     let mut layouts = HashMap::new();
     for (id, func) in mir_module.funcs.iter_enumerated() {

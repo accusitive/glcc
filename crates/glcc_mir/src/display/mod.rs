@@ -369,12 +369,13 @@ fn provenance_suffix(func: &Function, module: &Module, values: &[crate::ir::Valu
 /// pass-materialized value carries its provenance after that.
 fn dump_function_inner(out: &mut String, func: &Function, module: Option<&Module>) -> fmt::Result {
     let personality = func.personality.map(|e| format!(" personality=e{}", e.index())).unwrap_or_default();
+    let section = func.section.as_ref().map(|s| format!(" section=\"{s}\"")).unwrap_or_default();
     if func.force_inline {
-        writeln!(out, "func @{} force_inline{personality}:", func.name)?;
+        writeln!(out, "func @{} force_inline{personality}{section}:", func.name)?;
     } else if func.inline {
-        writeln!(out, "func @{} inline{personality}:", func.name)?;
+        writeln!(out, "func @{} inline{personality}{section}:", func.name)?;
     } else {
-        writeln!(out, "func @{func_name}{personality}:", func_name = func.name)?;
+        writeln!(out, "func @{func_name}{personality}{section}:", func_name = func.name)?;
     }
     for (id, block) in func.blocks.iter_enumerated() {
         let params: Vec<_> = block.params.iter().map(|p| format!("{}:{}", val_name(func, *p), ty_str(&func.values[*p].ty))).collect();

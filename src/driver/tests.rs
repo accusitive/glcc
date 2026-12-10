@@ -553,7 +553,7 @@ fn kernel_code_model_uses_absolute_address_constants() {
         unsigned long text_addr(void) { return (unsigned long)_text; }
         int read_g(void) { return g; }
     "#;
-    let bytes = compile_source_with_model(src, Flavor::C, Target::LP64, false, false, true, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+    let bytes = compile_source_with_model(src, Flavor::C, Target::LP64, false, false, true, false, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
         .expect("compiles")
         .0;
     use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
@@ -576,6 +576,98 @@ fn kernel_code_model_uses_absolute_address_constants() {
     assert_eq!(text_reloc.size(), 32);
     let g_reloc = g_reloc.expect("g load relocation");
     assert_eq!(g_reloc.kind(), object::RelocationKind::Relative, "ordinary data access stays RIP-relative");
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn no_sse_suppresses_vectorized_stores() {
+    // `-mno-sse` (early-boot kernel code): SLP would turn the run of
+    // zero fields in this initializer into xmm broadcast stores,
+    // which fault before CR4.OSFXSR is set. With `no_sse` the
+    // vectorizers are off and the same TU stays in scalar stores.
+    let src = r#"
+        struct S { unsigned unused:16; unsigned nproc:8; unsigned apicid:8; unsigned x[8]; int cu_id; int a; int b; };
+        struct S g;
+        void f(void) {
+            const struct S d = { .cu_id = 0xff, .a = 0xffff, .b = 0xffff };
+            g = d;
+        }
+    "#;
+    let compile = |no_sse: bool| {
+        compile_source_with_model(src, Flavor::C, Target::LP64, false, false, true, no_sse, OptLevel::Size, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+            .expect("compiles")
+            .0
+    };
+    let has_sse_store = |bytes: &[u8]| {
+        use object::{Object as _, ObjectSection as _};
+        let obj = object::File::parse(bytes).expect("object parses");
+        let text = obj.section_by_name(".text").expect(".text section");
+        let code = text.data().expect("text bytes");
+        // movups store (0f 11) / pshufd (66 0f 70) / movd xmm (66 0f 6e).
+        code.windows(2).any(|w| w == [0x0f, 0x11])
+            || code.windows(3).any(|w| w == [0x66, 0x0f, 0x70] || w == [0x66, 0x0f, 0x6e])
+    };
+    assert!(has_sse_store(&compile(false)), "default build vectorizes the zero run");
+    assert!(!has_sse_store(&compile(true)), "-mno-sse build must not emit SSE stores");
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn return_of_second_param_moves_to_return_register() {
+    // Regression: returning a non-first parameter is a bare
+    // `ret %0` in MIR after Mem2Reg. The entry pin lands it in a
+    // vreg, RA pins that vreg to rax for the RET, and the copy
+    // forwarding pass then folded the resulting `mov %rax,%rsi`
+    // into the RET operand and deleted the move, returning
+    // whatever the caller left in rax.
+    let src = "int second_int(int x, int y) { return y; }";
+    let bytes = compile_source_with_model(src, Flavor::C, Target::LP64, false, false, false, false, OptLevel::Speed, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles")
+        .0;
+    use object::{Object as _, ObjectSection as _};
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let text = obj.section_by_name(".text").expect(".text section");
+    let code = text.data().expect("text bytes");
+    assert!(
+        code.windows(3).any(|w| w == [0x48, 0x89, 0xf0]),
+        "second_int must move %rsi to %rax before ret, got {code:02x?}"
+    );
+}
+
+#[cfg(feature = "native")]
+#[test]
+fn function_section_attribute_places_function() {
+    // `__attribute__((section(".init.text")))` on a function must
+    // land the body in that section (the kernel's __init path),
+    // while an unannotated function stays in `.text`.
+    let src = r#"
+        __attribute__((section(".init.text"))) int initfn(int x) { return x + 1; }
+        int normalfn(int x) { return x + 2; }
+        int caller(int x) { return initfn(x) + normalfn(x); }
+        char *__attribute__((section(".init.text"))) ptrfn(void) { return (char *)0; }
+        enum E { E0 };
+        enum E __attribute__((section(".init.text"))) enumfn(void) { return E0; }
+    "#;
+    let bytes = compile_source_with_model(src, Flavor::C, Target::LP64, false, false, false, false, OptLevel::Speed, false, LangOpts::default(), ErrorFormat::Human, Backend::Native)
+        .expect("compiles")
+        .0;
+    use object::{Object as _, ObjectSection as _, ObjectSymbol as _};
+    let obj = object::File::parse(&bytes[..]).expect("object parses");
+    let section_of = |name: &str| {
+        let sym = obj.symbols().find(|s| s.name().unwrap_or_default() == name).expect("symbol present");
+        let idx = sym.section_index().expect("defined symbol");
+        obj.section_by_index(idx).expect("section").name().expect("section name").to_string()
+    };
+    assert_eq!(section_of("initfn"), ".init.text");
+    assert_eq!(section_of("normalfn"), ".text");
+    assert_eq!(section_of("caller"), ".text");
+    // Attribute after the pointer star, and after an enum specifier:
+    // both are consumed by trailing-annotation skips on the way to
+    // the declarator and must still bind to the function.
+    assert_eq!(section_of("ptrfn"), ".init.text");
+    assert_eq!(section_of("enumfn"), ".init.text");
+    let init_text = obj.section_by_name(".init.text").expect(".init.text section");
+    assert!(!init_text.data().expect("section bytes").is_empty());
 }
 
 #[cfg(feature = "native")]
@@ -1412,7 +1504,7 @@ fn inline_asm_wrappers_become_assembler_text() {
 #[test]
 fn native_divide_sign_extends_narrow_operands() {
     let src = "int d10(int x) { return x / 10; }\nlong ds(short x) { return (long)x / 3; }\n";
-    let (mir, _) = lower_source_to_mir(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native, false).expect("lower");
+    let (mir, _) = lower_source_to_mir(src, Flavor::C, Target::LP64, OptLevel::None, false, LangOpts::default(), ErrorFormat::Human, Backend::Native, false, false).expect("lower");
     let out = glcc_codegen::emit_module(&mir, glcc_codegen::Arch::X86_64).expect("emit");
     // The divide always runs at 64 bits, so a narrow dividend must
     // be canonicalized first: without the movsxd, cqo consumes the

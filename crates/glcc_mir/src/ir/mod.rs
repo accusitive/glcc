@@ -888,6 +888,10 @@ pub struct Function {
     /// `__attribute__((noinline))`: the inline pass never inlines this
     /// function at its call sites.
     pub noinline: bool,
+    /// `__attribute__((section("name")))`: emit this function into
+    /// that section instead of `.text` (the kernel's `.init.text`).
+    /// Backends without per-function sections (Cranelift) reject it.
+    pub section: Option<String>,
     /// `__attribute__((naked))`: the body is a single basic-asm block and
     /// the backend emits no prologue, epilogue, or implicit return. Only
     /// backends that encode the asm in place (the native backend) lower
@@ -938,6 +942,7 @@ impl Function {
             inline: false,
             force_inline: false,
             noinline: false,
+            section: None,
             naked: false,
             returns_twice: false,
             coroutine: None,

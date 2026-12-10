@@ -226,6 +226,11 @@ pub struct Parser<'a, 'b> {
     /// (`int * __attribute__((weak)) f(void)`), applied to this
     /// declarator's binding.
     pub(crate) weak_annotation: bool,
+    /// A `section` attribute seen while skipping pointer-level
+    /// annotations (`char * __attribute__((section("…"))) f(void)`),
+    /// applied to this declarator's binding; same side channel as
+    /// `weak_annotation`.
+    pub(crate) section_annotation: Option<SymbolU32>,
     /// Nesting depth inside function prototype scopes
     /// (`parse_function_suffix` pushes one): `[*]` bounds are only
     /// legal here.
@@ -549,6 +554,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             function_name: None,
             naked_function: false,
             weak_annotation: false,
+            section_annotation: None,
             prototype_depth: 0,
             struct_depth: 0,
             pending_gotos: Vec::new(),
@@ -1326,10 +1332,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         if is_async && naked {
             return self.fail(def_span, "async function cannot be naked");
         }
-        let section = attrs.section.or(specifiers.attrs.section);
-        if section.is_some() && !naked {
-            self.warn(def_span, "attribute `section` on a function is ignored");
-        }
+        let section = attrs.section.or(self.section_annotation.take()).or(specifiers.attrs.section);
         let declared = self.sema.declare(
             symbol,
             Binding {
@@ -4305,10 +4308,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         {
             self.sema.structs[id.0 as usize].transparent_union = true;
         }
-        let section = suffix.section.or(specifiers.attrs.section);
-        if section.is_some() && kind == BindingKind::Func && !naked {
-            self.warn(span, "attribute `section` on a function is ignored");
-        }
+        let section = suffix.section.or(self.section_annotation.take()).or(specifiers.attrs.section);
         let declared = self.sema.declare(
             symbol,
             Binding {
@@ -4648,14 +4648,17 @@ impl<'a, 'b> Parser<'a, 'b> {
     pub fn parse_declarator(&mut self) -> Declarator {
         let start = self.mark();
         self.weak_annotation = false;
+        let inherited_section = self.section_annotation.take();
         // Annotations between the specifiers and the declarator
         // (`static int __attribute__((noinline)) f(void);` in sqlite):
         // every declarator position funnels through here.
         self.skip_gnu_suffixes();
         let pointer = self.parse_pointer();
         let pointer_weak = self.weak_annotation;
+        let pointer_section = inherited_section.or(self.section_annotation);
         let direct = self.parse_direct_declarator();
         self.weak_annotation = pointer_weak;
+        self.section_annotation = pointer_section;
         let span = self.span_since(start);
         Declarator { pointer, direct, span }
     }
@@ -5182,6 +5185,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         TypeSpecifier::Builtin(handle)
     }
     pub fn parse_declaration_specifiers(&mut self) -> DeclarationSpecifiers {
+        self.section_annotation = None;
         let start = self.mark();
         let mut ds = DeclarationSpecifiers::default();
         loop {
@@ -5588,7 +5592,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             None
         };
-        attrs.merge(self.parse_gnu_annotations());
+        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
         if !matches!(self.tokens.peek_val(), Some(Token::Punctuator(Punctuator::LBrace))) {
             // Anonymous types must carry a body to describe (C17 §6.7.2.3).
             let Some((tag, tag_span)) = tag else {
@@ -5612,7 +5616,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             None => self.sema.new_anonymous_struct(is_union, kw_span),
         };
-        attrs.merge(self.parse_gnu_annotations());
+        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
         self.expect_punct(Punctuator::LBrace);
         // The `#pragma pack` in effect at the opening brace applies to
         // the whole definition. Pragmas *inside* the body never reach
@@ -5627,7 +5631,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         // verified against GCC, these apply to the type even when a
         // declarator follows (only attributes *after* the declarator
         // belong to the declaration, which layout never sees).
-        attrs.merge(self.parse_gnu_annotations());
+        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
         self.check_struct_members_complete(is_union, &members);
         let completed = self.sema.complete_tag(id, members);
         self.unwrap_diag(completed);
@@ -5712,6 +5716,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         // `weak` still binds to the declarator being parsed.
         let attrs = self.parse_gnu_annotations();
         self.weak_annotation |= attrs.is_weak();
+        self.section_annotation = self.section_annotation.or(attrs.section);
     }
 
     /// Parse GNU annotations into decoded effects: `__attribute__`
@@ -6361,7 +6366,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             None
         };
-        attrs.merge(self.parse_gnu_annotations());
+        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
         // In a `_Generic` association the colon after `enum E` is the
         // association separator, not a fixed underlying type. A fixed
         // type always begins with a type-name token, so `enum E: 1`
@@ -6382,7 +6387,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         } else {
             None
         };
-        attrs.merge(self.parse_gnu_annotations());
+        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
         if !matches!(self.tokens.peek_val(), Some(Token::Punctuator(Punctuator::LBrace))) {
             // Anonymous types must carry a body to describe (C17 §6.7.2.3).
             let Some((tag, tag_span)) = tag else {
@@ -6412,7 +6417,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             None => self.sema.new_anonymous_enum(kw_span),
         };
-        attrs.merge(self.parse_gnu_annotations());
+        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
         self.expect_punct(Punctuator::LBrace);
         let (enumerators, repr, min_value, max_value) = self.parse_enumerator_list(fixed.as_ref());
         if !self.cancelled() {
@@ -6421,7 +6426,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         // Trailing attributes (`enum E {...} __attribute__((packed))`),
         // mirroring the struct specifier: they apply to the type even
         // when a declarator follows.
-        attrs.merge(self.parse_gnu_annotations());
+        { let trailing = self.parse_gnu_annotations(); self.section_annotation = self.section_annotation.or(trailing.section); attrs.merge(trailing); }
         // GNU packed enums shrink below the C23 ladder to the smallest
         // type holding every value (verified against GCC: unsigned when
         // every value is non-negative, signed otherwise). A fixed

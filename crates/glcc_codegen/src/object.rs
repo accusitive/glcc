@@ -126,6 +126,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
     let mut global_syms: Vec<Option<usize>> = vec![None; mir.globals.len()];
     let mut extern_syms: Vec<Option<usize>> = vec![None; mir.externs.len()];
     let mut func_text_offset: Vec<Option<u32>> = vec![None; mir.funcs.len()];
+    let mut func_sections: Vec<Option<usize>> = vec![None; mir.funcs.len()];
     let mut named_syms: NamedSyms = NamedSyms::new();
     let (data_reloc64, data_reloc32) = isa.data_relocs();
     let descriptors = isa.function_descriptors();
@@ -191,16 +192,22 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
         } else {
             Some(lower_function(isa, mir, fi, f, kernel_code_model, pic))
         };
+        let sect = match &f.section {
+            Some(name) => ensure_section(&mut asm, name, SectionFlags::Text),
+            None => 0,
+        };
+        asm.sections[sect].align = asm.sections[sect].align.max(16);
+        func_sections[fi.index()] = Some(sect);
         let Some(mf) = lowered else {
             let sym = func_syms[fi.index()].expect("function symbol");
-            let start = asm.sections[0].data.len() as u32;
+            let start = asm.sections[sect].data.len() as u32;
             func_text_offset[fi.index()] = Some(start);
             if isa.big_endian() {
-                asm.sections[0].data.extend_from_slice(&[0x7F, 0xE0, 0x00, 0x08]); // trap
+                asm.sections[sect].data.extend_from_slice(&[0x7F, 0xE0, 0x00, 0x08]); // trap
             } else {
-                asm.sections[0].data.push(0xCC); // int3 stub
+                asm.sections[sect].data.push(0xCC); // int3 stub
             }
-            define_function(&mut asm, sym, func_code_syms[fi.index()], start, descriptors, data_reloc64, data_reloc32, isa.descriptor_bytes());
+            define_function(&mut asm, sym, func_code_syms[fi.index()], sect, start, descriptors, data_reloc64, data_reloc32, isa.descriptor_bytes());
             continue;
         };
         if want_asm {
@@ -210,8 +217,8 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
         // Functions start 16-byte aligned so the per-loop padding in
         // `encode_function` (offsets relative to the function) is
         // also absolute alignment in the section.
-        pad_nops(&mut asm.sections[0].data, isa);
-        let start = asm.sections[0].data.len() as u32;
+        pad_nops(&mut asm.sections[sect].data, isa);
+        let start = asm.sections[sect].data.len() as u32;
         func_text_offset[fi.index()] = Some(start);
         let mut tb = TextBuilder::new();
         encode_function(isa, &mf, &mut tb);
@@ -220,8 +227,10 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             isa,
             &mut tb,
             &mut asm,
+            sect,
             start,
             &func_text_offset,
+            &func_sections,
             &func_syms,
             &func_code_syms,
             &global_syms,
@@ -231,9 +240,9 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             mir,
             f.weak,
         );
-        asm.sections[0].data.extend_from_slice(&tb.text);
+        asm.sections[sect].data.extend_from_slice(&tb.text);
         asm.relocs.append(&mut tb.out_relocs);
-        define_function(&mut asm, sym, func_code_syms[fi.index()], start, descriptors, data_reloc64, data_reloc32, isa.descriptor_bytes());
+        define_function(&mut asm, sym, func_code_syms[fi.index()], sect, start, descriptors, data_reloc64, data_reloc32, isa.descriptor_bytes());
         if let Some(debug) = &mut debug_info {
             crate::debug::collect_function(debug, f, &mf, mir, tb.text.len() as u32, &tb.srclocs);
         }
@@ -257,6 +266,7 @@ pub fn emit(mir: &glcc_mir::Module, isa: &'static dyn TargetIsa, debug: bool, ke
             }
         });
         frames.push(crate::eh::FuncFrame {
+            sect,
             start,
             len: tb.text.len() as u32,
             saved: mf.frame.saved_regs.iter().map(|p| p.hw).collect(),
@@ -499,8 +509,10 @@ fn resolve_function_refs(
     isa: &'static dyn TargetIsa,
     tb: &mut TextBuilder,
     asm: &mut AsmModule,
+    func_sect: usize,
     func_start: u32,
     func_text_offset: &[Option<u32>],
+    func_sections: &[Option<usize>],
     func_syms: &[Option<usize>],
     func_code_syms: &[Option<usize>],
     global_syms: &[Option<usize>],
@@ -601,7 +613,7 @@ fn resolve_function_refs(
             let s = &mut asm.symbols[si];
             s.defined = true;
             s.extern_ = false;
-            s.sect = Some(0);
+            s.sect = Some(func_sect);
             s.value = func_start as i64 + *offset as i64;
             s.weak |= sym.weak;
             continue;
@@ -619,7 +631,7 @@ fn resolve_function_refs(
             vis: 0,
             common: None,
             tls: false,
-            sect: Some(0),
+            sect: Some(func_sect),
             value: func_start as i64 + *offset as i64,
             alias_of: None,
         });
@@ -627,11 +639,13 @@ fn resolve_function_refs(
     for (field_off, req, side_ref) in &tb.relocs {
         if let Some((section, label)) = &req.local {
             let (r_type, pcrel, size) = isa.reloc(req.sym.reloc);
-            // The field lives in the function's own `.text`.
+            // The field lives in the function's own text section:
+            // `.text` names the enclosing function here, whatever
+            // section (`__attribute__((section(...)))`) it landed in.
             let (target_sect, addend) = if section == ".text" {
                 let inst_start = *field_off as i64 - req.at as i64;
                 (
-                    ensure_section(asm, ".text", SectionFlags::Text),
+                    func_sect,
                     func_start as i64 + inst_start + *label + req.addend,
                 )
             } else {
@@ -643,7 +657,7 @@ fn resolve_function_refs(
             };
             let field_va = (func_start + *field_off) as i64 + pair_adjust(isa, req.sym.reloc);
             tb.out_relocs.push(Reloc {
-                section: 0,
+                section: func_sect,
                 offset: field_va,
                 size,
                 pcrel,
@@ -652,7 +666,7 @@ fn resolve_function_refs(
                 r_type,
                 elf_type: 0,
             });
-            push_pair(&mut tb.out_relocs, isa, req.sym.reloc, Reloc { section: 0, offset: field_va, size, pcrel, addend, target: RelocTarget::Section(target_sect), r_type, elf_type: 0 });
+            push_pair(&mut tb.out_relocs, isa, req.sym.reloc, Reloc { section: func_sect, offset: field_va, size, pcrel, addend, target: RelocTarget::Section(target_sect), r_type, elf_type: 0 });
             continue;
         }
         // Descriptor targets (ELFv1/PPC64, PS3): branch fields name
@@ -689,7 +703,7 @@ fn resolve_function_refs(
                 // Only branch-style fields (rel32, imm26) patch in
                 // place: address-taking fields (aarch64's adrp/add
                 // pair) resolve through their own relocations below.
-                let defined = !mir.funcs[*f].weak && !func_weak && func_text_offset[f.index()].is_some();
+                let defined = !mir.funcs[*f].weak && !func_weak && func_text_offset[f.index()].is_some() && func_sections[f.index()] == Some(func_sect);
                 if defined && branch_field {
                     let value = func_text_offset[f.index()].unwrap() as i64 - func_start as i64 - *field_off as i64 - 4;
                     isa.patch_branch_field(&mut tb.text, *field_off, value);
@@ -714,7 +728,7 @@ fn resolve_function_refs(
         let (r_type, pcrel, size) = isa.reloc(req.sym.reloc);
         let field_va = (func_start + *field_off) as i64 + pair_adjust(isa, req.sym.reloc);
         tb.out_relocs.push(Reloc {
-            section: 0,
+            section: func_sect,
             offset: field_va,
             size,
             pcrel,
@@ -723,7 +737,7 @@ fn resolve_function_refs(
             r_type,
             elf_type: 0,
         });
-        push_pair(&mut tb.out_relocs, isa, req.sym.reloc, Reloc { section: 0, offset: field_va, size, pcrel, addend: req.addend, target: RelocTarget::Abs, r_type, elf_type: 0 });
+        push_pair(&mut tb.out_relocs, isa, req.sym.reloc, Reloc { section: func_sect, offset: field_va, size, pcrel, addend: req.addend, target: RelocTarget::Abs, r_type, elf_type: 0 });
     }
     // Inline-asm side sections: relocate fields that live in those
     // sections. Fragment-local targets are rebased to their output
@@ -731,7 +745,7 @@ fn resolve_function_refs(
     for (side_idx, (side, (idx, base))) in tb.sides.iter().zip(&side_layout).enumerate() {
         for (rel, symop) in &side.relocs {
             let (target, addend) = if let Some((section, label)) = &rel.local {
-                let target_idx = ensure_section(asm, section, side_flags(section));
+                let target_idx = if section == ".text" { func_sect } else { ensure_section(asm, section, side_flags(section)) };
                 let target_base = if section == ".text" {
                     func_start as i64
                 } else {
@@ -800,16 +814,16 @@ fn resolve_function_refs(
 /// symbol is the local-entry name (`.<name>`, matching the bind of
 /// the descriptor symbol, as ppu-lv2 emits it); callers that take its
 /// address see the descriptor, while direct calls patch to the code.
-fn define_function(asm: &mut AsmModule, sym: usize, code_symbol: Option<usize>, start: u32, descriptors: bool, r_type64: u32, r_type32: u32, descriptor_bytes: u32) {
+fn define_function(asm: &mut AsmModule, sym: usize, code_symbol: Option<usize>, sect: usize, start: u32, descriptors: bool, r_type64: u32, r_type32: u32, descriptor_bytes: u32) {
     if !descriptors {
         asm.symbols[sym].defined = true;
-        asm.symbols[sym].sect = Some(0);
+        asm.symbols[sym].sect = Some(sect);
         asm.symbols[sym].value = start as i64;
         return;
     }
     let code_symbol = code_symbol.expect("function code symbol");
     asm.symbols[code_symbol].defined = true;
-    asm.symbols[code_symbol].sect = Some(0);
+    asm.symbols[code_symbol].sect = Some(sect);
     asm.symbols[code_symbol].value = start as i64;
     let opd = ensure_section(asm, ".opd", SectionFlags::Data);
     asm.sections[opd].align = if descriptor_bytes == 8 { 4 } else { 8 };

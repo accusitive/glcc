@@ -257,11 +257,11 @@ pub struct Binding {
     /// gcc); without one the type's alignment applies. `__alignof__(f)`
     /// reports it for functions (1 without one, like GCC).
     pub align: Option<u64>,
-    /// `__attribute__((section("name")))`: emit the object (or a naked
+    /// `__attribute__((section("name")))`: emit the object (or
     /// function) into that section instead of `.data`/`.bss`/`.text`.
-    /// Merged with first-wins across declarations. Functions with a
-    /// compiler-generated body cannot honor it (the object writer has
-    /// no per-function section), which the parser warns about.
+    /// Merged with first-wins across declarations. The MIR lowering
+    /// copies it onto the function; the native backend honors it and
+    /// the Cranelift backend panics (it has no per-function section).
     pub section: Option<SymbolU32>,
     /// `__asm__("name")` on a declarator (GNU asm labels): the printed
     /// symbol name, while the C spelling stays the declaration's lookup

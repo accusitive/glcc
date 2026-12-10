@@ -618,6 +618,7 @@ fn parse_func_decl(builder: &mut ModuleBuilder, names: &mut Names, c: &mut Curso
     let mut inline = false;
     let mut force_inline = false;
     let mut personality: Option<Extern> = None;
+    let mut section: Option<String> = None;
     loop {
         let flag = c.peek_word().map(str::to_string);
         match flag.as_deref() {
@@ -644,6 +645,10 @@ fn parse_func_decl(builder: &mut ModuleBuilder, names: &mut Names, c: &mut Curso
         }
     }
     let sig = parse_sig(c)?;
+    if c.eat_word("section") {
+        c.expect_punct('=')?;
+        section = Some(c.string()?);
+    }
     if c.eat_word("personality") {
         c.expect_punct('=')?;
         let word = c.word()?;
@@ -666,6 +671,7 @@ fn parse_func_decl(builder: &mut ModuleBuilder, names: &mut Names, c: &mut Curso
     func.weak = weak;
     func.inline = inline;
     func.force_inline = force_inline;
+    func.section = section;
     func.personality = personality;
     names.funcs.insert(name.to_string(), id);
     Ok(id)

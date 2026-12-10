@@ -444,3 +444,16 @@ fn inline_asm_parses_constant_operand_as_literal() {
     assert!(dumped.contains("[\"r\" i64 %0, \"i\" i64 7]"), "{dumped}");
     asm_text_round_trip(func);
 }
+
+#[test]
+fn function_section_parses_and_displays() {
+    let text = ".func @g sig=(i64) -> i64 section=\".init.text\"\n\
+                .params %0:i64\n\
+                b0:\n\
+                \x20 ret %0\n";
+    let module = crate::parse::parse_module(text).expect("parse sectioned func");
+    let func = &module.funcs[crate::ir::Func::from_usize(0)];
+    assert_eq!(func.section.as_deref(), Some(".init.text"));
+    let dumped = dump_module(&module);
+    assert!(dumped.contains("section=\".init.text\""), "{dumped}");
+}

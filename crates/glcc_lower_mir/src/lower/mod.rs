@@ -356,6 +356,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
                     module.module.funcs[fid].weak = binding.weak;
                     module.module.funcs[fid].inline = binding.inline;
                     module.module.funcs[fid].force_inline = binding.forceinline;
+                    module.module.funcs[fid].section = binding.section.map(|s| lx.interner.resolve(s).expect("section name symbol").to_string());
                     // An async definition's body is a coroutine over
                     // its declared result; `LowerCoroutines` splits it
                     // after lowering (see `Function::coroutine`).
@@ -481,6 +482,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
                     func.local = binding.linkage == fe::sema::Linkage::Internal;
                     func.weak = binding.weak;
                     func.naked = true;
+                    func.section = binding.section.map(|s| lx.interner.resolve(s).expect("section name symbol").to_string());
                     lx.lower_naked_function(&mut func, *id);
                     module.module.funcs[funcs[id]] = func;
                 }
@@ -506,6 +508,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
                 func.inline = binding.inline;
                 func.force_inline = binding.forceinline;
                 func.noinline = binding.noinline;
+                func.section = binding.section.map(|s| lx.interner.resolve(s).expect("section name symbol").to_string());
                 // The fresh `Function` replaces the predeclared shell,
                 // so facts recorded at declaration time ride along: an
                 // async body lowers as a coroutine over its declared
@@ -567,6 +570,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
             func.inline = binding.inline;
             func.force_inline = binding.forceinline;
             func.noinline = binding.noinline;
+            func.section = binding.section.map(|s| lx.interner.resolve(s).expect("section name symbol").to_string());
             func.coroutine = module.module.funcs[fid].coroutine.clone();
             let mut frame = Frame::new();
             // Map the declaration before lowering so the body's own
@@ -620,6 +624,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
         let (mut func, entry) = mir::Function::new(&name, sig.clone());
         func.local = binding.linkage == fe::sema::Linkage::Internal;
         func.weak = binding.weak;
+        func.section = binding.section.map(|s| lx.interner.resolve(s).expect("section name symbol").to_string());
         let params: Vec<mir::Value> = sig
             .params
             .iter()

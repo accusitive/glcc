@@ -20,7 +20,10 @@ use crate::machine::RelocKind;
 
 /// One function's encoded extent and unwind shape.
 pub(crate) struct FuncFrame {
-    /// Function-relative start within `.text`.
+    /// Section holding the function (`.text`, or its
+    /// `__attribute__((section(...)))` section).
+    pub sect: usize,
+    /// Function start offset within that section.
     pub start: u32,
     pub len: u32,
     /// Callee-saved registers in push order, as DWARF register numbers.
@@ -325,7 +328,7 @@ pub(crate) fn emit(
         // Windows uses SEH `.pdata`/`.xdata`, emitted below.
         return emit_seh(asm, isa, mir, global_syms, frames);
     }
-    let text_section = ensure_section(asm, ".text", SectionFlags::Text, 16);
+    let _text_section = ensure_section(asm, ".text", SectionFlags::Text, 16);
     let lsda_section = ensure_section(asm, ".gcc_except_table", SectionFlags::Rodata, 4);
     let mut dwref_section: Option<usize> = None;
     let mut dwref_cache: HashMap<String, usize> = HashMap::new();
@@ -401,7 +404,7 @@ pub(crate) fn emit(
             size,
             pcrel,
             addend: frame.start as i64,
-            target: RelocTarget::Section(text_section),
+            target: RelocTarget::Section(frame.sect),
             r_type,
             elf_type: 0,
         });
@@ -481,7 +484,7 @@ fn emit_seh(
     global_syms: &[Option<usize>],
     frames: &mut [FuncFrame],
 ) -> Result<(), String> {
-    let text_section = ensure_section(asm, ".text", SectionFlags::Text, 16);
+    let _text_section = ensure_section(asm, ".text", SectionFlags::Text, 16);
     let pdata_section = ensure_section(asm, ".pdata", SectionFlags::Rodata, 4);
     let xdata_section = ensure_section(asm, ".xdata", SectionFlags::Rodata, 4);
     let mut dwref_section: Option<usize> = None;
@@ -595,8 +598,8 @@ fn emit_seh(
         let entry = pdata.len();
         pdata.extend_from_slice(&[0u8; 12]);
         for (field, target, addend) in [
-            (0, text_section, frame.start as i64),
-            (4, text_section, (frame.start + frame.len) as i64),
+            (0, frame.sect, frame.start as i64),
+            (4, frame.sect, (frame.start + frame.len) as i64),
             (8, xdata_section, info_off as i64),
         ] {
             prelocs.push(Reloc {

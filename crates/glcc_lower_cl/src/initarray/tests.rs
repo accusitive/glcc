@@ -38,6 +38,17 @@ fn ctor(module: &mut mir::Module, name: &str) -> mir::Func {
 }
 
 #[test]
+#[should_panic(expected = "glcc cranelift backend: function __sti_first has")]
+fn sectioned_function_is_rejected() {
+    // Cranelift has no per-function section: the stub must fail
+    // loudly instead of emitting the function into `.text`.
+    let mut module = mir::Module::new();
+    let only = ctor(&mut module, "__sti_first");
+    module.funcs[only].section = Some(".init.text".to_string());
+    let _ = build_product(&module);
+}
+
+#[test]
 fn emits_relocated_entries_in_order() {
     let mut module = mir::Module::new();
     let first = ctor(&mut module, "__sti_first");
