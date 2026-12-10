@@ -241,6 +241,14 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
             let lanes: Vec<String> = lanes.iter().map(|l| l.to_string()).collect();
             format!("shufflevector {}, {} [{}]", val_name(func, *lhs), val_name(func, *rhs), lanes.join(","))
         }
+        InstKind::Sssea { op, lhs, rhs, imm } => {
+            let name = format!("sssea.{}", op.name());
+            match (op, rhs) {
+                (crate::ir::SsseaOp::AlignR, Some(rhs)) => format!("{name} {}, {}, {imm}", val_name(func, *lhs), val_name(func, *rhs)),
+                (_, Some(rhs)) => format!("{name} {}, {}", val_name(func, *lhs), val_name(func, *rhs)),
+                (_, None) => format!("{name} {}", val_name(func, *lhs)),
+            }
+        }
         InstKind::SampleImage { image, coord } => {
             format!("sampleimage {}, {}", val_name(func, *image), val_name(func, *coord))
         }

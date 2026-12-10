@@ -128,6 +128,24 @@ pub enum Op {
     PXor,
     PMulLW,
     PMulUDQ,
+    /// SSSE3 packed-integer operations (0F38/0F3A escapes), selected
+    /// from MIR `Sssea` instructions.
+    PShufB,
+    PSignB,
+    PSignW,
+    PSignD,
+    PAbsB,
+    PAbsW,
+    PAbsD,
+    PHAddW,
+    PHAddD,
+    PHAddSW,
+    PHSubW,
+    PHSubD,
+    PHSubSW,
+    PMaddUBSW,
+    PMulHRSW,
+    PAlignR,
     /// Broadcast lane 0 of the source into all four 32-bit lanes.
     PShufD,
     /// In-place lane interleaves used to broadcast a scalar.
@@ -487,44 +505,60 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
                 mem_slot(),
             ],
         ), // Cmpxchg
-        plain("movups.l", vec![vreg(true, Constraint::Reg), vslot()]),                                  // MovupsL
-        plain("movups.s", vec![vreg(false, Constraint::Reg), vslot()]),                                 // MovupsS
-        plain("addps", f2addr()),                                                                       // AddPS
-        plain("addpd", f2addr()),                                                                       // AddPD
-        plain("subps", f2addr()),                                                                       // SubPS
-        plain("subpd", f2addr()),                                                                       // SubPD
-        plain("mulps", f2addr()),                                                                       // MulPS
-        plain("mulpd", f2addr()),                                                                       // MulPD
-        plain("divps", f2addr()),                                                                       // DivPS
-        plain("divpd", f2addr()),                                                                       // DivPD
-        plain("paddb", f2addr()),                                                                       // PAddB
-        plain("paddw", f2addr()),                                                                       // PAddW
-        plain("paddd", f2addr()),                                                                       // PAddD
-        plain("paddq", f2addr()),                                                                       // PAddQ
-        plain("psubb", f2addr()),                                                                       // PSubB
-        plain("psubw", f2addr()),                                                                       // PSubW
-        plain("psubd", f2addr()),                                                                       // PSubD
-        plain("psubq", f2addr()),                                                                       // PSubQ
-        plain("pand", f2addr()),                                                                        // PAnd
-        plain("por", f2addr()),                                                                         // POr
-        plain("pxor", f2addr()),                                                                        // PXor
-        plain("pmullw", f2addr()),                                                                      // PMulLW
-        plain("pmuludq", f2addr()),                                                                     // PMulUDQ
-        plain("pshufd", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]),              // PShufD
-        plain("punpcklbw", f2addr()),                                                                   // PUnpckLBW
-        plain("punpcklwd", f2addr()),                                                                   // PUnpckLWD
-        plain("punpckldq", f2addr()),                                                                   // PUnpckLDQ
-        plain("punpcklqdq", f2addr()),                                                                  // PUnpckLQDQ
-        plain("psllw.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),        // PSllWImm
-        plain("pslld.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),        // PSllDImm
-        plain("psllq.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),        // PSllQImm
-        plain("psllw", f2addr()),                                                                       // PSllW
-        plain("pslld", f2addr()),                                                                       // PSllD
-        plain("psllq", f2addr()),                                                                       // PSllQ
-        plain("pcmpeqd", f2addr()),                                                                     // PCmpEqD
-        plain("cmpps", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // CmpPS
-        plain("cmppd", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // CmpPD
-        plain("xor.self", vec![reg(true, Constraint::Reg)]),                                            // XorSelf
+        plain("movups.l", vec![vreg(true, Constraint::Reg), vslot()]),                                    // MovupsL
+        plain("movups.s", vec![vreg(false, Constraint::Reg), vslot()]),                                   // MovupsS
+        plain("addps", f2addr()),                                                                         // AddPS
+        plain("addpd", f2addr()),                                                                         // AddPD
+        plain("subps", f2addr()),                                                                         // SubPS
+        plain("subpd", f2addr()),                                                                         // SubPD
+        plain("mulps", f2addr()),                                                                         // MulPS
+        plain("mulpd", f2addr()),                                                                         // MulPD
+        plain("divps", f2addr()),                                                                         // DivPS
+        plain("divpd", f2addr()),                                                                         // DivPD
+        plain("paddb", f2addr()),                                                                         // PAddB
+        plain("paddw", f2addr()),                                                                         // PAddW
+        plain("paddd", f2addr()),                                                                         // PAddD
+        plain("paddq", f2addr()),                                                                         // PAddQ
+        plain("psubb", f2addr()),                                                                         // PSubB
+        plain("psubw", f2addr()),                                                                         // PSubW
+        plain("psubd", f2addr()),                                                                         // PSubD
+        plain("psubq", f2addr()),                                                                         // PSubQ
+        plain("pand", f2addr()),                                                                          // PAnd
+        plain("por", f2addr()),                                                                           // POr
+        plain("pxor", f2addr()),                                                                          // PXor
+        plain("pmullw", f2addr()),                                                                        // PMulLW
+        plain("pmuludq", f2addr()),                                                                       // PMulUDQ
+        plain("pshufb", f2addr()),                                                                        // PShufB
+        plain("psignb", f2addr()),                                                                        // PSignB
+        plain("psignw", f2addr()),                                                                        // PSignW
+        plain("psignd", f2addr()),                                                                        // PSignD
+        plain("pabsb", vec![vreg(true, Constraint::Reg), vslot()]),                                       // PAbsB
+        plain("pabsw", vec![vreg(true, Constraint::Reg), vslot()]),                                       // PAbsW
+        plain("pabsd", vec![vreg(true, Constraint::Reg), vslot()]),                                       // PAbsD
+        plain("phaddw", f2addr()),                                                                        // PHAddW
+        plain("phaddd", f2addr()),                                                                        // PHAddD
+        plain("phaddsw", f2addr()),                                                                       // PHAddSW
+        plain("phsubw", f2addr()),                                                                        // PHSubW
+        plain("phsubd", f2addr()),                                                                        // PHSubD
+        plain("phsubsw", f2addr()),                                                                       // PHSubSW
+        plain("pmaddubsw", f2addr()),                                                                     // PMaddUBSW
+        plain("pmulhrsw", f2addr()),                                                                      // PMulHRSW
+        plain("palignr", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // PAlignR
+        plain("pshufd", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]),                // PShufD
+        plain("punpcklbw", f2addr()),                                                                     // PUnpckLBW
+        plain("punpcklwd", f2addr()),                                                                     // PUnpckLWD
+        plain("punpckldq", f2addr()),                                                                     // PUnpckLDQ
+        plain("punpcklqdq", f2addr()),                                                                    // PUnpckLQDQ
+        plain("psllw.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),          // PSllWImm
+        plain("pslld.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),          // PSllDImm
+        plain("psllq.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),          // PSllQImm
+        plain("psllw", f2addr()),                                                                         // PSllW
+        plain("pslld", f2addr()),                                                                         // PSllD
+        plain("psllq", f2addr()),                                                                         // PSllQ
+        plain("pcmpeqd", f2addr()),                                                                       // PCmpEqD
+        plain("cmpps", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]),   // CmpPS
+        plain("cmppd", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]),   // CmpPD
+        plain("xor.self", vec![reg(true, Constraint::Reg)]),                                              // XorSelf
         // XCHG with a memory operand is implicitly locked; the LOCK
         // prefix stated explicitly is harmless and keeps one shape.
         plain("xchg", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg), mem_slot()]), // Xchg
@@ -1373,6 +1407,134 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             reg_slot: 0,
             rm_slot: 2,
         }, // PMulUDQ
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x00,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PShufB
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x08,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSignB
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x09,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSignW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x0A,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSignD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x1C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PAbsB
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x1D,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PAbsW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x1E,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PAbsD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x01,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PHAddW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x02,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PHAddD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x03,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PHAddSW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x05,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PHSubW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x06,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PHSubD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x07,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PHSubSW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x04,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMaddUBSW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x0B,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMulHRSW
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x0F,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // PAlignR
         Enc::SseImm {
             prefix: 0x66,
             opc: 0x70,

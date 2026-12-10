@@ -1,7 +1,12 @@
-//! SSSE3 packed-integer operations (128-bit and MMX forms alike):
-//! lane compositions over staged operands in pure MIR, like the SSE2
-//! integer lanes. Operands stage through scratch slots and lanes load
-//! at the width the operation names, whatever the operand spelling.
+//! SSSE3 packed-integer operations (128-bit and MMX forms alike).
+//! The 128-bit forms lower to one [`mir::InstKind::Sssea`] each,
+//! which x86 backends instruction-select to the real SSSE3 opcode
+//! (other targets reject the operation, as GCC rejects these
+//! builtins there); the MMX forms (8-byte images) use lane
+//! compositions over staged operands in pure MIR, like the SSE2
+//! integer lanes. Operands stage through scratch slots and lanes
+//! load at the width the operation names, whatever the operand
+//! spelling.
 
 use super::super::*;
 
@@ -35,8 +40,63 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         self.lane_widen(func, frame, x, signed)
     }
 
+    /// Lower one SSSE3 operation: a dedicated MIR op for the 128-bit
+    /// forms (x86 backends instruction-select it; other targets
+    /// reject it), the scalar lane expansion for the MMX forms.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn lower_ia32_ssse3(
+        &self,
+        module: &mut mir::ModuleBuilder,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        funcs: &HashMap<fe::sema::DeclId, mir::Func>,
+        externs: &HashMap<fe::sema::DeclId, mir::Extern>,
+        globals: &HashMap<fe::sema::DeclId, mir::Global>,
+        op: &fe::check::Ia32Op,
+        args: &[fe::check::CheckedExpr],
+        fe_ty: &fe::parse::Ty,
+    ) -> mir::Value {
+        let vec_ty = lower_ty(fe_ty, self.sema, self.interner);
+        if !matches!(vec_ty, mir::Ty::Vector { .. }) {
+            return self.lower_ia32_ssse3_scalar(module, func, frame, funcs, externs, globals, op, args, fe_ty);
+        }
+        let sop = match op {
+            fe::check::Ia32Op::SsseaHBin { add: true, sat: false } => mir::SsseaOp::HAdd,
+            fe::check::Ia32Op::SsseaHBin { add: true, sat: true } => mir::SsseaOp::HAddSat,
+            fe::check::Ia32Op::SsseaHBin { add: false, sat: false } => mir::SsseaOp::HSub,
+            fe::check::Ia32Op::SsseaHBin { add: false, sat: true } => mir::SsseaOp::HSubSat,
+            fe::check::Ia32Op::SsseaMaddUbsw => mir::SsseaOp::MaddUbs,
+            fe::check::Ia32Op::SsseaMulHrsw => mir::SsseaOp::MulHrs,
+            fe::check::Ia32Op::SsseaShufB => mir::SsseaOp::ShufB,
+            fe::check::Ia32Op::SsseaSign => mir::SsseaOp::Sign,
+            fe::check::Ia32Op::SsseaAlignR => mir::SsseaOp::AlignR,
+            fe::check::Ia32Op::SsseaAbs => mir::SsseaOp::Abs,
+            _ => unreachable!("ssse3 ia32 operation routed to the wrong family"),
+        };
+        let imm = if matches!(sop, mir::SsseaOp::AlignR) {
+            match fe::eval::eval_const(&args[2], self.sema, self.interner) {
+                Some(fe::eval::Value::Int(n)) => n,
+                _ => panic!("palignr bit count must be a constant"),
+            }
+        } else {
+            0
+        };
+        if matches!(sop, mir::SsseaOp::AlignR) && (imm < 0 || imm / 8 >= 32) {
+            let zero = self.iconst(func, 128, 0);
+            return self.emit(func, frame, mir::InstKind::Bitcast(zero), vec_ty);
+        }
+        let lhs = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
+        let rhs = if args.len() > 1 && !matches!(sop, mir::SsseaOp::Abs) {
+            Some(self.expr_value(module, func, frame, funcs, externs, globals, &args[1]))
+        } else {
+            None
+        };
+        let imm = u32::try_from(imm).unwrap_or(0);
+        self.emit(func, frame, mir::InstKind::Sssea { op: sop, lhs, rhs, imm }, vec_ty)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn lower_ia32_ssse3_scalar(
         &self,
         module: &mut mir::ModuleBuilder,
         func: &mut mir::Function,

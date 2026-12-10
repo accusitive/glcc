@@ -328,6 +328,19 @@ pub enum InstKind {
         rhs: Value,
         lanes: SmallVec<[u8; 8]>,
     },
+    /// One SSSE3 packed-integer instruction over 128-bit vectors
+    /// (`phaddw`, `pmaddubsw`, `pshufb`, `palignr`, ...): the x86
+    /// intrinsics behind `<tmmintrin.h>`. Lane width and count come
+    /// from the operand/result vector types; `imm` is the palignr
+    /// bit count (0 for the other operations). Unary operations
+    /// (`Abs`, `Sign`) carry no `rhs`. Backends without an SSSE3
+    /// lowering expand it as lane compositions.
+    Sssea {
+        op: SsseaOp,
+        lhs: Value,
+        rhs: Option<Value>,
+        imm: u32,
+    },
     /// prism texture sample: `image` is defined by a `GlobalAddr` of a
     /// resource global (a `sampler2D`), `coord` a float vector. Pure
     /// — the shader cannot write a texture — so CSE/LICM hoist
@@ -482,6 +495,73 @@ pub enum InstKind {
     },
 }
 
+/// Which SSSE3 packed-integer operation an [`InstKind::Sssea`] computes.
+/// The lane shape is read off the operand types: pairwise/absolute/sign
+/// operations keep the operand type, `MaddUbs` maps byte lanes to
+/// half-count word lanes, and `AlignR` works on `<2 x i64>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SsseaOp {
+    /// `phaddw`/`phaddd`: adjacent lane pairs summed per operand half.
+    HAdd,
+    /// `phaddsw`: pairwise addition saturating to signed 16-bit lanes.
+    HAddSat,
+    /// `phsubw`/`phsubd`: adjacent lane pairs subtracted per operand half.
+    HSub,
+    /// `phsubsw`: pairwise subtraction saturating to signed 16-bit lanes.
+    HSubSat,
+    /// `pmaddubsw`: unsigned bytes of `lhs` times signed bytes of `rhs`,
+    /// adjacent products summed and saturated to signed 16-bit lanes.
+    MaddUbs,
+    /// `pmulhrsw`: `(a * b + 1<<14) >> 15` per signed 16-bit lane.
+    MulHrs,
+    /// `pshufb`: byte lanes of `lhs` selected by `rhs` (a set index high
+    /// bit selects zero).
+    ShufB,
+    /// `psign{b,w,d}`: each `lhs` lane passed, negated, or zeroed by the
+    /// sign of the matching `rhs` lane.
+    Sign,
+    /// `pabs{b,w,d}`: absolute value per signed lane.
+    Abs,
+    /// `palignr`: `rhs` bytes followed by `lhs` bytes, shifted right by
+    /// `imm`/8 bytes, zero-filled past the end.
+    AlignR,
+}
+
+impl SsseaOp {
+    /// The operation's spelling after `sssea.` in MIR text.
+    pub fn name(self) -> &'static str {
+        match self {
+            SsseaOp::HAdd => "hadd",
+            SsseaOp::HAddSat => "haddsat",
+            SsseaOp::HSub => "hsub",
+            SsseaOp::HSubSat => "hsubsat",
+            SsseaOp::MaddUbs => "maddubs",
+            SsseaOp::MulHrs => "mulhrs",
+            SsseaOp::ShufB => "shufb",
+            SsseaOp::Sign => "sign",
+            SsseaOp::Abs => "abs",
+            SsseaOp::AlignR => "alignr",
+        }
+    }
+
+    /// The operation spelled `name` in MIR text, if any.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "hadd" => SsseaOp::HAdd,
+            "haddsat" => SsseaOp::HAddSat,
+            "hsub" => SsseaOp::HSub,
+            "hsubsat" => SsseaOp::HSubSat,
+            "maddubs" => SsseaOp::MaddUbs,
+            "mulhrs" => SsseaOp::MulHrs,
+            "shufb" => SsseaOp::ShufB,
+            "sign" => SsseaOp::Sign,
+            "abs" => SsseaOp::Abs,
+            "alignr" => SsseaOp::AlignR,
+            _ => return None,
+        })
+    }
+}
+
 /// Atomic read-modify-write operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AtomicRmwOp {
@@ -551,6 +631,12 @@ impl InstKind {
             InstKind::ShuffleVector { lhs, rhs, .. } => {
                 f(*lhs);
                 f(*rhs);
+            }
+            InstKind::Sssea { lhs, rhs, .. } => {
+                f(*lhs);
+                if let Some(rhs) = rhs {
+                    f(*rhs);
+                }
             }
             InstKind::SampleImage { image, coord } => {
                 f(*image);
@@ -699,6 +785,7 @@ impl InstKind {
                 | InstKind::Splat(_)
                 | InstKind::ExtractLane { .. }
                 | InstKind::ShuffleVector { .. }
+                | InstKind::Sssea { .. }
                 | InstKind::SampleImage { .. }
                 | InstKind::Min { .. }
                 | InstKind::Max { .. }
@@ -1180,6 +1267,12 @@ pub(crate) fn remap_inst(kind: &InstKind, swap: impl Fn(Value) -> Value) -> Inst
             lhs: swap(*lhs),
             rhs: swap(*rhs),
             lanes: lanes.clone(),
+        },
+        InstKind::Sssea { op, lhs, rhs, imm } => InstKind::Sssea {
+            op: *op,
+            lhs: swap(*lhs),
+            rhs: rhs.map(swap),
+            imm: *imm,
         },
         InstKind::SampleImage { image, coord } => InstKind::SampleImage {
             image: swap(*image),

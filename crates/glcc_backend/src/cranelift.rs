@@ -93,13 +93,22 @@ impl MirBackend for CraneliftBackend {
         }
         let flags = settings::Flags::new(flag_builder);
 
+        // SSSE3 instructions are selected only with the feature on,
+        // and the baseline triples leave it off; a module that uses
+        // the SSSE3 intrinsics has opted into the instruction set.
+        let uses_sssea = target.arch == Arch::X86_64 && module.funcs.iter().flat_map(|f| &f.insts).any(|i| matches!(i.kind, glcc_mir::InstKind::Sssea { .. }));
         let isa: cranelift_codegen::isa::OwnedTargetIsa = if target.is_native() {
-            cranelift_native::builder().expect("native isa").finish(flags).expect("isa flags")
+            let mut builder = cranelift_native::builder().expect("native isa");
+            if uses_sssea {
+                builder.enable("ssse3").expect("ssse3 flag");
+            }
+            builder.finish(flags).expect("isa flags")
         } else {
-            cranelift_codegen::isa::lookup(target.isa_triple().parse().expect("known target triple"))
-                .expect("known isa")
-                .finish(flags)
-                .expect("isa flags")
+            let mut builder = cranelift_codegen::isa::lookup(target.isa_triple().parse().expect("known target triple")).expect("known isa");
+            if uses_sssea {
+                builder.enable("ssse3").expect("ssse3 flag");
+            }
+            builder.finish(flags).expect("isa flags")
         };
         let mut builder = ObjectBuilder::new(isa.clone(), "glcc", default_libcall_names()).expect("object builder");
         // EH modules take over `.eh_frame` entirely (personality CIE +

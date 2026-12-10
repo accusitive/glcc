@@ -6,7 +6,7 @@
 //! an SSE2 form except byte shifts and 8/64-bit lane multiplies, which
 //! fall back to per-lane scalar code through a stack image.
 
-use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, Ty, Value};
+use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, SsseaOp, Ty, Value};
 
 use crate::machine::{MInst, MemOperand, Operand, Reg, RegClass, VReg, Width};
 use crate::sel::{FuncSel, ValLoc, result_vreg, single_value};
@@ -212,6 +212,7 @@ pub(super) fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Splat(v) => splat(sel, mir, inst, *v),
         InstKind::ExtractLane { vec, lane } => extract_lane(sel, mir, inst, *vec, *lane),
+        InstKind::Sssea { op, lhs, rhs, imm } => ssse3_op(sel, mir, inst, *op, *lhs, *rhs, *imm),
         InstKind::ShuffleVector { lhs, rhs, lanes } => shuffle(sel, mir, inst, *lhs, *rhs, lanes),
         InstKind::Add(a, b) | InstKind::Sub(a, b) | InstKind::And(a, b) | InstKind::Or(a, b) | InstKind::Xor(a, b) => {
             let op = match &mir.insts[inst].kind {
@@ -330,6 +331,61 @@ fn integer_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Val
         },
     };
     emit2(sel, op, dst, av, bv);
+}
+
+/// One SSSE3 instruction over 128-bit vectors: a destructive
+/// two-operand form (or the unary absolute-value forms, and
+/// `palignr` with its immediate) onto the result register.
+fn ssse3_op(sel: &mut FuncSel, mir: &Function, inst: Inst, op: SsseaOp, lhs: Value, rhs: Option<Value>, imm: u32) {
+    use SsseaOp::*;
+    let (elem, _) = vector_ty(&mir.values[lhs].ty).expect("sssea lhs vector");
+    let bits = int_bits(elem).expect("sssea integer lanes");
+    let dst = result_vreg(sel, mir, inst);
+    let av = vec_reg(sel, mir, lhs);
+    match op {
+        Abs => {
+            let mop = match bits {
+                8 => Op::PAbsB,
+                16 => Op::PAbsW,
+                _ => Op::PAbsD,
+            };
+            sel.emit(MInst::new(op_id(mop), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av))]));
+        }
+        AlignR => {
+            // The MIR immediate is the builtin's bit count; the
+            // instruction's imm8 counts bytes.
+            let bv = vec_reg(sel, mir, rhs.expect("palignr rhs"));
+            sel.emit(MInst::new(
+                op_id(Op::PAlignR),
+                VW,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::V(dst)),
+                    Operand::Reg(Reg::V(av)),
+                    Operand::Reg(Reg::V(bv)),
+                    Operand::Imm(i64::from(imm / 8)),
+                ],
+            ));
+        }
+        _ => {
+            let bv = vec_reg(sel, mir, rhs.expect("sssea rhs"));
+            let mop = match (op, bits) {
+                (ShufB, _) => Op::PShufB,
+                (HAdd, 16) => Op::PHAddW,
+                (HAdd, _) => Op::PHAddD,
+                (HAddSat, _) => Op::PHAddSW,
+                (HSub, 16) => Op::PHSubW,
+                (HSub, _) => Op::PHSubD,
+                (HSubSat, _) => Op::PHSubSW,
+                (MaddUbs, _) => Op::PMaddUBSW,
+                (MulHrs, _) => Op::PMulHRSW,
+                (Sign, 8) => Op::PSignB,
+                (Sign, 16) => Op::PSignW,
+                (Sign, _) => Op::PSignD,
+                _ => unreachable!("sssea operation {op:?} at {bits} bits"),
+            };
+            emit2(sel, mop, dst, av, bv);
+        }
+    }
 }
 
 fn splat(sel: &mut FuncSel, mir: &Function, inst: Inst, src: Value) {

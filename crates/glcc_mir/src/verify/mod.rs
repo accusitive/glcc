@@ -191,6 +191,33 @@ fn check_inst_types(func: &Function, inst: crate::ir::Inst, kind: &InstKind, err
                 errors.push(format!("{}: shufflevector lane out of range (lhs {lhs_lanes} + rhs {rhs_lanes})", func.name));
             }
         }
+        InstKind::Sssea { op, lhs, rhs, .. } => {
+            let (elem, lanes) = match ty_of(*lhs) {
+                Ty::Vector { elem, lanes } => (*elem, lanes),
+                other => {
+                    errors.push(format!("{}: sssea lhs is not a vector: {other:?}", func.name));
+                    return;
+                }
+            };
+            if let Some(rhs) = rhs
+                && ty_of(*rhs) != ty_of(*lhs)
+            {
+                errors.push(format!("{}: sssea rhs type differs from lhs", func.name));
+            }
+            let expected = match op {
+                crate::ir::SsseaOp::MaddUbs => Ty::Vector {
+                    elem: Box::new(Ty::int(16)),
+                    lanes: lanes / 2,
+                },
+                _ => ty_of(*lhs),
+            };
+            let _ = elem;
+            if let Some(result) = func.insts[inst].result
+                && ty_of(result) != expected
+            {
+                errors.push(format!("{}: sssea result type {:?} is not {expected:?}", func.name, ty_of(result)));
+            }
+        }
         InstKind::SampleImage { image, coord } => {
             let _ = (image, coord);
         }

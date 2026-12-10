@@ -1037,6 +1037,16 @@ fn remap_simple_materialized(caller: &mut crate::ir::Function, snapshot: &crate:
                 lanes: lanes.clone(),
             }
         }
+        InstKind::Sssea { op, lhs, rhs, imm } => {
+            let a = materialize_operand(caller, snapshot, map, *lhs);
+            let b = rhs.map(|v| materialize_operand(caller, snapshot, map, v));
+            InstKind::Sssea {
+                op: *op,
+                lhs: a,
+                rhs: b,
+                imm: *imm,
+            }
+        }
         InstKind::SampleImage { image, coord } => {
             let i = materialize_operand(caller, snapshot, map, *image);
             let c = materialize_operand(caller, snapshot, map, *coord);

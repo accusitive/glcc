@@ -591,6 +591,7 @@ impl<'a> Emitter<'a> {
             | InstKind::Splat(_)
             | InstKind::ExtractLane { .. }
             | InstKind::ShuffleVector { .. }
+            | InstKind::Sssea { .. }
             | InstKind::SampleImage { .. } => {
                 return Err(not_supported("aggregate or vector value"));
             }

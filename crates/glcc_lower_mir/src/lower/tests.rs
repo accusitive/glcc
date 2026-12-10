@@ -3151,18 +3151,18 @@ fn ia32_ssse3_builtins() {
              typedef int v2si __attribute__((vector_size(8)));\n\
              typedef long long v1di __attribute__((vector_size(8)));\n\
              int main(void) {\n\
-                 v8hi a8 = {1, 2, 3, 4, 5, 6, 7, 8};\n\
-                 v8hi b8 = {10, 20, 30, 40, 50, 60, 70, 80};\n\
+                 v8hi a8 = {100, 1, 200, 2, 300, 3, 400, 4};\n\
+                 v8hi b8 = {1000, 2, 2000, 3, 3000, 4, 4000, 5};\n\
                  v8hi ha = __builtin_ia32_phaddw128(a8, b8);\n\
-                 if (ha[0] != 3 || ha[1] != 7 || ha[2] != 11 || ha[3] != 15 || ha[4] != 30 || ha[5] != 70 || ha[6] != 110 || ha[7] != 150) return 1;\n\
+                 if (ha[0] != 101 || ha[1] != 202 || ha[2] != 303 || ha[3] != 404 || ha[4] != 1002 || ha[5] != 2003 || ha[6] != 3004 || ha[7] != 4005) return 1;\n\
                  v8hi hs = __builtin_ia32_phsubw128(a8, b8);\n\
-                 if (hs[0] != -1 || hs[3] != -1 || hs[4] != -10 || hs[7] != -10) return 2;\n\
-                 v4si a4 = {1, 2, 3, 4};\n\
-                 v4si b4 = {10, 20, 30, 40};\n\
+                 if (hs[0] != 99 || hs[1] != 198 || hs[2] != 297 || hs[3] != 396 || hs[4] != 998 || hs[5] != 1997 || hs[6] != 2996 || hs[7] != 3995) return 2;\n\
+                 v4si a4 = {100000, 1, 200000, 2};\n\
+                 v4si b4 = {300000, 3, 400000, 4};\n\
                  v4si hd = __builtin_ia32_phaddd128(a4, b4);\n\
-                 if (hd[0] != 3 || hd[1] != 7 || hd[2] != 30 || hd[3] != 70) return 3;\n\
+                 if (hd[0] != 100001 || hd[1] != 200002 || hd[2] != 300003 || hd[3] != 400004) return 3;\n\
                  v4si hd2 = __builtin_ia32_phsubd128(a4, b4);\n\
-                 if (hd2[0] != -1 || hd2[1] != -1 || hd2[2] != -10 || hd2[3] != -10) return 4;\n\
+                 if (hd2[0] != 99999 || hd2[1] != 199998 || hd2[2] != 299997 || hd2[3] != 399996) return 4;\n\
                  v8hi sa = {30000, 30000, -30000, -30000, 0, 0, 0, 0};\n\
                  v8hi sb = {30000, 30000, -30000, -30000, 0, 0, 0, 0};\n\
                  v8hi sat = __builtin_ia32_phaddsw128(sa, sb);\n\

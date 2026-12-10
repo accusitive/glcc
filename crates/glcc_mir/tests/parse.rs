@@ -3,7 +3,7 @@
 
 use glcc_mir::display::dump_module;
 use glcc_mir::verify::verify_module;
-use glcc_mir::{Block, Const, DataReloc, Def, Extern, FloatKind, Func, GepIndex, Global, IcmpPred, Inst, InstKind, Ty, parse_module};
+use glcc_mir::{Block, Const, DataReloc, Def, Extern, FloatKind, Func, GepIndex, Global, IcmpPred, Inst, InstKind, SsseaOp, Ty, parse_module};
 
 fn ok(text: &str) -> glcc_mir::Module {
     let module = parse_module(text).expect("parse should succeed");
@@ -817,6 +817,34 @@ fn prism_vector_ops_dump_spells() {
     assert!(dumped.contains("shufflevector %0, %1 [0,5]"), "dump: {dumped}");
     assert!(dumped.contains("min %0, %1"), "dump: {dumped}");
     assert!(dumped.contains("sampleimage %0, %1"), "dump: {dumped}");
+}
+
+#[test]
+fn sssea_ops_parse_and_dump() {
+    let module = ok(".func @f sig=(v8xi16, v8xi16, v2xi64) -> v8xi16\n\
+         .params %0:v8xi16, %1:v8xi16, %2:v2xi64\n\
+         b0:\n\
+         \x20 %3:v8xi16 = sssea.hadd %0, %1\n\
+         \x20 %4:v8xi16 = sssea.abs %3\n\
+         \x20 %5:v2xi64 = sssea.alignr %2, %2, 24\n\
+         \x20 ret %4\n");
+    let func = &module.funcs[Func::from_usize(0)];
+    let insts = &func.blocks[func.entry].insts;
+    assert!(matches!(
+        &func.insts[insts[0]].kind,
+        InstKind::Sssea {
+            op: SsseaOp::HAdd,
+            lhs: _,
+            rhs: Some(_),
+            imm: 0
+        }
+    ));
+    assert!(matches!(&func.insts[insts[1]].kind, InstKind::Sssea { op: SsseaOp::Abs, rhs: None, .. }));
+    assert!(matches!(&func.insts[insts[2]].kind, InstKind::Sssea { op: SsseaOp::AlignR, imm: 24, .. }));
+    let dumped = dump_module(&module);
+    assert!(dumped.contains("sssea.hadd %0, %1"), "dump: {dumped}");
+    assert!(dumped.contains("sssea.abs %"), "dump: {dumped}");
+    assert!(dumped.contains("sssea.alignr %2, %2, 24"), "dump: {dumped}");
 }
 
 #[test]

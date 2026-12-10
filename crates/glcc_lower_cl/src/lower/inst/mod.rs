@@ -148,6 +148,7 @@ impl<'m> Body<'m> {
             mir::InstKind::InsertValue { agg, elem, index } => Some(self.emit_insert_value(builder, agg, elem, index)),
             mir::InstKind::Splat(a) => Some(self.emit_splat(builder, a, &result_ty)),
             mir::InstKind::ExtractLane { vec, lane } => Some(self.emit_extract_lane(builder, vec, lane, &result_ty)),
+            mir::InstKind::Sssea { op, lhs, rhs, imm } => Some(self.emit_sssea(builder, op, lhs, rhs, imm, &result_ty)),
             mir::InstKind::Memcpy { dst, src, len } => {
                 self.emit_memcpy_inst(builder, dst, src, len);
                 None

@@ -1884,6 +1884,34 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
         expect_done(c)?;
         return Ok(());
     }
+    if let Some(rest) = op.strip_prefix("sssea.") {
+        let sop = crate::ir::SsseaOp::from_name(rest).ok_or_else(|| c.err(format!("unknown sssea operation `{rest}`")))?;
+        let (n, ty) = need_result(result, &op, line)?;
+        let lhs = need_val_operand(module, ctx, c, "sssea lhs")?;
+        let (rhs, imm) = match sop {
+            crate::ir::SsseaOp::Abs => (None, 0),
+            crate::ir::SsseaOp::Sign => {
+                c.expect_punct(',')?;
+                (Some(need_val_operand(module, ctx, c, "sssea rhs")?), 0)
+            }
+            crate::ir::SsseaOp::AlignR => {
+                c.expect_punct(',')?;
+                let rhs = need_val_operand(module, ctx, c, "sssea rhs")?;
+                c.expect_punct(',')?;
+                let word = c.word()?;
+                let imm = parse_u64_lit(&word).ok_or_else(|| c.err(format!("bad sssea alignr count `{word}`")))?;
+                let imm = u32::try_from(imm).map_err(|_| c.err(format!("sssea alignr count `{word}` out of range")))?;
+                (Some(rhs), imm)
+            }
+            _ => {
+                c.expect_punct(',')?;
+                (Some(need_val_operand(module, ctx, c, "sssea rhs")?), 0)
+            }
+        };
+        emit_value(module, ctx, cur, InstKind::Sssea { op: sop, lhs, rhs, imm }, n, ty, line)?;
+        expect_done(c)?;
+        return Ok(());
+    }
     if let Some(mk) = cast_op(&op) {
         let (n, ty) = need_result(result, &op, line)?;
         let v = need_val_operand(module, ctx, c, "cast operand")?;

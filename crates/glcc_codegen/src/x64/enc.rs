@@ -78,6 +78,25 @@ pub enum Enc {
     /// SSE opcode with a trailing immediate byte (`0F opc /r ib`), such
     /// as `pshufd`.
     SseImm { prefix: u8, opc: u8, reg_slot: u8, rm_slot: u8, imm_slot: u8 },
+    /// SSSE3/SSE4 escape form: `prefix 0F escape opc /r`, where
+    /// `escape` is 0x38 (SSSE3) or 0x3A (palignr-style).
+    Sse3 {
+        prefix: u8,
+        escape: u8,
+        opc: u8,
+        dir: Dir,
+        reg_slot: u8,
+        rm_slot: u8,
+    },
+    /// [`Enc::Sse3`] with a trailing immediate byte (`0F escape opc /r ib`).
+    Sse3Imm {
+        prefix: u8,
+        escape: u8,
+        opc: u8,
+        reg_slot: u8,
+        rm_slot: u8,
+        imm_slot: u8,
+    },
     /// SSE opcode group with an immediate (`0F opc /digit ib`): the
     /// shift-by-immediate family.
     SseGrpI { prefix: u8, opc: u8, digit: u8, rm_slot: u8, imm_slot: u8 },
@@ -451,6 +470,37 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 out.bytes.push(prefix);
             }
             emit_rm(f, inst, out, &[0x0F, opc], digit, rm_slot);
+            emit_imm(out, ops_imm(inst, imm_slot), 1);
+        }
+        Enc::Sse3 {
+            prefix,
+            escape,
+            opc,
+            dir,
+            reg_slot,
+            rm_slot,
+        } => {
+            if prefix != 0 {
+                out.bytes.push(prefix);
+            }
+            let reg_field = match dir {
+                Dir::Digit(d) => d,
+                _ => ops_reg(inst, reg_slot),
+            };
+            emit_rm(f, inst, out, &[0x0F, escape, opc], reg_field, rm_slot);
+        }
+        Enc::Sse3Imm {
+            prefix,
+            escape,
+            opc,
+            reg_slot,
+            rm_slot,
+            imm_slot,
+        } => {
+            if prefix != 0 {
+                out.bytes.push(prefix);
+            }
+            emit_rm(f, inst, out, &[0x0F, escape, opc], ops_reg(inst, reg_slot), rm_slot);
             emit_imm(out, ops_imm(inst, imm_slot), 1);
         }
         Enc::Rel32 { call } => {
