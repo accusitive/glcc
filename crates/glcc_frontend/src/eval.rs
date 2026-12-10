@@ -672,6 +672,8 @@ pub fn float_constant_in(lit: &FloatLiteral, interner: &Interner, long_double: L
     let text = match lit.suffix {
         FloatSuffix::None => spelling,
         FloatSuffix::F | FloatSuffix::L => spelling.get(..spelling.len().checked_sub(1)?)?,
+        FloatSuffix::F16 => spelling.get(..spelling.len().checked_sub(3)?)?,
+        FloatSuffix::F128 => spelling.get(..spelling.len().checked_sub(4)?)?,
     };
     // `radix` only records how the lexer classified the spelling;
     // parsing sniffs the `0x` prefix itself, so both spellings share one
@@ -683,6 +685,8 @@ pub fn float_constant_in(lit: &FloatLiteral, interner: &Interner, long_double: L
     }
     match lit.suffix {
         FloatSuffix::F => text.parse::<Single>().ok().map(FloatValue::F32),
+        FloatSuffix::F16 => text.parse::<Double>().ok().map(|v| FloatValue::F64(v).convert_to(FloatKind::F16)),
+        FloatSuffix::F128 => text.parse::<Quad>().ok().map(FloatValue::F128),
         FloatSuffix::None => text.parse::<Double>().ok().map(FloatValue::F64),
         FloatSuffix::L => match long_double {
             LongDoubleKind::F80 => text.parse::<X87DoubleExtended>().ok().map(FloatValue::F80),

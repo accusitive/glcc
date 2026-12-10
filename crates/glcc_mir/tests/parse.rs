@@ -3,7 +3,7 @@
 
 use glcc_mir::display::dump_module;
 use glcc_mir::verify::verify_module;
-use glcc_mir::{Block, Const, DataReloc, Def, Extern, FloatKind, Func, GepIndex, Global, IcmpPred, Inst, InstKind, PackedIntOp, SsseaOp, Ty, parse_module};
+use glcc_mir::{Block, Const, DataReloc, Def, Extern, FloatKind, Func, GepIndex, Global, IcmpPred, Inst, InstKind, PackedIntOp, Sse41Op, SsseaOp, Ty, parse_module};
 
 fn ok(text: &str) -> glcc_mir::Module {
     let module = parse_module(text).expect("parse should succeed");
@@ -889,6 +889,70 @@ fn packed_int_ops_parse_and_dump() {
     assert!(dumped.contains("packed.satadd.s %0, %1"), "dump: {dumped}");
     assert!(dumped.contains("packed.shufd %3, 177"), "dump: {dumped}");
     assert!(dumped.contains("packed.srldq %4, 5"), "dump: {dumped}");
+}
+
+#[test]
+fn sse41_ops_parse_and_dump() {
+    let module = ok(".func @f sig=(v16xi8, v16xi8, v2xi64, v4xf32) -> i32\n\
+         .params %0:v16xi8, %1:v16xi8, %2:v2xi64, %3:v4xf32\n\
+         b0:\n\
+         \x20 %4:i32 = sse41.testz %0, %1\n\
+         \x20 %5:v4xf32 = sse41.roundps %3, 3\n\
+         \x20 %6:v4xf32 = sse41.dpps %3, %3, 255\n\
+         \x20 %7:v16xi8 = sse41.blendvb %0, %1, %0\n\
+         \x20 %8:v4xi32 = sse41.pmovsxbd %0\n\
+         \x20 %9:v16xi8 = sse41.phminposuw %0\n\
+         \x20 %10:i32 = sse41.pcmpestri %0, %1, %2, 8\n\
+         \x20 ret %10\n");
+    let func = &module.funcs[Func::from_usize(0)];
+    let insts = &func.blocks[func.entry].insts;
+    assert!(matches!(
+        &func.insts[insts[0]].kind,
+        InstKind::Sse41 {
+            op: Sse41Op::TestZ,
+            rhs: Some(_),
+            imm: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &func.insts[insts[1]].kind,
+        InstKind::Sse41 {
+            op: Sse41Op::RoundPs,
+            rhs: None,
+            imm: 3,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &func.insts[insts[3]].kind,
+        InstKind::Sse41 {
+            op: Sse41Op::BlendVarB,
+            aux: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &func.insts[insts[6]].kind,
+        InstKind::Sse41 {
+            op: Sse41Op::PcmpStr {
+                estr: true,
+                m_form: false,
+                flag: 0
+            },
+            aux: Some(_),
+            imm: 8,
+            ..
+        }
+    ));
+    let dumped = dump_module(&module);
+    assert!(dumped.contains("sse41.testz %0, %1"), "dump: {dumped}");
+    assert!(dumped.contains("sse41.roundps %3, 3"), "dump: {dumped}");
+    assert!(dumped.contains("sse41.dpps %3, %3, 255"), "dump: {dumped}");
+    assert!(dumped.contains("sse41.blendvb %0, %1, %0"), "dump: {dumped}");
+    assert!(dumped.contains("sse41.pmovsxbd %0"), "dump: {dumped}");
+    assert!(dumped.contains("sse41.phminposuw %0"), "dump: {dumped}");
+    assert!(dumped.contains("sse41.pcmpestri %0, %1, %2, 8"), "dump: {dumped}");
 }
 
 #[test]

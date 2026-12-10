@@ -41,12 +41,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                             Vec128PackKind::SignedByte => mir::PackedPackKind::SignedByte,
                             Vec128PackKind::SignedWord => mir::PackedPackKind::SignedWord,
                             Vec128PackKind::UnsignedByte => mir::PackedPackKind::UnsignedByte,
+                            Vec128PackKind::UnsignedWord => mir::PackedPackKind::UnsignedWord,
                         };
                         Some((mir::PackedIntOp::Pack { kind }, 0, true))
                     }
                     fe::check::Ia32Op::Vec128Mul { high } => Some((mir::PackedIntOp::MulHi { signed: *high }, 0, true)),
                     fe::check::Ia32Op::Vec128Madd => Some((mir::PackedIntOp::Madd, 0, true)),
                     fe::check::Ia32Op::Vec128MullDq => Some((mir::PackedIntOp::MulLoDq, 0, true)),
+                    fe::check::Ia32Op::Vec128MulDq => Some((mir::PackedIntOp::MulDq, 0, true)),
                     fe::check::Ia32Op::Vec128Sad => Some((mir::PackedIntOp::Sad, 0, true)),
                     fe::check::Ia32Op::Vec128Unpck { high } => Some((mir::PackedIntOp::Unpck { high: *high }, 0, true)),
                     fe::check::Ia32Op::Vec128Shuf { mode } => {
@@ -219,6 +221,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     Vec128PackKind::SignedByte => (8, true),
                     Vec128PackKind::SignedWord => (16, true),
                     Vec128PackKind::UnsignedByte => (8, false),
+                    Vec128PackKind::UnsignedWord => (16, false),
                 };
                 let slot = self.alloca(func, frame, vec_ty);
                 let half = lanes / 2;
@@ -285,6 +288,26 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     let y = self.emit(func, frame, mir::InstKind::ExtractLane { vec: b, lane: (2 * i) as u8 }, dword.clone());
                     let x = self.lane_widen(func, frame, x, false);
                     let y = self.lane_widen(func, frame, y, false);
+                    let p = self.emit(func, frame, mir::InstKind::Mul(x, y), mir::Ty::int(64));
+                    let idx = self.iconst(func, 64, i128::from(i));
+                    let addr = self.scaled_index_addr(func, frame, slot, idx, &fe::parse::Ty::LongLong, elem.size_bytes(), elem.clone()).0;
+                    self.store(func, frame, addr, p, false);
+                }
+                let r = self.load(func, frame, slot, lower_ty(fe_ty, self.sema, self.interner), false);
+                self.convert(func, frame, r, &args[0].ty, fe_ty)
+            }
+            // `pmuldq128`: like `pmuludq128` over signed dwords.
+            fe::check::Ia32Op::Vec128MulDq => {
+                let a = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
+                let b = self.expr_value(module, func, frame, funcs, externs, globals, &args[1]);
+                let (vec_ty, elem, lanes) = self.vec128_result(fe_ty);
+                let dword = mir::Ty::int(32);
+                let slot = self.alloca(func, frame, vec_ty);
+                for i in 0..lanes {
+                    let x = self.emit(func, frame, mir::InstKind::ExtractLane { vec: a, lane: (2 * i) as u8 }, dword.clone());
+                    let y = self.emit(func, frame, mir::InstKind::ExtractLane { vec: b, lane: (2 * i) as u8 }, dword.clone());
+                    let x = self.lane_widen(func, frame, x, true);
+                    let y = self.lane_widen(func, frame, y, true);
                     let p = self.emit(func, frame, mir::InstKind::Mul(x, y), mir::Ty::int(64));
                     let idx = self.iconst(func, 64, i128::from(i));
                     let addr = self.scaled_index_addr(func, frame, slot, idx, &fe::parse::Ty::LongLong, elem.size_bytes(), elem.clone()).0;

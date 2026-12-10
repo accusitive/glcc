@@ -987,13 +987,16 @@ pub enum IntSuffix {
     Wb,
     UWb,
 }
-/// `f`/`F` (`float`) or `l`/`L` (`long double`) suffix of a float constant;
-/// no suffix means `double`.
+/// `f`/`F` (`float`), `l`/`L` (`long double`), or the width suffixes
+/// `f16`/`f128` of a float constant; no suffix means `double`
+/// (`f32`/`f64` spell the plain suffixes and fold to them).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FloatSuffix {
     None,
     F,
     L,
+    F16,
+    F128,
 }
 /// An unparsed integer constant: the raw spelling plus the syntactic
 /// properties from which its type and value are derived later.
@@ -1693,7 +1696,33 @@ impl<'a> Lexer<'a> {
         match self.peek_char(0) {
             Some('f') | Some('F') => {
                 self.bump_into(buf);
-                FloatSuffix::F
+                // Width suffixes: `f16`/`f32`/`f64`/`f128` (the last
+                // two fold onto the plain `f`/none spellings).
+                let width: String = (0..3).filter_map(|i| self.peek_char(i)).take_while(|c| c.is_ascii_digit()).collect();
+                match width.as_str() {
+                    "16" => {
+                        self.bump_into(buf);
+                        self.bump_into(buf);
+                        FloatSuffix::F16
+                    }
+                    "128" => {
+                        self.bump_into(buf);
+                        self.bump_into(buf);
+                        self.bump_into(buf);
+                        FloatSuffix::F128
+                    }
+                    "32" => {
+                        self.bump_into(buf);
+                        self.bump_into(buf);
+                        FloatSuffix::F
+                    }
+                    "64" => {
+                        self.bump_into(buf);
+                        self.bump_into(buf);
+                        FloatSuffix::None
+                    }
+                    _ => FloatSuffix::F,
+                }
             }
             Some('l') | Some('L') => {
                 self.bump_into(buf);

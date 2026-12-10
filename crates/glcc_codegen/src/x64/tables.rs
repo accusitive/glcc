@@ -98,6 +98,7 @@ pub enum Op {
     JmpTable,
     Bsf,
     Bsr,
+    Popcnt,
     MovSym32S,
     Cmpxchg,
     /// Unaligned 16-byte vector load/store. F80/F128 live whole in one
@@ -186,6 +187,57 @@ pub enum Op {
     AddSubPD,
     MovShDup,
     MovSLDup,
+    /// SSE4.1 operations selected from MIR `Sse41` instructions,
+    /// plus the SSE4.1 forms of the packed-integer families
+    /// selected from MIR `PackedInt` instructions.
+    PTest,
+    RoundPS,
+    RoundPD,
+    RoundSS,
+    RoundSD,
+    PBlendW,
+    BlendPS,
+    BlendPD,
+    PBlendVB,
+    BlendVPS,
+    BlendVPD,
+    DpPS,
+    DpPD,
+    InsertPS,
+    PhMinPosUW,
+    PmovSXBW,
+    PmovSXBD,
+    PmovSXBQ,
+    PmovSXWD,
+    PmovSXWQ,
+    PmovSXDQ,
+    PmovZXBW,
+    PmovZXBD,
+    PmovZXBQ,
+    PmovZXWD,
+    PmovZXWQ,
+    PmovZXDQ,
+    PMulDq,
+    PPackUSWD,
+    PMinSB,
+    PMaxSB,
+    PMinUW,
+    PMaxUW,
+    PMinSD,
+    PMaxSD,
+    PMinUD,
+    PMaxUD,
+    MpsAdBW,
+    AesEnc,
+    AesDec,
+    AesEncLast,
+    AesDecLast,
+    AesImc,
+    AesKeyGenAssist,
+    PcmpIstrM,
+    PcmpEstrM,
+    PcmpIstrI,
+    PcmpEstrI,
     /// Broadcast lane 0 of the source into all four 32-bit lanes.
     PShufD,
     /// In-place lane interleaves used to broadcast a scalar.
@@ -528,10 +580,11 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
             ],
             OpFlags::default(),
         ), // MulQS
-        branchy("jmp.table", vec![reg(false, Constraint::Reg)]),                     // JmpTable
-        plain("bsf", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]), // Bsf
-        plain("bsr", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]), // Bsr
-        plain("mov.sym32s", vec![reg(true, Constraint::Reg), sym()]),                // MovSym32S
+        branchy("jmp.table", vec![reg(false, Constraint::Reg)]),                        // JmpTable
+        plain("bsf", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),    // Bsf
+        plain("bsr", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]),    // Bsr
+        plain("popcnt", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg)]), // Popcnt
+        plain("mov.sym32s", vec![reg(true, Constraint::Reg), sym()]),                   // MovSym32S
         // CMPXCHG compares RAX with the memory operand and stores the
         // replacement only on equality; RAX ends up holding the old
         // value either way, so it is both the expected input and the
@@ -621,6 +674,86 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("addsubpd", f2addr()),                                                                      // AddSubPD
         plain("movshdup", vec![vreg(true, Constraint::Reg), vslot()]),                                    // MovShDup
         plain("movsldup", vec![vreg(true, Constraint::Reg), vslot()]),                                    // MovSLDup
+        plain("ptest", vec![vslot(), vslot()]),                                                           // PTest
+        plain("roundps", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]),               // RoundPS
+        plain("roundpd", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]),               // RoundPD
+        plain("roundss", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // RoundSS
+        plain("roundsd", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // RoundSD
+        plain("pblendw", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // PBlendW
+        plain("blendps", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // BlendPS
+        plain("blendpd", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // BlendPD
+        plain(
+            "pblendvb",
+            vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), vreg(false, Constraint::Fixed(PReg::vec(0)))],
+        ), // PBlendVB
+        plain(
+            "blendvps",
+            vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), vreg(false, Constraint::Fixed(PReg::vec(0)))],
+        ), // BlendVPS
+        plain(
+            "blendvpd",
+            vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), vreg(false, Constraint::Fixed(PReg::vec(0)))],
+        ), // BlendVPD
+        plain("dpps", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]),    // DpPS
+        plain("dppd", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]),    // DpPD
+        plain("insertps", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // InsertPS
+        plain("phminposuw", vec![vreg(true, Constraint::Reg), vslot()]),                                  // PhMinPosUW
+        plain("pmovsxbw", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovSXBW
+        plain("pmovsxbd", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovSXBD
+        plain("pmovsxbq", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovSXBQ
+        plain("pmovsxwd", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovSXWD
+        plain("pmovsxwq", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovSXWQ
+        plain("pmovsxdq", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovSXDQ
+        plain("pmovzxbw", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovZXBW
+        plain("pmovzxbd", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovZXBD
+        plain("pmovzxbq", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovZXBQ
+        plain("pmovzxwd", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovZXWD
+        plain("pmovzxwq", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovZXWQ
+        plain("pmovzxdq", vec![vreg(true, Constraint::Reg), vslot()]),                                    // PmovZXDQ
+        plain("pmuldq", f2addr()),                                                                        // PMulDq
+        plain("packusdw", f2addr()),                                                                      // PPackUSWD
+        plain("pminsb", f2addr()),                                                                        // PMinSB
+        plain("pmaxsb", f2addr()),                                                                        // PMaxSB
+        plain("pminuw", f2addr()),                                                                        // PMinUW
+        plain("pmaxuw", f2addr()),                                                                        // PMaxUW
+        plain("pminsd", f2addr()),                                                                        // PMinSD
+        plain("pmaxsd", f2addr()),                                                                        // PMaxSD
+        plain("pminud", f2addr()),                                                                        // PMinUD
+        plain("pmaxud", f2addr()),                                                                        // PMaxUD
+        plain("mpsadbw", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // MpsAdBW
+        plain("aesenc", f2addr()),                                                                        // AesEnc
+        plain("aesdec", f2addr()),                                                                        // AesDec
+        plain("aesenclast", f2addr()),                                                                    // AesEncLast
+        plain("aesdeclast", f2addr()),                                                                    // AesDecLast
+        plain("aesimc", vec![vreg(true, Constraint::Reg), vslot()]),                                      // AesImc
+        plain("aeskeygenassist", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]),       // AesKeyGenAssist
+        plain("pcmpistrm", vec![vreg(true, Constraint::Fixed(PReg::vec(0))), vslot(), vslot(), imm(Constraint::Any)]), // PcmpIstrM
+        plain(
+            "pcmpestrm",
+            vec![
+                vreg(true, Constraint::Fixed(PReg::vec(0))),
+                vslot(),
+                vslot(),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))),
+                imm(Constraint::Any),
+            ],
+        ), // PcmpEstrM
+        plain(
+            "pcmpistri",
+            vec![vreg(true, Constraint::Fixed(PReg::gpr(regs::RCX))), vslot(), vslot(), imm(Constraint::Any)],
+        ), // PcmpIstrI
+        plain(
+            "pcmpestri",
+            vec![
+                vreg(true, Constraint::Fixed(PReg::gpr(regs::RCX))),
+                vslot(),
+                vslot(),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RAX))),
+                reg(false, Constraint::Fixed(PReg::gpr(regs::RDX))),
+                imm(Constraint::Any),
+            ],
+        ), // PcmpEstrI
         plain("pshufd", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]),                // PShufD
         plain("punpcklbw", f2addr()),                                                                     // PUnpckLBW
         plain("punpcklwd", f2addr()),                                                                     // PUnpckLWD
@@ -1310,6 +1443,13 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             reg_slot: 0,
             rm_slot: 1,
         }, // Bsr
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0xB8,
+            dir: Dir::ToReg,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // Popcnt
         Enc::GrpSym32S {
             opc: 0xC7,
             digit: 0,
@@ -1871,6 +2011,390 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             reg_slot: 0,
             rm_slot: 1,
         }, // MovSLDup
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x17,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PTest
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x08,
+            reg_slot: 0,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // RoundPS
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x09,
+            reg_slot: 0,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // RoundPD
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x0A,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // RoundSS
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x0B,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // RoundSD
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x0E,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // PBlendW
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x0C,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // BlendPS
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x0D,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // BlendPD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x10,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PBlendVB
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x14,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // BlendVPS
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x15,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // BlendVPD
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x40,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // DpPS
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x41,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // DpPD
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x21,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // InsertPS
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x41,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PhMinPosUW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x20,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovSXBW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x21,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovSXBD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x22,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovSXBQ
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x23,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovSXWD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x24,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovSXWQ
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x25,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovSXDQ
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x30,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovZXBW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x31,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovZXBD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x32,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovZXBQ
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x33,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovZXWD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x34,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovZXWQ
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x35,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // PmovZXDQ
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x28,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMulDq
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x2B,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PPackUSWD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x38,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMinSB
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x3C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMaxSB
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x3A,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMinUW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x3E,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMaxUW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x39,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMinSD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x3D,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMaxSD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x3B,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMinUD
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0x3F,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMaxUD
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x42,
+            reg_slot: 0,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // MpsAdBW
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0xDC,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AesEnc
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0xDE,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AesDec
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0xDD,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AesEncLast
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0xDF,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AesDecLast
+        Enc::Sse3 {
+            prefix: 0x66,
+            escape: 0x38,
+            opc: 0xDB,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // AesImc
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0xDF,
+            reg_slot: 0,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // AesKeyGenAssist
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x62,
+            reg_slot: 1,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // PcmpIstrM
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x60,
+            reg_slot: 1,
+            rm_slot: 2,
+            imm_slot: 5,
+        }, // PcmpEstrM
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x63,
+            reg_slot: 1,
+            rm_slot: 2,
+            imm_slot: 3,
+        }, // PcmpIstrI
+        Enc::Sse3Imm {
+            prefix: 0x66,
+            escape: 0x3A,
+            opc: 0x61,
+            reg_slot: 1,
+            rm_slot: 2,
+            imm_slot: 5,
+        }, // PcmpEstrI
         Enc::SseImm {
             prefix: 0x66,
             opc: 0x70,

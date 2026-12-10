@@ -247,7 +247,7 @@ fn check_inst_types(func: &Function, inst: crate::ir::Inst, kind: &InstKind, err
                     elem: Box::new(Ty::int(32)),
                     lanes: lanes / 2,
                 },
-                crate::ir::PackedIntOp::Sad | crate::ir::PackedIntOp::MulLoDq => Ty::Vector {
+                crate::ir::PackedIntOp::Sad | crate::ir::PackedIntOp::MulLoDq | crate::ir::PackedIntOp::MulDq => Ty::Vector {
                     elem: Box::new(Ty::int(64)),
                     lanes: 2,
                 },
@@ -257,6 +257,57 @@ fn check_inst_types(func: &Function, inst: crate::ir::Inst, kind: &InstKind, err
                 && ty_of(result) != expected
             {
                 errors.push(format!("{}: packed result type {:?} is not {expected:?}", func.name, ty_of(result)));
+            }
+        }
+        InstKind::Sse41 { op, lhs, rhs, aux, .. } => {
+            let (elem, lanes) = match ty_of(*lhs) {
+                Ty::Vector { elem, lanes } => (*elem, lanes),
+                other => {
+                    errors.push(format!("{}: sse41 lhs is not a vector: {other:?}", func.name));
+                    return;
+                }
+            };
+            let _ = elem;
+            if let Some(rhs) = rhs
+                && ty_of(*rhs) != ty_of(*lhs)
+            {
+                errors.push(format!("{}: sse41 rhs type differs from lhs", func.name));
+            }
+            if let Some(aux) = aux
+                && ty_of(*aux) != ty_of(*lhs)
+                && !matches!(op, crate::ir::Sse41Op::PcmpStr { estr: true, .. })
+            {
+                errors.push(format!("{}: sse41 aux type differs from lhs", func.name));
+            }
+            if let crate::ir::Sse41Op::PcmpStr { estr: true, .. } = op
+                && let Some(aux) = aux
+            {
+                let len_ty = Ty::Vector {
+                    elem: Box::new(Ty::int(64)),
+                    lanes: 2,
+                };
+                if ty_of(*aux) != len_ty {
+                    errors.push(format!("{}: sse41 pcmpstr aux is not <2 x i64>", func.name));
+                }
+            }
+            let expected = match op {
+                crate::ir::Sse41Op::TestZ | crate::ir::Sse41Op::TestC | crate::ir::Sse41Op::TestNzC => Ty::int(32),
+                crate::ir::Sse41Op::PcmpStr { m_form: false, .. } => Ty::int(32),
+                crate::ir::Sse41Op::PmovExt { dst_bits, .. } => Ty::Vector {
+                    elem: Box::new(Ty::int(*dst_bits as u32)),
+                    lanes: 128 / *dst_bits as u32,
+                },
+                crate::ir::Sse41Op::MpsAdBw => Ty::Vector {
+                    elem: Box::new(Ty::int(32)),
+                    lanes: 4,
+                },
+                _ => ty_of(*lhs),
+            };
+            let _ = lanes;
+            if let Some(result) = func.insts[inst].result
+                && ty_of(result) != expected
+            {
+                errors.push(format!("{}: sse41 result type {:?} is not {expected:?}", func.name, ty_of(result)));
             }
         }
         InstKind::SampleImage { image, coord } => {

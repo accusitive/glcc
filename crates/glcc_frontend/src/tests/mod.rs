@@ -7100,7 +7100,10 @@ fn ia32_builtins_check_against_arguments() {
     assert!(check_with_err(&["int n;"], "__builtin_ia32_pabsd128((void)0, (void)0)").contains("takes exactly 1 argument"));
     assert!(check_with_err(&["int n;"], "__builtin_ia32_addsubps((void)0)").contains("takes exactly 2 arguments"));
     assert!(check_with_err(&["int n;"], "__builtin_ia32_bsrsi()").contains("takes exactly 1 argument"));
-    assert!(check_with_err(&["int n;"], "__builtin_ia32_ia32_nosuch(n)").contains("unsupported builtin"));
+    // Unknown ia32 spellings check as opaque (so headers like
+    // <immintrin.h> parse); lowering rejects them if reached.
+    let checked = check_with(&["int n;"], "__builtin_ia32_ia32_nosuch(n)");
+    assert_eq!(checked.ty, Ty::Int);
 }
 
 #[test]

@@ -79,6 +79,8 @@ pub enum Vec128PackKind {
     SignedByte,
     SignedWord,
     UnsignedByte,
+    /// `packusdw128`: signed 32-bit lanes to unsigned 16-bit lanes.
+    UnsignedWord,
 }
 
 /// Which subvector a [`Ia32Op::Vec128Shuf`] permutes.
@@ -87,6 +89,48 @@ pub enum Vec128ShufMode {
     D,
     LowW,
     HighW,
+}
+
+/// Which flag combination a `ptest` spelling returns: `z` is
+/// `ZF` (`lhs & rhs == 0`), `c` is `CF` (`rhs & ~lhs == 0`), and
+/// `nzc` is `!ZF && !CF`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtestKind {
+    Z,
+    C,
+    NzC,
+}
+
+/// Which lane shape an SSE4.1 blend spelling selects between.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlendKind {
+    /// `pblendw128`: 16-bit integer lanes, immediate mask.
+    Epi16,
+    /// `blendps`: single-precision lanes, immediate mask.
+    Ps,
+    /// `blendpd`: double-precision lanes, immediate mask.
+    Pd,
+    /// `pblendvb128`: byte lanes, mask in `xmm0`.
+    Epi8,
+}
+
+/// Which result a string-compare flag spelling (`...a/c/o/s/z`)
+/// extracts from the `pcmpistr`/`pcmpestr` flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PcmpFlagSel {
+    /// The `...i` spelling: the least/most significant match index.
+    Index,
+    /// `a`: neither CF nor ZF is set.
+    All,
+    /// `c`: CF, the result mask is nonzero.
+    Carry,
+    /// `o`: OF, result bit 0.
+    Overflow,
+    /// `s`: SF, the first operand is short (contains a null, or its
+    /// explicit length is below the element count).
+    Sign,
+    /// `z`: ZF, the second operand is short the same way.
+    Zero,
 }
 
 /// The COMISS flag test a [`Ia32Op::Comi`] returns: which of ZF/CF
@@ -560,6 +604,9 @@ pub enum Ia32Op {
     Vec128Madd,
     /// `pmuludq128`: the even dwords multiplied into 64-bit lanes.
     Vec128MullDq,
+    /// `pmuldq128`: the even signed dwords multiplied into 64-bit
+    /// lanes.
+    Vec128MulDq,
     /// `psadbw128`: sums of absolute byte differences, one per
     /// 8-byte block, in the block's low 16 bits.
     Vec128Sad,
@@ -576,6 +623,24 @@ pub enum Ia32Op {
     /// `__builtin_ia32_vec_ext_v4si(__v4si, int)`: one dword lane by
     /// constant index.
     VecExtV4Si,
+    /// `__builtin_ia32_vec_ext_v16qi(__v16qi, int)`: one byte lane by
+    /// constant index.
+    VecExtV16Qi,
+    /// `__builtin_ia32_vec_ext_v4sf(__v4sf, int)`: one float lane by
+    /// constant index.
+    VecExtV4Sf,
+    /// `__builtin_ia32_vec_ext_v2di(__v2di, int)`: one qword lane by
+    /// constant index.
+    VecExtV2Di,
+    /// `__builtin_ia32_vec_set_v16qi(__v16qi, char, int)`: one byte
+    /// lane replaced by constant index.
+    VecSetV16Qi,
+    /// `__builtin_ia32_vec_set_v4si(__v4si, int, int)`: one dword lane
+    /// replaced by constant index.
+    VecSetV4Si,
+    /// `__builtin_ia32_vec_set_v2di(__v2di, long long, int)`: one
+    /// qword lane replaced by constant index.
+    VecSetV2Di,
     /// Clang `__builtin_elementwise_sqrt(x)`: the square root of
     /// every lane (or of the scalar).
     Vec128Sqrt,
@@ -638,6 +703,86 @@ pub enum Ia32Op {
     /// `maskmovq`/`maskmovdqu`: the mask-selected bytes of the first
     /// operand stored to `[rdi]` (the third argument).
     MaskMov,
+    /// `pt{estz,testc,testnzc}128`: the packed test's flag result as
+    /// 0/1 (the `kind` flag combination).
+    Ptest {
+        kind: PtestKind,
+    },
+    /// `round{p,s}{s,d}`: round every lane (or lane 0, for the scalar
+    /// forms, keeping the destination's other lanes) by the constant
+    /// third operand's mode.
+    Round {
+        ps: bool,
+        scalar: bool,
+    },
+    /// The immediate-mask blends (`pblendw128`, `blendps`,
+    /// `blendpd`): lanes selected from the second operand where the
+    /// constant mask bit is set.
+    BlendImm {
+        kind: BlendKind,
+    },
+    /// The register-mask blends (`pblendvb128`, `blendvps`,
+    /// `blendvpd`): the mask's per-lane sign bit selects.
+    BlendVar {
+        kind: BlendKind,
+    },
+    /// `dp{p,s}{s,d}`: horizontal dot product; the constant mask
+    /// selects the summed products and zeroes result lanes.
+    Dp {
+        ps: bool,
+    },
+    /// `insertps128`: one float lane of the second operand inserted
+    /// into the first by the constant index, other lanes zeroed per
+    /// the constant mask.
+    InsertPs,
+    /// `phminposuw128`: the minimum unsigned word lane and its index
+    /// in lanes 0 and 1.
+    PhMinPosUw,
+    /// `pmov{s,z}x{bd,bq,bw,wd,wq,dq}128`: the low lanes sign- or
+    /// zero-extended from `src_bits` to `dst_bits`.
+    PmovExt {
+        src_bits: u8,
+        dst_bits: u8,
+        signed: bool,
+    },
+    /// `mpsadbw128`: sums of absolute byte differences between the
+    /// first operand's groups and the second's, at the constant
+    /// per-group offsets in the third operand.
+    MpsAdBw,
+    /// `movntdqa`: a non-temporal load through the pointer operand,
+    /// lowered as an ordinary load (the hint dropped).
+    MovNtLoad,
+    /// `aesenc128`: one AES encryption round (AddRoundKey,
+    /// SubBytes, ShiftRows, MixColumns).
+    AesEnc,
+    /// `aesdec128`: one AES decryption round.
+    AesDec,
+    /// `aesenclast128`: the final AES encryption round (no
+    /// MixColumns).
+    AesEncLast,
+    /// `aesdeclast128`: the final AES decryption round.
+    AesDecLast,
+    /// `aesimc128`: the InvMixColumns transform of a key-schedule
+    /// round key.
+    AesImc,
+    /// `aeskeygenassist128`: round-constant selection from the
+    /// constant operand for key expansion.
+    AesKeyGenAssist,
+    /// A `__builtin_ia32_*` spelling with no catalog row (the AVX
+    /// and AVX-512 families `immintrin.h` drags in): checked with a
+    /// best-effort result type so system headers parse, and
+    /// rejected at lowering if a call ever reaches it.
+    OpaqueIntrinsic,
+    /// The SSE4.2 string compares (`pcmpistrm/i128` and the
+    /// `pcmpestrm/i128` pair with their flag-reading spellings): the
+    /// `estr` forms take explicit element counts (arguments 2 and 4),
+    /// `m_form` selects the mask result over the index/flag result,
+    /// and `flag` the extracted quantity for the non-mask forms.
+    PcmpStr {
+        estr: bool,
+        m_form: bool,
+        flag: PcmpFlagSel,
+    },
 }
 
 /// `__v4sf`, the four-lane `float` vector the SSE1 builtins spell.
@@ -703,7 +848,29 @@ impl<'a> Sema<'a> {
                 };
                 (Ia32Op::Cmp { ps, pred }, vec![v4sf(), v4sf()], v4sf())
             }
-            None => return None,
+            None => {
+                // No catalog row (the AVX/AVX-512 families that
+                // `immintrin.h` includes wholesale): check the
+                // arguments and type the result from them so the
+                // header parses; lowering rejects the node if a
+                // call ever reaches it.
+                let checked = args.iter().map(|arg| self.check_expr(arg, interner)).collect::<Result<Vec<_>, _>>();
+                return Some(checked.map(|checked_args| {
+                    let ret = match checked_args.first().map(|a| &a.ty) {
+                        Some(ty) if is_vector(ty) => ty.clone(),
+                        Some(Ty::Pointer { pointee, .. }) if is_vector(pointee) => (**pointee).clone(),
+                        _ => Ty::Int,
+                    };
+                    CheckedExpr {
+                        ty: ret,
+                        span,
+                        kind: CheckedExprKind::Ia32 {
+                            op: Ia32Op::OpaqueIntrinsic,
+                            args: self.alloc_slice(checked_args),
+                        },
+                    }
+                }));
+            }
         };
         if args.len() != params.len() {
             return Some(Err(CompileError::new(

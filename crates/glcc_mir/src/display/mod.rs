@@ -257,6 +257,17 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
                 (_, None) => format!("{name} {}", val_name(func, *lhs)),
             }
         }
+        InstKind::Sse41 { op, lhs, rhs, aux, imm } => {
+            let name = format!("sse41.{}", op.name());
+            match (rhs, aux) {
+                (Some(rhs), Some(aux)) if op.takes_imm() => format!("{name} {}, {}, {}, {imm}", val_name(func, *lhs), val_name(func, *rhs), val_name(func, *aux)),
+                (Some(rhs), Some(aux)) => format!("{name} {}, {}, {}", val_name(func, *lhs), val_name(func, *rhs), val_name(func, *aux)),
+                (Some(rhs), None) if op.takes_imm() => format!("{name} {}, {}, {imm}", val_name(func, *lhs), val_name(func, *rhs)),
+                (Some(rhs), None) => format!("{name} {}, {}", val_name(func, *lhs), val_name(func, *rhs)),
+                (None, _) if op.takes_imm() => format!("{name} {}, {imm}", val_name(func, *lhs)),
+                _ => format!("{name} {}", val_name(func, *lhs)),
+            }
+        }
         InstKind::SampleImage { image, coord } => {
             format!("sampleimage {}, {}", val_name(func, *image), val_name(func, *coord))
         }

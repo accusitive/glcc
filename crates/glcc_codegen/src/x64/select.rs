@@ -331,6 +331,39 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ));
             true
         }
+        InstKind::Popcnt(v) => {
+            let dst = result_vreg(sel, mir, inst);
+            let src = sel.value_vreg(mir, *v);
+            let bits = scalar_bits_of(mir, *v);
+            // `popcnt` is 32/64-bit only; narrow values zero-extend
+            // first (the count is unaffected).
+            let (work, work_bits) = if bits <= 8 {
+                let t = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    op_id(Op::Movzx8),
+                    Width::W32,
+                    smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(src))],
+                ));
+                (t, 32)
+            } else if bits <= 16 {
+                let t = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    op_id(Op::Movzx16),
+                    Width::W32,
+                    smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(src))],
+                ));
+                (t, 32)
+            } else {
+                (src, bits)
+            };
+            let width = if work_bits == 64 { Width::W64 } else { Width::W32 };
+            sel.emit(MInst::new(
+                op_id(Op::Popcnt),
+                width,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(work))],
+            ));
+            true
+        }
         InstKind::PtrToInt(_) | InstKind::IntToPtr(_) | InstKind::Bitcast(_) => {
             let dst = result_vreg(sel, mir, inst);
             let src_v = single_value(mir, inst);

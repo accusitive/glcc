@@ -216,7 +216,8 @@ impl<'m> Body<'m> {
             Pack { kind } => self.packed_pack(builder, kind, a, b.expect("packed pack rhs"), result_ty),
             Madd => self.packed_madd(builder, a, b.expect("packed madd rhs")),
             Sad => self.packed_sad(builder, a, b.expect("packed sad rhs")),
-            MulLoDq => self.packed_muludq(builder, a, b.expect("packed muludq rhs")),
+            MulLoDq => self.packed_muludq(builder, false, a, b.expect("packed muludq rhs")),
+            MulDq => self.packed_muludq(builder, true, a, b.expect("packed muldq rhs")),
             Unpck { high } => {
                 let b = b.expect("packed unpck rhs");
                 let half = lanes / 2;
@@ -332,7 +333,7 @@ impl<'m> Body<'m> {
             _ => panic!("pack result is not a vector"),
         };
         let result_bits = result_lane_ty.bits();
-        let signed = kind != mir::PackedPackKind::UnsignedByte;
+        let signed = matches!(kind, mir::PackedPackKind::SignedByte | mir::PackedPackKind::SignedWord);
         let rty = result_clif(result_ty);
         let mut acc = self.sssea_zero(builder, rty);
         let half = result_lanes / 2;
@@ -408,18 +409,494 @@ impl<'m> Body<'m> {
         acc
     }
 
-    /// `pmuludq`: even dwords multiplied into i64 lanes.
-    fn packed_muludq(&mut self, builder: &mut FunctionBuilder, a: ClifValue, b: ClifValue) -> ClifValue {
+    /// `pmuludq`/`pmuldq`: even dwords multiplied into i64 lanes.
+    fn packed_muludq(&mut self, builder: &mut FunctionBuilder, signed: bool, a: ClifValue, b: ClifValue) -> ClifValue {
         let mut acc = self.sssea_zero(builder, types::I64X2);
         for i in 0..2u8 {
             let xl = builder.ins().extractlane(a, 2 * i);
-            let x = self.packed_widen(builder, xl, false);
+            let x = self.packed_widen(builder, xl, signed);
             let yl = builder.ins().extractlane(b, 2 * i);
-            let y = self.packed_widen(builder, yl, false);
+            let y = self.packed_widen(builder, yl, signed);
             let p = builder.ins().imul(x, y);
             acc = builder.ins().insertlane(acc, p, i);
         }
         acc
+    }
+
+    /// One SSE4.1 instruction over 128-bit vectors. Cranelift has
+    /// no direct forms for these, so everything composes from
+    /// scalar lanes (the packed tests reduce over i64 lanes). Like
+    /// GCC, other targets reject the operation outright.
+    pub(super) fn emit_sse41(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        op: mir::Sse41Op,
+        lhs: mir::Value,
+        rhs: Option<mir::Value>,
+        aux: Option<mir::Value>,
+        imm: u32,
+        result_ty: &Option<mir::Ty>,
+    ) -> ClifValue {
+        use mir::Sse41Op::*;
+        if self.target.arch != Arch::X86_64 {
+            panic!("sse41.{} requires an x86-64 target", op.name());
+        }
+        let a = self.operand(builder, lhs);
+        let b = rhs.map(|v| self.operand(builder, v));
+        let rty = result_clif(result_ty);
+        let lanes = match &self.func.values[lhs].ty {
+            mir::Ty::Vector { lanes, .. } => *lanes,
+            _ => panic!("sse41 on a non-vector operand"),
+        };
+        match op {
+            AesEnc | AesDec | AesEncLast | AesDecLast | AesImc | AesKeyGenAssist => {
+                panic!("sse41.{} has no Cranelift lowering; use the native backend", op.name())
+            }
+            PcmpStr { estr, m_form, flag } => {
+                return self.emit_sse41_pcmp_str(builder, estr, m_form, flag, a, b.expect("pcmpstr rhs"), aux, imm, result_ty);
+            }
+            TestZ | TestC | TestNzC => {
+                let a64 = self.sssea_bitcast(builder, types::I64X2, a);
+                let b64 = self.sssea_bitcast(builder, types::I64X2, b.expect("ptest rhs"));
+                let is_zero = |_this: &mut Self, builder: &mut FunctionBuilder, v: ClifValue| {
+                    let x = builder.ins().extractlane(v, 0);
+                    let y = builder.ins().extractlane(v, 1);
+                    let o = builder.ins().bor(x, y);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let c = builder.ins().icmp(IntCC::Equal, o, zero);
+                    let one = builder.ins().iconst(types::I32, 1);
+                    let z32 = builder.ins().iconst(types::I32, 0);
+                    builder.ins().select(c, one, z32)
+                };
+                let z01 = if matches!(op, TestC) {
+                    // CF: (~lhs & rhs) == 0.
+                    let not_a = builder.ins().bnot(a64);
+                    let v = builder.ins().band(b64, not_a);
+                    is_zero(self, builder, v)
+                } else {
+                    let v = builder.ins().band(a64, b64);
+                    is_zero(self, builder, v)
+                };
+                if matches!(op, TestNzC) {
+                    // !ZF && !CF: z01 holds ZF itself here, and the
+                    // band/bnot form's is_zero is CF.
+                    let not_a = builder.ins().bnot(a64);
+                    let v = builder.ins().band(b64, not_a);
+                    let cf = is_zero(self, builder, v);
+                    let one = builder.ins().iconst(types::I32, 1);
+                    let not_zf = builder.ins().isub(one, z01);
+                    let not_cf = builder.ins().isub(one, cf);
+                    builder.ins().band(not_zf, not_cf)
+                } else {
+                    z01
+                }
+            }
+            RoundPs | RoundPd | RoundSs | RoundSd => {
+                let scalar = matches!(op, RoundSs | RoundSd);
+                let b = b.unwrap_or(a);
+                let ty = builder.func.dfg.value_type(a);
+                let mut acc = self.sssea_zero(builder, ty);
+                for i in 0..lanes {
+                    let src = if scalar && i == 0 { b } else { a };
+                    let x = builder.ins().extractlane(src, i as u8);
+                    let r = if scalar && i != 0 {
+                        x
+                    } else {
+                        match imm & 7 {
+                            1 => builder.ins().floor(x),
+                            2 => builder.ins().ceil(x),
+                            3 => builder.ins().trunc(x),
+                            _ => builder.ins().nearest(x),
+                        }
+                    };
+                    acc = builder.ins().insertlane(acc, r, i as u8);
+                }
+                acc
+            }
+            BlendImmW | BlendImmPs | BlendImmPd => {
+                let b = b.expect("blend rhs");
+                let mut acc = self.sssea_zero(builder, rty);
+                for i in 0..lanes {
+                    let src = if imm >> i & 1 == 1 { b } else { a };
+                    let x = builder.ins().extractlane(src, i as u8);
+                    acc = builder.ins().insertlane(acc, x, i as u8);
+                }
+                acc
+            }
+            BlendVarB | BlendVarPs | BlendVarPd => {
+                let b = b.expect("blendv rhs");
+                let m = aux.map(|v| self.operand(builder, v)).expect("blendv mask");
+                let ty = builder.func.dfg.value_type(a);
+                let expanded = match op {
+                    BlendVarB => {
+                        let zero = self.sssea_zero(builder, types::I8X16);
+                        builder.ins().icmp(IntCC::SignedLessThan, m, zero)
+                    }
+                    BlendVarPs => {
+                        let m32 = self.sssea_bitcast(builder, types::I32X4, m);
+                        let zero = self.sssea_zero(builder, types::I32X4);
+                        let raw = builder.ins().icmp(IntCC::SignedLessThan, m32, zero);
+                        self.sssea_bitcast(builder, ty, raw)
+                    }
+                    _ => {
+                        let m64 = self.sssea_bitcast(builder, types::I64X2, m);
+                        let zero = self.sssea_zero(builder, types::I64X2);
+                        let raw = builder.ins().icmp(IntCC::SignedLessThan, m64, zero);
+                        self.sssea_bitcast(builder, ty, raw)
+                    }
+                };
+                let mask = self.sssea_mask(builder, ty, expanded);
+                builder.ins().bitselect(mask, b, a)
+            }
+            DpPs | DpPd => {
+                let b = b.expect("dp rhs");
+                let double = matches!(op, DpPd);
+                let mut acc = self.sssea_zero(builder, rty);
+                for i in 0..lanes {
+                    if imm >> i & 1 == 0 {
+                        continue;
+                    }
+                    let zero = if double { builder.ins().f64const(0.0) } else { builder.ins().f32const(0.0) };
+                    let mut sum = zero;
+                    for k in 0..lanes {
+                        if imm >> (4 + k) & 1 == 0 {
+                            continue;
+                        }
+                        let x = builder.ins().extractlane(a, k as u8);
+                        let y = builder.ins().extractlane(b, k as u8);
+                        let p = builder.ins().fmul(x, y);
+                        sum = builder.ins().fadd(sum, p);
+                    }
+                    acc = builder.ins().insertlane(acc, sum, i as u8);
+                }
+                acc
+            }
+            InsertPs => {
+                let b = b.expect("insertps rhs");
+                let src_lane = ((imm >> 6) & 3) as u8;
+                let dst_lane = ((imm >> 4) & 3) as u32;
+                let rty_v = builder.func.dfg.value_type(a);
+                let mut acc = self.sssea_zero(builder, rty_v);
+                for i in 0..lanes {
+                    let x = if imm >> i & 1 == 1 {
+                        // Zero mask wins over the insert.
+                        builder.ins().f32const(0.0)
+                    } else if i == dst_lane {
+                        builder.ins().extractlane(b, src_lane)
+                    } else {
+                        builder.ins().extractlane(a, i as u8)
+                    };
+                    acc = builder.ins().insertlane(acc, x, i as u8);
+                }
+                acc
+            }
+            MinPosU16 => {
+                let a16 = self.sssea_bitcast(builder, types::I16X8, a);
+                let mut min = builder.ins().extractlane(a16, 0);
+                let mut idx = builder.ins().iconst(types::I32, 0);
+                for i in 1..8u8 {
+                    let x = builder.ins().extractlane(a16, i);
+                    let c = builder.ins().icmp(IntCC::UnsignedLessThan, x, min);
+                    min = builder.ins().select(c, x, min);
+                    let ic = builder.ins().iconst(types::I32, i64::from(i));
+                    idx = builder.ins().select(c, ic, idx);
+                }
+                let mut acc = self.sssea_zero(builder, types::I16X8);
+                acc = builder.ins().insertlane(acc, min, 0);
+                let idx16 = builder.ins().ireduce(types::I16, idx);
+                acc = builder.ins().insertlane(acc, idx16, 1);
+                self.sssea_bitcast(builder, rty, acc)
+            }
+            PmovExt { signed, src_bits, dst_bits } => {
+                let src_ty = match src_bits {
+                    8 => types::I8X16,
+                    16 => types::I16X8,
+                    _ => types::I32X4,
+                };
+                let dst_lane_ty = match dst_bits {
+                    16 => types::I16,
+                    32 => types::I32,
+                    _ => types::I64,
+                };
+                let src = self.sssea_bitcast(builder, src_ty, a);
+                let dst_lanes = 128 / u32::from(dst_bits);
+                let mut acc = self.sssea_zero(builder, rty);
+                for i in 0..dst_lanes {
+                    let x = builder.ins().extractlane(src, i as u8);
+                    let w = if signed {
+                        builder.ins().sextend(dst_lane_ty, x)
+                    } else {
+                        builder.ins().uextend(dst_lane_ty, x)
+                    };
+                    acc = builder.ins().insertlane(acc, w, i as u8);
+                }
+                acc
+            }
+            MpsAdBw => {
+                let b = b.expect("mpsadbw rhs");
+                let a8 = self.sssea_bitcast(builder, types::I8X16, a);
+                let b8 = self.sssea_bitcast(builder, types::I8X16, b);
+                let p = ((imm >> 2) & 1) * 4;
+                let q = (imm & 3) * 4;
+                let mut acc = self.sssea_zero(builder, types::I16X8);
+                for i in 0..8u32 {
+                    let mut sum = builder.ins().iconst(types::I64, 0);
+                    for j in 0..4u32 {
+                        let xl = builder.ins().extractlane(a8, (p + i + j) as u8);
+                        let x = self.packed_widen(builder, xl, false);
+                        let yl = builder.ins().extractlane(b8, (q + j) as u8);
+                        let y = self.packed_widen(builder, yl, false);
+                        let ge = builder.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, x, y);
+                        let d1 = builder.ins().isub(x, y);
+                        let d2 = builder.ins().isub(y, x);
+                        let d = builder.ins().select(ge, d1, d2);
+                        sum = builder.ins().iadd(sum, d);
+                    }
+                    let lane = builder.ins().ireduce(types::I16, sum);
+                    acc = builder.ins().insertlane(acc, lane, i as u8);
+                }
+                self.sssea_bitcast(builder, rty, acc)
+            }
+        }
+    }
+
+    /// The SSE4.2 string compares as the scalar SDM algorithm
+    /// over extracted lanes (Cranelift has no `pcmpistri` form):
+    /// the result indexes the second operand's elements, the
+    /// explicit lengths clamp to `min(|len|, n)`, and the flag
+    /// spellings read the packed result's carry/zero/sign/
+    /// overflow quantities.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sse41_pcmp_str(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        estr: bool,
+        m_form: bool,
+        flag: u8,
+        a: ClifValue,
+        b: ClifValue,
+        aux: Option<mir::Value>,
+        imm: u32,
+        result_ty: &Option<mir::Ty>,
+    ) -> ClifValue {
+        let word = imm & 1 != 0;
+        let signed = imm & 2 != 0;
+        let cmp_mode = (imm >> 2) & 3;
+        let polarity = (imm >> 4) & 3;
+        let most = imm & 0x40 != 0;
+        let n: u32 = if word { 8 } else { 16 };
+        let unit_ty = if word { types::I16X8 } else { types::I8X16 };
+        let bitcast = |builder: &mut FunctionBuilder, ty: ClifType, v: ClifValue| {
+            if builder.func.dfg.value_type(v) == ty {
+                v
+            } else {
+                builder.ins().bitcast(ty, MemFlagsData::new().with_endianness(Endianness::Little), v)
+            }
+        };
+        let ua = bitcast(builder, unit_ty, a);
+        let ub = bitcast(builder, unit_ty, b);
+        // Closures over the builder would fight the borrow checker;
+        // the helpers below are small enough to inline by hand.
+        let pred01 = |builder: &mut FunctionBuilder, pred: IntCC, x: ClifValue, y: ClifValue| {
+            let c = builder.ins().icmp(pred, x, y);
+            let one = builder.ins().iconst(types::I64, 1);
+            let zero = builder.ins().iconst(types::I64, 0);
+            builder.ins().select(c, one, zero)
+        };
+        let unit = |this: &mut Self, builder: &mut FunctionBuilder, v: ClifValue, i: u32| {
+            let lane = builder.ins().extractlane(v, i as u8);
+            this.packed_widen(builder, lane, signed)
+        };
+        let lt_const = |builder: &mut FunctionBuilder, pred01: &dyn Fn(&mut FunctionBuilder, IntCC, ClifValue, ClifValue) -> ClifValue, i: u32, bound: ClifValue| {
+            let c = builder.ins().iconst(types::I64, i64::from(i));
+            pred01(builder, IntCC::UnsignedLessThan, c, bound)
+        };
+
+        let clamp_len = |builder: &mut FunctionBuilder, raw: ClifValue| {
+            let zero = builder.ins().iconst(types::I64, 0);
+            let neg = builder.ins().icmp(IntCC::SignedLessThan, raw, zero);
+            let negated = builder.ins().isub(zero, raw);
+            let abs = builder.ins().select(neg, negated, raw);
+            let nc = builder.ins().iconst(types::I64, i64::from(n));
+            let over = builder.ins().icmp(IntCC::SignedGreaterThan, abs, nc);
+            builder.ins().select(over, nc, abs)
+        };
+        let (la, lb) = if estr {
+            let auxv = self.operand(builder, aux.expect("pcmpestr lengths"));
+            let la_raw = builder.ins().extractlane(auxv, 0);
+            let lb_raw = builder.ins().extractlane(auxv, 1);
+            (clamp_len(builder, la_raw), clamp_len(builder, lb_raw))
+        } else {
+            let implicit = |this: &mut Self, builder: &mut FunctionBuilder, v: ClifValue, pred01: &dyn Fn(&mut FunctionBuilder, IntCC, ClifValue, ClifValue) -> ClifValue| {
+                let mut len = builder.ins().iconst(types::I64, i64::from(n));
+                let mut found = builder.ins().iconst(types::I64, 0);
+                for i in 0..n {
+                    let lane = builder.ins().extractlane(v, i as u8);
+                    let x = this.packed_widen(builder, lane, false);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let is_zero = pred01(builder, IntCC::Equal, x, zero);
+                    let not_found = pred01(builder, IntCC::Equal, found, zero);
+                    let take = builder.ins().band(is_zero, not_found);
+                    let take_b = builder.ins().icmp(IntCC::NotEqual, take, zero);
+                    let idx = builder.ins().iconst(types::I64, i64::from(i));
+                    len = builder.ins().select(take_b, idx, len);
+                    found = builder.ins().bor(found, is_zero);
+                }
+                len
+            };
+            (implicit(self, builder, ua, &pred01), implicit(self, builder, ub, &pred01))
+        };
+
+        let mut bits: Vec<ClifValue> = Vec::new();
+        let mut r = builder.ins().iconst(types::I64, 0);
+        for j in 0..n {
+            let y = unit(self, builder, ub, j);
+            let bit = match cmp_mode {
+                0 => {
+                    let mut acc = builder.ins().iconst(types::I64, 0);
+                    for i in 0..n {
+                        let x = unit(self, builder, ua, i);
+                        let eq = pred01(builder, IntCC::Equal, x, y);
+                        let valid = lt_const(builder, &pred01, i, la);
+                        let hit = builder.ins().band(eq, valid);
+                        acc = builder.ins().bor(acc, hit);
+                    }
+                    let in_b = lt_const(builder, &pred01, j, lb);
+                    builder.ins().band(acc, in_b)
+                }
+                1 => {
+                    let (le, ge) = if signed {
+                        (IntCC::SignedLessThanOrEqual, IntCC::SignedGreaterThanOrEqual)
+                    } else {
+                        (IntCC::UnsignedLessThanOrEqual, IntCC::UnsignedGreaterThanOrEqual)
+                    };
+                    let mut acc = builder.ins().iconst(types::I64, 0);
+                    let mut p = 0;
+                    while p + 1 < n {
+                        let lo = unit(self, builder, ua, p);
+                        let hi = unit(self, builder, ua, p + 1);
+                        let pair_valid = lt_const(builder, &pred01, p + 1, la);
+                        let above = pred01(builder, ge, y, lo);
+                        let below = pred01(builder, le, y, hi);
+                        let in_range = builder.ins().band(above, below);
+                        let hit = builder.ins().band(in_range, pair_valid);
+                        acc = builder.ins().bor(acc, hit);
+                        p += 2;
+                    }
+                    let in_b = lt_const(builder, &pred01, j, lb);
+                    builder.ins().band(acc, in_b)
+                }
+                2 => {
+                    let in_a = lt_const(builder, &pred01, j, la);
+                    let in_b = lt_const(builder, &pred01, j, lb);
+                    let both01 = builder.ins().band(in_a, in_b);
+                    let x = unit(self, builder, ua, j);
+                    let eq = pred01(builder, IntCC::Equal, x, y);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let not_a = pred01(builder, IntCC::Equal, in_a, zero);
+                    let not_b = pred01(builder, IntCC::Equal, in_b, zero);
+                    let past = builder.ins().band(not_a, not_b);
+                    let both_b = builder.ins().icmp(IntCC::NotEqual, both01, zero);
+                    builder.ins().select(both_b, eq, past)
+                }
+                _ => {
+                    let mut acc = builder.ins().iconst(types::I64, 1);
+                    for i in 0..(n - j) {
+                        let x = unit(self, builder, ua, i);
+                        let z = unit(self, builder, ub, j + i);
+                        let eq = pred01(builder, IntCC::Equal, x, z);
+                        let in_b = lt_const(builder, &pred01, j + i, lb);
+                        let ok = builder.ins().band(eq, in_b);
+                        let in_a = lt_const(builder, &pred01, i, la);
+                        let zero = builder.ins().iconst(types::I64, 0);
+                        let in_a_b = builder.ins().icmp(IntCC::NotEqual, in_a, zero);
+                        let one = builder.ins().iconst(types::I64, 1);
+                        let term = builder.ins().select(in_a_b, ok, one);
+                        acc = builder.ins().band(acc, term);
+                    }
+                    acc
+                }
+            };
+            let bit = match polarity {
+                1 => {
+                    let one = builder.ins().iconst(types::I64, 1);
+                    builder.ins().isub(one, bit)
+                }
+                3 => {
+                    let in_b = lt_const(builder, &pred01, j, lb);
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let in_b_b = builder.ins().icmp(IntCC::NotEqual, in_b, zero);
+                    let one = builder.ins().iconst(types::I64, 1);
+                    let flipped = builder.ins().isub(one, bit);
+                    builder.ins().select(in_b_b, flipped, bit)
+                }
+                _ => bit,
+            };
+            let shift = builder.ins().iconst(types::I64, i64::from(j));
+            let shifted = builder.ins().ishl(bit, shift);
+            r = builder.ins().bor(r, shifted);
+            bits.push(bit);
+        }
+
+        if m_form {
+            let rty = result_clif(result_ty);
+            let mut acc = self.sssea_zero(builder, unit_ty);
+            if most {
+                let lane_ty = if word { types::I16 } else { types::I8 };
+                for (j, bit) in bits.iter().enumerate() {
+                    let zero = builder.ins().iconst(types::I64, 0);
+                    let bit_b = builder.ins().icmp(IntCC::NotEqual, *bit, zero);
+                    let all = builder.ins().iconst(types::I64, -1);
+                    let val = builder.ins().select(bit_b, all, zero);
+                    let lane = builder.ins().ireduce(lane_ty, val);
+                    acc = builder.ins().insertlane(acc, lane, j as u8);
+                }
+            } else if word {
+                let acc8 = self.sssea_zero(builder, types::I8X16);
+                let lane = builder.ins().ireduce(types::I8, r);
+                let acc8 = builder.ins().insertlane(acc8, lane, 0);
+                acc = self.sssea_bitcast(builder, unit_ty, acc8);
+            } else {
+                let acc16 = self.sssea_zero(builder, types::I16X8);
+                let lane = builder.ins().ireduce(types::I16, r);
+                let acc16 = builder.ins().insertlane(acc16, lane, 0);
+                acc = self.sssea_bitcast(builder, unit_ty, acc16);
+            }
+            self.sssea_bitcast(builder, rty, acc)
+        } else {
+            let zero = builder.ins().iconst(types::I64, 0);
+            let one = builder.ins().iconst(types::I64, 1);
+            let nc = builder.ins().iconst(types::I64, i64::from(n));
+            let cf = pred01(builder, IntCC::NotEqual, r, zero);
+            let result = match flag {
+                0 => {
+                    let mut idx = nc;
+                    for (j, bit) in bits.iter().enumerate() {
+                        let take = if most {
+                            *bit
+                        } else {
+                            let at_end = pred01(builder, IntCC::Equal, idx, nc);
+                            builder.ins().band(*bit, at_end)
+                        };
+                        let take_b = builder.ins().icmp(IntCC::NotEqual, take, zero);
+                        let jc = builder.ins().iconst(types::I64, j as i64);
+                        idx = builder.ins().select(take_b, jc, idx);
+                    }
+                    idx
+                }
+                2 => cf,
+                3 => builder.ins().band(r, one),
+                4 => pred01(builder, IntCC::UnsignedLessThan, la, nc),
+                5 => pred01(builder, IntCC::UnsignedLessThan, lb, nc),
+                _ => {
+                    let zf = pred01(builder, IntCC::UnsignedLessThan, lb, nc);
+                    let not_cf = builder.ins().isub(one, cf);
+                    let not_zf = builder.ins().isub(one, zf);
+                    builder.ins().band(not_cf, not_zf)
+                }
+            };
+            builder.ins().ireduce(types::I32, result)
+        }
     }
 
     /// Pairwise subtract as pairwise add over odd-lane-negated

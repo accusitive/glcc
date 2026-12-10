@@ -360,6 +360,13 @@ impl<'a> Sema<'a> {
     /// `char *const *`, as `execvp` needs); anything else fails.
     pub(super) fn convert_for_assignment(&self, target: &Ty, expr: CheckedExpr<'a>, interner: &Interner) -> Result<CheckedExpr<'a>, CompileError> {
         let expr = self.decay_checked(expr);
+        // An opaque intrinsic's result type is a guess (see
+        // `Ia32Op::OpaqueIntrinsic`): assignment retypes it to the
+        // target, and lowering rejects the call if it is reached.
+        if matches!(expr.kind, CheckedExprKind::Ia32 { op: Ia32Op::OpaqueIntrinsic, .. }) {
+            let CheckedExpr { span, kind, .. } = expr;
+            return Ok(CheckedExpr { ty: target.clone(), span, kind });
+        }
         // Top-level qualifiers on the source rvalue are meaningless
         // (the value is copied): a `const char *const` member of a
         // const object converts to `const char *`, like GCC. (The

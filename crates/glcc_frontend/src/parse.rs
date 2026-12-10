@@ -7978,12 +7978,15 @@ impl<'a, 'b> Parser<'a, 'b> {
         // console ISAs pad it into a 4-wide register). Plain C keeps
         // the power-of-two shapes.
         let prism3 = self.sema.lang.prism && n == 12;
-        if n > 16 || (n < 16 && (n != 2 && n != 4 && n != 8) && !prism3) {
-            let msg = format!("vector size {n} is outside the supported range (2, 4, 8, or 16 bytes; 12 in prism mode)");
+        // 32- and 64-byte vectors (AVX/AVX-512 spellings in
+        // `immintrin.h`) are accepted as types; lowering rejects
+        // values of those shapes if they are ever used.
+        if !matches!(n, 2 | 4 | 8 | 16 | 32 | 64) && !prism3 {
+            let msg = format!("vector size {n} is outside the supported range (2, 4, 8, 16, 32, or 64 bytes; 12 in prism mode)");
             return self.fail(span, msg);
         }
-        if n == 16 && !lanes.is_power_of_two() {
-            let msg = format!("vector of {lanes} elements does not fill a 128-bit vector");
+        if n >= 16 && !lanes.is_power_of_two() {
+            let msg = format!("vector of {lanes} elements does not fill a whole register");
             return self.fail(span, msg);
         }
         Ty::Vector {
@@ -8622,6 +8625,11 @@ pub fn resolve_type_specifiers(specs: &[TypeSpecifier], span: Span) -> Result<Ty
         return Ok(Ty::Enum(id));
     }
     if let Some(ty) = builtin {
+        // `_Float16 _Complex` (and the `__float128` spelling) is the
+        // one legitimate combination.
+        if specs.len() == 2 && n_complex == 1 && matches!(ty, Ty::Float16 | Ty::Float128) {
+            return Ok(Ty::Complex(Box::new(ty.clone())));
+        }
         if specs.len() != 1 {
             bail!("builtin type with other type specifiers");
         }

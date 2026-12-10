@@ -3247,6 +3247,122 @@ fn ia32_ssse3_builtins() {
 }
 
 #[test]
+fn ia32_sse41_builtins() {
+    // SSE4.1 packed operations and the SSE4.2 string compares:
+    // packed tests, rounding, blends, dot products, insertps,
+    // phminposuw, pmovsx/zx, mpsadbw, the pcmpistr/pcmpestr
+    // families (mask, index, and flag forms), and lane access.
+    assert_eq!(
+        run_main(
+            "typedef char v16qi __attribute__((vector_size(16)));\n\
+             typedef short v8hi __attribute__((vector_size(16)));\n\
+             typedef int v4si __attribute__((vector_size(16)));\n\
+             typedef long long v2di __attribute__((vector_size(16)));\n\
+             typedef float v4sf __attribute__((vector_size(16)));\n\
+             typedef double v2df __attribute__((vector_size(16)));\n\
+             int main(void) {\n\
+                 v16qi pa = {-1, 0, 15, -16, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};\n\
+                 v16qi pb = {15, 0, -16, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};\n\
+                 if (__builtin_ia32_ptestz128((v2di)pa, (v2di)pb) != 0) return 1;\n\
+                 if (__builtin_ia32_ptestc128((v2di)pa, (v2di)pb) != 0) return 2;\n\
+                 if (__builtin_ia32_ptestnzc128((v2di)pa, (v2di)pb) != 1) return 3;\n\
+                 if (__builtin_ia32_ptestc128((v2di)pb, (v2di)pa) != 0) return 4;\n\
+                 v4sf rv = (v4sf){2.5f, 3.5f, -2.5f, -3.5f};\n\
+                 v4sf rp = __builtin_ia32_roundps(rv, 0);\n\
+                 if (rp[0] != 2.0f || rp[1] != 4.0f || rp[2] != -2.0f || rp[3] != -4.0f) return 5;\n\
+                 v4sf rf = __builtin_ia32_roundps(rv, 1);\n\
+                 if (rf[0] != 2.0f || rf[1] != 3.0f || rf[2] != -3.0f || rf[3] != -4.0f) return 6;\n\
+                 v4sf rc = __builtin_ia32_roundps(rv, 2);\n\
+                 if (rc[0] != 3.0f || rc[1] != 4.0f || rc[2] != -2.0f || rc[3] != -3.0f) return 7;\n\
+                 v4sf rt = __builtin_ia32_roundps(rv, 3);\n\
+                 if (rt[0] != 2.0f || rt[1] != 3.0f || rt[2] != -2.0f || rt[3] != -3.0f) return 8;\n\
+                 v4sf rs = __builtin_ia32_roundss(rv, (v4sf){1.5f, 9.0f, 9.0f, 9.0f}, 2);\n\
+                 if (rs[0] != 2.0f || rs[1] != 3.5f || rs[3] != -3.5f) return 9;\n\
+                 v2df rd = __builtin_ia32_roundpd((v2df){2.5, -2.5}, 3);\n\
+                 if (rd[0] != 2.0 || rd[1] != -2.0) return 10;\n\
+                 v2df rds = __builtin_ia32_roundsd((v2df){9.0, 9.0}, (v2df){1.5, 0.0}, 0);\n\
+                 if (rds[0] != 2.0 || rds[1] != 9.0) return 11;\n\
+                 v8hi ba = {10, -20, 30, -40, 50, -60, 70, -80};\n\
+                 v8hi bb = {1, 2, 3, 4, 5, 6, 7, 8};\n\
+                 v8hi bl = __builtin_ia32_pblendw128(ba, bb, 0xC5);\n\
+                 if (bl[0] != 1 || bl[1] != -20 || bl[2] != 3 || bl[3] != -40 || bl[4] != 50 || bl[5] != -60 || bl[6] != 7 || bl[7] != 8) return 12;\n\
+                 v4sf fa = {1.0f, 2.0f, 3.0f, 4.0f};\n\
+                 v4sf fb = {10.0f, 20.0f, 30.0f, 40.0f};\n\
+                 v4sf fm = {0.0f, -1.0f, 0.0f, -1.0f};\n\
+                 v4sf bv = __builtin_ia32_blendvps(fa, fb, fm);\n\
+                 if (bv[0] != 1.0f || bv[1] != 20.0f || bv[2] != 3.0f || bv[3] != 40.0f) return 13;\n\
+                 v16qi bvm = __builtin_ia32_pblendvb128(pa, pb, pa);\n\
+                 if (bvm[1] != 0 || bvm[7] != 4 || bvm[8] != 5) return 14;\n\
+                 v4sf dp = __builtin_ia32_dpps(fa, fb, 255);\n\
+                 if (dp[0] != 300.0f || dp[1] != 300.0f || dp[2] != 300.0f || dp[3] != 300.0f) return 15;\n\
+                 v4sf dp2 = __builtin_ia32_dpps(fa, fb, 0x5F);\n\
+                 if (dp2[0] != 100.0f || dp2[3] != 100.0f) return 16;\n\
+                 v2df dpa = {1.0, 2.0};\n\
+                 v2df dpb = {10.0, 20.0};\n\
+                 v2df dpr = __builtin_ia32_dppd(dpa, dpb, 255);\n\
+                 if (dpr[0] != 50.0 || dpr[1] != 50.0) return 17;\n\
+                 v4sf ins = __builtin_ia32_insertps128((v4sf){1.5f, 2.5f, 3.5f, 4.5f}, (v4sf){10.0f, 20.0f, 30.0f, 40.0f}, (2 << 6) | (1 << 4));\n\
+                 if (ins[0] != 1.5f || ins[1] != 30.0f || ins[2] != 3.5f || ins[3] != 4.5f) return 18;\n\
+                 v4sf insz = __builtin_ia32_insertps128((v4sf){1.5f, 2.5f, 3.5f, 4.5f}, (v4sf){10.0f, 20.0f, 30.0f, 40.0f}, (2 << 6) | (1 << 4) | 2);\n\
+                 if (insz[1] != 0.0f) return 19;\n\
+                 if (__builtin_ia32_vec_ext_v4sf(fa, 2) != 3.0f) return 20;\n\
+                 if (__builtin_ia32_vec_ext_v16qi(pa, 3) != -16) return 21;\n\
+                 if (__builtin_ia32_vec_ext_v2di((v2di){111, 222}, 1) != 222) return 22;\n\
+                 v16qi setb = __builtin_ia32_vec_set_v16qi(pa, (char)0xAB, 5);\n\
+                 if (setb[5] != -85 || setb[4] != 1) return 23;\n\
+                 v4si setd = __builtin_ia32_vec_set_v4si((v4si){1, 2, 3, 4}, 0x11223344, 2);\n\
+                 if (setd[2] != 0x11223344 || setd[1] != 2) return 24;\n\
+                 v2di setq = __builtin_ia32_vec_set_v2di((v2di){1, 2}, 99, 0);\n\
+                 if (setq[0] != 99 || setq[1] != 2) return 25;\n\
+                 v8hi mp = __builtin_ia32_phminposuw128((v8hi){5, 3, 3, 7, 3, 9, 1, 1});\n\
+                 if (mp[0] != 1 || mp[1] != 6) return 26;\n\
+                 v16qi mn8 = __builtin_ia32_pminsb128((v16qi){-128, 127, -1, 0, 100, -100, 55, -55, 1, -1, 127, -128, 42, -42, 0, 9}, (v16qi){127, -128, 1, 0, -100, 100, -55, 55, -1, 1, -128, 127, -42, 42, 9, 0});\n\
+                 if (mn8[0] != -128 || mn8[1] != -128 || mn8[2] != -1 || mn8[3] != 0) return 27;\n\
+                 v8hi mx16 = __builtin_ia32_pmaxuw128((v8hi){60000, 1, 40000, 65535, 32768, 0, 12345, 54321}, (v8hi){2, 60000, 65535, 40000, 0, 32768, 54321, 1});\n\
+                 if ((unsigned short)mx16[0] != 60000 || (unsigned short)mx16[4] != 32768) return 28;\n\
+                 v4si mn32 = __builtin_ia32_pminsd128((v4si){2000000000, -2000000000, 123456, -789}, (v4si){2000000000, 2000000000, -654321, 987});\n\
+                 if (mn32[1] != -2000000000 || mn32[2] != -654321) return 29;\n\
+                 v2di mdq = __builtin_ia32_pmuldq128((v4si){100000, -100000, 3, -4}, (v4si){100000, 100000, -5, 6});\n\
+                 if (mdq[0] != 10000000000LL || mdq[1] != -15) return 30;\n\
+                 v8hi pk = __builtin_ia32_packusdw128((v4si){2000000000, -2000000000, 70000, -1}, (v4si){10, 20, 30, 40});\n\
+                 if ((unsigned short)pk[0] != 65535 || pk[1] != 0 || (unsigned short)pk[2] != 65535 || pk[3] != 0 || pk[4] != 10) return 31;\n\
+                 v4si sxbd = __builtin_ia32_pmovsxbd128(pa);\n\
+                 if (sxbd[0] != -1 || sxbd[1] != 0 || sxbd[2] != 15 || sxbd[3] != -16) return 32;\n\
+                 v2di zxbq = __builtin_ia32_pmovzxbq128(pa);\n\
+                 if (zxbq[0] != 255 || zxbq[1] != 0) return 33;\n\
+                 v2di sxdq = __builtin_ia32_pmovsxdq128((v4si){-2000000000, 2000000000, -1, 0});\n\
+                 if (sxdq[0] != -2000000000LL || sxdq[1] != 2000000000LL) return 34;\n\
+                 v8hi sxbw = __builtin_ia32_pmovsxbw128(pa);\n\
+                 if (sxbw[0] != -1 || sxbw[1] != 0 || sxbw[2] != 15 || sxbw[7] != 4) return 35;\n\
+                 v16qi sa = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};\n\
+                 v16qi sb2 = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115};\n\
+                 v4si sad = __builtin_ia32_mpsadbw128(sa, sb2, 0);\n\
+                 if (sad[0] != 25952656) return 36;\n\
+                 v16qi ia2 = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, -1};\n\
+                 v16qi ib2 = {1, 9, 3, 4, 5, 99, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0};\n\
+                 if (__builtin_ia32_pcmpistri128(ia2, ib2, 0) != 0) return 37;\n\
+                 if (__builtin_ia32_pcmpistri128(ia2, ib2, 8) != 0) return 38;\n\
+                 if (__builtin_ia32_pcmpistri128(ia2, ib2, 12) != 16) return 39;\n\
+                 if (__builtin_ia32_pcmpistriz128(ia2, ib2, 8) != 1) return 40;\n\
+                 if (__builtin_ia32_pcmpistris128(ia2, ib2, 0) != 0) return 41;\n\
+                 v16qi mm = __builtin_ia32_pcmpistrm128(ia2, ib2, 0);\n\
+                 if (mm[0] != -33 || mm[1] != 0) return 42;\n\
+                 v16qi mu = __builtin_ia32_pcmpistrm128(ia2, ib2, 0x48);\n\
+                 if (mu[0] != -1 || mu[1] != 0 || mu[2] != -1) return 43;\n\
+                 if (__builtin_ia32_pcmpestri128(ia2, 3, ib2, 2, 0) != 0) return 44;\n\
+                 if (__builtin_ia32_pcmpestri128(ia2, 3, ib2, 2, 0x10) != 1) return 45;\n\
+                 if (__builtin_ia32_pcmpestris128(ia2, 3, ib2, 2, 0) != 1) return 46;\n\
+                 if (__builtin_ia32_pcmpestriz128(ia2, 3, ib2, 16, 0) != 0) return 47;\n\
+                 v16qi em = __builtin_ia32_pcmpestrm128(ia2, 3, ib2, 2, 0);\n\
+                 if (em[0] != 1 || em[1] != 0) return 48;\n\
+                 return 0;\n\
+             }"
+        ),
+        0
+    );
+}
+
+#[test]
 fn ia32_sse2_packed_int_builtins() {
     // The SSE2 packed-integer intrinsics with dedicated MIR ops:
     // saturating arithmetic, min/max, averages, packs, high/widening

@@ -524,6 +524,20 @@ impl<'a> Sema<'a> {
 
     pub(super) fn check_cast(&self, ty: &Ty, operand: &Expr<'a>, interner: &Interner, span: Span) -> Result<CheckedExpr<'a>, CompileError> {
         let operand = self.decay_checked(self.check_expr(operand, interner)?);
+        // An opaque intrinsic's result type is a guess (see
+        // `Ia32Op::OpaqueIntrinsic`): a cast from it takes the
+        // target type unconditionally, and lowering rejects the
+        // call if it is reached.
+        if matches!(operand.kind, CheckedExprKind::Ia32 { op: Ia32Op::OpaqueIntrinsic, .. }) {
+            return Ok(CheckedExpr {
+                ty: ty.clone(),
+                span,
+                kind: CheckedExprKind::Cast {
+                    ty: ty.clone(),
+                    expr: self.alloc(operand),
+                },
+            });
+        }
         // `(void)e` discards the value: legal for any operand, including
         // a `void` one (EDG lowerings wrap `void` calls this way).
         if ty.unqualified() == &Ty::Void {

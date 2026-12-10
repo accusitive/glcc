@@ -2,9 +2,9 @@
 //!
 //! This reproduces the driver's Cranelift object pipeline exactly:
 //! Clif lowering (optionally collecting DWARF records), then the
-//! finished-object patchups — `.init_array`, Win64 `.pdata`/`.xdata`,
+//! finished-object patchups â€” `.init_array`, Win64 `.pdata`/`.xdata`,
 //! our own Itanium `.eh_frame`/`.gcc_except_table`, and `__ptr32`
-//! 32-bit relocations — and finally the `.debug_*` sections. Patchup
+//! 32-bit relocations â€” and finally the `.debug_*` sections. Patchup
 //! failures degrade to a warning on stderr, as they always have.
 
 use std::collections::HashMap;
@@ -21,7 +21,7 @@ use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target, support};
 
 use super::winunwind;
 
-/// MIR → Cranelift CLIF → object, with our own EH/unwind/DWARF
+/// MIR â†’ Cranelift CLIF â†’ object, with our own EH/unwind/DWARF
 /// emission on top.
 ///
 /// Supports every frontend target (x86-64 Linux and Windows, AArch64,
@@ -97,16 +97,23 @@ impl MirBackend for CraneliftBackend {
         // and the baseline triples leave it off; a module that uses
         // the SSSE3 intrinsics has opted into the instruction set.
         let uses_sssea = target.arch == Arch::X86_64 && module.funcs.iter().flat_map(|f| &f.insts).any(|i| matches!(i.kind, glcc_mir::InstKind::Sssea { .. }));
+        let uses_sse41 = target.arch == Arch::X86_64 && module.funcs.iter().flat_map(|f| &f.insts).any(|i| matches!(i.kind, glcc_mir::InstKind::Sse41 { .. }));
         let isa: cranelift_codegen::isa::OwnedTargetIsa = if target.is_native() {
             let mut builder = cranelift_native::builder().expect("native isa");
-            if uses_sssea {
+            if uses_sssea || uses_sse41 {
                 builder.enable("ssse3").expect("ssse3 flag");
+            }
+            if uses_sse41 {
+                builder.enable("sse41").expect("sse41 flag");
             }
             builder.finish(flags).expect("isa flags")
         } else {
             let mut builder = cranelift_codegen::isa::lookup(target.isa_triple().parse().expect("known target triple")).expect("known isa");
-            if uses_sssea {
+            if uses_sssea || uses_sse41 {
                 builder.enable("ssse3").expect("ssse3 flag");
+            }
+            if uses_sse41 {
+                builder.enable("sse41").expect("sse41 flag");
             }
             builder.finish(flags).expect("isa flags")
         };
@@ -183,7 +190,7 @@ fn emit_eh_frame(product: &mut ObjectProduct, eh: &[glcc_lower_cl::FuncEh], isa:
 }
 
 /// Append the constructor table for the module's declared constructors.
-/// The lowerings hand back the MIR Func → Cranelift FuncId map; a
+/// The lowerings hand back the MIR Func â†’ Cranelift FuncId map; a
 /// target without an emitter (MSVC) degrades to a warning, like
 /// winunwind.
 fn emit_init_array(product: &mut ObjectProduct, module: &Module, ids: &HashMap<glcc_mir::Func, cranelift_module::FuncId>, target: Target) {

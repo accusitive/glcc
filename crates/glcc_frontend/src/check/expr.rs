@@ -155,6 +155,8 @@ impl<'a> Sema<'a> {
                     FloatSuffix::None => Ty::Double,
                     FloatSuffix::F => Ty::Float,
                     FloatSuffix::L => Ty::LongDouble,
+                    FloatSuffix::F16 => Ty::Float16,
+                    FloatSuffix::F128 => Ty::Float128,
                 };
                 // A GNU imaginary suffix (`1.0i`, `1.0fi`) makes the
                 // value the imaginary part of a complex number.

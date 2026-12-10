@@ -59,7 +59,7 @@ pub use builtins::{
     AltivecOp, BuiltinClass, BuiltinSpec, CheckedKind, ComplexKind, ElementwiseKind, FpConstKind, FpPredicate, Guard, OverflowOp, PrismKind, Proto, ScalarKind, TySpec, VaKind,
     builtin_class, builtin_spec,
 };
-pub use ia32::{CmpPred, ComiPred, CvtfTy, Ia32Op, PsBitOp, SsOp, Vec128BinOp, Vec128PackKind, Vec128ShiftDir, Vec128ShufMode};
+pub use ia32::{BlendKind, CmpPred, ComiPred, CvtfTy, Ia32Op, PcmpFlagSel, PsBitOp, PtestKind, SsOp, Vec128BinOp, Vec128PackKind, Vec128ShiftDir, Vec128ShufMode};
 pub(crate) use prototypes::builtin_prototype;
 
 /// An expression annotated with its type. Conversion nodes make implicit

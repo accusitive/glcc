@@ -355,6 +355,21 @@ pub enum InstKind {
         rhs: Option<Value>,
         imm: u32,
     },
+    /// One SSE4.1 packed instruction over 128-bit vectors
+    /// (`ptest`, `roundps`, `pblendw`, `dpps`, `insertps`,
+    /// `phminposuw`, `pmovsxbd`, `mpsadbw`, ...): the x86
+    /// intrinsics behind `<smmintrin.h>`. Lane width/count come
+    /// from the operand/result types; `imm` is the blend/dp/
+    /// insertps/mpsadbw mask or the round mode (0 otherwise);
+    /// `aux` is the blend-variable mask operand. Backends without
+    /// an SSE4.1 lowering reject the operation.
+    Sse41 {
+        op: Sse41Op,
+        lhs: Value,
+        rhs: Option<Value>,
+        aux: Option<Value>,
+        imm: u32,
+    },
     /// prism texture sample: `image` is defined by a `GlobalAddr` of a
     /// resource global (a `sampler2D`), `coord` a float vector. Pure
     /// — the shader cannot write a texture — so CSE/LICM hoist
@@ -560,6 +575,8 @@ pub enum PackedPackKind {
     SignedWord,
     /// `packuswb`: signed 16-bit lanes to unsigned bytes.
     UnsignedByte,
+    /// `packusdw`: signed 32-bit lanes to unsigned 16-bit lanes.
+    UnsignedWord,
 }
 
 /// Which 128-bit shuffle a [`PackedIntOp::Shuf`] performs.
@@ -594,6 +611,8 @@ pub enum PackedIntOp {
     Madd,
     /// `pmuludq`: even dwords multiplied into i64 lanes.
     MulLoDq,
+    /// `pmuldq`: even signed dwords multiplied into i64 lanes.
+    MulDq,
     /// `psadbw`: absolute byte differences summed per 8-byte block.
     Sad,
     /// `punpck{h,l}*`: lane interleave of the operands' halves.
@@ -622,10 +641,14 @@ impl PackedIntOp {
             PackedIntOp::Pack {
                 kind: PackedPackKind::UnsignedByte,
             } => "packuswb",
+            PackedIntOp::Pack {
+                kind: PackedPackKind::UnsignedWord,
+            } => "packusdw",
             PackedIntOp::MulHi { signed: true } => "mulhi.s",
             PackedIntOp::MulHi { signed: false } => "mulhi.u",
             PackedIntOp::Madd => "madd",
             PackedIntOp::MulLoDq => "muludq",
+            PackedIntOp::MulDq => "muldq",
             PackedIntOp::Sad => "sad",
             PackedIntOp::Unpck { high: true } => "unpckh",
             PackedIntOp::Unpck { high: false } => "unpckl",
@@ -654,10 +677,14 @@ impl PackedIntOp {
             "packuswb" => PackedIntOp::Pack {
                 kind: PackedPackKind::UnsignedByte,
             },
+            "packusdw" => PackedIntOp::Pack {
+                kind: PackedPackKind::UnsignedWord,
+            },
             "mulhi.s" => PackedIntOp::MulHi { signed: true },
             "mulhi.u" => PackedIntOp::MulHi { signed: false },
             "madd" => PackedIntOp::Madd,
             "muludq" => PackedIntOp::MulLoDq,
+            "muldq" => PackedIntOp::MulDq,
             "sad" => PackedIntOp::Sad,
             "unpckh" => PackedIntOp::Unpck { high: true },
             "unpckl" => PackedIntOp::Unpck { high: false },
@@ -668,6 +695,332 @@ impl PackedIntOp {
             "srldq" => PackedIntOp::ByteShift { left: false },
             _ => return None,
         })
+    }
+}
+
+/// Which SSE4.1 operation a [`InstKind::Sse41`] computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sse41Op {
+    /// `ptestz`: 1 if `lhs & rhs == 0`.
+    TestZ,
+    /// `ptestc`: 1 if `rhs & ~lhs == 0`.
+    TestC,
+    /// `ptestnzc`: 1 if `lhs & rhs != 0` and `rhs & ~lhs != 0`
+    /// (`!ZF && !CF`).
+    TestNzC,
+    /// `roundps`: round every float lane by the `imm` mode.
+    RoundPs,
+    /// `roundpd`: round every double lane by the `imm` mode.
+    RoundPd,
+    /// `roundss`: round lane 0 of `rhs`, keep `lhs`'s other lanes.
+    RoundSs,
+    /// `roundsd`: round lane 0 of `rhs`, keep `lhs`'s other lanes.
+    RoundSd,
+    /// `pblendw`: select 16-bit lanes of `rhs` by the `imm` mask.
+    BlendImmW,
+    /// `blendps`: select float lanes of `rhs` by the `imm` mask.
+    BlendImmPs,
+    /// `blendpd`: select double lanes of `rhs` by the `imm` mask.
+    BlendImmPd,
+    /// `pblendvb`: select byte lanes by the sign bits of `aux`.
+    BlendVarB,
+    /// `blendvps`: select float lanes by the sign bits of `aux`.
+    BlendVarPs,
+    /// `blendvpd`: select double lanes by the sign bits of `aux`.
+    BlendVarPd,
+    /// `dpps`: dot product of selected lane products, summed per
+    /// result lane, with the `imm` zeroing mask.
+    DpPs,
+    /// `dppd`: the double form of `dpps`.
+    DpPd,
+    /// `insertps`: lane `imm >> 6 & 3` of `rhs` into lane
+    /// `imm >> 4 & 3` of `lhs`, zeroing lanes named by `imm & 15`.
+    InsertPs,
+    /// `phminposuw`: minimum unsigned word lane and its index.
+    MinPosU16,
+    /// `pmovsx*`/`pmovzx*`: the low `src_bits` lanes of `lhs`
+    /// widened to `dst_bits` lanes (signed or zero extension).
+    PmovExt { signed: bool, src_bits: u8, dst_bits: u8 },
+    /// `mpsadbw`: per-group absolute-difference sums of 4-byte
+    /// windows of `rhs` at the offsets in `imm` against `lhs`.
+    MpsAdBw,
+    /// `aesenc`: one AES encryption round.
+    AesEnc,
+    /// `aesdec`: one AES decryption round.
+    AesDec,
+    /// `aesenclast`: the final AES encryption round.
+    AesEncLast,
+    /// `aesdeclast`: the final AES decryption round.
+    AesDecLast,
+    /// `aesimc`: InvMixColumns of a round key.
+    AesImc,
+    /// `aeskeygenassist`: key-expansion round-constant selection
+    /// by the `imm` operand.
+    AesKeyGenAssist,
+    /// A `pcmpistr`/`pcmpestr` string compare: `lhs` is the
+    /// pattern, `rhs` the text, `aux` (explicit-length forms) the
+    /// packed element counts as a `<2 x i64>`, and `imm` the
+    /// comparison control byte. `m_form` selects the mask result
+    /// over the index/flag result; `flag` (0=index, 1=all,
+    /// 2=carry, 3=overflow, 4=sign, 5=zero) the extracted quantity
+    /// for the non-mask forms.
+    PcmpStr { estr: bool, m_form: bool, flag: u8 },
+}
+
+impl Sse41Op {
+    /// The operation's spelling after `sse41.` in MIR text.
+    pub fn name(self) -> &'static str {
+        match self {
+            Sse41Op::TestZ => "testz",
+            Sse41Op::TestC => "testc",
+            Sse41Op::TestNzC => "testnzc",
+            Sse41Op::RoundPs => "roundps",
+            Sse41Op::RoundPd => "roundpd",
+            Sse41Op::RoundSs => "roundss",
+            Sse41Op::RoundSd => "roundsd",
+            Sse41Op::BlendImmW => "blendw",
+            Sse41Op::BlendImmPs => "blendps",
+            Sse41Op::BlendImmPd => "blendpd",
+            Sse41Op::BlendVarB => "blendvb",
+            Sse41Op::BlendVarPs => "blendvps",
+            Sse41Op::BlendVarPd => "blendvpd",
+            Sse41Op::DpPs => "dpps",
+            Sse41Op::DpPd => "dppd",
+            Sse41Op::InsertPs => "insertps",
+            Sse41Op::MinPosU16 => "phminposuw",
+            Sse41Op::MpsAdBw => "mpsadbw",
+            Sse41Op::AesEnc => "aesenc",
+            Sse41Op::AesDec => "aesdec",
+            Sse41Op::AesEncLast => "aesenclast",
+            Sse41Op::AesDecLast => "aesdeclast",
+            Sse41Op::AesImc => "aesimc",
+            Sse41Op::AesKeyGenAssist => "aeskeygenassist",
+            Sse41Op::PcmpStr { estr, m_form, flag } => match (estr, m_form, flag) {
+                (false, true, _) => "pcmpistrm",
+                (false, false, 0) => "pcmpistri",
+                (false, false, 1) => "pcmpistria",
+                (false, false, 2) => "pcmpistric",
+                (false, false, 3) => "pcmpistrio",
+                (false, false, 4) => "pcmpistris",
+                (false, false, _) => "pcmpistriz",
+                (true, true, _) => "pcmpestrm",
+                (true, false, 0) => "pcmpestri",
+                (true, false, 1) => "pcmpestria",
+                (true, false, 2) => "pcmpestric",
+                (true, false, 3) => "pcmpestrio",
+                (true, false, 4) => "pcmpestris",
+                _ => "pcmpestriz",
+            },
+            Sse41Op::PmovExt { signed, src_bits, dst_bits } => match (signed, src_bits, dst_bits) {
+                (true, 8, 16) => "pmovsxbw",
+                (true, 8, 32) => "pmovsxbd",
+                (true, 8, 64) => "pmovsxbq",
+                (true, 16, 32) => "pmovsxwd",
+                (true, 16, 64) => "pmovsxwq",
+                (true, 32, 64) => "pmovsxdq",
+                (false, 8, 16) => "pmovzxbw",
+                (false, 8, 32) => "pmovzxbd",
+                (false, 8, 64) => "pmovzxbq",
+                (false, 16, 32) => "pmovzxwd",
+                (false, 16, 64) => "pmovzxwq",
+                (false, 32, 64) => "pmovzxdq",
+                _ => "pmovext",
+            },
+        }
+    }
+
+    /// The operation spelled `name` in MIR text, if any.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "testz" => Sse41Op::TestZ,
+            "testc" => Sse41Op::TestC,
+            "testnzc" => Sse41Op::TestNzC,
+            "roundps" => Sse41Op::RoundPs,
+            "roundpd" => Sse41Op::RoundPd,
+            "roundss" => Sse41Op::RoundSs,
+            "roundsd" => Sse41Op::RoundSd,
+            "blendw" => Sse41Op::BlendImmW,
+            "blendps" => Sse41Op::BlendImmPs,
+            "blendpd" => Sse41Op::BlendImmPd,
+            "blendvb" => Sse41Op::BlendVarB,
+            "blendvps" => Sse41Op::BlendVarPs,
+            "blendvpd" => Sse41Op::BlendVarPd,
+            "dpps" => Sse41Op::DpPs,
+            "dppd" => Sse41Op::DpPd,
+            "insertps" => Sse41Op::InsertPs,
+            "phminposuw" => Sse41Op::MinPosU16,
+            "mpsadbw" => Sse41Op::MpsAdBw,
+            "aesenc" => Sse41Op::AesEnc,
+            "aesdec" => Sse41Op::AesDec,
+            "aesenclast" => Sse41Op::AesEncLast,
+            "aesdeclast" => Sse41Op::AesDecLast,
+            "aesimc" => Sse41Op::AesImc,
+            "aeskeygenassist" => Sse41Op::AesKeyGenAssist,
+            "pcmpistrm" => Sse41Op::PcmpStr {
+                estr: false,
+                m_form: true,
+                flag: 0,
+            },
+            "pcmpistri" => Sse41Op::PcmpStr {
+                estr: false,
+                m_form: false,
+                flag: 0,
+            },
+            "pcmpistria" => Sse41Op::PcmpStr {
+                estr: false,
+                m_form: false,
+                flag: 1,
+            },
+            "pcmpistric" => Sse41Op::PcmpStr {
+                estr: false,
+                m_form: false,
+                flag: 2,
+            },
+            "pcmpistrio" => Sse41Op::PcmpStr {
+                estr: false,
+                m_form: false,
+                flag: 3,
+            },
+            "pcmpistris" => Sse41Op::PcmpStr {
+                estr: false,
+                m_form: false,
+                flag: 4,
+            },
+            "pcmpistriz" => Sse41Op::PcmpStr {
+                estr: false,
+                m_form: false,
+                flag: 5,
+            },
+            "pcmpestrm" => Sse41Op::PcmpStr {
+                estr: true,
+                m_form: true,
+                flag: 0,
+            },
+            "pcmpestri" => Sse41Op::PcmpStr {
+                estr: true,
+                m_form: false,
+                flag: 0,
+            },
+            "pcmpestria" => Sse41Op::PcmpStr {
+                estr: true,
+                m_form: false,
+                flag: 1,
+            },
+            "pcmpestric" => Sse41Op::PcmpStr {
+                estr: true,
+                m_form: false,
+                flag: 2,
+            },
+            "pcmpestrio" => Sse41Op::PcmpStr {
+                estr: true,
+                m_form: false,
+                flag: 3,
+            },
+            "pcmpestris" => Sse41Op::PcmpStr {
+                estr: true,
+                m_form: false,
+                flag: 4,
+            },
+            "pcmpestriz" => Sse41Op::PcmpStr {
+                estr: true,
+                m_form: false,
+                flag: 5,
+            },
+            "pmovsxbw" => Sse41Op::PmovExt {
+                signed: true,
+                src_bits: 8,
+                dst_bits: 16,
+            },
+            "pmovsxbd" => Sse41Op::PmovExt {
+                signed: true,
+                src_bits: 8,
+                dst_bits: 32,
+            },
+            "pmovsxbq" => Sse41Op::PmovExt {
+                signed: true,
+                src_bits: 8,
+                dst_bits: 64,
+            },
+            "pmovsxwd" => Sse41Op::PmovExt {
+                signed: true,
+                src_bits: 16,
+                dst_bits: 32,
+            },
+            "pmovsxwq" => Sse41Op::PmovExt {
+                signed: true,
+                src_bits: 16,
+                dst_bits: 64,
+            },
+            "pmovsxdq" => Sse41Op::PmovExt {
+                signed: true,
+                src_bits: 32,
+                dst_bits: 64,
+            },
+            "pmovzxbw" => Sse41Op::PmovExt {
+                signed: false,
+                src_bits: 8,
+                dst_bits: 16,
+            },
+            "pmovzxbd" => Sse41Op::PmovExt {
+                signed: false,
+                src_bits: 8,
+                dst_bits: 32,
+            },
+            "pmovzxbq" => Sse41Op::PmovExt {
+                signed: false,
+                src_bits: 8,
+                dst_bits: 64,
+            },
+            "pmovzxwd" => Sse41Op::PmovExt {
+                signed: false,
+                src_bits: 16,
+                dst_bits: 32,
+            },
+            "pmovzxwq" => Sse41Op::PmovExt {
+                signed: false,
+                src_bits: 16,
+                dst_bits: 64,
+            },
+            "pmovzxdq" => Sse41Op::PmovExt {
+                signed: false,
+                src_bits: 32,
+                dst_bits: 64,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Whether the operation reads a second vector operand (`rhs`).
+    pub fn takes_rhs(self) -> bool {
+        !matches!(
+            self,
+            Sse41Op::RoundPs | Sse41Op::RoundPd | Sse41Op::MinPosU16 | Sse41Op::PmovExt { .. } | Sse41Op::AesImc | Sse41Op::AesKeyGenAssist
+        )
+    }
+
+    /// Whether the operation reads a mask operand (`aux`).
+    pub fn takes_aux(self) -> bool {
+        matches!(self, Sse41Op::BlendVarB | Sse41Op::BlendVarPs | Sse41Op::BlendVarPd | Sse41Op::PcmpStr { estr: true, .. })
+    }
+
+    /// Whether the operation takes the trailing `imm` operand.
+    pub fn takes_imm(self) -> bool {
+        matches!(
+            self,
+            Sse41Op::RoundPs
+                | Sse41Op::RoundPd
+                | Sse41Op::RoundSs
+                | Sse41Op::RoundSd
+                | Sse41Op::BlendImmW
+                | Sse41Op::BlendImmPs
+                | Sse41Op::BlendImmPd
+                | Sse41Op::DpPs
+                | Sse41Op::DpPd
+                | Sse41Op::InsertPs
+                | Sse41Op::MpsAdBw
+                | Sse41Op::AesKeyGenAssist
+                | Sse41Op::PcmpStr { .. }
+        )
     }
 }
 
@@ -796,6 +1149,15 @@ impl InstKind {
                 f(*lhs);
                 if let Some(rhs) = rhs {
                     f(*rhs);
+                }
+            }
+            InstKind::Sse41 { lhs, rhs, aux, .. } => {
+                f(*lhs);
+                if let Some(rhs) = rhs {
+                    f(*rhs);
+                }
+                if let Some(aux) = aux {
+                    f(*aux);
                 }
             }
             InstKind::SampleImage { image, coord } => {
@@ -947,6 +1309,7 @@ impl InstKind {
                 | InstKind::ShuffleVector { .. }
                 | InstKind::Sssea { .. }
                 | InstKind::PackedInt { .. }
+                | InstKind::Sse41 { .. }
                 | InstKind::SampleImage { .. }
                 | InstKind::Min { .. }
                 | InstKind::Max { .. }
@@ -1439,6 +1802,13 @@ pub(crate) fn remap_inst(kind: &InstKind, swap: impl Fn(Value) -> Value) -> Inst
             op: *op,
             lhs: swap(*lhs),
             rhs: rhs.map(swap),
+            imm: *imm,
+        },
+        InstKind::Sse41 { op, lhs, rhs, aux, imm } => InstKind::Sse41 {
+            op: *op,
+            lhs: swap(*lhs),
+            rhs: rhs.map(|v| swap(v)),
+            aux: aux.map(swap),
             imm: *imm,
         },
         InstKind::SampleImage { image, coord } => InstKind::SampleImage {

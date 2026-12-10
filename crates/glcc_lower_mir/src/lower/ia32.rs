@@ -7,6 +7,7 @@ mod platform;
 mod scalar;
 mod sse1;
 mod sse2;
+mod sse41;
 mod ssse3;
 mod system;
 
@@ -155,6 +156,31 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::Ia32Op::Movq128 => self.lower_ia32_packed_int(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::MovNt { .. } => self.lower_ia32_packed_int(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::MaskMov => self.lower_ia32_packed_int(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::Vec128MulDq => self.lower_ia32_packed_int(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::Ptest { .. } => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::Round { .. } => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::BlendImm { .. } => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::BlendVar { .. } => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::Dp { .. } => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::InsertPs => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::PhMinPosUw => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::PmovExt { .. } => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::MpsAdBw => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::AesEnc => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::AesDec => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::AesEncLast => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::AesDecLast => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::AesImc => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::AesKeyGenAssist => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::OpaqueIntrinsic => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::MovNtLoad => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::PcmpStr { .. } => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::VecExtV16Qi => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::VecExtV4Sf => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::VecExtV2Di => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::VecSetV16Qi => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::VecSetV4Si => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::VecSetV2Di => self.lower_ia32_sse41(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::UMonitor => self.lower_ia32_platform(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::UWait { .. } => self.lower_ia32_platform(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::ReadFlags { .. } => self.lower_ia32_platform(module, func, frame, funcs, externs, globals, op, args, fe_ty),

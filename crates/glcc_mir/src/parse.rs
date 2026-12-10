@@ -1939,6 +1939,47 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
         expect_done(c)?;
         return Ok(());
     }
+    if let Some(rest) = op.strip_prefix("sse41.") {
+        let sop = crate::ir::Sse41Op::from_name(rest).ok_or_else(|| c.err(format!("unknown sse41 operation `{rest}`")))?;
+        let (n, ty) = need_result(result, &op, line)?;
+        let lhs = need_val_operand(module, ctx, c, "sse41 lhs")?;
+        let parse_imm = |c: &mut Cursor| -> Result<u32, MirParseError> {
+            let word = c.word()?;
+            let imm = parse_u64_lit(&word).ok_or_else(|| c.err(format!("bad sse41 immediate `{word}`")))?;
+            u32::try_from(imm).map_err(|_| c.err(format!("sse41 immediate `{word}` out of range")))
+        };
+        let (rhs, aux, imm) = if sop.takes_aux() {
+            c.expect_punct(',')?;
+            let rhs = need_val_operand(module, ctx, c, "sse41 rhs")?;
+            c.expect_punct(',')?;
+            let aux = need_val_operand(module, ctx, c, "sse41 aux")?;
+            let imm = if sop.takes_imm() {
+                c.expect_punct(',')?;
+                parse_imm(c)?
+            } else {
+                0
+            };
+            (Some(rhs), Some(aux), imm)
+        } else if sop.takes_rhs() {
+            c.expect_punct(',')?;
+            let rhs = need_val_operand(module, ctx, c, "sse41 rhs")?;
+            let imm = if sop.takes_imm() {
+                c.expect_punct(',')?;
+                parse_imm(c)?
+            } else {
+                0
+            };
+            (Some(rhs), None, imm)
+        } else if sop.takes_imm() {
+            c.expect_punct(',')?;
+            (None, None, parse_imm(c)?)
+        } else {
+            (None, None, 0)
+        };
+        emit_value(module, ctx, cur, InstKind::Sse41 { op: sop, lhs, rhs, aux, imm }, n, ty, line)?;
+        expect_done(c)?;
+        return Ok(());
+    }
     if let Some(mk) = cast_op(&op) {
         let (n, ty) = need_result(result, &op, line)?;
         let v = need_val_operand(module, ctx, c, "cast operand")?;

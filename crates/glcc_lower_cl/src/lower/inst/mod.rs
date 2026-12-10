@@ -150,6 +150,7 @@ impl<'m> Body<'m> {
             mir::InstKind::ExtractLane { vec, lane } => Some(self.emit_extract_lane(builder, vec, lane, &result_ty)),
             mir::InstKind::Sssea { op, lhs, rhs, imm } => Some(self.emit_sssea(builder, op, lhs, rhs, imm, &result_ty)),
             mir::InstKind::PackedInt { op, lhs, rhs, imm } => Some(self.emit_packed_int(builder, op, lhs, rhs, imm, &result_ty)),
+            mir::InstKind::Sse41 { op, lhs, rhs, aux, imm } => Some(self.emit_sse41(builder, op, lhs, rhs, aux, imm, &result_ty)),
             mir::InstKind::Memcpy { dst, src, len } => {
                 self.emit_memcpy_inst(builder, dst, src, len);
                 None

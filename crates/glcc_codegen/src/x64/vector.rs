@@ -6,7 +6,7 @@
 //! an SSE2 form except byte shifts and 8/64-bit lane multiplies, which
 //! fall back to per-lane scalar code through a stack image.
 
-use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, PackedIntOp, PackedPackKind, PackedShufMode, SsseaOp, Ty, Value};
+use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, PackedIntOp, PackedPackKind, PackedShufMode, Sse41Op, SsseaOp, Ty, Value};
 
 use crate::machine::{MInst, MemOperand, Operand, Reg, RegClass, VReg, Width};
 use crate::sel::{FuncSel, ValLoc, result_vreg, single_value};
@@ -214,6 +214,7 @@ pub(super) fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::ExtractLane { vec, lane } => extract_lane(sel, mir, inst, *vec, *lane),
         InstKind::Sssea { op, lhs, rhs, imm } => ssse3_op(sel, mir, inst, *op, *lhs, *rhs, *imm),
         InstKind::PackedInt { op, lhs, rhs, imm } => packed_int_op(sel, mir, inst, *op, *lhs, *rhs, *imm),
+        InstKind::Sse41 { op, lhs, rhs, aux, imm } => sse41_op(sel, mir, inst, *op, *lhs, *rhs, *aux, *imm),
         InstKind::ShuffleVector { lhs, rhs, lanes } => shuffle(sel, mir, inst, *lhs, *rhs, lanes),
         InstKind::Add(a, b) | InstKind::Sub(a, b) | InstKind::And(a, b) | InstKind::Or(a, b) | InstKind::Xor(a, b) => {
             let op = match &mir.insts[inst].kind {
@@ -450,10 +451,18 @@ fn packed_int_op(sel: &mut FuncSel, mir: &Function, inst: Inst, op: PackedIntOp,
                 (SatSub { unsigned: false }, _) => Op::PSubSW,
                 (SatSub { unsigned: true }, 8) => Op::PSubUSB,
                 (SatSub { unsigned: true }, _) => Op::PSubUSW,
-                (MinMax { min: true, signed: true }, _) => Op::PMinSW,
-                (MinMax { min: true, signed: false }, _) => Op::PMinUB,
-                (MinMax { min: false, signed: true }, _) => Op::PMaxSW,
-                (MinMax { min: false, signed: false }, _) => Op::PMaxUB,
+                (MinMax { min: true, signed: true }, 8) => Op::PMinSB,
+                (MinMax { min: true, signed: true }, 16) => Op::PMinSW,
+                (MinMax { min: true, signed: true }, _) => Op::PMinSD,
+                (MinMax { min: true, signed: false }, 8) => Op::PMinUB,
+                (MinMax { min: true, signed: false }, 16) => Op::PMinUW,
+                (MinMax { min: true, signed: false }, _) => Op::PMinUD,
+                (MinMax { min: false, signed: true }, 8) => Op::PMaxSB,
+                (MinMax { min: false, signed: true }, 16) => Op::PMaxSW,
+                (MinMax { min: false, signed: true }, _) => Op::PMaxSD,
+                (MinMax { min: false, signed: false }, 8) => Op::PMaxUB,
+                (MinMax { min: false, signed: false }, 16) => Op::PMaxUW,
+                (MinMax { min: false, signed: false }, _) => Op::PMaxUD,
                 (Avg, 8) => Op::PAvgB,
                 (Avg, _) => Op::PAvgW,
                 (Pack { kind: PackedPackKind::SignedByte }, _) => Op::PPackSSWB,
@@ -464,6 +473,13 @@ fn packed_int_op(sel: &mut FuncSel, mir: &Function, inst: Inst, op: PackedIntOp,
                     },
                     _,
                 ) => Op::PPackUSWB,
+                (
+                    Pack {
+                        kind: PackedPackKind::UnsignedWord,
+                    },
+                    _,
+                ) => Op::PPackUSWD,
+                (MulDq, _) => Op::PMulDq,
                 (MulHi { signed: true }, _) => Op::PMulHW,
                 (MulHi { signed: false }, _) => Op::PMulHUW,
                 (Madd, _) => Op::PMaddWD,
@@ -481,6 +497,214 @@ fn packed_int_op(sel: &mut FuncSel, mir: &Function, inst: Inst, op: PackedIntOp,
             emit2(sel, mop, dst, av, bv);
         }
     }
+}
+
+/// One SSE4.1 instruction over 128-bit vectors: destructive
+/// two-operand forms, the immediate forms, the unary
+/// extend/minpos forms, and `ptest` read back through `setcc`.
+/// The blend-variable mask operand is pinned to `xmm0` by its
+/// operand spec.
+fn sse41_op(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Sse41Op, lhs: Value, rhs: Option<Value>, aux: Option<Value>, imm: u32) {
+    use Sse41Op::*;
+    let dst = result_vreg(sel, mir, inst);
+    let av = vec_reg(sel, mir, lhs);
+    match op {
+        TestZ | TestC | TestNzC => {
+            let bv = vec_reg(sel, mir, rhs.expect("ptest rhs"));
+            // Hardware CF is `(~reg & rm) == 0` with lhs in the reg
+            // field: testc reads CF directly, testnzc reads !CF.
+            sel.emit(MInst::new(op_id(Op::PTest), VW, smallvec::smallvec![Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(bv))]));
+            let mut byte = sel.alloc_vreg();
+            if matches!(op, TestNzC) {
+                // !ZF && !CF.
+                let cf_byte = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    op_id(Op::Setcc),
+                    Width::W8,
+                    smallvec::smallvec![Operand::Reg(Reg::V(cf_byte)), Operand::Imm(0x3)],
+                ));
+                sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(byte)), Operand::Imm(0x5)]));
+                let both = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    op_id(Op::AndRR),
+                    Width::W8,
+                    smallvec::smallvec![Operand::Reg(Reg::V(both)), Operand::Reg(Reg::V(byte)), Operand::Reg(Reg::V(cf_byte))],
+                ));
+                byte = both;
+            } else {
+                // ZF for testz, CF for testc.
+                let cc = if matches!(op, TestZ) { 0x4 } else { 0x2 };
+                sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(byte)), Operand::Imm(cc)]));
+            }
+            sel.emit(MInst::new(
+                op_id(Op::Movzx8),
+                Width::W32,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(byte))],
+            ));
+            return;
+        }
+        RoundPs | RoundPd => {
+            let mop = if matches!(op, RoundPs) { Op::RoundPS } else { Op::RoundPD };
+            emit_imm_op(sel, mop, dst, av, i64::from(imm));
+            return;
+        }
+        RoundSs | RoundSd => {
+            let bv = vec_reg(sel, mir, rhs.expect("roundss rhs"));
+            let mop = if matches!(op, RoundSs) { Op::RoundSS } else { Op::RoundSD };
+            sel.emit(MInst::new(
+                op_id(mop),
+                VW,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(bv)), Operand::Imm(i64::from(imm))],
+            ));
+            return;
+        }
+        MinPosU16 => {
+            sel.emit(MInst::new(
+                op_id(Op::PhMinPosUW),
+                VW,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av))],
+            ));
+            return;
+        }
+        PmovExt { signed, src_bits, dst_bits } => {
+            let mop = match (signed, src_bits, dst_bits) {
+                (true, 8, 16) => Op::PmovSXBW,
+                (true, 8, 32) => Op::PmovSXBD,
+                (true, 8, 64) => Op::PmovSXBQ,
+                (true, 16, 32) => Op::PmovSXWD,
+                (true, 16, 64) => Op::PmovSXWQ,
+                (true, 32, 64) => Op::PmovSXDQ,
+                (false, 8, 16) => Op::PmovZXBW,
+                (false, 8, 32) => Op::PmovZXBD,
+                (false, 8, 64) => Op::PmovZXBQ,
+                (false, 16, 32) => Op::PmovZXWD,
+                (false, 16, 64) => Op::PmovZXWQ,
+                (false, 32, 64) => Op::PmovZXDQ,
+                _ => unreachable!("pmovext {signed} {src_bits}->{dst_bits}"),
+            };
+            sel.emit(MInst::new(op_id(mop), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av))]));
+            return;
+        }
+        AesEnc | AesDec | AesEncLast | AesDecLast => {
+            let bv = vec_reg(sel, mir, rhs.expect("aes rhs"));
+            let mop = match op {
+                AesEnc => Op::AesEnc,
+                AesDec => Op::AesDec,
+                AesEncLast => Op::AesEncLast,
+                _ => Op::AesDecLast,
+            };
+            emit2(sel, mop, dst, av, bv);
+            return;
+        }
+        AesImc => {
+            sel.emit(MInst::new(op_id(Op::AesImc), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av))]));
+            return;
+        }
+        AesKeyGenAssist => {
+            emit_imm_op(sel, Op::AesKeyGenAssist, dst, av, i64::from(imm));
+            return;
+        }
+        PcmpStr { estr, m_form, flag } => {
+            let bv = vec_reg(sel, mir, rhs.expect("pcmpstr rhs"));
+            // Explicit lengths ride in RAX/RDX (pinned by the
+            // operand specs); spill the packed pair to read them.
+            let lens: Option<(VReg, VReg)> = if estr {
+                let auxv = vec_reg(sel, mir, aux.expect("pcmpestr lengths"));
+                let slot = spill_vec(sel, auxv);
+                let la = load_lane(sel, &Ty::int(64), slot, 0);
+                let lb = load_lane(sel, &Ty::int(64), slot, 8);
+                Some((la, lb))
+            } else {
+                None
+            };
+            let mut ops: smallvec::SmallVec<[Operand; 6]> = smallvec::smallvec![Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(bv))];
+            if let Some((la, lb)) = lens {
+                ops.push(Operand::Reg(Reg::V(la)));
+                ops.push(Operand::Reg(Reg::V(lb)));
+            }
+            ops.push(Operand::Imm(i64::from(imm)));
+            if m_form {
+                let mop = if estr { Op::PcmpEstrM } else { Op::PcmpIstrM };
+                let mut all = smallvec::smallvec![Operand::Reg(Reg::V(dst))];
+                all.extend(ops);
+                sel.emit(MInst::new(op_id(mop), VW, all));
+                return;
+            }
+            let mop = if estr { Op::PcmpEstrI } else { Op::PcmpIstrI };
+            if flag == 0 {
+                let mut all = smallvec::smallvec![Operand::Reg(Reg::V(dst))];
+                all.extend(ops);
+                sel.emit(MInst::new(op_id(mop), VW, all));
+                return;
+            }
+            // Flag spellings: run the instruction into a scratch
+            // ECX (pinned by the spec), then read the flags.
+            let scratch = sel.alloc_vreg();
+            let mut all = smallvec::smallvec![Operand::Reg(Reg::V(scratch))];
+            all.extend(ops);
+            sel.emit(MInst::new(op_id(mop), VW, all));
+            let mut byte = sel.alloc_vreg();
+            let setcc = |sel: &mut FuncSel, dst_v: VReg, cc: i64| {
+                sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(dst_v)), Operand::Imm(cc)]));
+            };
+            match flag {
+                1 => {
+                    // Neither CF nor ZF.
+                    let cf_byte = sel.alloc_vreg();
+                    setcc(sel, cf_byte, 0x3);
+                    setcc(sel, byte, 0x5);
+                    let both = sel.alloc_vreg();
+                    sel.emit(MInst::new(
+                        op_id(Op::AndRR),
+                        Width::W8,
+                        smallvec::smallvec![Operand::Reg(Reg::V(both)), Operand::Reg(Reg::V(byte)), Operand::Reg(Reg::V(cf_byte))],
+                    ));
+                    byte = both;
+                }
+                2 => setcc(sel, byte, 0x2),
+                3 => setcc(sel, byte, 0x0),
+                4 => setcc(sel, byte, 0x8),
+                _ => setcc(sel, byte, 0x4),
+            }
+            sel.emit(MInst::new(
+                op_id(Op::Movzx8),
+                Width::W32,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(byte))],
+            ));
+            return;
+        }
+        _ => {}
+    }
+    let bv = vec_reg(sel, mir, rhs.expect("sse41 rhs"));
+    if op.takes_aux() {
+        let mv = vec_reg(sel, mir, aux.expect("blendv mask"));
+        let mop = match op {
+            BlendVarB => Op::PBlendVB,
+            BlendVarPs => Op::BlendVPS,
+            _ => Op::BlendVPD,
+        };
+        sel.emit(MInst::new(
+            op_id(mop),
+            VW,
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(bv)), Operand::Reg(Reg::V(mv))],
+        ));
+        return;
+    }
+    let mop = match op {
+        BlendImmW => Op::PBlendW,
+        BlendImmPs => Op::BlendPS,
+        BlendImmPd => Op::BlendPD,
+        DpPs => Op::DpPS,
+        DpPd => Op::DpPD,
+        InsertPs => Op::InsertPS,
+        MpsAdBw => Op::MpsAdBW,
+        _ => unreachable!("sse41 operation {op:?}"),
+    };
+    sel.emit(MInst::new(
+        op_id(mop),
+        VW,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(bv)), Operand::Imm(i64::from(imm))],
+    ));
 }
 
 fn splat(sel: &mut FuncSel, mir: &Function, inst: Inst, src: Value) {
