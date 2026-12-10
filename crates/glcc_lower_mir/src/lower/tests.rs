@@ -3247,6 +3247,67 @@ fn ia32_ssse3_builtins() {
 }
 
 #[test]
+fn ia32_sse2_packed_int_builtins() {
+    // The SSE2 packed-integer intrinsics with dedicated MIR ops:
+    // saturating arithmetic, min/max, averages, packs, high/widening
+    // multiplies, madd/sad, unpacks, shuffles, and byte shifts.
+    assert_eq!(
+        run_main(
+            "typedef char v16qi __attribute__((vector_size(16)));\n\
+             typedef short v8hi __attribute__((vector_size(16)));\n\
+             typedef int v4si __attribute__((vector_size(16)));\n\
+             typedef long long v2di __attribute__((vector_size(16)));\n\
+             int main(void) {\n\
+                 v16qi sab = {100, 120, -100, -120, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0};\n\
+                 v16qi sbb = {100, 100, -100, -100, 10, 20, 30, 40, 0, 0, 0, 0, 0, 0, 0, 0};\n\
+                 v16qi sa = __builtin_ia32_paddsb128(sab, sbb);\n\
+                 if (sa[0] != 127 || sa[1] != 127 || sa[2] != -128 || sa[3] != -128 || sa[4] != 11 || sa[7] != 44) return 1;\n\
+                 v16qi ss = __builtin_ia32_psubsb128(sab, sbb);\n\
+                 if (ss[0] != 0 || ss[2] != 0 || ss[4] != -9) return 2;\n\
+                 v16qi uab = {-56, -1, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};\n\
+                 v16qi ubb = {100, 1, 50, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};\n\
+                 v16qi ua = __builtin_ia32_paddusb128(uab, ubb);\n\
+                 if (ua[0] != -1 || ua[1] != -1 || ua[2] != 50 || ua[3] != 30) return 3;\n\
+                 v16qi avg = __builtin_ia32_pavgb128((v16qi){0, -1, 10, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}, (v16qi){1, 0, 20, 30, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});\n\
+                 if ((unsigned char)avg[0] != 1 || (unsigned char)avg[1] != 128 || avg[2] != 15 || avg[3] != 25) return 4;\n\
+                 v16qi mn = __builtin_ia32_pminub128(uab, ubb);\n\
+                 if (mn[0] != 100 || (unsigned char)mn[1] != 1 || mn[2] != 0) return 5;\n\
+                 v8hi mx = __builtin_ia32_pmaxsw128((v8hi){100, -200, 300, -400, 0, 0, 0, 0}, (v8hi){50, -100, 400, -300, 0, 0, 0, 0});\n\
+                 if (mx[0] != 100 || mx[1] != -100 || mx[2] != 400 || mx[3] != -300) return 6;\n\
+                 v16qi pk = __builtin_ia32_packsswb128((v8hi){1000, -1000, 100, -100, 0, 127, -128, 500}, (v8hi){1, 2, 3, 4, 5, 6, 7, 8});\n\
+                 if (pk[0] != 127 || pk[1] != -128 || pk[2] != 100 || pk[3] != -100 || pk[7] != 127 || pk[8] != 1 || pk[15] != 8) return 7;\n\
+                 v8hi pkd = __builtin_ia32_packssdw128((v4si){100000, -100000, 1, -1}, (v4si){2, 3, 4, 5});\n\
+                 if (pkd[0] != 32767 || pkd[1] != -32768 || pkd[2] != 1 || pkd[5] != 3 || pkd[7] != 5) return 8;\n\
+                 v16qi pku = __builtin_ia32_packuswb128((v8hi){1000, -1000, 100, -100, 0, 0, 0, 0}, (v8hi){0, 0, 0, 0, 0, 0, 0, 0});\n\
+                 if ((unsigned char)pku[0] != 255 || pku[1] != 0 || pku[2] != 100 || pku[3] != 0) return 9;\n\
+                 v8hi mh = __builtin_ia32_pmulhw128((v8hi){1000, -1000, 32767, 16384, 0, 0, 0, 0}, (v8hi){1000, 1000, 32767, 16384, 0, 0, 0, 0});\n\
+                 if (mh[0] != 15 || mh[1] != -16 || mh[2] != 16383 || mh[3] != 4096) return 10;\n\
+                 v8hi mhu = __builtin_ia32_pmulhuw128((v8hi){-5536, -25536, 0, 0, 0, 0, 0, 0}, (v8hi){-5536, -25536, 0, 0, 0, 0, 0, 0});\n\
+                 if ((unsigned short)mhu[0] != 54931 || (unsigned short)mhu[1] != 24414) return 11;\n\
+                 v4si md = __builtin_ia32_pmaddwd128((v8hi){1000, -1000, 32767, -32768, 2, 3, 4, 5}, (v8hi){1000, 1000, 1, 1, 10, 20, 30, 40});\n\
+                 if (md[0] != 0 || md[1] != -1 || md[2] != 80 || md[3] != 320) return 12;\n\
+                 v2di mq = __builtin_ia32_pmuludq128((v4si){65536, 2, 3, 4}, (v4si){65536, 5, 6, 7});\n\
+                 if (mq[0] != 4294967296LL || mq[1] != 18) return 13;\n\
+                 v2di sad = __builtin_ia32_psadbw128((v16qi){10, 20, 30, 40, 50, 60, 70, 80, 1, 2, 3, 4, 5, 6, 7, 8}, (v16qi){0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});\n\
+                 if (sad[0] != 360 || sad[1] != 36) return 14;\n\
+                 v16qi ul = __builtin_ia32_punpcklbw128((v16qi){0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, (v16qi){16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31});\n\
+                 if (ul[0] != 0 || ul[1] != 16 || ul[2] != 1 || ul[3] != 17 || ul[14] != 7 || ul[15] != 23) return 15;\n\
+                 v4si sh = __builtin_ia32_pshufd((v4si){10, 20, 30, 40}, 177);\n\
+                 if (sh[0] != 20 || sh[1] != 10 || sh[2] != 40 || sh[3] != 30) return 16;\n\
+                 v8hi shl = __builtin_ia32_pshuflw((v8hi){10, 20, 30, 40, 50, 60, 70, 80}, 27);\n\
+                 if (shl[0] != 40 || shl[1] != 30 || shl[2] != 20 || shl[3] != 10 || shl[4] != 50) return 17;\n\
+                 v16qi bs = __builtin_ia32_pslldqi128_byteshift((v16qi){0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 3);\n\
+                 if (bs[0] != 0 || bs[3] != 0 || bs[4] != 1 || bs[15] != 12) return 18;\n\
+                 v16qi bsr = __builtin_ia32_psrldqi128_byteshift((v16qi){0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, 2);\n\
+                 if (bsr[0] != 2 || bsr[13] != 15 || bsr[14] != 0) return 19;\n\
+                 return 0;\n\
+             }"
+        ),
+        0
+    );
+}
+
+#[test]
 #[cfg(target_arch = "x86_64")]
 fn ia32_mmx_builtins_run_native() {
     // The MMX family lowers to native asm whose 64-bit values stage in

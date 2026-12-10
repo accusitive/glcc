@@ -249,6 +249,14 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
                 (_, None) => format!("{name} {}", val_name(func, *lhs)),
             }
         }
+        InstKind::PackedInt { op, lhs, rhs, imm } => {
+            let name = format!("packed.{}", op.name());
+            match (op, rhs) {
+                (crate::ir::PackedIntOp::ByteShift { .. } | crate::ir::PackedIntOp::Shuf { .. }, None) => format!("{name} {}, {imm}", val_name(func, *lhs)),
+                (_, Some(rhs)) => format!("{name} {}, {}", val_name(func, *lhs), val_name(func, *rhs)),
+                (_, None) => format!("{name} {}", val_name(func, *lhs)),
+            }
+        }
         InstKind::SampleImage { image, coord } => {
             format!("sampleimage {}, {}", val_name(func, *image), val_name(func, *coord))
         }

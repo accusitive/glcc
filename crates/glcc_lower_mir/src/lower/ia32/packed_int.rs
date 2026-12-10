@@ -17,6 +17,74 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         args: &[fe::check::CheckedExpr],
         fe_ty: &fe::parse::Ty,
     ) -> mir::Value {
+        // The packed SSE2 forms with a dedicated MIR op: x86
+        // backends instruction-select them to the real opcode;
+        // bit-pun (MMX-class) shapes keep the lane expansions below.
+        {
+            let vec_ty = lower_ty(fe_ty, self.sema, self.interner);
+            if matches!(vec_ty, mir::Ty::Vector { .. }) {
+                let mapped: Option<(mir::PackedIntOp, u32, bool)> = match op {
+                    fe::check::Ia32Op::Vec128Sat { add, unsigned } => Some((
+                        if *add {
+                            mir::PackedIntOp::SatAdd { unsigned: *unsigned }
+                        } else {
+                            mir::PackedIntOp::SatSub { unsigned: *unsigned }
+                        },
+                        0,
+                        true,
+                    )),
+                    fe::check::Ia32Op::Vec128MinMax { min, signed } => Some((mir::PackedIntOp::MinMax { min: *min, signed: *signed }, 0, true)),
+                    fe::check::Ia32Op::Vec128Avg => Some((mir::PackedIntOp::Avg, 0, true)),
+                    fe::check::Ia32Op::Vec128Pack { kind } => {
+                        use fe::check::Vec128PackKind;
+                        let kind = match kind {
+                            Vec128PackKind::SignedByte => mir::PackedPackKind::SignedByte,
+                            Vec128PackKind::SignedWord => mir::PackedPackKind::SignedWord,
+                            Vec128PackKind::UnsignedByte => mir::PackedPackKind::UnsignedByte,
+                        };
+                        Some((mir::PackedIntOp::Pack { kind }, 0, true))
+                    }
+                    fe::check::Ia32Op::Vec128Mul { high } => Some((mir::PackedIntOp::MulHi { signed: *high }, 0, true)),
+                    fe::check::Ia32Op::Vec128Madd => Some((mir::PackedIntOp::Madd, 0, true)),
+                    fe::check::Ia32Op::Vec128MullDq => Some((mir::PackedIntOp::MulLoDq, 0, true)),
+                    fe::check::Ia32Op::Vec128Sad => Some((mir::PackedIntOp::Sad, 0, true)),
+                    fe::check::Ia32Op::Vec128Unpck { high } => Some((mir::PackedIntOp::Unpck { high: *high }, 0, true)),
+                    fe::check::Ia32Op::Vec128Shuf { mode } => {
+                        use fe::check::Vec128ShufMode;
+                        let mode = match mode {
+                            Vec128ShufMode::D => mir::PackedShufMode::D,
+                            Vec128ShufMode::LowW => mir::PackedShufMode::LowW,
+                            Vec128ShufMode::HighW => mir::PackedShufMode::HighW,
+                        };
+                        let imm = match fe::eval::eval_const(&args[1], self.sema, self.interner) {
+                            Some(fe::eval::Value::Int(n)) => n as u32,
+                            _ => panic!("pshuf selector must be a constant"),
+                        };
+                        Some((mir::PackedIntOp::Shuf { mode }, imm, false))
+                    }
+                    fe::check::Ia32Op::VecByteShift { left, bits } => {
+                        let imm = match fe::eval::eval_const(&args[1], self.sema, self.interner) {
+                            Some(fe::eval::Value::Int(n)) => {
+                                let bytes = if *bits { n / 8 } else { n };
+                                (bytes as u64).min(16) as u32
+                            }
+                            _ => panic!("byte shift count must be a constant"),
+                        };
+                        Some((mir::PackedIntOp::ByteShift { left: *left }, imm, false))
+                    }
+                    _ => None,
+                };
+                if let Some((pop, imm, has_rhs)) = mapped {
+                    let lhs = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
+                    let rhs = if has_rhs {
+                        Some(self.expr_value(module, func, frame, funcs, externs, globals, &args[1]))
+                    } else {
+                        None
+                    };
+                    return self.emit(func, frame, mir::InstKind::PackedInt { op: pop, lhs, rhs, imm }, vec_ty);
+                }
+            }
+        }
         match op {
             // ---- SSE2: the 128-bit integer lanes ----
             // Plain lane arithmetic: MIR's shape-generic integer ops
@@ -401,10 +469,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::Ia32Op::Undef => self.undef_value(func, lower_ty(fe_ty, self.sema, self.interner)),
             // The whole 128-bit register shifted by whole bytes,
             // zero-filled (the `slli`/`srli_si128` semantics).
-            fe::check::Ia32Op::VecByteShift { left } => {
+            fe::check::Ia32Op::VecByteShift { left, bits } => {
                 let a = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
                 let imm = match fe::eval::eval_const(&args[1], self.sema, self.interner) {
-                    Some(fe::eval::Value::Int(n)) => (n as u64).min(16),
+                    Some(fe::eval::Value::Int(n)) => {
+                        let bytes = if *bits { n / 8 } else { n };
+                        (bytes as u64).min(16)
+                    }
                     _ => panic!("byte shift count must be a constant"),
                 };
                 let (vec_ty, elem, lanes) = self.vec128_result(fe_ty);

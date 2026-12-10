@@ -569,6 +569,19 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let lanes = if *ps { 4 } else { 2 };
                 let elem_size = if *ps { 4 } else { 8 };
                 let vec_ty = lower_ty(fe_ty, self.sema, self.interner);
+                if matches!(vec_ty, mir::Ty::Vector { .. }) {
+                    return self.emit(
+                        func,
+                        frame,
+                        mir::InstKind::Sssea {
+                            op: mir::SsseaOp::FloatAddSub { ps: *ps },
+                            lhs: a,
+                            rhs: Some(b),
+                            imm: 0,
+                        },
+                        vec_ty,
+                    );
+                }
                 let slot = self.alloca(func, frame, vec_ty.clone());
                 for lane in 0..lanes as u8 {
                     let ax = self.emit(func, frame, mir::InstKind::ExtractLane { vec: a, lane }, ft.clone());
@@ -594,6 +607,24 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let groups = if *ps { 2 } else { 1 };
                 let elem_size = if *ps { 4 } else { 8 };
                 let vec_ty = lower_ty(fe_ty, self.sema, self.interner);
+                if matches!(vec_ty, mir::Ty::Vector { .. }) {
+                    let sop = if *add {
+                        mir::SsseaOp::FloatHAdd { ps: *ps }
+                    } else {
+                        mir::SsseaOp::FloatHSub { ps: *ps }
+                    };
+                    return self.emit(
+                        func,
+                        frame,
+                        mir::InstKind::Sssea {
+                            op: sop,
+                            lhs: a,
+                            rhs: Some(b),
+                            imm: 0,
+                        },
+                        vec_ty,
+                    );
+                }
                 let slot = self.alloca(func, frame, vec_ty.clone());
                 for lane in 0..(groups * 2) {
                     let src = if lane < groups { a } else { b };
@@ -618,6 +649,19 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let a = self.expr_value(module, func, frame, funcs, externs, globals, &args[0]);
                 let ft = mir::Ty::Float(mir::FloatKind::F32);
                 let vec_ty = lower_ty(fe_ty, self.sema, self.interner);
+                if matches!(vec_ty, mir::Ty::Vector { .. }) {
+                    return self.emit(
+                        func,
+                        frame,
+                        mir::InstKind::Sssea {
+                            op: mir::SsseaOp::MovDup { high: *high },
+                            lhs: a,
+                            rhs: None,
+                            imm: 0,
+                        },
+                        vec_ty,
+                    );
+                }
                 let slot = self.alloca(func, frame, vec_ty.clone());
                 for lane in 0..4u8 {
                     let src_lane = (lane / 2) * 2 + u8::from(*high);

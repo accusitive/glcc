@@ -3,7 +3,7 @@
 
 use glcc_mir::display::dump_module;
 use glcc_mir::verify::verify_module;
-use glcc_mir::{Block, Const, DataReloc, Def, Extern, FloatKind, Func, GepIndex, Global, IcmpPred, Inst, InstKind, SsseaOp, Ty, parse_module};
+use glcc_mir::{Block, Const, DataReloc, Def, Extern, FloatKind, Func, GepIndex, Global, IcmpPred, Inst, InstKind, PackedIntOp, SsseaOp, Ty, parse_module};
 
 fn ok(text: &str) -> glcc_mir::Module {
     let module = parse_module(text).expect("parse should succeed");
@@ -845,6 +845,50 @@ fn sssea_ops_parse_and_dump() {
     assert!(dumped.contains("sssea.hadd %0, %1"), "dump: {dumped}");
     assert!(dumped.contains("sssea.abs %"), "dump: {dumped}");
     assert!(dumped.contains("sssea.alignr %2, %2, 24"), "dump: {dumped}");
+}
+
+#[test]
+fn packed_int_ops_parse_and_dump() {
+    let module = ok(".func @f sig=(v16xi8, v16xi8, v8xi16) -> v16xi8\n\
+         .params %0:v16xi8, %1:v16xi8, %2:v8xi16\n\
+         b0:\n\
+         \x20 %3:v16xi8 = packed.satadd.s %0, %1\n\
+         \x20 %4:v16xi8 = packed.shufd %3, 177\n\
+         \x20 %5:v16xi8 = packed.srldq %4, 5\n\
+         \x20 ret %5\n");
+    let func = &module.funcs[Func::from_usize(0)];
+    let insts = &func.blocks[func.entry].insts;
+    assert!(matches!(
+        &func.insts[insts[0]].kind,
+        InstKind::PackedInt {
+            op: PackedIntOp::SatAdd { unsigned: false },
+            rhs: Some(_),
+            imm: 0,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &func.insts[insts[1]].kind,
+        InstKind::PackedInt {
+            op: PackedIntOp::Shuf { .. },
+            rhs: None,
+            imm: 177,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &func.insts[insts[2]].kind,
+        InstKind::PackedInt {
+            op: PackedIntOp::ByteShift { left: false },
+            rhs: None,
+            imm: 5,
+            ..
+        }
+    ));
+    let dumped = dump_module(&module);
+    assert!(dumped.contains("packed.satadd.s %0, %1"), "dump: {dumped}");
+    assert!(dumped.contains("packed.shufd %3, 177"), "dump: {dumped}");
+    assert!(dumped.contains("packed.srldq %4, 5"), "dump: {dumped}");
 }
 
 #[test]

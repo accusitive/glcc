@@ -6,7 +6,7 @@
 //! an SSE2 form except byte shifts and 8/64-bit lane multiplies, which
 //! fall back to per-lane scalar code through a stack image.
 
-use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, SsseaOp, Ty, Value};
+use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, PackedIntOp, PackedPackKind, PackedShufMode, SsseaOp, Ty, Value};
 
 use crate::machine::{MInst, MemOperand, Operand, Reg, RegClass, VReg, Width};
 use crate::sel::{FuncSel, ValLoc, result_vreg, single_value};
@@ -213,6 +213,7 @@ pub(super) fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         InstKind::Splat(v) => splat(sel, mir, inst, *v),
         InstKind::ExtractLane { vec, lane } => extract_lane(sel, mir, inst, *vec, *lane),
         InstKind::Sssea { op, lhs, rhs, imm } => ssse3_op(sel, mir, inst, *op, *lhs, *rhs, *imm),
+        InstKind::PackedInt { op, lhs, rhs, imm } => packed_int_op(sel, mir, inst, *op, *lhs, *rhs, *imm),
         InstKind::ShuffleVector { lhs, rhs, lanes } => shuffle(sel, mir, inst, *lhs, *rhs, lanes),
         InstKind::Add(a, b) | InstKind::Sub(a, b) | InstKind::And(a, b) | InstKind::Or(a, b) | InstKind::Xor(a, b) => {
             let op = match &mir.insts[inst].kind {
@@ -338,10 +339,33 @@ fn integer_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Val
 /// `palignr` with its immediate) onto the result register.
 fn ssse3_op(sel: &mut FuncSel, mir: &Function, inst: Inst, op: SsseaOp, lhs: Value, rhs: Option<Value>, imm: u32) {
     use SsseaOp::*;
-    let (elem, _) = vector_ty(&mir.values[lhs].ty).expect("sssea lhs vector");
-    let bits = int_bits(elem).expect("sssea integer lanes");
     let dst = result_vreg(sel, mir, inst);
     let av = vec_reg(sel, mir, lhs);
+    match op {
+        FloatHAdd { ps } => {
+            let bv = vec_reg(sel, mir, rhs.expect("haddps rhs"));
+            emit2(sel, if ps { Op::HAddPS } else { Op::HAddPD }, dst, av, bv);
+            return;
+        }
+        FloatHSub { ps } => {
+            let bv = vec_reg(sel, mir, rhs.expect("hsubps rhs"));
+            emit2(sel, if ps { Op::HSubPS } else { Op::HSubPD }, dst, av, bv);
+            return;
+        }
+        FloatAddSub { ps } => {
+            let bv = vec_reg(sel, mir, rhs.expect("addsubps rhs"));
+            emit2(sel, if ps { Op::AddSubPS } else { Op::AddSubPD }, dst, av, bv);
+            return;
+        }
+        MovDup { high } => {
+            let mop = if high { Op::MovShDup } else { Op::MovSLDup };
+            sel.emit(MInst::new(op_id(mop), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av))]));
+            return;
+        }
+        _ => {}
+    }
+    let (elem, _) = vector_ty(&mir.values[lhs].ty).expect("sssea lhs vector");
+    let bits = int_bits(elem).expect("sssea integer lanes");
     match op {
         Abs => {
             let mop = match bits {
@@ -382,6 +406,77 @@ fn ssse3_op(sel: &mut FuncSel, mir: &Function, inst: Inst, op: SsseaOp, lhs: Val
                 (Sign, 16) => Op::PSignW,
                 (Sign, _) => Op::PSignD,
                 _ => unreachable!("sssea operation {op:?} at {bits} bits"),
+            };
+            emit2(sel, mop, dst, av, bv);
+        }
+    }
+}
+
+/// One SSE2 packed-integer instruction over 128-bit vectors:
+/// destructive two-operand forms, the immediate shuffle/byte-shift
+/// forms, and `pmuludq` as its even/odd dword sequence.
+fn packed_int_op(sel: &mut FuncSel, mir: &Function, inst: Inst, op: PackedIntOp, lhs: Value, rhs: Option<Value>, imm: u32) {
+    use PackedIntOp::*;
+    let (elem, _) = vector_ty(&mir.values[lhs].ty).expect("packed lhs vector");
+    let bits = int_bits(elem).expect("packed integer lanes");
+    let dst = result_vreg(sel, mir, inst);
+    let av = vec_reg(sel, mir, lhs);
+    match op {
+        ByteShift { left } => {
+            let mop = if left { Op::PSllDQ } else { Op::PSrlDQ };
+            emit_imm_op(sel, mop, dst, av, i64::from(imm));
+        }
+        Shuf { mode } => {
+            let mop = match mode {
+                PackedShufMode::D => Op::PShufD,
+                PackedShufMode::LowW => Op::PShufLW,
+                PackedShufMode::HighW => Op::PShufHW,
+            };
+            emit_imm_op(sel, mop, dst, av, i64::from(imm));
+        }
+        MulLoDq => {
+            // pmuludq already produces the two 64-bit products.
+            let bv = vec_reg(sel, mir, rhs.expect("pmuludq rhs"));
+            emit2(sel, Op::PMulUDQ, dst, av, bv);
+        }
+        _ => {
+            let bv = vec_reg(sel, mir, rhs.expect("packed rhs"));
+            let mop = match (op, bits) {
+                (SatAdd { unsigned: false }, 8) => Op::PAddSB,
+                (SatAdd { unsigned: false }, _) => Op::PAddSW,
+                (SatAdd { unsigned: true }, 8) => Op::PAddUSB,
+                (SatAdd { unsigned: true }, _) => Op::PAddUSW,
+                (SatSub { unsigned: false }, 8) => Op::PSubSB,
+                (SatSub { unsigned: false }, _) => Op::PSubSW,
+                (SatSub { unsigned: true }, 8) => Op::PSubUSB,
+                (SatSub { unsigned: true }, _) => Op::PSubUSW,
+                (MinMax { min: true, signed: true }, _) => Op::PMinSW,
+                (MinMax { min: true, signed: false }, _) => Op::PMinUB,
+                (MinMax { min: false, signed: true }, _) => Op::PMaxSW,
+                (MinMax { min: false, signed: false }, _) => Op::PMaxUB,
+                (Avg, 8) => Op::PAvgB,
+                (Avg, _) => Op::PAvgW,
+                (Pack { kind: PackedPackKind::SignedByte }, _) => Op::PPackSSWB,
+                (Pack { kind: PackedPackKind::SignedWord }, _) => Op::PPackSSDW,
+                (
+                    Pack {
+                        kind: PackedPackKind::UnsignedByte,
+                    },
+                    _,
+                ) => Op::PPackUSWB,
+                (MulHi { signed: true }, _) => Op::PMulHW,
+                (MulHi { signed: false }, _) => Op::PMulHUW,
+                (Madd, _) => Op::PMaddWD,
+                (Sad, _) => Op::PSadBW,
+                (Unpck { high: true }, 8) => Op::PUnpckHBW,
+                (Unpck { high: false }, 8) => Op::PUnpckLBW,
+                (Unpck { high: true }, 16) => Op::PUnpckHWD,
+                (Unpck { high: false }, 16) => Op::PUnpckLWD,
+                (Unpck { high: true }, 32) => Op::PUnpckHDQ,
+                (Unpck { high: false }, 32) => Op::PUnpckLDQ,
+                (Unpck { high: true }, _) => Op::PUnpckHQDQ,
+                (Unpck { high: false }, _) => Op::PUnpckLQDQ,
+                _ => unreachable!("packed operation {op:?} at {bits} bits"),
             };
             emit2(sel, mop, dst, av, bv);
         }

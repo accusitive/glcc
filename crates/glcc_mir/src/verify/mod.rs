@@ -218,6 +218,47 @@ fn check_inst_types(func: &Function, inst: crate::ir::Inst, kind: &InstKind, err
                 errors.push(format!("{}: sssea result type {:?} is not {expected:?}", func.name, ty_of(result)));
             }
         }
+        InstKind::PackedInt { op, lhs, rhs, .. } => {
+            let (elem, lanes) = match ty_of(*lhs) {
+                Ty::Vector { elem, lanes } => (*elem, lanes),
+                other => {
+                    errors.push(format!("{}: packed lhs is not a vector: {other:?}", func.name));
+                    return;
+                }
+            };
+            let elem_bits = match &elem {
+                Ty::Int { bits } => *bits,
+                other => {
+                    errors.push(format!("{}: packed lhs lanes are not integers: {other:?}", func.name));
+                    return;
+                }
+            };
+            if let Some(rhs) = rhs
+                && ty_of(*rhs) != ty_of(*lhs)
+            {
+                errors.push(format!("{}: packed rhs type differs from lhs", func.name));
+            }
+            let expected = match op {
+                crate::ir::PackedIntOp::Pack { .. } => Ty::Vector {
+                    elem: Box::new(Ty::int(elem_bits / 2)),
+                    lanes: lanes * 2,
+                },
+                crate::ir::PackedIntOp::Madd => Ty::Vector {
+                    elem: Box::new(Ty::int(32)),
+                    lanes: lanes / 2,
+                },
+                crate::ir::PackedIntOp::Sad | crate::ir::PackedIntOp::MulLoDq => Ty::Vector {
+                    elem: Box::new(Ty::int(64)),
+                    lanes: 2,
+                },
+                _ => ty_of(*lhs),
+            };
+            if let Some(result) = func.insts[inst].result
+                && ty_of(result) != expected
+            {
+                errors.push(format!("{}: packed result type {:?} is not {expected:?}", func.name, ty_of(result)));
+            }
+        }
         InstKind::SampleImage { image, coord } => {
             let _ = (image, coord);
         }

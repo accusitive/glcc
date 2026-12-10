@@ -341,6 +341,20 @@ pub enum InstKind {
         rhs: Option<Value>,
         imm: u32,
     },
+    /// One SSE2 packed-integer instruction over 128-bit vectors
+    /// (`paddsb`, `pminub`, `packsswb`, `pmaddwd`, `psadbw`,
+    /// `punpcklwd`, `pshufd`, `pslldqi`, ...): the x86 intrinsics
+    /// behind `<emmintrin.h>`. Lane width and count come from the
+    /// operand types; `imm` is the shuffle selector or byte-shift
+    /// count for the immediate forms (0 otherwise). `ByteShift`
+    /// carries no `rhs`; the pack/madd/sad/multiply forms change
+    /// the lane shape between operands and result.
+    PackedInt {
+        op: PackedIntOp,
+        lhs: Value,
+        rhs: Option<Value>,
+        imm: u32,
+    },
     /// prism texture sample: `image` is defined by a `GlobalAddr` of a
     /// resource global (a `sampler2D`), `coord` a float vector. Pure
     /// — the shader cannot write a texture — so CSE/LICM hoist
@@ -525,6 +539,136 @@ pub enum SsseaOp {
     /// `palignr`: `rhs` bytes followed by `lhs` bytes, shifted right by
     /// `imm`/8 bytes, zero-filled past the end.
     AlignR,
+    /// `haddps` (`ps`) / `haddpd`: adjacent float lane pairs summed
+    /// per operand half.
+    FloatHAdd { ps: bool },
+    /// `hsubps` / `hsubpd`: adjacent float lane pairs subtracted.
+    FloatHSub { ps: bool },
+    /// `addsubps` / `addsubpd`: even lanes subtracted, odd added.
+    FloatAddSub { ps: bool },
+    /// `movshdup` (`high`) / `movsldup`: each adjacent float pair's
+    /// high (or low) lane duplicated.
+    MovDup { high: bool },
+}
+
+/// Which pack saturation a [`PackedIntOp::Pack`] applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedPackKind {
+    /// `packsswb`: signed 16-bit lanes to signed bytes.
+    SignedByte,
+    /// `packssdw`: signed 32-bit lanes to signed 16-bit lanes.
+    SignedWord,
+    /// `packuswb`: signed 16-bit lanes to unsigned bytes.
+    UnsignedByte,
+}
+
+/// Which 128-bit shuffle a [`PackedIntOp::Shuf`] performs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedShufMode {
+    /// `pshufd`: two-bit selectors over the dwords.
+    D,
+    /// `pshuflw`: two-bit selectors over the low words.
+    LowW,
+    /// `pshufhw`: two-bit selectors over the high words.
+    HighW,
+}
+
+/// Which SSE2 packed-integer operation a [`InstKind::PackedInt`]
+/// computes. Lane shapes come from the operand types, except the
+/// shape-changing forms noted on [`InstKind::PackedInt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PackedIntOp {
+    /// `paddsb`/`paddsw` (signed) or `paddusb`/`paddusw` (unsigned).
+    SatAdd { unsigned: bool },
+    /// `psubsb`/`psubsw` or `psubusb`/`psubusw`.
+    SatSub { unsigned: bool },
+    /// `pminsw`/`pmaxsw` (signed) or `pminub`/`pmaxub` (unsigned).
+    MinMax { min: bool, signed: bool },
+    /// `pavgb`/`pavgw`: unsigned rounding average.
+    Avg,
+    /// `packsswb`/`packssdw`/`packuswb`.
+    Pack { kind: PackedPackKind },
+    /// `pmulhw` (signed) or `pmulhuw` (unsigned): high halves.
+    MulHi { signed: bool },
+    /// `pmaddwd`: adjacent i16 products summed into i32 lanes.
+    Madd,
+    /// `pmuludq`: even dwords multiplied into i64 lanes.
+    MulLoDq,
+    /// `psadbw`: absolute byte differences summed per 8-byte block.
+    Sad,
+    /// `punpck{h,l}*`: lane interleave of the operands' halves.
+    Unpck { high: bool },
+    /// `pshufd`/`pshuflw`/`pshufhw` with the `imm` selector.
+    Shuf { mode: PackedShufMode },
+    /// `pslldqi`/`psrldqi`: whole-vector shift by `imm` bytes.
+    ByteShift { left: bool },
+}
+
+impl PackedIntOp {
+    /// The operation's spelling after `packed.` in MIR text.
+    pub fn name(self) -> &'static str {
+        match self {
+            PackedIntOp::SatAdd { unsigned: false } => "satadd.s",
+            PackedIntOp::SatAdd { unsigned: true } => "satadd.u",
+            PackedIntOp::SatSub { unsigned: false } => "satsub.s",
+            PackedIntOp::SatSub { unsigned: true } => "satsub.u",
+            PackedIntOp::MinMax { min: true, signed: true } => "min.s",
+            PackedIntOp::MinMax { min: true, signed: false } => "min.u",
+            PackedIntOp::MinMax { min: false, signed: true } => "max.s",
+            PackedIntOp::MinMax { min: false, signed: false } => "max.u",
+            PackedIntOp::Avg => "avg",
+            PackedIntOp::Pack { kind: PackedPackKind::SignedByte } => "packsswb",
+            PackedIntOp::Pack { kind: PackedPackKind::SignedWord } => "packssdw",
+            PackedIntOp::Pack {
+                kind: PackedPackKind::UnsignedByte,
+            } => "packuswb",
+            PackedIntOp::MulHi { signed: true } => "mulhi.s",
+            PackedIntOp::MulHi { signed: false } => "mulhi.u",
+            PackedIntOp::Madd => "madd",
+            PackedIntOp::MulLoDq => "muludq",
+            PackedIntOp::Sad => "sad",
+            PackedIntOp::Unpck { high: true } => "unpckh",
+            PackedIntOp::Unpck { high: false } => "unpckl",
+            PackedIntOp::Shuf { mode: PackedShufMode::D } => "shufd",
+            PackedIntOp::Shuf { mode: PackedShufMode::LowW } => "shuflw",
+            PackedIntOp::Shuf { mode: PackedShufMode::HighW } => "shufhw",
+            PackedIntOp::ByteShift { left: true } => "slldq",
+            PackedIntOp::ByteShift { left: false } => "srldq",
+        }
+    }
+
+    /// The operation spelled `name` in MIR text, if any.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "satadd.s" => PackedIntOp::SatAdd { unsigned: false },
+            "satadd.u" => PackedIntOp::SatAdd { unsigned: true },
+            "satsub.s" => PackedIntOp::SatSub { unsigned: false },
+            "satsub.u" => PackedIntOp::SatSub { unsigned: true },
+            "min.s" => PackedIntOp::MinMax { min: true, signed: true },
+            "min.u" => PackedIntOp::MinMax { min: true, signed: false },
+            "max.s" => PackedIntOp::MinMax { min: false, signed: true },
+            "max.u" => PackedIntOp::MinMax { min: false, signed: false },
+            "avg" => PackedIntOp::Avg,
+            "packsswb" => PackedIntOp::Pack { kind: PackedPackKind::SignedByte },
+            "packssdw" => PackedIntOp::Pack { kind: PackedPackKind::SignedWord },
+            "packuswb" => PackedIntOp::Pack {
+                kind: PackedPackKind::UnsignedByte,
+            },
+            "mulhi.s" => PackedIntOp::MulHi { signed: true },
+            "mulhi.u" => PackedIntOp::MulHi { signed: false },
+            "madd" => PackedIntOp::Madd,
+            "muludq" => PackedIntOp::MulLoDq,
+            "sad" => PackedIntOp::Sad,
+            "unpckh" => PackedIntOp::Unpck { high: true },
+            "unpckl" => PackedIntOp::Unpck { high: false },
+            "shufd" => PackedIntOp::Shuf { mode: PackedShufMode::D },
+            "shuflw" => PackedIntOp::Shuf { mode: PackedShufMode::LowW },
+            "shufhw" => PackedIntOp::Shuf { mode: PackedShufMode::HighW },
+            "slldq" => PackedIntOp::ByteShift { left: true },
+            "srldq" => PackedIntOp::ByteShift { left: false },
+            _ => return None,
+        })
+    }
 }
 
 impl SsseaOp {
@@ -541,6 +685,14 @@ impl SsseaOp {
             SsseaOp::Sign => "sign",
             SsseaOp::Abs => "abs",
             SsseaOp::AlignR => "alignr",
+            SsseaOp::FloatHAdd { ps: true } => "haddps",
+            SsseaOp::FloatHAdd { ps: false } => "haddpd",
+            SsseaOp::FloatHSub { ps: true } => "hsubps",
+            SsseaOp::FloatHSub { ps: false } => "hsubpd",
+            SsseaOp::FloatAddSub { ps: true } => "addsubps",
+            SsseaOp::FloatAddSub { ps: false } => "addsubpd",
+            SsseaOp::MovDup { high: true } => "movshdup",
+            SsseaOp::MovDup { high: false } => "movsldup",
         }
     }
 
@@ -557,6 +709,14 @@ impl SsseaOp {
             "sign" => SsseaOp::Sign,
             "abs" => SsseaOp::Abs,
             "alignr" => SsseaOp::AlignR,
+            "haddps" => SsseaOp::FloatHAdd { ps: true },
+            "haddpd" => SsseaOp::FloatHAdd { ps: false },
+            "hsubps" => SsseaOp::FloatHSub { ps: true },
+            "hsubpd" => SsseaOp::FloatHSub { ps: false },
+            "addsubps" => SsseaOp::FloatAddSub { ps: true },
+            "addsubpd" => SsseaOp::FloatAddSub { ps: false },
+            "movshdup" => SsseaOp::MovDup { high: true },
+            "movsldup" => SsseaOp::MovDup { high: false },
             _ => return None,
         })
     }
@@ -632,7 +792,7 @@ impl InstKind {
                 f(*lhs);
                 f(*rhs);
             }
-            InstKind::Sssea { lhs, rhs, .. } => {
+            InstKind::Sssea { lhs, rhs, .. } | InstKind::PackedInt { lhs, rhs, .. } => {
                 f(*lhs);
                 if let Some(rhs) = rhs {
                     f(*rhs);
@@ -786,6 +946,7 @@ impl InstKind {
                 | InstKind::ExtractLane { .. }
                 | InstKind::ShuffleVector { .. }
                 | InstKind::Sssea { .. }
+                | InstKind::PackedInt { .. }
                 | InstKind::SampleImage { .. }
                 | InstKind::Min { .. }
                 | InstKind::Max { .. }
@@ -1269,6 +1430,12 @@ pub(crate) fn remap_inst(kind: &InstKind, swap: impl Fn(Value) -> Value) -> Inst
             lanes: lanes.clone(),
         },
         InstKind::Sssea { op, lhs, rhs, imm } => InstKind::Sssea {
+            op: *op,
+            lhs: swap(*lhs),
+            rhs: rhs.map(swap),
+            imm: *imm,
+        },
+        InstKind::PackedInt { op, lhs, rhs, imm } => InstKind::PackedInt {
             op: *op,
             lhs: swap(*lhs),
             rhs: rhs.map(swap),

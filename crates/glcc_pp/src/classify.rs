@@ -393,6 +393,8 @@ fn ia32_builtin(name: &str) -> bool {
             | "__builtin_ia32_pabsb"
             | "__builtin_ia32_pabsw"
             | "__builtin_ia32_pabsd"
+            | "__builtin_ia32_pslldqi128"
+            | "__builtin_ia32_psrldqi128"
     )
 }
 

@@ -1912,6 +1912,33 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
         expect_done(c)?;
         return Ok(());
     }
+    if let Some(rest) = op.strip_prefix("packed.") {
+        let pop = crate::ir::PackedIntOp::from_name(rest).ok_or_else(|| c.err(format!("unknown packed operation `{rest}`")))?;
+        let (n, ty) = need_result(result, &op, line)?;
+        let lhs = need_val_operand(module, ctx, c, "packed lhs")?;
+        let parse_imm = |c: &mut Cursor| -> Result<u32, MirParseError> {
+            let word = c.word()?;
+            let imm = parse_u64_lit(&word).ok_or_else(|| c.err(format!("bad packed immediate `{word}`")))?;
+            u32::try_from(imm).map_err(|_| c.err(format!("packed immediate `{word}` out of range")))
+        };
+        let (rhs, imm) = match pop {
+            crate::ir::PackedIntOp::ByteShift { .. } => {
+                c.expect_punct(',')?;
+                (None, parse_imm(c)?)
+            }
+            crate::ir::PackedIntOp::Shuf { .. } => {
+                c.expect_punct(',')?;
+                (None, parse_imm(c)?)
+            }
+            _ => {
+                c.expect_punct(',')?;
+                (Some(need_val_operand(module, ctx, c, "packed rhs")?), 0)
+            }
+        };
+        emit_value(module, ctx, cur, InstKind::PackedInt { op: pop, lhs, rhs, imm }, n, ty, line)?;
+        expect_done(c)?;
+        return Ok(());
+    }
     if let Some(mk) = cast_op(&op) {
         let (n, ty) = need_result(result, &op, line)?;
         let v = need_val_operand(module, ctx, c, "cast operand")?;

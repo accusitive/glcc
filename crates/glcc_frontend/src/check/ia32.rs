@@ -587,10 +587,12 @@ pub enum Ia32Op {
     NtStore,
     /// `__builtin_ia32_undef128()`: an undefined 128-bit vector.
     Undef,
-    /// Clang `psl{,r}dqi128_byteshift`: the whole 128-bit register
-    /// shifted by whole bytes, zero-filled.
+    /// `psl{,r}dqi128` (GCC, count in bits) and Clang
+    /// `psl{,r}dqi128_byteshift` (count in bytes): the whole
+    /// 128-bit register shifted by whole bytes, zero-filled.
     VecByteShift {
         left: bool,
+        bits: bool,
     },
     /// The SSSE3 horizontal pairs (`phaddw`/`phaddd`/`phsubw`/
     /// `phsubd` and the saturating `phaddsw`/`phsubsw` spellings, in

@@ -592,6 +592,7 @@ impl<'a> Emitter<'a> {
             | InstKind::ExtractLane { .. }
             | InstKind::ShuffleVector { .. }
             | InstKind::Sssea { .. }
+            | InstKind::PackedInt { .. }
             | InstKind::SampleImage { .. } => {
                 return Err(not_supported("aggregate or vector value"));
             }

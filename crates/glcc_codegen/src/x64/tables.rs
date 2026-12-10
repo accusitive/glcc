@@ -146,6 +146,46 @@ pub enum Op {
     PMaddUBSW,
     PMulHRSW,
     PAlignR,
+    /// SSE2 packed-integer operations selected from MIR
+    /// `PackedInt` instructions, and the SSE3 float shuffles
+    /// selected from MIR `Sssea` float forms.
+    PAddSB,
+    PAddSW,
+    PAddUSB,
+    PAddUSW,
+    PSubSB,
+    PSubSW,
+    PSubUSB,
+    PSubUSW,
+    PMinUB,
+    PMinSW,
+    PMaxUB,
+    PMaxSW,
+    PAvgB,
+    PAvgW,
+    PPackSSWB,
+    PPackSSDW,
+    PPackUSWB,
+    PMulHW,
+    PMulHUW,
+    PMaddWD,
+    PSadBW,
+    PUnpckHBW,
+    PUnpckHWD,
+    PUnpckHDQ,
+    PUnpckHQDQ,
+    PShufLW,
+    PShufHW,
+    PSllDQ,
+    PSrlDQ,
+    HAddPS,
+    HAddPD,
+    HSubPS,
+    HSubPD,
+    AddSubPS,
+    AddSubPD,
+    MovShDup,
+    MovSLDup,
     /// Broadcast lane 0 of the source into all four 32-bit lanes.
     PShufD,
     /// In-place lane interleaves used to broadcast a scalar.
@@ -544,6 +584,43 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("pmaddubsw", f2addr()),                                                                     // PMaddUBSW
         plain("pmulhrsw", f2addr()),                                                                      // PMulHRSW
         plain("palignr", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]), // PAlignR
+        plain("paddsb", f2addr()),                                                                        // PAddSB
+        plain("paddsw", f2addr()),                                                                        // PAddSW
+        plain("paddusb", f2addr()),                                                                       // PAddUSB
+        plain("paddusw", f2addr()),                                                                       // PAddUSW
+        plain("psubsb", f2addr()),                                                                        // PSubSB
+        plain("psubsw", f2addr()),                                                                        // PSubSW
+        plain("psubusb", f2addr()),                                                                       // PSubUSB
+        plain("psubusw", f2addr()),                                                                       // PSubUSW
+        plain("pminub", f2addr()),                                                                        // PMinUB
+        plain("pminsw", f2addr()),                                                                        // PMinSW
+        plain("pmaxub", f2addr()),                                                                        // PMaxUB
+        plain("pmaxsw", f2addr()),                                                                        // PMaxSW
+        plain("pavgb", f2addr()),                                                                         // PAvgB
+        plain("pavgw", f2addr()),                                                                         // PAvgW
+        plain("packsswb", f2addr()),                                                                      // PPackSSWB
+        plain("packssdw", f2addr()),                                                                      // PPackSSDW
+        plain("packuswb", f2addr()),                                                                      // PPackUSWB
+        plain("pmulhw", f2addr()),                                                                        // PMulHW
+        plain("pmulhuw", f2addr()),                                                                       // PMulHUW
+        plain("pmaddwd", f2addr()),                                                                       // PMaddWD
+        plain("psadbw", f2addr()),                                                                        // PSadBW
+        plain("punpckhbw", f2addr()),                                                                     // PUnpckHBW
+        plain("punpckhwd", f2addr()),                                                                     // PUnpckHWD
+        plain("punpckhdq", f2addr()),                                                                     // PUnpckHDQ
+        plain("punpckhqdq", f2addr()),                                                                    // PUnpckHQDQ
+        plain("pshuflw", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]),               // PShufLW
+        plain("pshufhw", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]),               // PShufHW
+        plain("pslldq", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),           // PSllDQ
+        plain("psrldq", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),           // PSrlDQ
+        plain("haddps", f2addr()),                                                                        // HAddPS
+        plain("haddpd", f2addr()),                                                                        // HAddPD
+        plain("hsubps", f2addr()),                                                                        // HSubPS
+        plain("hsubpd", f2addr()),                                                                        // HSubPD
+        plain("addsubps", f2addr()),                                                                      // AddSubPS
+        plain("addsubpd", f2addr()),                                                                      // AddSubPD
+        plain("movshdup", vec![vreg(true, Constraint::Reg), vslot()]),                                    // MovShDup
+        plain("movsldup", vec![vreg(true, Constraint::Reg), vslot()]),                                    // MovSLDup
         plain("pshufd", vec![vreg(true, Constraint::Reg), vslot(), imm(Constraint::Any)]),                // PShufD
         plain("punpcklbw", f2addr()),                                                                     // PUnpckLBW
         plain("punpcklwd", f2addr()),                                                                     // PUnpckLWD
@@ -1535,6 +1612,265 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             rm_slot: 2,
             imm_slot: 3,
         }, // PAlignR
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xEC,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAddSB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xED,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAddSW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xDC,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAddUSB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xDD,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAddUSW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xE8,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSubSB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xE9,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSubSW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xD8,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSubUSB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xD9,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSubUSW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xDA,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMinUB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xEA,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMinSW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xDE,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMaxUB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xEE,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMaxSW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xE0,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAvgB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xE3,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PAvgW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x63,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PPackSSWB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x6B,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PPackSSDW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x67,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PPackUSWB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xE5,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMulHW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xE4,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMulHUW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xF5,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PMaddWD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xF6,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSadBW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x68,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PUnpckHBW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x69,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PUnpckHWD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x6A,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PUnpckHDQ
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x6D,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PUnpckHQDQ
+        Enc::SseImm {
+            prefix: 0xF2,
+            opc: 0x70,
+            reg_slot: 0,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PShufLW
+        Enc::SseImm {
+            prefix: 0xF3,
+            opc: 0x70,
+            reg_slot: 0,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PShufHW
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x73,
+            digit: 7,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSllDQ
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x73,
+            digit: 3,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSrlDQ
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x7C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // HAddPS
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x7C,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // HAddPD
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x7D,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // HSubPS
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x7D,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // HSubPD
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0xD0,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AddSubPS
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xD0,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AddSubPD
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x16,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // MovShDup
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x12,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 1,
+        }, // MovSLDup
         Enc::SseImm {
             prefix: 0x66,
             opc: 0x70,
