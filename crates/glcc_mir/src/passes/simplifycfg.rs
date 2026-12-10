@@ -19,8 +19,13 @@ impl FunctionPass for SimplifyCfg {
     fn run(&mut self, func: &mut Function) -> bool {
         let mut changed = false;
         changed |= fold_redundant_successors(func);
-        changed |= thread_trivial_blocks(func);
-        changed |= merge_identical_blocks(func);
+        // Dedicated loop preheaders are load-bearing for LICM/LoopVec:
+        // threading or sinking them here would make InsertPreheaders
+        // recreate them next sweep, and the pipeline fixpoint would
+        // never settle.
+        let keep = dedicated_preheaders(func);
+        changed |= thread_trivial_blocks(func, &keep);
+        changed |= merge_identical_blocks(func, &keep);
         // Threading and merging can make two arms identical; fold them in
         // the same run instead of waiting for another pipeline turn.
         changed |= fold_redundant_successors(func);
@@ -38,8 +43,8 @@ impl FunctionPass for SimplifyCfg {
             func.blocks[block].term = Some(Terminator::Unreachable);
             changed = true;
         }
-        changed |= merge_single_pred_blocks(func);
-        changed |= if_convert_diamonds(func);
+        changed |= merge_single_pred_blocks(func, &keep);
+        changed |= if_convert_diamonds(func, &keep);
         // The converted arm now shares its destination with the other
         // arm; fold the fork into selects in the same run.
         changed |= fold_redundant_successors(func);
@@ -49,6 +54,55 @@ impl FunctionPass for SimplifyCfg {
         // vectorizer's reruns get to them.
         changed
     }
+}
+
+/// Blocks that are the dedicated preheader of a loop header: the
+/// loop's sole outside predecessor, branching straight in (the shape
+/// `InsertPreheaders` creates and recognizes). Trivial-block threading
+/// and single-pred sinking must leave these alone or the preheader
+/// pass recreates them every sweep and the pipeline never reaches a
+/// fixpoint.
+fn dedicated_preheaders(func: &Function) -> std::collections::HashSet<Block> {
+    let mut keep = std::collections::HashSet::new();
+    if func.blocks.len() < 3 {
+        return keep;
+    }
+    let reachable = func.reachable_blocks();
+    let dom = DomInfo::compute(func, &reachable);
+    let loops = super::licm::natural_loops(func, &dom);
+    let mut headers: Vec<Block> = Vec::new();
+    for (header, _) in &loops {
+        if reachable[header.index()] && !headers.contains(header) {
+            headers.push(*header);
+        }
+    }
+    for header in headers {
+        if header == func.entry || func.blocks[header].lpad.is_some() {
+            continue;
+        }
+        let mut set: std::collections::HashSet<Block> = std::collections::HashSet::new();
+        for (h, blocks) in &loops {
+            if *h == header {
+                set.extend(blocks.iter().copied());
+            }
+        }
+        let mut outside: Vec<Block> = Vec::new();
+        for &block in &set {
+            for &pred in &dom.preds[block.index()] {
+                if !set.contains(&pred) && !outside.contains(&pred) {
+                    outside.push(pred);
+                }
+            }
+        }
+        if outside.len() == 1 {
+            if let Some(Terminator::Br { dest, .. }) = &func.blocks[outside[0]].term {
+                if *dest == header {
+                    keep.insert(outside[0]);
+                }
+            }
+        }
+    }
+    keep
 }
 
 /// A value's defining block, for dominance checks on threaded edges.
@@ -154,7 +208,7 @@ fn fold_fork(
 /// forwards to another block (and whose arguments are available at the
 /// predecessor) can be bypassed, retiring a block and exposing more
 /// identical-arm folds.
-fn thread_trivial_blocks(func: &mut Function) -> bool {
+fn thread_trivial_blocks(func: &mut Function, keep: &std::collections::HashSet<Block>) -> bool {
     let reachable = func.reachable_blocks();
     let dom = DomInfo::compute(func, &reachable);
     let entry = func.entry;
@@ -168,7 +222,7 @@ fn thread_trivial_blocks(func: &mut Function) -> bool {
             continue;
         };
         let replacement = match term {
-            Terminator::Br { dest, .. } => thread_edge(func, &dom, entry, pred, dest).map(|(dest, args)| Terminator::Br { dest, args }),
+            Terminator::Br { dest, .. } => thread_edge(func, &dom, entry, pred, dest, keep).map(|(dest, args)| Terminator::Br { dest, args }),
             Terminator::CondBr {
                 cond,
                 then_block,
@@ -176,8 +230,8 @@ fn thread_trivial_blocks(func: &mut Function) -> bool {
                 then_args,
                 else_args,
             } => {
-                let then = thread_edge(func, &dom, entry, pred, then_block);
-                let otherwise = thread_edge(func, &dom, entry, pred, else_block);
+                let then = thread_edge(func, &dom, entry, pred, then_block, keep);
+                let otherwise = thread_edge(func, &dom, entry, pred, else_block, keep);
                 if then.is_none() && otherwise.is_none() {
                     None
                 } else {
@@ -208,8 +262,8 @@ fn thread_trivial_blocks(func: &mut Function) -> bool {
     changed
 }
 
-fn thread_edge(func: &Function, dom: &DomInfo, entry: Block, pred: Block, target: Block) -> Option<(Block, smallvec::SmallVec<[Value; 4]>)> {
-    if target == pred || target == entry {
+fn thread_edge(func: &Function, dom: &DomInfo, entry: Block, pred: Block, target: Block, keep: &std::collections::HashSet<Block>) -> Option<(Block, smallvec::SmallVec<[Value; 4]>)> {
+    if target == pred || target == entry || keep.contains(&target) {
         return None;
     }
     let block = &func.blocks[target];
@@ -234,12 +288,12 @@ fn thread_edge(func: &Function, dom: &DomInfo, entry: Block, pred: Block, target
 /// Merge structurally identical empty terminators (`ret 1`, `br b3`,
 /// `unreachable`, ...) so branch fans that only differ in which copy of
 /// the same tail they enter share one block.
-fn merge_identical_blocks(func: &mut Function) -> bool {
+fn merge_identical_blocks(func: &mut Function, keep: &std::collections::HashSet<Block>) -> bool {
     let reachable = func.reachable_blocks();
     let mut keeper: Vec<Option<Block>> = vec![None; func.blocks.len()];
     for index in 0..func.blocks.len() {
         let block = Block::from_usize(index);
-        if block == func.entry || !reachable[index] {
+        if block == func.entry || keep.contains(&block) || !reachable[index] {
             continue;
         }
         let data = &func.blocks[block];
@@ -251,7 +305,7 @@ fn merge_identical_blocks(func: &mut Function) -> bool {
         };
         for other in 0..index {
             let candidate = Block::from_usize(other);
-            if candidate == func.entry || keeper[other].is_some() || !reachable[other] {
+            if candidate == func.entry || keep.contains(&candidate) || keeper[other].is_some() || !reachable[other] {
                 continue;
             }
             let data = &func.blocks[candidate];
@@ -370,7 +424,7 @@ fn predecessor_counts(func: &Function) -> Vec<usize> {
 /// terminator, with the target's params replaced by the branch args.
 /// Iterating this removes branches the folders have made redundant and
 /// the trampoline blocks mem2reg leaves around dead edges.
-fn merge_single_pred_blocks(func: &mut Function) -> bool {
+fn merge_single_pred_blocks(func: &mut Function, keep: &std::collections::HashSet<Block>) -> bool {
     let mut changed = false;
     // Each merge rewrites uses of the destination's params. Collect the
     // substitutions and sweep once: remapping per merge is O(function
@@ -386,7 +440,7 @@ fn merge_single_pred_blocks(func: &mut Function) -> bool {
             };
             // The entry must stay the entry, and a shared or
             // self-referencing target cannot be sunk.
-            if dest == pred || dest == func.entry || preds[dest.index()] != 1 {
+            if dest == pred || dest == func.entry || keep.contains(&dest) || preds[dest.index()] != 1 {
                 continue;
             }
             if func.blocks[dest].term.is_none() || func.blocks[dest].params.len() != args.len() {
@@ -422,7 +476,7 @@ fn merge_single_pred_blocks(func: &mut Function) -> bool {
 /// join. Conversions in other forks do not invalidate the use map: they
 /// only move or duplicate uses into their own fork, which can turn a
 /// confined value into an escaping one but never the reverse.
-fn if_convert_diamonds(func: &mut Function) -> bool {
+fn if_convert_diamonds(func: &mut Function, keep: &std::collections::HashSet<Block>) -> bool {
     const MAX_SPECULATED_INSNS: usize = 8;
     let mut changed = false;
     let mut uses = SoleUse::compute(func);
@@ -450,7 +504,7 @@ fn if_convert_diamonds(func: &mut Function) -> bool {
                 (then_block, then_args.clone(), else_block, else_args.clone()),
                 (else_block, else_args.clone(), then_block, then_args.clone()),
             ] {
-                if arm == fork || arm == other || arm == func.entry || other == func.entry {
+                if arm == fork || arm == other || arm == func.entry || other == func.entry || keep.contains(&arm) {
                     continue;
                 }
                 if !reachable[arm.index()] || preds[arm.index()] != 1 {

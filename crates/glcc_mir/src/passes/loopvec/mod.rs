@@ -136,7 +136,7 @@ struct Shape {
 }
 
 fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) -> Option<Shape> {
-    if set.len() != 2 || func.returns_twice {
+    if set.len() != 2 || func.returns_twice || func.blocks[header].loopvec_remainder {
         return None;
     }
     let latch = *set.iter().find(|block| **block != header)?;
@@ -852,6 +852,7 @@ fn apply(func: &mut Function, plan: Plan) {
     let vec_body = func.push_block(vec![]);
     let vec_exit = func.push_block(vec![]);
     let scalar_header = func.push_block(func.blocks[header].params.iter().map(|p| func.values[*p].ty.clone()).collect());
+    func.blocks[scalar_header].loopvec_remainder = true;
     let scalar_latch = func.push_block(vec![]);
     let vec_i = func.blocks[vec_header].params[0];
     let acc_vecs: Vec<Value> = func.blocks[vec_header].params[1..].to_vec();

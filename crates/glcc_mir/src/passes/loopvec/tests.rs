@@ -347,3 +347,46 @@ fn reduction_carries_through_the_epilogue() {
     }
     assert!(saw_extract, "no lane reduction in the epilogue");
 }
+
+/// `a[i] = a[i + 1] + 1`: same-object accesses at distance +4 are
+/// `Relation::Safe`, so no runtime alias check guards the vector loop
+/// and the scalar remainder has a single predecessor — the shape that
+/// used to let the fixpoint re-vectorize the remainder loop layer on
+/// layer (one nested vector loop per pipeline rerun, ~100x slower
+/// code on the fannkuchredux rotation loop).
+#[test]
+fn shift_loop_remainder_is_not_revectorized() {
+    let sig = Signature::new(vec![Ty::ptr(Ty::int(32)), Ty::int(32)], Ty::Void);
+    let (mut func, entry) = Function::new("f", sig);
+    let a = param(&mut func, entry, Ty::ptr(Ty::int(32)), 0);
+    let n = param(&mut func, entry, Ty::int(32), 1);
+    let ai = emit(&mut func, entry, InstKind::PtrToInt(a), Ty::int(64));
+    let header = func.push_block(vec![Ty::int(32)]);
+    let iv = func.blocks[header].params[0];
+    func.blocks[entry].term = Some(Terminator::Br { dest: header, args: smallvec![iconst(&mut func, 32, 0)] });
+    let body = func.push_block(vec![]);
+    let exit = func.push_block(vec![]);
+    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: n }, Ty::Bool);
+    func.blocks[header].term = Some(Terminator::CondBr { cond, then_block: body, else_block: exit, then_args: smallvec![], else_args: smallvec![] });
+    let sext = emit(&mut func, body, InstKind::Sext(iv), Ty::int(64));
+    let two = iconst(&mut func, 64, 2);
+    let scaled = emit(&mut func, body, InstKind::Shl(sext, two), Ty::int(64));
+    let daddr = emit(&mut func, body, InstKind::Add(ai, scaled), Ty::int(64));
+    let four = iconst(&mut func, 64, 4);
+    let saddr = emit(&mut func, body, InstKind::Add(daddr, four), Ty::int(64));
+    let dptr = emit(&mut func, body, InstKind::IntToPtr(daddr), Ty::ptr(Ty::int(32)));
+    let sptr = emit(&mut func, body, InstKind::IntToPtr(saddr), Ty::ptr(Ty::int(32)));
+    let loaded = emit(&mut func, body, InstKind::Load { addr: sptr, flags: MemFlags::plain() }, Ty::int(32));
+    let one = iconst(&mut func, 32, 1);
+    let bumped = emit(&mut func, body, InstKind::Add(loaded, one), Ty::int(32));
+    emit_unit(&mut func, body, InstKind::Store { addr: dptr, val: bumped, flags: MemFlags::plain() });
+    let next = emit(&mut func, body, InstKind::Add(iv, one), Ty::int(32));
+    func.blocks[body].term = Some(Terminator::Br { dest: header, args: smallvec![next] });
+    func.blocks[exit].term = Some(Terminator::Return { val: None });
+
+    assert!(run(&mut func));
+    assert!(vector_values(&func) > 0, "no vector values emitted");
+    assert_eq!(func.blocks.len(), 9, "exactly one vector loop plus its scalar remainder");
+    assert!(!run(&mut func), "second run is a no-op");
+    assert_eq!(func.blocks.len(), 9);
+}

@@ -265,3 +265,80 @@ fn sinks_exit_only_branch_arg() {
     // Idempotent: the clone's sole use is an unconditional branch.
     assert!(!pass.run(&mut func));
 }
+
+/// A dedicated loop preheader (sole outside pred, empty, branching
+/// straight into the header) must survive SimplifyCfg: threading it
+/// away (parameterless header) or sinking it into its predecessor
+/// (parameterized header, `merge_single_pred_blocks`) makes
+/// InsertPreheaders recreate it every sweep, so the pipeline
+/// fixpoint never settles.
+#[test]
+fn preserves_dedicated_preheaders() {
+    // Parameterless header: trivial-block threading is the threat.
+    let sig = Signature::new(vec![Ty::int(32)], Ty::Void);
+    let (mut func, entry) = Function::new("f0", sig);
+    let n = param(&mut func, entry, Ty::int(32), 0);
+    let preheader = func.push_block(vec![]);
+    let header = func.push_block(vec![]);
+    let body = func.push_block(vec![]);
+    let exit = func.push_block(vec![]);
+    func.blocks[entry].term = Some(Terminator::Br { dest: preheader, args: Default::default() });
+    func.blocks[preheader].term = Some(Terminator::Br { dest: header, args: Default::default() });
+    let zero = func.push_const(Const::Int { bits: 32, value: 0 });
+    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: zero, rhs: n }, Ty::Bool);
+    func.blocks[header].term = Some(Terminator::CondBr {
+        cond,
+        then_block: body,
+        else_block: exit,
+        then_args: Default::default(),
+        else_args: Default::default(),
+    });
+    func.blocks[body].term = Some(Terminator::Br { dest: header, args: Default::default() });
+    func.blocks[exit].term = Some(Terminator::Return { val: None });
+
+    let mut pass = SimplifyCfg;
+    let _ = pass.run(&mut func);
+    let errors = verify_func(&func);
+    assert!(errors.is_empty(), "verifier: {errors:?}");
+    assert!(
+        matches!(&func.blocks[entry].term, Some(Terminator::Br { dest, .. }) if *dest == preheader),
+        "parameterless preheader was threaded away"
+    );
+    assert!(matches!(&func.blocks[preheader].term, Some(Terminator::Br { dest, .. }) if *dest == header));
+
+    // Parameterized header: single-pred sinking is the threat.
+    let sig = Signature::new(vec![Ty::int(32)], Ty::Void);
+    let (mut func, entry) = Function::new("f1", sig);
+    let n = param(&mut func, entry, Ty::int(32), 0);
+    let preheader = func.push_block(vec![Ty::int(32)]);
+    let header = func.push_block(vec![Ty::int(32)]);
+    let body = func.push_block(vec![Ty::int(32)]);
+    let exit = func.push_block(vec![]);
+    let zero = func.push_const(Const::Int { bits: 32, value: 0 });
+    func.blocks[entry].term = Some(Terminator::Br { dest: preheader, args: [zero].into_iter().collect() });
+    let pre_iv = func.blocks[preheader].params[0];
+    func.blocks[preheader].term = Some(Terminator::Br { dest: header, args: [pre_iv].into_iter().collect() });
+    let iv = func.blocks[header].params[0];
+    let cond = emit(&mut func, header, InstKind::Icmp { pred: IcmpPred::Slt, lhs: iv, rhs: n }, Ty::Bool);
+    func.blocks[header].term = Some(Terminator::CondBr {
+        cond,
+        then_block: body,
+        else_block: exit,
+        then_args: [iv].into_iter().collect(),
+        else_args: Default::default(),
+    });
+    let bparam = func.blocks[body].params[0];
+    let one = func.push_const(Const::Int { bits: 32, value: 1 });
+    let next = emit(&mut func, body, InstKind::Add(bparam, one), Ty::int(32));
+    func.blocks[body].term = Some(Terminator::Br { dest: header, args: [next].into_iter().collect() });
+    func.blocks[exit].term = Some(Terminator::Return { val: None });
+
+    let mut pass = SimplifyCfg;
+    let _ = pass.run(&mut func);
+    let errors = verify_func(&func);
+    assert!(errors.is_empty(), "verifier: {errors:?}");
+    assert!(
+        matches!(&func.blocks[entry].term, Some(Terminator::Br { dest, .. }) if *dest == preheader),
+        "parameterized preheader was sunk into its predecessor"
+    );
+}

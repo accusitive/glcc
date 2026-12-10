@@ -177,7 +177,7 @@ fn plan_scalarization(func: &Function, root: Value, alloca: Inst, pointee: &Ty, 
 
     let total = pointee.size_bytes();
     let mut leaves: BTreeMap<u64, Leaf> = BTreeMap::new();
-    let mut aggs: Vec<(Inst, Ty, bool)> = Vec::new();
+    let mut aggs: Vec<(Inst, u64, Ty, bool)> = Vec::new();
     for (id, inst) in func.insts.iter_enumerated() {
         if !resident[id.index()] || !reachable[inst.block.index()] {
             continue;
@@ -313,7 +313,7 @@ fn plan_scalarization(func: &Function, root: Value, alloca: Inst, pointee: &Ty, 
     // by offset, which pieces share.
     let leaf_index: HashMap<(u64, &Ty), usize> = leaves.iter().enumerate().map(|(index, (&offset, leaf))| ((offset, &leaf.ty), index)).collect();
     let mut resolved = Vec::with_capacity(aggs.len());
-    for ((inst, _, is_store), pieces) in aggs.iter().zip(decompositions) {
+    for ((inst, _, _, is_store), pieces) in aggs.iter().zip(decompositions) {
         let mut mapped = Vec::with_capacity(pieces.len());
         for (offset, ty, path) in pieces {
             let index = *leaf_index.get(&(offset, &ty))?;
@@ -338,11 +338,11 @@ fn plan_scalarization(func: &Function, root: Value, alloca: Inst, pointee: &Ty, 
 /// leaf: a mismatch means the accesses do not share one field layout
 /// (punning), which cannot be rewritten. Returns, per aggregate, its
 /// `(offset, ty, path)` decomposition in offset order.
-fn resolve_aggregates(leaves: &mut BTreeMap<u64, Leaf>, aggs: &[(Inst, Ty, bool)]) -> Option<Vec<Vec<(u64, Ty, Vec<u32>)>>> {
+fn resolve_aggregates(leaves: &mut BTreeMap<u64, Leaf>, aggs: &[(Inst, u64, Ty, bool)]) -> Option<Vec<Vec<(u64, Ty, Vec<u32>)>>> {
     let mut decompositions = Vec::with_capacity(aggs.len());
-    for (_, ty, _) in aggs {
+    for (_, base, ty, _) in aggs {
         let mut pieces = Vec::new();
-        decompose_ty(ty, 0, &mut Vec::new(), &mut pieces, 0)?;
+        decompose_ty(ty, *base, &mut Vec::new(), &mut pieces, 0)?;
         decompositions.push(pieces);
     }
     // Spans from all aggregates must be pairwise disjoint or identical.
@@ -435,7 +435,7 @@ fn decompose_ty(ty: &Ty, offset: u64, path: &mut Vec<u32>, out: &mut Vec<Piece>,
     }
 }
 
-fn record_access(leaves: &mut BTreeMap<u64, Leaf>, aggs: &mut Vec<(Inst, Ty, bool)>, inst: Inst, offset: u64, ty: Ty, is_store: bool, total: u64) -> Option<()> {
+fn record_access(leaves: &mut BTreeMap<u64, Leaf>, aggs: &mut Vec<(Inst, u64, Ty, bool)>, inst: Inst, offset: u64, ty: Ty, is_store: bool, total: u64) -> Option<()> {
     let size = ty.size_bytes();
     if size == 0 || offset.checked_add(size)? > total {
         return None;
@@ -453,7 +453,7 @@ fn record_access(leaves: &mut BTreeMap<u64, Leaf>, aggs: &mut Vec<(Inst, Ty, boo
                 leaf.accesses.push(inst);
             }
         },
-        Access::Aggregate => aggs.push((inst, ty, is_store)),
+        Access::Aggregate => aggs.push((inst, offset, ty, is_store)),
         Access::Refuse => return None,
     }
     Some(())

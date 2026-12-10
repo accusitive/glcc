@@ -332,6 +332,47 @@ fn splits_nested_aggregate_access() {
 }
 
 #[test]
+fn splits_same_typed_fields_at_nonzero_offset() {
+    // struct { Point a; Point b; } with whole-Point stores to both
+    // fields: the store to `b` (offset 8) must land in `b`'s leaf
+    // slots, not collide with `a`'s.
+    let point = point_ty();
+    let outer = Ty::Struct {
+        fields: vec![point.clone(), point.clone()],
+        offsets: vec![0, 8],
+        size: 16,
+    };
+    let sig = Signature::new(vec![point.clone(), point.clone()], Ty::int(32));
+    let (mut func, entry) = Function::new("two_fields", sig);
+    let pa = param(&mut func, entry, point.clone(), 0);
+    let pb = param(&mut func, entry, point.clone(), 1);
+    let (_, root) = alloca(&mut func, entry, outer);
+    let fa = gep(&mut func, entry, root, vec![GepIndex::Field(0)], point.clone());
+    let fb = gep(&mut func, entry, root, vec![GepIndex::Field(1)], point.clone());
+    store(&mut func, entry, fa, pa);
+    store(&mut func, entry, fb, pb);
+    let bx = gep(&mut func, entry, root, vec![GepIndex::Field(1), GepIndex::Field(0)], Ty::int(32));
+    let loaded = load(&mut func, entry, bx, Ty::int(32));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(loaded) });
+
+    assert!(run(&mut func));
+    assert!(!has_aggregate_alloca(&func));
+    let mut mem2reg = super::super::Mem2Reg;
+    assert!(mem2reg.run(&mut func));
+    assert!(!has_memory_ops(&func), "promoted slots leave no memory ops:\n{func:?}");
+    let Some(Terminator::Return { val: Some(ret) }) = &func.blocks[entry].term else {
+        panic!("expected return value");
+    };
+    let Def::Inst(id) = func.values[*ret].def else {
+        panic!("expected extracted field, got {ret:?}");
+    };
+    assert!(
+        matches!(&func.insts[id].kind, InstKind::ExtractValue { agg, index } if *agg == pb && *index == 0),
+        "b.x must come from the second parameter:\n{func:?}"
+    );
+}
+
+#[test]
 fn leaves_punned_aggregate_access_in_memory() {
     // Whole-struct access over byte-granular accesses: the field
     // boundaries disagree, so the slot must stay in memory.

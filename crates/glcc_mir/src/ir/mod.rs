@@ -857,6 +857,12 @@ pub struct BlockData {
     /// the unwinder's two payload params and may only be targeted by an
     /// `unwind` edge.
     pub lpad: Option<SmallVec<[LpadClause; 4]>>,
+    /// Set on the scalar-remainder clone header a loop-vectorization
+    /// rewrite leaves behind: that loop's trip is the sub-vector-step
+    /// remainder by construction, so vectorizing it again would only
+    /// nest another vector loop plus remainder, layer on layer across
+    /// pipeline reruns. `LoopVec::analyze` refuses marked headers.
+    pub loopvec_remainder: bool,
 }
 
 /// One function with its own value/inst/block arenas.
