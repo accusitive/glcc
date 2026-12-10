@@ -7064,6 +7064,40 @@ fn ia32_builtins_check_against_arguments() {
             len: 16
         }
     );
+    // The SSSE3 pairs (128-bit and MMX spellings of one operation).
+    let checked = check_with(&["typedef short v8hi __attribute__((vector_size(16)));"], "__builtin_ia32_phaddw128((v8hi){0}, (v8hi){0})");
+    assert_eq!(
+        checked.ty,
+        Ty::Vector {
+            elem: Box::new(Ty::Short),
+            len: 8
+        }
+    );
+    let checked = check_with(
+        &["typedef char v16qi __attribute__((vector_size(16)));"],
+        "__builtin_ia32_pmaddubsw128((v16qi){0}, (v16qi){0})",
+    );
+    assert_eq!(
+        checked.ty,
+        Ty::Vector {
+            elem: Box::new(Ty::Short),
+            len: 8
+        }
+    );
+    let checked = check_with(&["typedef int v4si __attribute__((vector_size(16)));"], "__builtin_ia32_pabsd128((v4si){0})");
+    assert_eq!(checked.ty, Ty::Vector { elem: Box::new(Ty::Int), len: 4 });
+    let checked = check_with(
+        &["typedef long long v2di __attribute__((vector_size(16)));"],
+        "__builtin_ia32_palignr128((v2di){0}, (v2di){0}, 16)",
+    );
+    assert_eq!(
+        checked.ty,
+        Ty::Vector {
+            elem: Box::new(Ty::LongLong),
+            len: 2
+        }
+    );
+    assert!(check_with_err(&["int n;"], "__builtin_ia32_pabsd128((void)0, (void)0)").contains("takes exactly 1 argument"));
     assert!(check_with_err(&["int n;"], "__builtin_ia32_addsubps((void)0)").contains("takes exactly 2 arguments"));
     assert!(check_with_err(&["int n;"], "__builtin_ia32_bsrsi()").contains("takes exactly 1 argument"));
     assert!(check_with_err(&["int n;"], "__builtin_ia32_ia32_nosuch(n)").contains("unsupported builtin"));

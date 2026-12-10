@@ -7,6 +7,7 @@ mod platform;
 mod scalar;
 mod sse1;
 mod sse2;
+mod ssse3;
 mod system;
 
 impl<'s, 'i> Lowerer<'s, 'i> {
@@ -143,6 +144,13 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::Ia32Op::NtStore => self.lower_ia32_packed_int(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::Undef => self.lower_ia32_packed_int(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::VecByteShift { .. } => self.lower_ia32_packed_int(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::SsseaHBin { .. } => self.lower_ia32_ssse3(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::SsseaMaddUbsw => self.lower_ia32_ssse3(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::SsseaMulHrsw => self.lower_ia32_ssse3(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::SsseaShufB => self.lower_ia32_ssse3(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::SsseaSign => self.lower_ia32_ssse3(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::SsseaAlignR => self.lower_ia32_ssse3(module, func, frame, funcs, externs, globals, op, args, fe_ty),
+            fe::check::Ia32Op::SsseaAbs => self.lower_ia32_ssse3(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::Pmovmskb128 => self.lower_ia32_packed_int(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::Movq128 => self.lower_ia32_packed_int(module, func, frame, funcs, externs, globals, op, args, fe_ty),
             fe::check::Ia32Op::MovNt { .. } => self.lower_ia32_packed_int(module, func, frame, funcs, externs, globals, op, args, fe_ty),

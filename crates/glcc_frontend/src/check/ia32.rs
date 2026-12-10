@@ -592,6 +592,37 @@ pub enum Ia32Op {
     VecByteShift {
         left: bool,
     },
+    /// The SSSE3 horizontal pairs (`phaddw`/`phaddd`/`phsubw`/
+    /// `phsubd` and the saturating `phaddsw`/`phsubsw` spellings, in
+    /// 128-bit and MMX forms): each operand's adjacent lane pairs
+    /// collapse into the result's own half.
+    SsseaHBin {
+        add: bool,
+        sat: bool,
+    },
+    /// `pmaddubsw{,128}`: the first operand's unsigned bytes times
+    /// the second's signed bytes, adjacent products summed and
+    /// saturated to signed 16-bit lanes.
+    SsseaMaddUbsw,
+    /// `pmulhrsw{,128}`: `(a * b + 1<<14) >> 15` per signed 16-bit
+    /// lane, truncated rather than saturated (so the
+    /// `(-32768) * (-32768)` case wraps to `-32768`).
+    SsseaMulHrsw,
+    /// `pshufb{,128}`: byte lanes of the first operand selected by
+    /// the second operand's bytes (a set high bit selects zero, the
+    /// low bits index within the operand).
+    SsseaShufB,
+    /// `psign{b,w,d}{,128}`: each lane of the first operand passed,
+    /// negated, or zeroed by the sign of the second operand's lane.
+    SsseaSign,
+    /// `palignr{,128}`: the second operand's bytes followed by the
+    /// first's, shifted right by the constant third operand's bit
+    /// count, zero-filled past the end.
+    SsseaAlignR,
+    /// `pabs{b,w,d}{,128}`: the absolute value of each signed lane,
+    /// truncated rather than saturated (the most negative lane
+    /// stays itself).
+    SsseaAbs,
     /// `__builtin_ia32_pmovmskb128(__v16qi)`: the 16 byte sign bits.
     Pmovmskb128,
     /// `__builtin_ia32_movq128(__v2di)`: the low qword through, the

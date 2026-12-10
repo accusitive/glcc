@@ -9,6 +9,7 @@ are not part of `cargo test`: each builds with `make`, cleans with
 | `hello/` | a C hello world compiled with glcc |
 | `kernel/` | a riscv64 bare-metal kernel: M→S→U-mode, Sv39 paging, traps, syscalls, and an unprivileged user program under qemu |
 | `inline-asm/` | glcc's inline asm: register operands, fixed registers, memory operands, `asm goto` |
+| `ssse3/` | SSSE3 intrinsics from `<tmmintrin.h>`: `_mm_maddubs_epi16` |
 | `triangle/` | a C++/SDL2 OpenGL triangle compiled with glcpp |
 | `prism/` | prism shader dialect: C shaders compiled to the shader IR's ISA text with `-fprism --emit-isa` |
 | `async/` | the `-fglcc-async` extension: a basic demo, twin infinite loops, and a multithreaded executor |
