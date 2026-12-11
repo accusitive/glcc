@@ -35,7 +35,7 @@ impl AbiImpl for SysV {
             // A struct holding one vector is the same single-register
             // SSE value (the vector's second eightbyte is SSEUP).
             Ty::Struct { .. } if struct_is_vector(ty) => RetLoc::Reg(PReg::vec(0)),
-            Ty::Struct { .. } if ty.size_bytes() <= 16 => {
+            Ty::Struct { .. } | Ty::Array { .. } if ty.size_bytes() <= 16 => {
                 let Some(pieces) = struct_pieces(ty) else {
                     return RetLoc::Memory;
                 };
@@ -54,7 +54,7 @@ impl AbiImpl for SysV {
                 }
                 RetLoc::Regs(pregs, pieces.len() as u8)
             }
-            Ty::Struct { .. } => RetLoc::Memory,
+            Ty::Struct { .. } | Ty::Array { .. } => RetLoc::Memory,
             // A 16-byte integer is two INTEGER eightbytes: rax then rdx.
             Ty::WideInt { .. } if ty.size_bytes() <= 16 => RetLoc::Regs(
                 [
@@ -223,8 +223,8 @@ impl AbiImpl for Win64 {
             // aggregates go through the caller's hidden pointer. Win64
             // has no SSE return class, so a float-only aggregate still
             // comes back in the integer register.
-            Ty::Struct { .. } if ty.size_bytes() <= 8 => RetLoc::Regs([PReg::gpr(regs::RAX); 8], 1),
-            Ty::Struct { .. } if ty.size_bytes() <= 16 => RetLoc::Regs(
+            Ty::Struct { .. } | Ty::Array { .. } if ty.size_bytes() <= 8 => RetLoc::Regs([PReg::gpr(regs::RAX); 8], 1),
+            Ty::Struct { .. } | Ty::Array { .. } if ty.size_bytes() <= 16 => RetLoc::Regs(
                 [
                     PReg::gpr(regs::RAX),
                     PReg::gpr(regs::RDX),
@@ -237,7 +237,7 @@ impl AbiImpl for Win64 {
                 ],
                 2,
             ),
-            Ty::Struct { .. } => RetLoc::Memory,
+            Ty::Struct { .. } | Ty::Array { .. } => RetLoc::Memory,
             // Win64 has no multi-register SSE/integer pair rule for
             // integers: a 16-byte integer returns in rax:rdx, like a
             // 16-byte struct.
@@ -543,7 +543,24 @@ fn struct_is_vector(ty: &Ty) -> bool {
 /// INTEGER (integer wins ties). `None` when the layout is not
 /// representable.
 pub(crate) fn struct_pieces(ty: &Ty) -> Option<Vec<(crate::machine::RegClass, u64)>> {
-    let Ty::Struct { fields, offsets, .. } = ty else { return None };
+    // Arrays classify exactly like structs whose fields are the
+    // elements laid out back to back (a returned union the frontend
+    // lowered to its array member).
+    let synthesized: Vec<Ty>;
+    let synthesized_offsets: Vec<u64>;
+    let (fields, offsets): (&[Ty], &[u64]) = match ty {
+        Ty::Struct { fields, offsets, .. } => (fields, offsets),
+        Ty::Array { elem, len } => {
+            if *len > 64 {
+                return None;
+            }
+            synthesized = vec![(**elem).clone(); *len as usize];
+            let stride = elem.size_bytes();
+            synthesized_offsets = (0..*len).map(|i| i * stride).collect();
+            (&synthesized, &synthesized_offsets)
+        }
+        _ => return None,
+    };
     let size = ty.size_bytes();
     let mut pieces = Vec::new();
     let mut base = 0u64;
@@ -687,6 +704,37 @@ mod tests {
         let wrapped = aggregate(16, vec![s], vec![0]);
         assert_eq!(sysv.ret_loc(&wrapped), RetLoc::Reg(PReg::vec(0)));
         assert_eq!(sysv.param_loc(0, 0, &wrapped), ParamLoc::Reg(regs::VEC_ARG_REGS[0]));
+    }
+
+    #[test]
+    fn array_returns_classify_like_structs() {
+        // A returned union lowered to its array member (the kernel's
+        // cpuid_1_eax shape): four bytes return in rax.
+        let bytes4 = Ty::Array { elem: Box::new(int(8)), len: 4 };
+        assert_eq!(SysV.ret_loc(&bytes4), RetLoc::Regs([PReg::gpr(regs::RAX); 8], 1));
+        assert_eq!(Win64.ret_loc(&bytes4), RetLoc::Regs([PReg::gpr(regs::RAX); 8], 1));
+
+        let floats = Ty::Array { elem: Box::new(float(glcc_mir::FloatKind::F64)), len: 2 };
+        assert_eq!(
+            SysV.ret_loc(&floats),
+            RetLoc::Regs(
+                [
+                    PReg::vec(0),
+                    PReg::vec(1),
+                    PReg::gpr(regs::RAX),
+                    PReg::gpr(regs::RAX),
+                    PReg::gpr(regs::RAX),
+                    PReg::gpr(regs::RAX),
+                    PReg::gpr(regs::RAX),
+                    PReg::gpr(regs::RAX)
+                ],
+                2
+            )
+        );
+
+        let big = Ty::Array { elem: Box::new(int(8)), len: 24 };
+        assert_eq!(SysV.ret_loc(&big), RetLoc::Memory);
+        assert_eq!(Win64.ret_loc(&big), RetLoc::Memory);
     }
 
     #[test]

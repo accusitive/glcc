@@ -114,8 +114,9 @@ pub fn emit(
     opt_level: glcc_mir::OptLevel,
 ) -> Result<Emitted, String> {
     // Size levels trade alignment padding for bytes: functions and
-    // loop headers pack back to back with no NOP sleds.
-    let func_align: u64 = if opt_level.is_size() { 1 } else { 16 };
+    // loop headers pack back to back with no NOP sleds. Fixed-width
+    // ISAs still need their minimum instruction alignment.
+    let func_align: u64 = if opt_level.is_size() { isa.min_func_align() } else { 16 };
     // The printer's text is only wanted by humans (GLCC_NATIVE_DUMP)
     // or by callers that asked for it; the driver path throws it away,
     // so skip building ~11 MB of formatted text when nobody wants it.

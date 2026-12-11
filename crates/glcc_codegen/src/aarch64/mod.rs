@@ -50,6 +50,10 @@ impl TargetIsa for A64 {
         "aarch64"
     }
 
+    fn min_func_align(&self) -> u64 {
+        4
+    }
+
     fn reginfo(&self) -> &'static crate::isa::RegInfo {
         &tables::REGINFO
     }

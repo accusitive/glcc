@@ -187,6 +187,13 @@ pub trait TargetIsa: Sync {
     fn patterns(&self) -> &'static crate::sel::PatternTable;
     fn abi(&self) -> &'static dyn AbiImpl;
 
+    /// Minimum function alignment the object writer may pad to at
+    /// size optimization levels. Fixed-width ISAs need their
+    /// instruction size here (4); x86-64 packs to 1.
+    fn min_func_align(&self) -> u64 {
+        1
+    }
+
     /// Escape hatch for shapes the pattern table cannot express
     /// (calls, control flow, complex address computation). Returns
     /// false to let the pattern table try.
