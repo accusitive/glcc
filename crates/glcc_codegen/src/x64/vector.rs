@@ -227,6 +227,7 @@ pub(super) fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             };
             integer_binop(sel, mir, inst, op, *a, *b);
         }
+        InstKind::SItoF(src) => sitof_vec(sel, mir, inst, *src),
         InstKind::Shl(a, b) => shift(sel, mir, inst, *a, *b),
         InstKind::Mul(a, b) => multiply(sel, mir, inst, *a, *b),
         InstKind::Icmp { pred, lhs, rhs } => int_icmp(sel, mir, inst, *pred, *lhs, *rhs),
@@ -290,8 +291,15 @@ fn float_op(op: Elem, elem: &Ty) -> Op {
 
 fn float_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Value, b: Value) {
     // Commutative: prefer a loaded left operand so the two-address
-    // destination needs no copy (see `is_load_value` in select.rs).
-    let (a, b) = if matches!(op, Elem::FAdd | Elem::FMul) && !super::select::is_load_value(mir, a) && super::select::is_load_value(mir, b) {
+    // destination needs no copy (see `is_load_value` in select.rs),
+    // and never tie the destination to an int-to-float conversion
+    // result when the other operand is available (see
+    // `is_convert_value` there; the packed chains serialize the
+    // same way on Zen3).
+    let (a, b) = if matches!(op, Elem::FAdd | Elem::FMul)
+        && ((!super::select::is_load_value(mir, a) && super::select::is_load_value(mir, b))
+            || (super::select::is_convert_value(mir, a) && !super::select::is_convert_value(mir, b)))
+    {
         (b, a)
     } else {
         (a, b)
@@ -753,6 +761,55 @@ fn splat(sel: &mut FuncSel, mir: &Function, inst: Inst, src: Value) {
             }
         },
         other => panic!("glcc native backend: splat of {other:?}"),
+    }
+}
+
+/// Vector `SItoF`: convert each lane with the scalar cvt and pack
+/// the scalar results. SSE2 has no 64-bit-lane convert; the scalar
+/// sequence covers every shape the vectorizer produces. Lanes are
+/// reached by byte-shifting a copy (no stack spill).
+fn sitof_vec(sel: &mut FuncSel, mir: &Function, inst: Inst, src: Value) {
+    let (selem, slanes) = vector_ty(&mir.values[src].ty).expect("sitof vector operand");
+    let result = mir.insts[inst].result.expect("sitof result");
+    let (delem, _) = vector_ty(&mir.values[result].ty).expect("sitof result type");
+    let dst = result_vreg(sel, mir, inst);
+    let sv = vec_reg(sel, mir, src);
+    let to_f64 = is_f64(delem);
+    let bits = int_bits(selem).expect("sitof source lanes are integers");
+    let lane_bytes = lane_bytes(selem);
+    let mut lane_vals: Vec<VReg> = Vec::new();
+    for lane in 0..slanes {
+        let shifted = if lane == 0 {
+            sv
+        } else {
+            let t = alloc_vec(sel);
+            move_vec(sel, t, sv);
+            emit_imm_op(sel, Op::PSrlDQ, t, t, lane as i64 * lane_bytes);
+            t
+        };
+        let g = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::MovqX2G),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(g)), Operand::Reg(Reg::V(shifted))],
+        ));
+        let f = alloc_vec(sel);
+        let op = if to_f64 { Op::CvtSi2sd } else { Op::CvtSi2ss };
+        let w = if bits <= 32 { Width::W32 } else { Width::W64 };
+        sel.emit(MInst::new(op_id(op), w, smallvec::smallvec![Operand::Reg(Reg::V(f)), Operand::Reg(Reg::V(g))]));
+        lane_vals.push(f);
+    }
+    match slanes {
+        1 => move_vec(sel, dst, lane_vals[0]),
+        2 => emit2(sel, Op::PUnpckLQDQ, dst, lane_vals[0], lane_vals[1]),
+        4 => {
+            let t01 = alloc_vec(sel);
+            emit2(sel, Op::PUnpckLDQ, t01, lane_vals[0], lane_vals[1]);
+            let t23 = alloc_vec(sel);
+            emit2(sel, Op::PUnpckLDQ, t23, lane_vals[2], lane_vals[3]);
+            emit2(sel, Op::PUnpckLQDQ, dst, t01, t23);
+        }
+        _ => panic!("glcc native backend: vector sitof with {slanes} lanes in function {}", mir.name),
     }
 }
 

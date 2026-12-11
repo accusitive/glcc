@@ -26,7 +26,7 @@ use smallvec::smallvec;
 
 use crate::ir::{Block, Def, Function, IcmpPred, Inst, InstData, InstKind, MemFlags, Terminator, Value, ValueData, remap_inst};
 use crate::pass::FunctionPass;
-use crate::ty::Ty;
+use crate::ty::{FloatKind, Ty};
 
 use super::DomInfo;
 use super::alias::{Object, resolve};
@@ -429,6 +429,13 @@ enum VNode {
     ILoad(usize),
     /// Elementwise op over the scalar operand values.
     Op(ElemOp, Value, Value),
+    /// The induction variable itself: lanes are the per-element
+    /// indices for this copy.
+    IV,
+    /// Integer elementwise op over induction-derived values.
+    IOp(ElemOp, Value, Value),
+    /// Signed int-to-float convert of an induction-derived tree.
+    Sitof(Value),
 }
 
 struct Plan {
@@ -682,7 +689,25 @@ fn build_tree(
                 None
             }
         }
+        InstKind::SItoF(src) => {
+            // Induction-derived integer tree converted per lane.
+            // Only the shapes whose int vector is a full 128 bits
+            // (`<2 x i64>` -> f64, `<4 x i32>` -> f32) are built.
+            let src_ty = &func.values[*src].ty;
+            let shape_ok = matches!(
+                (elem, src_ty),
+                (Ty::Float(FloatKind::F64), Ty::Int { bits: 64 }) | (Ty::Float(FloatKind::F32), Ty::Int { bits: 32 })
+            );
+            if !shape_ok || func.values[value].ty != *elem {
+                return None;
+            }
+            build_int_tree(func, shape, *src, src_ty, in_loop, trees)?;
+            Some(VNode::Sitof(*src))
+        }
         kind => {
+            if func.values[value].ty != *elem {
+                return None;
+            }
             let op = elem_op(kind)?;
             let (a, b) = operands_of(kind, op)?;
             value_tree(func, shape, a, elem, in_loop, loads, trees)?;
@@ -690,6 +715,45 @@ fn build_tree(
             Some(VNode::Op(op, a, b))
         }
     }
+}
+
+/// Record the int-vector form of an induction-derived integer
+/// expression (the operand of a `SItoF`): the induction variable,
+/// integer binops over it, and invariants/constants (broadcast).
+/// Anything else (loads, other conversions) rejects.
+fn build_int_tree(func: &Function, shape: &Shape, value: Value, int_ty: &Ty, in_loop: &impl Fn(Value) -> bool, trees: &mut HashMap<Value, VNode>) -> Option<()> {
+    if trees.contains_key(&value) {
+        return Some(());
+    }
+    if !in_loop(value) {
+        // Invariants broadcast at emit time; their type must be the
+        // int element type for the splat to typecheck.
+        return (func.values[value].ty == *int_ty).then_some(());
+    }
+    if value == shape.iv {
+        trees.insert(value, VNode::IV);
+        return Some(());
+    }
+    let Def::Inst(inst) = func.values[value].def else {
+        return None;
+    };
+    if func.insts[inst].block != shape.latch || func.values[value].ty != *int_ty {
+        return None;
+    }
+    let (op, a, b) = match &func.insts[inst].kind {
+        InstKind::Add(a, b) => (ElemOp::Add, *a, *b),
+        InstKind::Sub(a, b) => (ElemOp::Sub, *a, *b),
+        InstKind::Mul(a, b) => (ElemOp::Mul, *a, *b),
+        InstKind::And(a, b) => (ElemOp::And, *a, *b),
+        InstKind::Or(a, b) => (ElemOp::Or, *a, *b),
+        InstKind::Xor(a, b) => (ElemOp::Xor, *a, *b),
+        InstKind::Shl(a, b) => (ElemOp::Shl, *a, *b),
+        _ => return None,
+    };
+    build_int_tree(func, shape, a, int_ty, in_loop, trees)?;
+    build_int_tree(func, shape, b, int_ty, in_loop, trees)?;
+    trees.insert(value, VNode::IOp(op, a, b));
+    Some(())
 }
 
 fn operands_of(kind: &InstKind, op: ElemOp) -> Option<(Value, Value)> {
@@ -706,7 +770,8 @@ fn operands_of(kind: &InstKind, op: ElemOp) -> Option<(Value, Value)> {
         | InstKind::Shl(a, b)
         | InstKind::FAdd(a, b)
         | InstKind::FSub(a, b)
-        | InstKind::FMul(a, b) => (*a, *b),
+        | InstKind::FMul(a, b)
+        | InstKind::FDiv(a, b) => (*a, *b),
         _ => unreachable!("elem_op matched a binary op"),
     })
 }
@@ -1040,6 +1105,15 @@ fn apply(func: &mut Function, plan: Plan) {
     // fresh tree cache; reduction accumulators chain across copies
     // (exact for integer ops in modular arithmetic).
     {
+        // Lane offsets are loop-invariant: build them once in the
+        // preheader when any tree reads the induction variable.
+        let iv_offsets = if trees.values().any(|n| matches!(n, VNode::IV)) {
+            let iv_int_vty = Ty::vector(iv_ty.clone(), lanes);
+            let mut pre = Emit { func, block: preheader };
+            Some(lane_offsets(&mut pre, &iv_int_vty, lanes))
+        } else {
+            None
+        };
         let mut vb = Emit { func, block: vec_body };
         let vec_i64 = if iv_bits < 64 { vb.push(InstKind::Zext(vec_i), Ty::int(64)) } else { vec_i };
         let stride = vb.iconst(64, (es64 * copies) as i128);
@@ -1049,6 +1123,14 @@ fn apply(func: &mut Function, plan: Plan) {
             None => swept,
         };
         let mut raccs: Vec<Value> = acc_vecs.clone();
+        let iv_ctx = IvCtx {
+            vec_i,
+            start,
+            lanes,
+            copies,
+            iv_bits,
+            offsets: iv_offsets,
+        };
         for copy in 0..copies {
             let swept_copy = if copy == 0 {
                 swept
@@ -1057,8 +1139,9 @@ fn apply(func: &mut Function, plan: Plan) {
                 vb.push(InstKind::Add(swept, off), Ty::int(64))
             };
             let mut vectors: HashMap<Value, Value> = HashMap::new();
+            let mut int_vectors: HashMap<Value, Value> = HashMap::new();
             for (access, val) in &stores {
-                let vector = emit_tree(&mut vb, *val, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors);
+                let vector = emit_tree(&mut vb, *val, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors, &iv_ctx, copy, &mut int_vectors);
                 let addr = sweep_addr(&mut vb, &root_ints, access, swept_copy, elem.clone());
                 vb.push_unit(InstKind::Store {
                     addr,
@@ -1067,7 +1150,7 @@ fn apply(func: &mut Function, plan: Plan) {
                 });
             }
             for (i, red) in reductions.iter().enumerate() {
-                let varg = emit_tree(&mut vb, red.arg, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors);
+                let varg = emit_tree(&mut vb, red.arg, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors, &iv_ctx, copy, &mut int_vectors);
                 match red.widen {
                     None => raccs[i] = vb.push(red.op.kind(raccs[i], varg), vty.clone()),
                     Some(w) => {
@@ -1313,6 +1396,20 @@ fn plus(pre: &mut Emit, base: Value, delta: Value) -> Value {
 }
 
 /// Emission of one scalar value's vector form, memoized in `vectors`.
+/// Scalar context for building induction-variable vectors: the
+/// vector loop counter, the element index's starting value, and
+/// the loop's lane/copy geometry.
+struct IvCtx {
+    vec_i: Value,
+    start: Value,
+    lanes: u32,
+    copies: u64,
+    iv_bits: u32,
+    /// Lane-offset vector for `<lanes x iv_ty>`, computed once in
+    /// the preheader when any tree uses the induction variable.
+    offsets: Option<Value>,
+}
+
 fn emit_tree(
     vb: &mut Emit,
     value: Value,
@@ -1323,6 +1420,9 @@ fn emit_tree(
     root_ints: &HashMap<Value, Value>,
     swept: Value,
     vectors: &mut HashMap<Value, Value>,
+    iv_ctx: &IvCtx,
+    copy: u64,
+    int_vectors: &mut HashMap<Value, Value>,
 ) -> Value {
     if let Some(built) = vectors.get(&value) {
         return *built;
@@ -1340,15 +1440,156 @@ fn emit_tree(
             vb.push(InstKind::Splat(scalar), vty.clone())
         }
         Some(VNode::Op(op, a, b)) => {
-            let va = emit_tree(vb, *a, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors);
-            let vbb = emit_tree(vb, *b, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors);
+            let va = emit_tree(vb, *a, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors, iv_ctx, copy, int_vectors);
+            let vbb = emit_tree(vb, *b, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors, iv_ctx, copy, int_vectors);
             vb.push(op.kind(va, vbb), vty.clone())
+        }
+        Some(VNode::Sitof(src)) => {
+            // `SItoF(iv + inv)` as `SItoF(iv) + SItoF(inv)`: one
+            // vector convert instead of two, and the invariant
+            // converts once scalar-wise. Like the float reductions
+            // this pass already reassociates at -O2, the split can
+            // differ in the last ulp for indices past 2^53.
+            let split = match &vb.func.values[*src].def {
+                Def::Inst(inst) => match &vb.func.insts[*inst].kind {
+                    InstKind::Add(a, b) => Some((ElemOp::FAdd, *a, *b)),
+                    InstKind::Sub(a, b) => Some((ElemOp::FSub, *a, *b)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let split = split.filter(|(_, a, b)| {
+                let a_is_iv = matches!(trees.get(a), Some(VNode::IV));
+                let b_is_iv = matches!(trees.get(b), Some(VNode::IV));
+                (a_is_iv && !trees.contains_key(b)) || (b_is_iv && !trees.contains_key(a))
+            });
+            match split {
+                Some((fop, a, b)) => {
+                    let (iv_side, inv_side, flipped) = if matches!(trees.get(&a), Some(VNode::IV)) {
+                        (a, b, false)
+                    } else {
+                        (b, a, true)
+                    };
+                    let int_elem = vb.func.values[iv_side].ty.clone();
+                    let int_vty = Ty::vector(int_elem, iv_ctx.lanes);
+                    let iv_vec = emit_tree_int(vb, iv_side, trees, int_vty, iv_ctx, copy, int_vectors);
+                    let f_iv = vb.push(InstKind::SItoF(iv_vec), vty.clone());
+                    let inv_scalar = vb.push(InstKind::SItoF(inv_side), elem.clone());
+                    let inv_vec = vb.push(InstKind::Splat(inv_scalar), vty.clone());
+                    if flipped {
+                        vb.push(fop.kind(inv_vec, f_iv), vty.clone())
+                    } else {
+                        vb.push(fop.kind(f_iv, inv_vec), vty.clone())
+                    }
+                }
+                None => {
+                    let int_elem = vb.func.values[*src].ty.clone();
+                    let int_vty = Ty::vector(int_elem, iv_ctx.lanes);
+                    let iv_vec = emit_tree_int(vb, *src, trees, int_vty, iv_ctx, copy, int_vectors);
+                    vb.push(InstKind::SItoF(iv_vec), vty.clone())
+                }
+            }
         }
         // Invariants and constants broadcast directly.
         None => vb.push(InstKind::Splat(value), vty.clone()),
+        Some(_) => unreachable!("int-tree node in float tree"),
     };
     vectors.insert(value, vector);
     vector
+}
+
+/// Emission of one induction-derived integer value's vector form.
+fn emit_tree_int(vb: &mut Emit, value: Value, trees: &HashMap<Value, VNode>, int_vty: Ty, iv_ctx: &IvCtx, copy: u64, int_vectors: &mut HashMap<Value, Value>) -> Value {
+    if let Some(built) = int_vectors.get(&value) {
+        return *built;
+    }
+    let vector = match trees.get(&value) {
+        Some(VNode::IV) => {
+            let iv_ty = Ty::int(iv_ctx.iv_bits);
+            let step = vb.iconst(iv_ctx.iv_bits, (iv_ctx.lanes as u64 * iv_ctx.copies) as i128);
+            let scaled = vb.push(InstKind::Mul(iv_ctx.vec_i, step), iv_ty.clone());
+            let mut base = vb.push(InstKind::Add(iv_ctx.start, scaled), iv_ty.clone());
+            if copy > 0 {
+                let off = vb.iconst(iv_ctx.iv_bits, (copy * iv_ctx.lanes as u64) as i128);
+                base = vb.push(InstKind::Add(base, off), iv_ty);
+            }
+            let splat = vb.push(InstKind::Splat(base), int_vty.clone());
+            let offs = match iv_ctx.offsets {
+                Some(o) if int_vty == Ty::vector(Ty::int(iv_ctx.iv_bits), iv_ctx.lanes) => o,
+                _ => lane_offsets(vb, &int_vty, iv_ctx.lanes),
+            };
+            vb.push(InstKind::Add(splat, offs), int_vty.clone())
+        }
+        Some(VNode::IOp(op, a, b)) => {
+            let va = emit_tree_int(vb, *a, trees, int_vty.clone(), iv_ctx, copy, int_vectors);
+            let vbb = emit_tree_int(vb, *b, trees, int_vty.clone(), iv_ctx, copy, int_vectors);
+            vb.push(op.kind(va, vbb), int_vty.clone())
+        }
+        // Invariants and constants broadcast directly.
+        None => vb.push(InstKind::Splat(value), int_vty.clone()),
+        Some(_) => unreachable!("float-tree node in int tree"),
+    };
+    int_vectors.insert(value, vector);
+    vector
+}
+
+/// The `[0, 1, ..., lanes)` constant vector, built by shuffling
+/// splats (the only lane-constant forms the backend materializes).
+fn lane_offsets(vb: &mut Emit, int_vty: &Ty, lanes: u32) -> Value {
+    let Ty::Vector { elem, .. } = int_vty else { unreachable!("int vector type") };
+    let bits = match **elem {
+        Ty::Int { bits } => bits,
+        _ => unreachable!("int vector element"),
+    };
+    let splat = |vb: &mut Emit, v: i128| {
+        let c = vb.iconst(bits, v);
+        vb.push(InstKind::Splat(c), int_vty.clone())
+    };
+    match lanes {
+        2 => {
+            let s0 = splat(vb, 0);
+            let s1 = splat(vb, 1);
+            vb.push(
+                InstKind::ShuffleVector {
+                    lhs: s0,
+                    rhs: s1,
+                    lanes: smallvec![0, 2],
+                },
+                int_vty.clone(),
+            )
+        }
+        4 => {
+            let s0 = splat(vb, 0);
+            let s1 = splat(vb, 1);
+            let s2 = splat(vb, 2);
+            let s3 = splat(vb, 3);
+            let lo = vb.push(
+                InstKind::ShuffleVector {
+                    lhs: s0,
+                    rhs: s1,
+                    lanes: smallvec![0, 2, 0, 2],
+                },
+                int_vty.clone(),
+            );
+            let hi = vb.push(
+                InstKind::ShuffleVector {
+                    lhs: s2,
+                    rhs: s3,
+                    lanes: smallvec![0, 2, 0, 2],
+                },
+                int_vty.clone(),
+            );
+            vb.push(
+                InstKind::ShuffleVector {
+                    lhs: lo,
+                    rhs: hi,
+                    lanes: smallvec![0, 1, 4, 5],
+                },
+                int_vty.clone(),
+            )
+        }
+        _ => unreachable!("lane offsets only for 2/4 lanes"),
+    }
 }
 
 /// The per-vector-iteration address of a unit-stride access:

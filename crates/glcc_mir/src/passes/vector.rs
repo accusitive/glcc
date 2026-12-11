@@ -20,6 +20,7 @@ pub(crate) enum ElemOp {
     FAdd,
     FSub,
     FMul,
+    FDiv,
 }
 
 pub(crate) fn elem_op(kind: &InstKind) -> Option<ElemOp> {
@@ -34,6 +35,7 @@ pub(crate) fn elem_op(kind: &InstKind) -> Option<ElemOp> {
         InstKind::FAdd(..) => ElemOp::FAdd,
         InstKind::FSub(..) => ElemOp::FSub,
         InstKind::FMul(..) => ElemOp::FMul,
+        InstKind::FDiv(..) => ElemOp::FDiv,
         _ => return None,
     })
 }
@@ -51,6 +53,7 @@ impl ElemOp {
             ElemOp::FAdd => InstKind::FAdd(a, b),
             ElemOp::FSub => InstKind::FSub(a, b),
             ElemOp::FMul => InstKind::FMul(a, b),
+            ElemOp::FDiv => InstKind::FDiv(a, b),
         }
     }
 
@@ -71,7 +74,8 @@ impl ElemOp {
             | InstKind::Shl(a, b)
             | InstKind::FAdd(a, b)
             | InstKind::FSub(a, b)
-            | InstKind::FMul(a, b) => [*a, *b],
+            | InstKind::FMul(a, b)
+            | InstKind::FDiv(a, b) => [*a, *b],
             _ => unreachable!("elem_op matched a binary op"),
         })
     }
