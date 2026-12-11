@@ -302,7 +302,7 @@ fn assemble_impl(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: bool
             }
             let d = match f.val {
                 RValue::SectVal { sect, off, .. } if sect == f.section => Some(off - f.pcrel_base()),
-                RValue::SectVal { .. } | RValue::ExternRef { .. } | RValue::RelDiff { .. } | RValue::RelDiffExtern { .. } => Some(i64::MAX),
+                RValue::SectVal { .. } | RValue::ExternRef { .. } | RValue::RelDiff { .. } | RValue::RelDiffExtern { .. } | RValue::AbsDiff { .. } => Some(i64::MAX),
                 RValue::Const(v) => Some(v - f.pcrel_base()),
             };
             if let Some(d) = d {
@@ -444,6 +444,17 @@ fn merge_subsections(sections: &mut Vec<Section>, symbols: &mut Vec<Symbol>, fix
                 let (n2, b2) = remap[*sect];
                 *sect = n2;
                 *off += b2;
+            }
+            RValue::AbsDiff { pos, neg } => {
+                fn remap_term(v: &mut crate::expr::AbsTerm, remap: &[(usize, i64)]) {
+                    if let Some(sect) = v.sect {
+                        let (n2, b2) = remap[sect];
+                        v.sect = Some(n2);
+                        v.off += b2;
+                    }
+                }
+                remap_term(pos, &remap);
+                remap_term(neg, &remap);
             }
             _ => {}
         }
@@ -698,7 +709,7 @@ fn run_pass(
                     // written while a side section is active) have no
                     // absolute value; nothing consumes them here (.size
                     // is ignored), so just skip the definition.
-                    Ok(RValue::RelDiff { .. }) => {}
+                    Ok(RValue::RelDiff { .. }) | Ok(RValue::AbsDiff { .. }) => {}
                     Err(m) => errors.push(AsmError { line: *line, msg: m }),
                 }
             }

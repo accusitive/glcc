@@ -54,6 +54,12 @@ pub enum Arch {
     Ppc64Xenon,
     /// RISC-V 64 Linux (LP64D psABI, RV64GC).
     Riscv64,
+    /// RISC-V 64 with soft-float object flags (`-mabi=lp64`, the
+    /// Linux kernel build): same codegen, EF_RISCV_FLOAT_ABI_SOFT
+    /// objects so the link editor merges them with soft-float vdso
+    /// objects. The calling convention stays LP64D internally; the
+    /// kernel passes no FP by value across those boundaries.
+    Riscv64Soft,
 }
 
 impl Arch {
@@ -66,6 +72,7 @@ impl Arch {
             Arch::Ppc64Ps3 => &ppc64::PPC64_PS3_ISA,
             Arch::Ppc64Xenon => &ppc64::PPC64_XENON_ISA,
             Arch::Riscv64 => &riscv64::RISCV64_ISA,
+            Arch::Riscv64Soft => &riscv64::RISCV64_SOFT_ISA,
         }
     }
 }

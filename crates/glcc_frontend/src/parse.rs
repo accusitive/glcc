@@ -4371,6 +4371,12 @@ impl<'a, 'b> Parser<'a, 'b> {
         if kind == BindingKind::Func && defined && specifiers.is_extern() && specifiers.is_inline() {
             self.sema.extern_inline_defs.borrow_mut().insert(id);
         }
+        if kind == BindingKind::Var
+            && specifiers.has_storage(StorageClass::Register)
+            && let Some(reg) = suffix.asm_label.or(specifiers.attrs.asm_label)
+        {
+            self.sema.register_vars.insert(id, reg);
+        }
         id
     }
     /// Linkage for one declaration (C17 §6.2.2): `typedef` never has
@@ -4414,7 +4420,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         if specifiers.has_storage(StorageClass::Auto) {
             self.fail(specifiers.span, "`auto` at file scope")
         } else if specifiers.has_storage(StorageClass::Register) {
-            self.warn(specifiers.span, "register at file scope (GCC global register variable) is treated as an ordinary object")
+            self.warn(specifiers.span, "register at file scope (GCC global register variable)")
         }
     }
     fn check_specifiers_block_scope(&self, specifiers: &DeclarationSpecifiers) {

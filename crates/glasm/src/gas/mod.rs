@@ -50,7 +50,7 @@ impl LexMode {
     pub(crate) fn for_arch(arch: Arch) -> LexMode {
         match arch {
             Arch::X86_64 => LexMode::X86,
-            Arch::Riscv32 | Arch::Riscv64 => LexMode::Riscv,
+            Arch::Riscv32 | Arch::Riscv64 | Arch::Riscv64Soft => LexMode::Riscv,
             Arch::Aarch64 => LexMode::A64,
             // PowerPC GAS: `#` comments, bare registers/immediates,
             // `%hi(sym)`-style modifiers lexed as register tokens —

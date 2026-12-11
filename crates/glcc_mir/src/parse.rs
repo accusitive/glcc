@@ -2350,6 +2350,18 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
                 .ok_or_else(|| c.err(format!("eh.typeid of unknown typeinfo @{gname} (missing .dataextern)")))?;
             emit_value(module, ctx, cur, InstKind::EhTypeId { typeinfo }, n, ty, line)?;
         }
+        "read.register" => {
+            let (n, ty) = need_result(result, &op, line)?;
+            let reg = c.string()?;
+            emit_value(module, ctx, cur, InstKind::ReadRegister { reg }, n, ty, line)?;
+        }
+        "write.register" => {
+            no_result(&result, &op, line)?;
+            let reg = c.string()?;
+            c.expect_punct(',')?;
+            let val = need_val_operand(module, ctx, c, "write.register value")?;
+            push_inst(module, ctx, cur, InstKind::WriteRegister { reg, val }, None);
+        }
         _ => return Err(c.err(format!("unknown instruction `{op}`"))),
     }
     expect_done(c)?;

@@ -195,6 +195,11 @@ pub struct EmitOptions {
     /// boot code runs relocated before the kernel virtual mapping is
     /// installed, so RIP-relative addresses would be physical there.
     pub kernel_code_model: bool,
+    /// RISC-V soft-float ABI objects (`-mabi=lp64`): the native
+    /// backend emits EF_RISCV_FLOAT_ABI_SOFT objects so they link
+    /// against the kernel's soft-float vdso. Other backends ignore
+    /// this today (their RISC-V ABIs are LP64D).
+    pub riscv_soft_float: bool,
     /// Optimization level. MIR passed to the backend is already
     /// optimized by the driver's pipeline; this selects the backend's
     /// own machine-level tuning where it has any.
@@ -215,6 +220,7 @@ impl EmitOptions {
             debug: false,
             pic: false,
             kernel_code_model: false,
+            riscv_soft_float: false,
             opt_level: OptLevel::None,
             asm_text: String::new(),
         }

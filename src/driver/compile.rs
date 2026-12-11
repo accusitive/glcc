@@ -168,7 +168,7 @@ pub(crate) fn compile_source(
     backend: Backend,
 ) -> std::result::Result<(Vec<u8>, String), ()> {
     let no_sse = std::env::var_os("GLCC_NO_SSE").is_some_and(|v| v == "1");
-    compile_source_with_model(src, flavor, target, debug, pic, false, no_sse, opt_level, async_enabled, lang, error_format, backend)
+    compile_source_with_model(src, flavor, target, debug, pic, false, false, no_sse, opt_level, async_enabled, lang, error_format, backend)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -179,6 +179,7 @@ pub(crate) fn compile_source_with_model(
     debug: bool,
     pic: bool,
     kernel_code_model: bool,
+    riscv_soft_float: bool,
     no_sse: bool,
     opt_level: OptLevel,
     async_enabled: bool,
@@ -192,7 +193,7 @@ pub(crate) fn compile_source_with_model(
         // model, PS3) may have no memcpy to link against.
         let memcpy_idiom = !kernel_code_model && target.os != glcc_frontend::target::Os::Ps3;
         let (mir_module, asm_text) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend, memcpy_idiom, no_sse)?;
-        emit_object(mir_module, asm_text, target, debug, pic, kernel_code_model, opt_level, backend)
+        emit_object(mir_module, asm_text, target, debug, pic, kernel_code_model, riscv_soft_float, opt_level, backend)
     }));
     match outcome {
         Ok(Ok(compiled)) => Ok(compiled),
@@ -425,6 +426,7 @@ fn compile_edg_input(ctx: &Ctx, job: &Job, input: &Input, idx: usize, out: &Path
         job.debug,
         job.pic,
         job.kernel_code_model,
+        job.riscv_soft_float,
         job.no_sse,
         job.opt_level,
         job.async_enabled,
@@ -481,7 +483,7 @@ fn compile_mir_source(mir_text: &str, job: &Job) -> std::result::Result<(Vec<u8>
             }
             panic!("mir verification failed");
         }
-        emit_object(mir_module, String::new(), job.target, job.debug, job.pic, job.kernel_code_model, job.opt_level, job.backend)
+        emit_object(mir_module, String::new(), job.target, job.debug, job.pic, job.kernel_code_model, job.riscv_soft_float, job.opt_level, job.backend)
     }));
     match outcome {
         Ok(Ok(compiled)) => Ok(compiled),
@@ -518,6 +520,7 @@ fn compile_input_to_bytes(ctx: &Ctx, job: &Job, input: &Input, obj_out: Option<&
         job.debug,
         job.pic,
         job.kernel_code_model,
+        job.riscv_soft_float,
         job.no_sse,
         job.opt_level,
         job.async_enabled,

@@ -263,6 +263,26 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ));
             true
         }
+        InstKind::ReadRegister { reg } => {
+            let preg = reg_by_name_generic(reg, &super::tables::REGINFO);
+            let dst = result_vreg(sel, mir, inst);
+            sel.emit(MInst::new(
+                crate::machine::OpId::MOVE,
+                result_width(mir, inst),
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::P(preg))],
+            ));
+            true
+        }
+        InstKind::WriteRegister { reg, val } => {
+            let preg = reg_by_name_generic(reg, &super::tables::REGINFO);
+            let src = sel.value_vreg(mir, *val);
+            sel.emit(MInst::new(
+                crate::machine::OpId::MOVE,
+                value_width(&mir.values[*val].ty),
+                smallvec::smallvec![Operand::Reg(Reg::P(preg)), Operand::Reg(Reg::V(src))],
+            ));
+            true
+        }
         InstKind::EhTypeId { .. } => panic!("glcc native backend: EH is not yet supported"),
         InstKind::Ceil(_) | InstKind::Floor(_) => {
             let src = single_value(mir, inst);
@@ -701,4 +721,13 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst, cond: glcc_mir::Value, 
             Operand::Imm(bit as i64)
         ],
     ));
+}
+
+fn reg_by_name_generic(name: &str, reginfo: &crate::isa::RegInfo) -> crate::machine::PReg {
+    reginfo
+        .pregs
+        .iter()
+        .find(|info| info.name == name)
+        .map(|info| info.preg)
+        .unwrap_or_else(|| panic!("glcc native backend: register variable `{name}` is not a known register on this target"))
 }

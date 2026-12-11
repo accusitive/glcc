@@ -2272,6 +2272,7 @@ fn push_reloc_at(relocs: &mut Vec<Reloc>, f: &Fixup, val: &RValue, symbols: &[Sy
             }
             _ => (Target::Section(*sect), *off),
         },
+        RValue::AbsDiff { .. } => panic!("glcc glasm: cross-section difference has no single relocation on ppc64"),
         RValue::RelDiff { sect, off, sym } => match sym {
             Some(si) if symbols[*si].global || symbols[*si].extern_ => (Target::Symbol(*si), *off - symbols[*si].value),
             _ => (Target::Section(*sect), *off),

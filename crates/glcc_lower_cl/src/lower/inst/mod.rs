@@ -236,6 +236,8 @@ impl<'m> Body<'m> {
             }
             mir::InstKind::InlineAsm { block } => self.emit_inline_asm(builder, clif, &block, wrappers),
             mir::InstKind::GetFramePointer => Some(builder.ins().get_frame_pointer(result_clif(&result_ty))),
+            mir::InstKind::ReadRegister { reg } => panic!("glcc cranelift backend: register variable read of `{reg}` is not supported"),
+            mir::InstKind::WriteRegister { reg, .. } => panic!("glcc cranelift backend: register variable write to `{reg}` is not supported"),
         };
         match (data.result, lowered) {
             (Some(mir_value), Some(clif_value)) => {

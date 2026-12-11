@@ -390,6 +390,11 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
             }
             fe::parse::ExternalDeclaration::Var(id) => {
                 let binding = &sema.decls[id.0 as usize];
+                if sema.register_vars.contains_key(id) {
+                    // Register variables live in their register; no
+                    // memory object is emitted.
+                    continue;
+                }
                 if binding.defined {
                     if globals.contains_key(id) {
                         continue;

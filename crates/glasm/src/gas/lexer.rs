@@ -311,7 +311,9 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                 }
                 let start = i;
                 i += 1;
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.') {
+                while i < b.len()
+                    && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'.' || (mode == LexMode::Riscv && b[i] == b'$'))
+                {
                     i += 1;
                 }
                 out.push(GTok::Ident(line[start..i].to_string()));

@@ -19,8 +19,9 @@
 # kernel, so tools/kselftest.bash reconfigures before building.
 #
 # --arch=arm64 builds an aarch64 kernel (ARCH=arm64, aarch64 cross
-# toolchain for the -S delegation and CC-driven links); the x86_64
-# build remains the default and keeps its legacy cache directory.
+# toolchain for the -S delegation and CC-driven links); --arch=riscv64
+# builds a riscv kernel (ARCH=riscv); the x86_64 build remains the
+# default and keeps its legacy cache directory.
 #
 # The kernel tree is kept outside the repo (default
 # ~/.cache/glcc-kernel/linux-<version>); everything else needed for the
@@ -75,22 +76,37 @@ x86_64)
 	cross=${CROSS_COMPILE-x86_64-linux-gnu-}
 	patch=kernel-glcc.patch
 	vdso_dir=arch/x86/entry/vdso/
+	karch=x86_64
+	vdso_march=
 	;;
 arm64)
 	target=aarch64-unknown-linux-gnu
 	cross=${CROSS_COMPILE-aarch64-linux-gnu-}
 	patch=kernel-glcc-arm64.patch
 	vdso_dir=arch/arm64/kernel/vdso/
+	karch=arm64
+	vdso_march=
 	;;
-*) echo "unknown arch: $arch (want x86_64 or arm64)" >&2; exit 2 ;;
+riscv64)
+	target=riscv64gc-unknown-linux-gnu
+	cross=${CROSS_COMPILE-riscv64-linux-gnu-}
+	patch=kernel-glcc-riscv64.patch
+	vdso_dir=arch/riscv/kernel/vdso/
+	karch=riscv
+	# The vdso delegation assembler (binutils >= 2.38) needs explicit
+	# zicsr/zifencei in -march; kbuild's probe runs through the glcc
+	# shim and never sets TOOLCHAIN_NEEDS_EXPLICIT_ZICSR_ZIFENCEI.
+	vdso_march="-march=rv64gc_zicsr_zifencei"
+	;;
+*) echo "unknown arch: $arch (want x86_64, arm64 or riscv64)" >&2; exit 2 ;;
 esac
 
 if [[ -z $dir ]]; then
-	if [[ $arch == arm64 ]]; then
-		dir=$HOME/.cache/glcc-kernel-arm64
-	else
-		dir=$HOME/.cache/glcc-kernel
-	fi
+	case $arch in
+	arm64) dir=$HOME/.cache/glcc-kernel-arm64 ;;
+	riscv64) dir=$HOME/.cache/glcc-kernel-riscv64 ;;
+	*) dir=$HOME/.cache/glcc-kernel ;;
+	esac
 fi
 tree=$dir/linux-$version
 baseurl=https://cdn.kernel.org/pub/linux/kernel/v6.x
@@ -149,7 +165,7 @@ if [[ " \$* " == *"arch/x86/realmode/"* || " \$* " == *"arch/x86/boot/"* || " \$
 		esac
 		args+=("\$a")
 	done
-	exec \${GLCC_HOSTCC:-${cross}gcc} "\${args[@]}"
+	exec \${GLCC_HOSTCC:-${cross}gcc} "\${args[@]}" ${vdso_march}
 fi
 if [[ " \$* " == *" -S "* ]]; then
 	args=()
@@ -197,13 +213,14 @@ configure() {
 	# arch): PL011 on the arm64 QEMU virt board, 8250 on x86_64.
 	(
 		cd "$tree" &&
-			make ARCH=$arch tinyconfig &&
+			make ARCH=$karch tinyconfig &&
 			./scripts/config -e 64BIT &&
 			./scripts/config -e PRINTK -e BLK_DEV_INITRD -e BINFMT_ELF -e TTY -e SERIAL_EARLYCON -e DEVTMPFS &&
 			{ [[ $arch != arm64 ]] || ./scripts/config -e SERIAL_AMBA_PL011 -e SERIAL_AMBA_PL011_CONSOLE; } &&
-			{ [[ $arch == arm64 ]] || ./scripts/config -e SERIAL_8250 -e SERIAL_8250_CONSOLE; } &&
+			{ [[ $arch == riscv64 ]] || ./scripts/config -e SERIAL_8250 -e SERIAL_8250_CONSOLE; } &&
+			{ [[ $arch != riscv64 ]] || ./scripts/config -e SERIAL_SIFIVE -e SERIAL_SIFIVE_CONSOLE -e FPU; } &&
 			{ [[ -z $kselftest ]] || ./scripts/config -e MULTIUSER -e PROC_FS -e SYSFS -e SHMEM -e TMPFS -e DEVPTS_FS -e BINFMT_SCRIPT -e POSIX_TIMERS -e HIGH_RES_TIMERS -e MEMBARRIER -e RSEQ -e CHECKPOINT_RESTORE -e KCMP -e SYSVIPC -e FUTEX -e FUTEX_PI -e EPOLL -e EVENTFD -e TIMERFD -e SIGNALFD -e INOTIFY_USER -e NET -e UNIX -e NAMESPACES -e UTS_NS -e IPC_NS -e PID_NS -e NET_NS -e USER_NS -e MEMFD_CREATE; } &&
-			make ARCH=$arch olddefconfig
+			make ARCH=$karch olddefconfig
 	) || {
 		echo "kernel configuration failed" >&2
 		exit 1
@@ -226,7 +243,7 @@ build() {
 	# probes (scripts/as-version.sh / as-instr): glcc is an
 	# integrated assembler (glasm), so the "integrated" probe path
 	# is the truthful one to take.
-	if ! (cd "$tree" && make ARCH=$arch -j "$jobs" -k V=$v CC="$shim" HOSTCC=gcc \
+	if ! (cd "$tree" && make ARCH=$karch -j "$jobs" -k V=$v CC="$shim" HOSTCC=gcc \
 			CROSS_COMPILE="$cross" CLANG_FLAGS=-fintegrated-as >"$log" 2>&1); then
 		echo "BUILD FAILED (log: $log)"
 		echo
@@ -250,5 +267,5 @@ all)
 	configure
 	build
 	;;
-*) echo "usage: $0 download|config|build|all [--arch=x86_64|arm64] [--version=V] [--dir=DIR] [-j N] [--v=1] [--kselftest]" >&2; exit 2 ;;
+*) echo "usage: $0 download|config|build|all [--arch=x86_64|arm64|riscv64] [--version=V] [--dir=DIR] [-j N] [--v=1] [--kselftest]" >&2; exit 2 ;;
 esac

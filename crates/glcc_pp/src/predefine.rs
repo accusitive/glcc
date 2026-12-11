@@ -466,10 +466,37 @@ fn arch(d: &mut Vec<(String, String)>, t: &Target) {
             def(d, "__arm64__", "1");
         }
         Arch::Riscv64 => {
-            def(d, "__riscv", "1");
-            def(d, "__riscv_xlen", "64");
-            def(d, "__riscv_flen", "64");
-            def(d, "__riscv_fdiv", "1");
+            // Matches `gcc -march=rv64gc -dM` (LP64D).
+            for (name, value) in [
+                ("__riscv", "1"),
+                ("__riscv_fdiv", "1"),
+                ("__riscv_fsqrt", "1"),
+                ("__riscv_mul", "1"),
+                ("__riscv_muldiv", "1"),
+                ("__riscv_atomic", "1"),
+                ("__riscv_compressed", "1"),
+                ("__riscv_cmodel_medany", "1"),
+                ("__riscv_div", "1"),
+                ("__riscv_float_abi_double", "1"),
+                ("__riscv_flen", "64"),
+                ("__riscv_xlen", "64"),
+                ("__riscv_a", "2001000"),
+                ("__riscv_c", "2000000"),
+                ("__riscv_d", "2002000"),
+                ("__riscv_f", "2002000"),
+                ("__riscv_i", "2001000"),
+                ("__riscv_m", "2000000"),
+                ("__riscv_misaligned_slow", "1"),
+                ("__riscv_zaamo", "1000000"),
+                ("__riscv_zalrsc", "1000000"),
+                ("__riscv_zca", "1000000"),
+                ("__riscv_zcd", "1000000"),
+                ("__riscv_zicsr", "2000000"),
+                ("__riscv_zifencei", "2000000"),
+                ("__riscv_zmmul", "1000000"),
+            ] {
+                def(d, name, value);
+            }
         }
         Arch::Ppc64 => {
             // Verified against `clang --target=powerpc64-linux-gnu -dM`.

@@ -290,6 +290,8 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
             "-pedantic-errors" => job.pedantic_errors = true,
             "-ffast-math" => job.fast_math = true,
             "-fno-fast-math" => job.fast_math = false,
+            "-fshort-wchar" => job.short_wchar = true,
+            "-fno-short-wchar" => job.short_wchar = false,
             "-o" | "-x" | "-e" | "-u" | "-z" | "-T" | "-Xlinker" | "-Xpreprocessor" | "-MF" | "-MT" | "-MQ" | "-include" | "-imacros" | "-isystem" | "-idirafter" | "-iquote"
             | "-l" | "-L" | "-I" | "-D" | "-U" => {
                 let flag = s.into_owned();
@@ -510,6 +512,17 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                 } else if s == "-m32" || s == "-mx32" {
                     return Err("32-bit targets are not supported; glcc always builds LP64".into());
                 } else if s.starts_with("-m") {
+                    // `-mabi=lp64` selects soft-float RISC-V objects
+                    // (the kernel build); `lp64d`/`ilp32d` select the
+                    // default hard-float objects.
+                    if let Some(v) = s.strip_prefix("-mabi=") {
+                        match v {
+                            "lp64" | "ilp32" => job.riscv_soft_float = true,
+                            "lp64d" | "ilp32d" | "lp64f" | "ilp32f" => job.riscv_soft_float = false,
+                            _ => {}
+                        }
+                        continue;
+                    }
                     // `-m64`, `-march=`, `-mtune=`: the target is
                     // fixed native 64-bit.
                 } else if s == "-B" || s.starts_with("-B") || s.starts_with("-V") || s.starts_with("-specs") {
@@ -542,6 +555,9 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
     }
     if job.contracts == Some(true) {
         job.warn("contracts are not supported by this EDG front end; ignoring '-fcontracts'");
+    }
+    if job.short_wchar {
+        job.target.wchar_size = 2;
     }
     Ok(job)
 }

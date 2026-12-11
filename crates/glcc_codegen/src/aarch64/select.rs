@@ -295,6 +295,26 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ));
             true
         }
+        InstKind::ReadRegister { reg } => {
+            let preg = reg_by_name_generic(reg, &super::tables::REGINFO);
+            let dst = result_vreg(sel, mir, inst);
+            sel.emit(MInst::new(
+                crate::machine::OpId::MOVE,
+                result_width(mir, inst),
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::P(preg))],
+            ));
+            true
+        }
+        InstKind::WriteRegister { reg, val } => {
+            let preg = reg_by_name_generic(reg, &super::tables::REGINFO);
+            let src = sel.value_vreg(mir, *val);
+            sel.emit(MInst::new(
+                crate::machine::OpId::MOVE,
+                value_width(&mir.values[*val].ty),
+                smallvec::smallvec![Operand::Reg(Reg::P(preg)), Operand::Reg(Reg::V(src))],
+            ));
+            true
+        }
         InstKind::EhTypeId { .. } => panic!("glcc native backend: EH is not yet supported"),
         InstKind::Ceil(_) | InstKind::Floor(_) => {
             // Baseline ARMv8-A has no rounding instruction, so these go
@@ -918,4 +938,13 @@ fn atomic_rmw(sel: &mut FuncSel, mir: &Function, inst: Inst, op: glcc_mir::Atomi
         &[&[], &[dst]],
     );
     sel.set_cur(exit_block);
+}
+
+fn reg_by_name_generic(name: &str, reginfo: &crate::isa::RegInfo) -> crate::machine::PReg {
+    reginfo
+        .pregs
+        .iter()
+        .find(|info| info.name == name)
+        .map(|info| info.preg)
+        .unwrap_or_else(|| panic!("glcc native backend: register variable `{name}` is not a known register on this target"))
 }

@@ -376,6 +376,11 @@ pub struct Sema<'a> {
     /// backend maps through this for DWARF (`-g`); diagnostics map
     /// the same way at render time. Empty when unparsed.
     pub orig_lines: Vec<usize>,
+    /// Register variables (`register T x asm("r")`): DeclId -> the
+    /// interned physical register name. Reads and writes of such a
+    /// declaration go to the register itself; no memory object is
+    /// emitted for it (the kernel's `current`/`tp`.)
+    pub register_vars: HashMap<DeclId, SymbolU32>,
     /// File-scope `asm("...")` templates in source order (decoded).
     /// They go into the per-TU assembler text, not the object the
     /// Cranelift backend emits.
@@ -675,9 +680,16 @@ impl<'a> Sema<'a> {
             address_taken: RefCell::new(HashSet::new()),
             extern_inline_defs: RefCell::new(HashSet::new()),
             orig_lines: Vec::new(),
+            register_vars: HashMap::new(),
             toplevel_asm: Vec::new(),
         }
     }
+    /// The physical register name this declaration is bound to, if it
+    /// is a register variable.
+    pub fn register_var(&self, id: DeclId) -> Option<SymbolU32> {
+        self.register_vars.get(&id).copied()
+    }
+
     /// The handle type for `_Future(result)`: a two-word type-erased
     /// boxed frame, synthesized on first mention and interned by the
     /// result type (see `future_handles`).

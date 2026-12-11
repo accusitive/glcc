@@ -501,6 +501,14 @@ pub enum InstKind {
     /// level 0). The backend keeps the frame-pointer chain for functions
     /// containing it.
     GetFramePointer,
+    /// Value of a named physical register (a C register variable,
+    /// `register T x asm("tp")`): the backend reads the register the
+    /// name denotes on its target. Opaque to optimization: the
+    /// register may change across any call or write.
+    ReadRegister { reg: String },
+    /// Store `val` into a named physical register (the write half of
+    /// a C register variable). Side-effecting.
+    WriteRegister { reg: String, val: Value },
     /// Round a float up (`__builtin_ceil`).
     Ceil(Value),
     /// Round a float down (`__builtin_floor`).
@@ -1240,7 +1248,8 @@ impl InstKind {
                     f(operand.value);
                 }
             }
-            InstKind::AtomicFence | InstKind::GetFramePointer => {}
+            InstKind::AtomicFence | InstKind::GetFramePointer | InstKind::ReadRegister { .. } => {}
+            InstKind::WriteRegister { val, .. } => f(*val),
         }
     }
 
@@ -1298,6 +1307,7 @@ impl InstKind {
                 | InstKind::Bswap(_)
                 | InstKind::Select { .. }
                 | InstKind::GetFramePointer
+                | InstKind::ReadRegister { .. }
                 | InstKind::GlobalAddr { .. }
                 | InstKind::FuncAddr { .. }
                 | InstKind::ExternAddr { .. }
@@ -1935,6 +1945,11 @@ pub(crate) fn remap_inst(kind: &InstKind, swap: impl Fn(Value) -> Value) -> Inst
         },
         InstKind::AtomicFence => InstKind::AtomicFence,
         InstKind::GetFramePointer => InstKind::GetFramePointer,
+        InstKind::ReadRegister { reg } => InstKind::ReadRegister { reg: reg.clone() },
+        InstKind::WriteRegister { reg, val } => InstKind::WriteRegister {
+            reg: reg.clone(),
+            val: swap(*val),
+        },
         InstKind::EhTypeId { typeinfo } => InstKind::EhTypeId { typeinfo: *typeinfo },
     }
 }

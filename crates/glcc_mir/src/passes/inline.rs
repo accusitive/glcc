@@ -1100,6 +1100,11 @@ fn remap_simple_materialized(caller: &mut crate::ir::Function, snapshot: &crate:
             InstKind::DynamicAlloca { size: x }
         }
         InstKind::EhTypeId { typeinfo } => InstKind::EhTypeId { typeinfo: *typeinfo },
+        InstKind::ReadRegister { reg } => InstKind::ReadRegister { reg: reg.clone() },
+        InstKind::WriteRegister { reg, val } => InstKind::WriteRegister {
+            reg: reg.clone(),
+            val: materialize_operand(caller, snapshot, map, *val),
+        },
         other => panic!("inline of {other:?} needs operand mapping"),
     }
 }

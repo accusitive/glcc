@@ -10,7 +10,7 @@
 # (and the absence of FAIL lines) in the serial log.
 #
 # Usage:
-#   ./tools/kernel-test.bash [--arch=x86_64|arm64] [-j N]
+#   ./tools/kernel-test.bash [--arch=x86_64|arm64|riscv64] [-j N]
 #                            [--skip-build] [--timeout=S]
 #                            [--log=FILE]
 #
@@ -55,7 +55,15 @@ arm64)
     qemu=qemu-system-aarch64
     qemu_args=(-M virt -cpu cortex-a72 -m 512 -append "console=ttyAMA0 earlycon")
     ;;
-*) echo "unknown arch: $arch (want x86_64 or arm64)" >&2; exit 2 ;;
+riscv64)
+    target=riscv64gc-unknown-linux-gnu
+    cross=${CROSS_COMPILE-riscv64-linux-gnu-}
+    cache=$HOME/.cache/glcc-kernel-riscv64
+    image=arch/riscv/boot/Image
+    qemu=qemu-system-riscv64
+    qemu_args=(-M virt -cpu rv64 -m 512 -append "console=ttySIF0 earlycon=sbi")
+    ;;
+*) echo "unknown arch: $arch (want x86_64, arm64 or riscv64)" >&2; exit 2 ;;
 esac
 
 glcc=${GLCC:-$repo/target/release/glcc}

@@ -208,6 +208,11 @@ impl Val {
                 diff: true,
                 ..Default::default()
             },
+            RValue::AbsDiff { .. } => Val {
+                value: 0,
+                known: false,
+                ..Default::default()
+            },
             RValue::RelDiffExtern { sym, off } => Val {
                 value: *off,
                 extern_sym: Some(*sym),

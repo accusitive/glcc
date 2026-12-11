@@ -130,6 +130,34 @@ impl CmpOp {
     }
 }
 
+/// One side of an [`RValue::AbsDiff`]: a section-relative value
+/// (`sect` set) or an external symbol reference (`sym` set), plus
+/// its constant offset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AbsTerm {
+    pub sect: Option<usize>,
+    pub sym: Option<usize>,
+    pub off: i64,
+}
+
+impl AbsTerm {
+    fn of(v: &RValue) -> AbsTerm {
+        match v {
+            RValue::SectVal { sect, off, sym } => AbsTerm {
+                sect: Some(*sect),
+                sym: *sym,
+                off: *off,
+            },
+            RValue::ExternRef { sym, off } => AbsTerm {
+                sect: None,
+                sym: Some(*sym),
+                off: *off,
+            },
+            other => unreachable!("AbsDiff term from {other:?}"),
+        }
+    }
+}
+
 /// The fully-resolved shape of an expression value.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum RValue {
@@ -163,6 +191,11 @@ pub enum RValue {
         sym: usize,
         off: i64,
     },
+    /// Difference of two relocatable terms that no single PC-relative
+    /// relocation can express (extern - extern, local - extern,
+    /// cross-section with the subtrahend outside the place section):
+    /// finalizes as an ADD/SUB relocation pair against the two terms.
+    AbsDiff { pos: AbsTerm, neg: AbsTerm },
 }
 
 /// What symbol lookup feeds the evaluator.
@@ -368,23 +401,39 @@ impl Expr {
                     (RValue::Const(x), RValue::Const(y)) => Ok(RValue::Const(x - y)),
                     (a, RValue::Const(y)) => Ok(add_const(a, -y)),
                     (RValue::SectVal { sect: s1, off: o1, .. }, RValue::SectVal { sect: s2, off: o2, .. }) if s1 == s2 => Ok(RValue::Const(o1 - o2)),
-                    (RValue::SectVal { sect: s1, off: o1, sym }, RValue::SectVal { sect: s2, off: o2, .. }) if s1 != s2 => {
+                    (a @ RValue::SectVal { sect: s1, off: o1, sym }, b @ RValue::SectVal { sect: s2, off: o2, .. }) if s1 != s2 && s2 == ctx.cur_sect => {
                         // Mirroring RelDiffExtern: when the subtracted
                         // side is in the current section, fold both
                         // offsets and the place offset into the
                         // addend so S + A - P lands right.
-                        let off = if s2 == ctx.cur_sect { o1 - o2 + ctx.cur_off } else { o1 };
-                        Ok(RValue::RelDiff { sect: s1, off, sym })
+                        let _ = (o2, &a, &b);
+                        Ok(RValue::RelDiff { sect: s1, off: o1 - o2 + ctx.cur_off, sym })
                     }
-                    (RValue::ExternRef { sym, off }, RValue::SectVal { sect, off: soff, .. }) => {
+                    (a @ RValue::SectVal { .. }, b @ RValue::SectVal { .. }) => Ok(RValue::AbsDiff {
+                        pos: AbsTerm::of(&a),
+                        neg: AbsTerm::of(&b),
+                    }),
+                    (a @ RValue::SectVal { .. }, b @ RValue::ExternRef { .. }) => Ok(RValue::AbsDiff {
+                        pos: AbsTerm::of(&a),
+                        neg: AbsTerm::of(&b),
+                    }),
+                    (a @ RValue::ExternRef { .. }, b @ RValue::ExternRef { .. }) => Ok(RValue::AbsDiff {
+                        pos: AbsTerm::of(&a),
+                        neg: AbsTerm::of(&b),
+                    }),
+                    (RValue::ExternRef { sym, off }, b @ RValue::SectVal { sect, off: soff, .. }) if sect == ctx.cur_sect => {
                         // `ext - label` in this section: the REL32
                         // addend is (ext addend) - (label offset) +
                         // (place offset), so S + A - P lands right.
                         // For `ext - .` this collapses to the ext
                         // addend alone.
-                        let add = if sect == ctx.cur_sect { off - soff + ctx.cur_off } else { off };
-                        Ok(RValue::RelDiffExtern { sym, off: add })
+                        let _ = &b;
+                        Ok(RValue::RelDiffExtern { sym, off: off - soff + ctx.cur_off })
                     }
+                    (a @ RValue::ExternRef { .. }, b @ RValue::SectVal { .. }) => Ok(RValue::AbsDiff {
+                        pos: AbsTerm::of(&a),
+                        neg: AbsTerm::of(&b),
+                    }),
                     (RValue::Const(x), RValue::SectVal { sect, off, sym }) => Ok(RValue::SectVal { sect, off: x - off, sym }),
                     (RValue::Const(x), RValue::ExternRef { sym, off }) => Ok(RValue::ExternRef { sym, off: x - off }),
                     _ => Err("cannot subtract these values".into()),
@@ -442,6 +491,7 @@ impl Expr {
                 // the other side, so the relocation flips target.
                 RValue::RelDiff { .. } | RValue::RelDiffExtern { .. } => Err("cannot negate a cross-section difference".into()),
                 RValue::ExternRef { sym, off } => Ok(RValue::ExternRef { sym, off: -off }),
+                RValue::AbsDiff { pos, neg } => Ok(RValue::AbsDiff { pos: neg, neg: pos }),
             },
             Expr::BitNot(a) => match a.eval(ctx)? {
                 RValue::Const(x) => Ok(RValue::Const(!x)),
@@ -471,6 +521,10 @@ fn add_const(v: RValue, c: i64) -> RValue {
         RValue::RelDiff { sect, off, sym } => RValue::RelDiff { sect, off: off + c, sym },
         RValue::RelDiffExtern { sym, off } => RValue::RelDiffExtern { sym, off: off + c },
         RValue::ExternRef { sym, off } => RValue::ExternRef { sym, off: off + c },
+        RValue::AbsDiff { pos, neg } => RValue::AbsDiff {
+            pos: AbsTerm { off: pos.off + c, ..pos },
+            neg,
+        },
     }
 }
 

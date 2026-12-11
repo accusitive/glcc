@@ -443,9 +443,12 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         Op::BrCond => {
             // b<pred> a, b, +8 ; jal zero, else ; jal zero, then
-            let (a, b) = (ops_reg(inst, 0), ops_reg(inst, 1));
+            let (a0, b0) = (ops_reg(inst, 0), ops_reg(inst, 1));
             let pred = ops_imm(inst, 2);
-            let f3 = br_funct3(pred) as u32;
+            // Predicates without a direct form swap the operands.
+            let (f3, swap) = br_funct3(pred);
+            let (a, b) = if swap { (b0, a0) } else { (a0, b0) };
+            let f3 = f3 as u32;
             let targets = &inst.branch.as_ref().expect("BrCond branch").targets;
             word(out, enc_b(8, b, a, f3, OPC_BR));
             word(out, enc_j(0, 0, OPC_JAL));
@@ -584,14 +587,19 @@ fn fp_fmt(width: Width) -> u32 {
     }
 }
 
-pub(super) fn br_funct3(pred: i64) -> i64 {
+pub(super) fn br_funct3(pred: i64) -> (i64, bool) {
+    // (funct3, swap-operands): beq=0 bne=1 blt=4 bge=5 bltu=6 bgeu=7.
     match pred {
-        cond::PRED_EQ => 0,
-        cond::PRED_NE => 1,
-        cond::PRED_SLT => 4,
-        cond::PRED_SGE => 5,
-        cond::PRED_ULT => 6,
-        cond::PRED_UGE => 7,
+        cond::PRED_EQ => (0, false),
+        cond::PRED_NE => (1, false),
+        cond::PRED_SLT => (4, false),
+        cond::PRED_SLE => (5, true),
+        cond::PRED_SGT => (4, true),
+        cond::PRED_SGE => (5, false),
+        cond::PRED_ULT => (6, false),
+        cond::PRED_ULE => (7, true),
+        cond::PRED_UGT => (6, true),
+        cond::PRED_UGE => (7, false),
         _ => unreachable!("branch pred {pred}"),
     }
 }
@@ -674,20 +682,55 @@ fn encode_cas(inst: &MInst, out: &mut EncOut) {
     word(out, enc_i(0, ip1, 0, old, OPC_OP_IMM)); // mv old, ip1
 }
 
+fn spill_mem(f: &MFunction, slot: u32) -> MemOperand {
+    let index = f.frame.spill_start as usize + slot as usize;
+    MemOperand {
+        base: Some(Reg::P(crate::machine::PReg::gpr(regs::FP))),
+        index: None,
+        scale: 0,
+        disp: -(f.frame.slots[index].offset as i64),
+        sym: None,
+    }
+}
+
+fn spill_load_store(f: &MFunction, inst: &MInst, out: &mut EncOut, slot: u32, hw: u32, is_store: bool, vec: bool) {
+    // Vec-class spills own a two-slot (16-byte) pair; the low half
+    // (slot + 1) holds the scalar value.
+    let slot = if vec { slot + 1 } else { slot };
+    let m = spill_mem(f, slot);
+    let (base, disp) = addr_expand(out, &m);
+    if vec {
+        let f3 = if inst.width == Width::W32 { 2 } else { 3 };
+        if is_store {
+            word(out, enc_s(disp, hw, base, f3, OPC_FP_STORE));
+        } else {
+            word(out, enc_i(disp, base, f3, hw, OPC_FP_LOAD));
+        }
+    } else if is_store {
+        word(out, enc_s(disp, hw, base, store_funct3(inst.width), OPC_STORE));
+    } else {
+        word(out, enc_i(disp, base, load_funct3(inst.width, false), hw, OPC_LOAD));
+    }
+}
+
 fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
-    let _ = f;
     match (&inst.ops[0], &inst.ops[1]) {
         (Operand::Reg(Reg::P(d)), Operand::Reg(Reg::P(s))) => {
-            if d.class == crate::machine::RegClass::Vec && s.class == crate::machine::RegClass::Vec {
+            if d == s {
+                return;
+            }
+            if d.class == crate::machine::RegClass::Vec {
                 let fmt = fp_fmt(inst.width);
                 word(out, enc_r(0x10 | fmt, s.hw as u32, s.hw as u32, 0, d.hw as u32, OPC_FP_OP));
-                // fsgnj.s/d dst, src, src == fmv
             } else {
                 word(out, enc_i(0, s.hw as u32, 0, d.hw as u32, OPC_OP_IMM));
             }
         }
-        (Operand::Reg(Reg::V(_)) | Operand::FixedReg(Reg::V(_), _), _) | (_, Operand::Reg(Reg::V(_))) => {
-            panic!("glcc native backend: riscv MOVE was not allocated")
+        (Operand::Reg(Reg::P(d)), Operand::Reg(Reg::Spill(slot))) => {
+            spill_load_store(f, inst, out, *slot, d.hw as u32, false, d.class == crate::machine::RegClass::Vec)
+        }
+        (Operand::Reg(Reg::Spill(slot)), Operand::Reg(Reg::P(s))) => {
+            spill_load_store(f, inst, out, *slot, s.hw as u32, true, s.class == crate::machine::RegClass::Vec)
         }
         other => panic!("glcc native backend: riscv MOVE shape {other:?}"),
     }

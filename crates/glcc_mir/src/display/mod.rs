@@ -220,6 +220,8 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
             s
         }
         InstKind::GetFramePointer => "get.frame.pointer".to_string(),
+        InstKind::ReadRegister { reg } => format!("read.register \"{reg}\""),
+        InstKind::WriteRegister { reg, val } => format!("write.register \"{reg}\", {}", val_name(func, *val)),
         InstKind::GetElementPtr { base, indices } => {
             let steps: Vec<_> = indices
                 .iter()

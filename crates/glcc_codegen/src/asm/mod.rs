@@ -2626,6 +2626,10 @@ struct RvConstraint {
     /// Immediate class: 1=`I` (imm12), 2=`J` (zero), 3=`K` (0..31),
     /// 4=`L` (lui-style multiple of 4096); `None` is a plain `i`.
     imm_tag: Option<i8>,
+    /// An immediate letter precedes `r`: GCC prefers the register
+    /// alternative otherwise (`rK` renders a register even for
+    /// constants that would fit `K`).
+    imm_first: bool,
 }
 
 fn parse_constraint_rv_checked(constraint: &str) -> Result<RvConstraint, String> {
@@ -2655,6 +2659,7 @@ fn parse_constraint_rv_checked(constraint: &str) -> Result<RvConstraint, String>
             reg_alt: true,
             mem_alt: false,
             imm_tag: None,
+            imm_first: false,
         });
     }
     if let Some(preg) = rv64_reg_by_name(rest).filter(|preg| preg.class == crate::machine::RegClass::Gpr && preg.hw != 0 && preg.hw != 2) {
@@ -2667,15 +2672,21 @@ fn parse_constraint_rv_checked(constraint: &str) -> Result<RvConstraint, String>
             reg_alt: true,
             mem_alt: false,
             imm_tag: None,
+            imm_first: false,
         });
     }
     let mut kind: Option<Kind> = None;
     let mut reg_alt = false;
     let mut mem_alt = false;
     let mut imm_tag: Option<i8> = None;
-    for letter in rest.chars() {
+    let mut first_reg: Option<usize> = None;
+    let mut first_imm: Option<usize> = None;
+    for (pos, letter) in rest.chars().enumerate() {
         match letter {
             'r' => {
+                if first_reg.is_none() {
+                    first_reg = Some(pos);
+                }
                 reg_alt = true;
                 kind = Some(Kind::Reg);
             }
@@ -2684,22 +2695,37 @@ fn parse_constraint_rv_checked(constraint: &str) -> Result<RvConstraint, String>
                 kind = Some(Kind::Mem);
             }
             'I' => {
+                if first_imm.is_none() {
+                    first_imm = Some(pos);
+                }
                 imm_tag = Some(1);
                 kind = Some(Kind::Imm);
             }
             'J' => {
+                if first_imm.is_none() {
+                    first_imm = Some(pos);
+                }
                 imm_tag = Some(2);
                 kind = Some(Kind::Imm);
             }
             'K' => {
+                if first_imm.is_none() {
+                    first_imm = Some(pos);
+                }
                 imm_tag = Some(3);
                 kind = Some(Kind::Imm);
             }
             'L' => {
+                if first_imm.is_none() {
+                    first_imm = Some(pos);
+                }
                 imm_tag = Some(4);
                 kind = Some(Kind::Imm);
             }
             'i' => {
+                if first_imm.is_none() {
+                    first_imm = Some(pos);
+                }
                 kind = Some(Kind::Imm);
             }
             'f' | 'D' | 'v' => {
@@ -2711,6 +2737,7 @@ fn parse_constraint_rv_checked(constraint: &str) -> Result<RvConstraint, String>
     let Some(kind) = kind else {
         return Err("empty riscv64 asm constraint".into());
     };
+    let imm_first = matches!((first_imm, first_reg), (Some(i), Some(r)) if i < r) || (first_imm.is_some() && first_reg.is_none());
     Ok(RvConstraint {
         kind,
         pin: None,
@@ -2720,6 +2747,7 @@ fn parse_constraint_rv_checked(constraint: &str) -> Result<RvConstraint, String>
         reg_alt,
         mem_alt,
         imm_tag,
+        imm_first,
     })
 }
 
@@ -2864,7 +2892,7 @@ pub fn plan_riscv64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::M
         match kind {
             Kind::Imm if is_int_const(func, operand.value) => {
                 let value = const_int(func, operand.value);
-                if rv64_imm_ok(constraint.imm_tag, value) || !constraint.reg_alt {
+                if (rv64_imm_ok(constraint.imm_tag, value) && constraint.imm_first) || !constraint.reg_alt {
                     imm = Some(value);
                 } else {
                     kind = Kind::Reg;
@@ -3070,7 +3098,7 @@ fn expand_riscv64(cx: &RenderCx, index: usize, modifier: Option<char>) -> String
     match &slot.kind {
         AsmSlotKind::Imm(value) => match modifier {
             Some('n') => format!("{}", -value),
-            Some('c' | 'a' | 'w' | 'x' | 'p') | None => format!("{value}"),
+            Some('c' | 'a' | 'w' | 'x' | 'p' | 'z') | None => format!("{value}"),
             Some(other) => panic!("unsupported asm modifier %{other} on an immediate"),
         },
         AsmSlotKind::SymImm { sym, addend } => {
@@ -3093,7 +3121,8 @@ fn expand_riscv64(cx: &RenderCx, index: usize, modifier: Option<char>) -> String
         AsmSlotKind::Reg => {
             let preg = (cx.preg_of)(index);
             match modifier {
-                None | Some('x' | 'w' | 'a') => rv64_reg_name(preg),
+                //  (GCC's zero-extend printing) is the plain name.
+                None | Some('x' | 'w' | 'a' | 'z') => rv64_reg_name(preg),
                 Some(other) => panic!("unsupported asm modifier %{other} on a register operand"),
             }
         }

@@ -39,6 +39,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 access_volatile(lhs, &self.sema.decls),
             );
         }
+        if let fe::check::CheckedExprKind::Ident(id) = &lhs.kind
+            && let Some(reg) = self.register_var_name(*id)
+        {
+            let rhs_val = self.expr_value(module, func, frame, funcs, externs, globals, rhs);
+            let narrowed = self.convert(func, frame, rhs_val, &rhs.ty, &lhs.ty);
+            self.emit_unit(func, frame, mir::InstKind::WriteRegister { reg, val: narrowed });
+            return narrowed;
+        }
         let (addr, _) = self.place(module, func, frame, funcs, externs, globals, lhs);
         let rhs_val = self.expr_value(module, func, frame, funcs, externs, globals, rhs);
         let narrowed = self.convert(func, frame, rhs_val, &rhs.ty, &lhs.ty);
@@ -68,6 +76,19 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         // store. Bit-fields read-modify-write the covering
         // unit and evaluate to the stored (width-clamped)
         // value.
+        if let fe::check::CheckedExprKind::Ident(id) = &lhs.kind
+            && let Some(reg) = self.register_var_name(*id)
+        {
+            let mir_ty = lower_ty(&expr.ty, self.sema, self.interner);
+            let rhs_val = self.expr_value(module, func, frame, funcs, externs, globals, rhs);
+            let rhs_val = self.convert(func, frame, rhs_val, &rhs.ty, rhs_ty);
+            let cur = self.emit(func, frame, mir::InstKind::ReadRegister { reg: reg.clone() }, lower_ty(&lhs.ty, self.sema, self.interner));
+            let cur = self.convert(func, frame, cur, &lhs.ty, op_ty);
+            let combined = self.compound_op(module, func, frame, funcs, externs, globals, op, cur, op_ty, rhs_val, rhs_ty, &mir_ty);
+            let narrowed = self.convert(func, frame, combined, op_ty, &lhs.ty);
+            self.emit_unit(func, frame, mir::InstKind::WriteRegister { reg, val: narrowed });
+            return narrowed;
+        }
         let (addr, _) = self.place(module, func, frame, funcs, externs, globals, lhs);
         let mir_ty = lower_ty(&expr.ty, self.sema, self.interner);
         let bitfield = match &lhs.kind {

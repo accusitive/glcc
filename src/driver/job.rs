@@ -192,6 +192,12 @@ pub struct Job {
     /// `-ffast-math` / `-fno-fast-math` (last wins): permit
     /// floating-point reassociation in the MIR pipeline.
     pub fast_math: bool,
+    /// `-fshort-wchar` / `-fno-short-wchar` (last wins): make
+    /// `wchar_t` 2 bytes (the kernel builds with this).
+    pub short_wchar: bool,
+    /// `-mabi=lp64` (soft-float RISC-V objects) vs `-mabi=lp64d`:
+    /// last wins. Only the native RISC-V backend reads it today.
+    pub riscv_soft_float: bool,
     /// `-fglcc-async`: enables the async extension (`__attribute__((async))`,
     /// `_Future(T)`, `__builtin_await`). Off by default so no existing
     /// code can accidentally compile as coroutines.
@@ -313,6 +319,8 @@ impl Default for Job {
             ext_clang: None,
             pedantic_errors: false,
             fast_math: false,
+            short_wchar: false,
+            riscv_soft_float: false,
             pp_native: None,
             async_enabled: false,
             prism: false,

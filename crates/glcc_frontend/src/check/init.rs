@@ -729,11 +729,23 @@ impl<'a> Sema<'a> {
 
     /// Whether a string literal with element type `lit_elem`
     /// initializes an array of `target_elem` directly: the same
-    /// element type, or any two narrow character types
-    /// (`unsigned char s[] = "x"`).
+    /// element type, or any two integer types of the same width
+    /// (`unsigned char s[] = "x"`, `unsigned short = L"x"` under
+    /// `-fshort-wchar` where `wchar_t` is signed `short`, as the
+    /// kernel's EFI stub relies on).
     fn string_elem_matches(target_elem: &Ty, lit_elem: &Ty) -> bool {
-        let narrow = |t: &Ty| matches!(t.unqualified(), Ty::Char | Ty::SignedChar | Ty::UnsignedChar);
-        (narrow(target_elem) && narrow(lit_elem)) || target_elem.unqualified() == lit_elem.unqualified()
+        fn width_class(t: &Ty) -> Option<u8> {
+            match t.unqualified() {
+                Ty::Char | Ty::SignedChar | Ty::UnsignedChar | Ty::Bool => Some(1),
+                Ty::Short | Ty::UnsignedShort => Some(2),
+                Ty::Int | Ty::UnsignedInt => Some(4),
+                _ => None,
+            }
+        }
+        match (width_class(target_elem), width_class(lit_elem)) {
+            (Some(a), Some(b)) if a == b => true,
+            _ => target_elem.unqualified() == lit_elem.unqualified(),
+        }
     }
 
     /// Validate a string literal against a character array bound (C17

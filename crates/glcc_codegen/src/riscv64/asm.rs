@@ -49,6 +49,9 @@ fn rv_reloc_kind(rel: &crate::asm::FragmentReloc) -> Option<crate::machine::Relo
         26 => K::RvHi20,
         27 => K::RvLo12I,
         28 => K::RvLo12S,
+        44 => K::RvRvcBranch,
+        45 => K::RvRvcJal,
+        57 => K::Rv32Pcrel,
         1 => K::Abs32,
         2 => K::Abs64,
         51 => return None, // R_RISCV_RELAX marker: not a real field

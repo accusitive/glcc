@@ -267,6 +267,12 @@ pub enum RelocKind {
     RvLo12I,
     /// RISC-V low-12 of an absolute address in an S-type (`R_RISCV_LO12_S`).
     RvLo12S,
+    /// RISC-V compressed branch field (`R_RISCV_RVC_BRANCH`, 2 bytes).
+    RvRvcBranch,
+    /// RISC-V compressed jump field (`R_RISCV_RVC_JUMP`, 2 bytes).
+    RvRvcJal,
+    /// RISC-V 32-bit PC-relative data field (`R_RISCV_32_PCREL`).
+    Rv32Pcrel,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

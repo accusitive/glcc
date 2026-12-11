@@ -35,6 +35,35 @@ const GPR_NAMES: &[&str] = &[
     "t3", "t4", "t5", "t6",
 ];
 
+/// Floating-point register names (f0-f31, fa0-fa7, ft0-ft11, fs0-fs11).
+pub fn freg(name: &str) -> Option<u8> {
+    let lower = name.to_ascii_lowercase();
+    let digits = |s: &str| -> Option<u8> {
+        if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    };
+    if let Some(rest) = lower.strip_prefix("fa") {
+        return digits(rest).filter(|n| *n < 8).map(|n| 10 + n);
+    }
+    if let Some(rest) = lower.strip_prefix("ft") {
+        return digits(rest).and_then(|n| match n {
+            0..=7 => Some(n),
+            8..=11 => Some(20 + n),
+            _ => None,
+        });
+    }
+    if let Some(rest) = lower.strip_prefix("fs") {
+        return digits(rest).and_then(|n| match n {
+            0 | 1 => Some(8 + n),
+            2..=11 => Some(16 + n),
+            _ => None,
+        });
+    }
+    lower.strip_prefix('f').and_then(digits).filter(|n| *n < 32)
+}
+
 pub fn gpr(name: &str) -> Option<u8> {
     let lower = name.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix('x') {
@@ -65,6 +94,8 @@ pub struct Insn {
 #[derive(Clone, Debug)]
 pub enum Operand {
     Reg(u8),
+    /// Floating-point register (f0-f31 encoding number).
+    FReg(u8),
     Imm(Expr),
     /// `disp(reg)`; the bare `(reg)` form has `disp: Expr::Int(0)`.
     Mem {
@@ -78,7 +109,7 @@ impl Operand {
         match self {
             Operand::Imm(e) => Some(e),
             Operand::Mem { disp, .. } => Some(disp),
-            Operand::Reg(_) => None,
+            Operand::Reg(_) | Operand::FReg(_) => None,
         }
     }
 }
@@ -130,10 +161,18 @@ fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels
             }
             let name = name.clone();
             t.bump();
-            gpr(&name).map(Operand::Reg).ok_or_else(|| format!("unknown register `%{name}'"))
+            freg(&name)
+                .map(Operand::FReg)
+                .or_else(|| gpr(&name).map(Operand::Reg))
+                .ok_or_else(|| format!("unknown register `%{name}'"))
         }
-        Some(GTok::Punct("(")) => {
-            // Bare (reg) memory operand (atomics).
+        Some(GTok::Punct("("))
+            if matches!(t.g.get(t.pos + 1), Some(GTok::Reg(n)) if gpr(n).is_some() || freg(n).is_some())
+                || matches!(t.g.get(t.pos + 1), Some(GTok::Ident(n)) if gpr(n).is_some()) =>
+        {
+            // Bare (reg) memory operand (atomics). A `(` that does
+            // not introduce a register is a grouping parenthesis and
+            // falls through to the expression arm below.
             t.bump();
             let base = parse_reg_operand(t)?;
             if !t.eat_punct(")") {
@@ -141,9 +180,13 @@ fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels
             }
             Ok(Operand::Mem { base, disp: Expr::Int(0) })
         }
-        Some(GTok::Ident(name)) if gpr(name).is_some() => {
+        Some(GTok::Ident(name)) if gpr(name).is_some() || freg(name).is_some() => {
             // Bare register name (a0, t2, x31...). Register names shadow
             // symbols in operand position, like GNU as.
+            if let Some(fr) = freg(name) {
+                t.bump();
+                return Ok(Operand::FReg(fr));
+            }
             let reg = gpr(name).unwrap();
             t.bump();
             Ok(Operand::Reg(reg))
@@ -196,9 +239,42 @@ impl GToks<'_> {
     /// register/memory syntax, not grouping).
     fn rv_expr(&mut self, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Expr, String> {
         let mut toks = Vec::new();
+        let mut depth = 0usize;
         while let Some(tok) = self.peek() {
             match tok {
-                GTok::Punct("(") | GTok::Punct(")") | GTok::Punct(",") | GTok::Reg(_) => break,
+                GTok::Punct("(") => {
+                    // A `(` opens a grouping at expression start or
+                    // right after an operator; after a value token it
+                    // is the memory-operand parenthesis.
+                    let grouping = toks.is_empty()
+                        || matches!(toks.last(), Some(crate::parse::Tok::Punct(p)) if *p != ")");
+                    if depth > 0 || grouping {
+                        toks.push(crate::parse::Tok::Punct("("));
+                        depth += 1;
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                GTok::Punct(")") => {
+                    if depth > 0 {
+                        toks.push(crate::parse::Tok::Punct(")"));
+                        depth -= 1;
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                GTok::Punct(",") if depth == 0 => break,
+                GTok::Punct(p) => {
+                    toks.push(crate::parse::Tok::Punct(p));
+                    self.pos += 1;
+                }
+                GTok::Star => {
+                    toks.push(crate::parse::Tok::Punct("*"));
+                    self.pos += 1;
+                }
+                GTok::Reg(_) => break,
                 GTok::BigInt(_) | GTok::Float(_) | GTok::FloatBits(..) => break,
                 GTok::Ident(n) => {
                     toks.push(crate::parse::Tok::Ident(n.clone()));
@@ -212,11 +288,7 @@ impl GToks<'_> {
                     toks.push(crate::parse::Tok::Ident(numeric_ref_name(numlabels, lineno, *d, *fwd)?));
                     self.pos += 1;
                 }
-                GTok::Punct(p) => {
-                    toks.push(crate::parse::Tok::Punct(p));
-                    self.pos += 1;
-                }
-                GTok::Imm | GTok::Star | GTok::Str(_) => break,
+                GTok::Imm | GTok::Str(_) => break,
             }
         }
         if toks.is_empty() {
@@ -242,6 +314,9 @@ const OPC_JALR: u32 = 0x67;
 const OPC_SYSTEM: u32 = 0x73;
 const OPC_MISC_MEM: u32 = 0x0f;
 const OPC_AMO: u32 = 0x2f;
+const OPC_FP_LOAD: u32 = 0x07;
+const OPC_FP_STORE: u32 = 0x27;
+const OPC_FP_OP: u32 = 0x53;
 const OPC_C0: u32 = 0;
 const OPC_C1: u32 = 1;
 const OPC_C2: u32 = 2;
@@ -370,6 +445,13 @@ const R_RISCV_HI20: u32 = 26;
 const R_RISCV_LO12_I: u32 = 27;
 const R_RISCV_LO12_S: u32 = 28;
 const R_RISCV_RELAX: u32 = 51;
+const R_RISCV_32: u32 = 1;
+const R_RISCV_64: u32 = 2;
+const R_RISCV_32_PCREL: u32 = 57;
+const R_RISCV_ADD32: u32 = 35;
+const R_RISCV_SUB32: u32 = 39;
+const R_RISCV_ADD64: u32 = 36;
+const R_RISCV_SUB64: u32 = 40;
 
 /// gas RISCV_CONST_HIGH_PART: hi such that hi + sext12(lo) == v.
 fn high_part(v: i64) -> i64 {
@@ -415,6 +497,9 @@ enum Imm {
 
 pub struct RiscvBackend {
     pub arch: crate::arch::Arch,
+    /// Soft-float ELF flags (EF_RISCV_FLOAT_ABI_SOFT): the object
+    /// merges with `-mabi=lp64` kernel objects.
+    pub soft_float: bool,
 }
 
 impl RiscvBackend {
@@ -521,11 +606,10 @@ impl Backend for RiscvBackend {
     }
 
     fn e_flags(&self) -> Option<u32> {
-        // EF_RISCV_RVC (0x1) | EF_RISCV_FLOAT_ABI_DOUBLE (0x4): the
-        // glasm RISC-V encoders emit compressed instructions, and
-        // LP64D objects must declare the hard-float ABI or the link
-        // editor rejects them against libc.
-        Some(0x5)
+        // EF_RISCV_RVC (0x1) plus the float ABI: DOUBLE (0x4) for
+        // LP64D objects (the link editor rejects them against libc
+        // otherwise), SOFT (0x0) for `-mabi=lp64` kernel objects.
+        Some(if self.soft_float { 0x1 } else { 0x5 })
     }
 
     fn text_fill(&self) -> &'static [u8] {
@@ -552,7 +636,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
             expect_ops(ops, 0, mn)?;
             emit_jalr(enc, 0, 1, Imm::Const(0), ctx)?;
         }
-        "mv" => {
+        "mv" | "move" => {
             let (rd, rs) = two_regs(ops, mn)?;
             emit_addi(enc, rd, rs, Imm::Const(0), ctx)?;
         }
@@ -701,7 +785,47 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
         // -------------------------------------------------------------
         // Real instructions.
         // -------------------------------------------------------------
-        "add" | "sub" | "sll" | "slt" | "sltu" | "xor" | "srl" | "sra" | "or" | "and" | "addw" | "subw" | "sllw" | "srlw" | "sraw" => {
+        "sll" | "srl" | "sra" => {
+            // GAS accepts the shift-immediate forms under the
+            // register mnemonics (kernel fp_access macros use them).
+            if matches!(ops[2], Operand::Imm(_)) {
+                let (rd, rs1) = two_regs(ops, mn)?;
+                let Operand::Imm(Expr::Int(v)) = &ops[2] else { return Err(err_op(mn)) };
+                let max = if rv64 { 64 } else { 32 };
+                if !(0..max).contains(v) {
+                    return Err(format!("{mn}: shift amount {v} out of range"));
+                }
+                let (f7, f3) = match mn {
+                    "sll" => (0x00, 0x1),
+                    "srl" => (0x00, 0x5),
+                    _ => (0x20, 0x5),
+                };
+                enc.push(enc_r(f7, *v as u8, rs1, f3, rd, OPC_OP_IMM));
+                return Ok(());
+            }
+            let (rd, rs1, rs2) = three_regs(ops, mn)?;
+            let (f7, f3, opc) = op_fields(mn)?;
+            enc.push(enc_r(f7, rs2, rs1, f3, rd, opc));
+            compress_rtype(enc, mn, rd, rs1, rs2);
+        }
+        "add" | "sub" => {
+            // GAS accepts an immediate third operand (addi form).
+            if matches!(ops[2], Operand::Imm(_)) {
+                let (rd, rs1) = two_regs(ops, mn)?;
+                let Operand::Imm(Expr::Int(v)) = &ops[2] else { return Err(err_op(mn)) };
+                let imm = if mn == "add" { *v } else { -*v };
+                if !fits_signed(imm, 12) {
+                    return Err(format!("{mn}: immediate {imm} out of range"));
+                }
+                enc.push(enc_i(imm, rs1, 0, rd, OPC_OP_IMM));
+                return Ok(());
+            }
+            let (rd, rs1, rs2) = three_regs(ops, mn)?;
+            let (f7, f3, opc) = op_fields(mn)?;
+            enc.push(enc_r(f7, rs2, rs1, f3, rd, opc));
+            compress_rtype(enc, mn, rd, rs1, rs2);
+        }
+        "slt" | "sltu" | "xor" | "or" | "and" | "addw" | "subw" | "sllw" | "srlw" | "sraw" => {
             let (rd, rs1, rs2) = three_regs(ops, mn)?;
             let (f7, f3, opc) = op_fields(mn)?;
             enc.push(enc_r(f7, rs2, rs1, f3, rd, opc));
@@ -833,6 +957,377 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
         }
         "csrrw" | "csrrs" | "csrrc" | "csrrwi" | "csrrsi" | "csrrci" | "csrr" | "csrw" | "csrs" | "csrc" | "csrwi" | "csrsi" | "csrcsi" => {
             encode_csr(enc, mn, ops)?;
+        }
+        "sfence.vma" => {
+            // sfence.vma rs1, rs2 (either may be omitted -> x0).
+            let mut rs1 = 0u8;
+            let mut rs2 = 0u8;
+            match ops.as_slice() {
+                [] => {}
+                [Operand::Reg(a)] => rs1 = *a,
+                [Operand::Reg(a), Operand::Reg(b)] => {
+                    rs1 = *a;
+                    rs2 = *b;
+                }
+                _ => return Err(err_op(mn)),
+            }
+            enc.push(enc_r(0x09, rs2, rs1, 0, 0, OPC_SYSTEM));
+        }
+        "wfi" => {
+            expect_ops(ops, 0, mn)?;
+            enc.push(0x10500073);
+        }
+        "c.li" => {
+            let rd = one_reg(ops, mn)?;
+            let v = match &ops[1] {
+                Operand::Imm(e) => imm_const(&imm_val(e, ctx)?, mn)?,
+                _ => return Err(err_op(mn)),
+            };
+            if rd == 0 || !fits_signed(v, 6) {
+                return Err(format!("c.li: immediate {v} out of range"));
+            }
+            enc.push_c(enc_ci(2, rd, v));
+        }
+        "c.lui" => {
+            let rd = one_reg(ops, mn)?;
+            let v = match &ops[1] {
+                Operand::Imm(e) => imm_const(&imm_val(e, ctx)?, mn)?,
+                _ => return Err(err_op(mn)),
+            };
+            if rd == 0 || rd == 2 || !fits_signed(v, 6) || v == 0 {
+                return Err(format!("c.lui: immediate {v} out of range"));
+            }
+            enc.push_c(enc_ci(3, rd, v));
+        }
+        "c.addi" => {
+            let rd = one_reg(ops, mn)?;
+            let v = match &ops[1] {
+                Operand::Imm(e) => imm_const(&imm_val(e, ctx)?, mn)?,
+                _ => return Err(err_op(mn)),
+            };
+            if rd == 0 || !fits_signed(v, 6) {
+                return Err(format!("c.addi: immediate {v} out of range"));
+            }
+            enc.push_c(enc_ci(0, rd, v));
+        }
+        "c.addiw" => {
+            let rd = one_reg(ops, mn)?;
+            let v = match &ops[1] {
+                Operand::Imm(e) => imm_const(&imm_val(e, ctx)?, mn)?,
+                _ => return Err(err_op(mn)),
+            };
+            if rd == 0 || !fits_signed(v, 6) {
+                return Err(format!("c.addiw: immediate {v} out of range"));
+            }
+            enc.push_c(enc_ci(1, rd, v));
+        }
+        "c.nop" => {
+            expect_ops(ops, 0, mn)?;
+            enc.push_c(0x0001);
+        }
+        "c.mv" => {
+            let (rd, rs) = two_regs(ops, mn)?;
+            enc.push_c(enc_cr(8, false, rd, rs));
+        }
+        "c.add" => {
+            let (rd, rs) = two_regs(ops, mn)?;
+            enc.push_c(enc_cr(9, false, rd, rs));
+        }
+        "c.jr" => {
+            let rs = one_reg(ops, mn)?;
+            enc.push_c(enc_cr(8, false, rs, 0));
+        }
+        "c.jalr" => {
+            let rs = one_reg(ops, mn)?;
+            enc.push_c(enc_cr(9, false, rs, 0));
+        }
+        "c.j" => {
+            expect_ops(ops, 1, mn)?;
+            let target = branch_target(ops[0].as_expr().unwrap(), ctx)?;
+            emit_jal(enc, 0, target, ctx, relax_state)?;
+        }
+        "c.jal" => {
+            expect_ops(ops, 1, mn)?;
+            let target = branch_target(ops[0].as_expr().unwrap(), ctx)?;
+            emit_jal(enc, 1, target, ctx, relax_state)?;
+        }
+        "c.beqz" | "c.bnez" => {
+            let rs = one_reg(ops, mn)?;
+            let target = branch_target(ops[1].as_expr().unwrap(), ctx)?;
+            let funct3 = if mn == "c.beqz" { 0 } else { 1 };
+            let (rs1, rs2) = (rs, 0);
+            emit_branch(enc, funct3, rs1, rs2, target, ctx, relax_state)?;
+        }
+        "mul" | "mulh" | "mulhsu" | "mulhu" | "div" | "divu" | "rem" | "remu" | "mulw" | "divw" | "divuw" | "remw" | "remuw" => {
+            let (rd, rs1, rs2) = three_regs(ops, mn)?;
+            let (f3, opc) = match mn {
+                "mul" | "mulw" => (0, if mn.ends_with('w') { OPC_OP + 8 } else { OPC_OP }),
+                "mulh" => (1, OPC_OP),
+                "mulhsu" => (2, OPC_OP),
+                "mulhu" => (3, OPC_OP),
+                "div" | "divw" => (4, if mn.ends_with('w') { OPC_OP + 8 } else { OPC_OP }),
+                "divu" | "divuw" => (5, if mn.ends_with('w') { OPC_OP + 8 } else { OPC_OP }),
+                "rem" | "remw" => (6, if mn.ends_with('w') { OPC_OP + 8 } else { OPC_OP }),
+                _ => (7, if mn.ends_with('w') { OPC_OP + 8 } else { OPC_OP }),
+            };
+            enc.push(enc_r(1, rs2, rs1, f3, rd, opc));
+        }
+        "sret" => {
+            expect_ops(ops, 0, mn)?;
+            enc.push(0x10200073);
+        }
+        "mret" => {
+            expect_ops(ops, 0, mn)?;
+            enc.push(0x30200073);
+        }
+        // -- Floating point (F/D): kernel fpu.S and soft helpers. --
+        "flw" | "fld" => {
+            let rd = match &ops[0] {
+                Operand::FReg(r) => *r,
+                _ => return Err(err_op(mn)),
+            };
+            let Operand::Mem { base, disp } = &ops[1] else { return Err(err_op(mn)) };
+            let c = match disp.eval(ctx)? {
+                RValue::Const(c) => c,
+                _ => return Err(format!("{mn}: displacement must be constant")),
+            };
+            if !fits_signed(c, 12) {
+                return Err(format!("{mn}: displacement {c} out of range"));
+            }
+            let f3 = if mn == "flw" { 2 } else { 3 };
+            enc.push(enc_i(c, *base, f3, rd, OPC_FP_LOAD));
+        }
+        "fsw" | "fsd" => {
+            let rs2 = match &ops[0] {
+                Operand::FReg(r) => *r,
+                _ => return Err(err_op(mn)),
+            };
+            let Operand::Mem { base, disp } = &ops[1] else { return Err(err_op(mn)) };
+            let c = match disp.eval(ctx)? {
+                RValue::Const(c) => c,
+                _ => return Err(format!("{mn}: displacement must be constant")),
+            };
+            if !fits_signed(c, 12) {
+                return Err(format!("{mn}: displacement {c} out of range"));
+            }
+            let f3 = if mn == "fsw" { 2 } else { 3 };
+            enc.push(enc_s(c, rs2, *base, f3, OPC_FP_STORE));
+        }
+        "fmv.s.x" | "fmv.w.x" | "fmv.d.x" => {
+            let rd = match &ops[0] {
+                Operand::FReg(r) => *r,
+                _ => return Err(err_op(mn)),
+            };
+            let Operand::Reg(rs) = &ops[1] else { return Err(err_op(mn)) };
+            let fmt = if mn == "fmv.d.x" { 1 } else { 0 };
+            enc.push(enc_r(0x78 | fmt, 0, *rs, 0, rd, OPC_FP_OP));
+        }
+        "fmv.x.s" | "fmv.x.w" | "fmv.x.d" => {
+            let Operand::Reg(rd) = &ops[0] else { return Err(err_op(mn)) };
+            let rs = match &ops[1] {
+                Operand::FReg(r) => *r,
+                _ => return Err(err_op(mn)),
+            };
+            let fmt = if mn == "fmv.x.d" { 1 } else { 0 };
+            enc.push(enc_r(0x70 | fmt, 0, rs, 0, *rd, OPC_FP_OP));
+        }
+        "fmv.s" | "fmv.d" => {
+            let (rd, rs1, rs2) = three_fregs(ops, mn)?;
+            // fmv is fsgnj with rs2 == rs1; accept the 3-operand form
+            // `fmv.s rd, rs1, rs2` only when rs1 names the source in
+            // slot 1 (2-operand templates use fsgnj directly).
+            let fmt = if mn == "fmv.d" { 1 } else { 0 };
+            let _ = rs2;
+            enc.push(enc_r(0x10 | fmt, rs1, rs1, 0, rd, OPC_FP_OP));
+        }
+        "fadd.s" | "fadd.d" | "fsub.s" | "fsub.d" | "fmul.s" | "fmul.d" | "fdiv.s" | "fdiv.d" => {
+            let (rd, rs1, rs2) = three_fregs(ops, mn)?;
+            let fmt = if mn.ends_with(".d") { 1 } else { 0 };
+            let f3 = match &mn[..4] {
+                "fadd" => 0,
+                "fsub" => 1,
+                "fmul" => 2,
+                _ => 3,
+            };
+            enc.push(enc_r(fmt, rs2, rs1, f3, rd, OPC_FP_OP));
+        }
+        "fneg.s" | "fneg.d" => {
+            let (rd, rs) = two_fregs(ops, mn)?;
+            let fmt = if mn.ends_with(".d") { 1 } else { 0 };
+            enc.push(enc_r(0x10 | fmt, rs, rs, 0, rd, OPC_FP_OP));
+        }
+        "fabs.s" | "fabs.d" => {
+            let (rd, rs) = two_fregs(ops, mn)?;
+            let fmt = if mn.ends_with(".d") { 1 } else { 0 };
+            enc.push(enc_r(0x10 | fmt, rs, rs, 1, rd, OPC_FP_OP));
+        }
+        "fsqrt.s" | "fsqrt.d" => {
+            let (rd, rs) = two_fregs(ops, mn)?;
+            let fmt = if mn.ends_with(".d") { 1 } else { 0 };
+            enc.push(enc_r(0x2c | fmt, 0, rs, 1, rd, OPC_FP_OP));
+        }
+        "feq.s" | "feq.d" | "flt.s" | "flt.d" | "fle.s" | "fle.d" => {
+            let Operand::Reg(rd) = &ops[0] else { return Err(err_op(mn)) };
+            let (rs1, rs2) = match (&ops[1], &ops[2]) {
+                (Operand::FReg(a), Operand::FReg(b)) => (*a, *b),
+                _ => return Err(err_op(mn)),
+            };
+            let fmt = if mn.ends_with(".d") { 1 } else { 0 };
+            let f3 = match &mn[..3] {
+                "feq" => 2,
+                "flt" => 1,
+                _ => 0,
+            };
+            enc.push(enc_r(0x50 | fmt, rs2, rs1, f3, *rd, OPC_FP_OP));
+        }
+        "fcvt.d.s" => {
+            let (rd, rs) = two_fregs(ops, mn)?;
+            enc.push(enc_r(0x21, 0, rs, 0, rd, OPC_FP_OP));
+        }
+        "fcvt.s.d" => {
+            let (rd, rs) = two_fregs(ops, mn)?;
+            enc.push(enc_r(0x20, 1, rs, 0, rd, OPC_FP_OP));
+        }
+        "fcvt.s.w" | "fcvt.s.wu" | "fcvt.s.l" | "fcvt.s.lu" | "fcvt.d.w" | "fcvt.d.wu" | "fcvt.d.l" | "fcvt.d.lu" => {
+            let rd = match &ops[0] {
+                Operand::FReg(r) => *r,
+                _ => return Err(err_op(mn)),
+            };
+            let Operand::Reg(rs) = &ops[1] else { return Err(err_op(mn)) };
+            let fmt = if mn.starts_with("fcvt.d") { 1 } else { 0 };
+            let int_ty = match &mn[6..] {
+                ".w" => 0,
+                ".wu" => 1,
+                ".l" => 2,
+                _ => 3,
+            };
+            enc.push(enc_r(0x68 | fmt, int_ty, *rs, 0, rd, OPC_FP_OP));
+        }
+        "fcvt.w.s" | "fcvt.wu.s" | "fcvt.l.s" | "fcvt.lu.s" | "fcvt.w.d" | "fcvt.wu.d" | "fcvt.l.d" | "fcvt.lu.d" => {
+            let Operand::Reg(rd) = &ops[0] else { return Err(err_op(mn)) };
+            let rs = match &ops[1] {
+                Operand::FReg(r) => *r,
+                _ => return Err(err_op(mn)),
+            };
+            let fmt = if mn.ends_with(".d") { 1 } else { 0 };
+            let int_ty = match &mn[5..7] {
+                ".w" => 0,
+                ".l" => 2,
+                _ => {
+                    if mn[5..8] == *".wu" {
+                        1
+                    } else {
+                        3
+                    }
+                }
+            };
+            enc.push(enc_r(0x60 | fmt, int_ty, rs, 0, *rd, OPC_FP_OP));
+        }
+        "frcsr" => {
+            expect_ops(ops, 1, mn)?;
+            let Operand::Reg(rd) = &ops[0] else { return Err(err_op(mn)) };
+            let rd = *rd;
+            enc.push((3 << 20) | (2 << 12) | ((rd as u32) << 7) | OPC_SYSTEM);
+        }
+        "fscsr" => {
+            expect_ops(ops, 1, mn)?;
+            let Operand::Reg(rs) = &ops[0] else { return Err(err_op(mn)) };
+            let rs = *rs;
+            enc.push((3 << 20) | (1 << 12) | ((rs as u32) << 15) | OPC_SYSTEM);
+        }
+        // Zba/Zbb/Zbs (kernel lib alternatives use these forms).
+        "sh1add" | "sh2add" | "sh3add" => {
+            let (rd, rs1, rs2) = three_regs(ops, mn)?;
+            let f3 = match mn { "sh1add" => 2, "sh2add" => 4, _ => 6 };
+            enc.push(enc_r(0x10, rs2, rs1, f3, rd, OPC_OP));
+        }
+        "add.uw" => {
+            let (rd, rs1, rs2) = three_regs(ops, mn)?;
+            enc.push(enc_r(0x04, rs2, rs1, 0, rd, OPC_OP + 8));
+        }
+        "zext.w" => {
+            let (rd, rs) = two_regs(ops, mn)?;
+            enc.push(enc_r(0x04, 0, rs, 0, rd, OPC_OP + 8));
+        }
+        "slli.uw" => {
+            let (rd, rs1) = two_regs(ops, mn)?;
+            let Operand::Imm(Expr::Int(v)) = &ops[2] else { return Err(err_op(mn)) };
+            if !(0..32).contains(v) {
+                return Err(format!("{mn}: shift amount {v} out of range"));
+            }
+            enc.push(enc_r(0x04, *v as u8, rs1, 1, rd, OPC_OP_IMM + 8));
+        }
+        "andn" | "orn" | "xnor" => {
+            let (rd, rs1, rs2) = three_regs(ops, mn)?;
+            let f3 = match mn { "andn" => 7, "orn" => 6, _ => 4 };
+            enc.push(enc_r(0x20, rs2, rs1, f3, rd, OPC_OP));
+        }
+        "clz" | "ctz" | "cpop" | "clzw" | "ctzw" | "cpopw" => {
+            let (rd, rs) = two_regs(ops, mn)?;
+            let rs2f = match mn { "clz" | "clzw" => 0, "ctz" | "ctzw" => 1, _ => 2 };
+            let opc = if mn.ends_with('w') { OPC_OP_IMM + 8 } else { OPC_OP_IMM };
+            enc.push(enc_r(0x30, rs2f, rs, 1, rd, opc));
+        }
+        "rev8" => {
+            let (rd, rs) = two_regs(ops, mn)?;
+            let opc = if rv64 { OPC_OP_IMM } else { OPC_OP };
+            enc.push(enc_r(0x35, 24, rs, 5, rd, opc));
+        }
+        "rol" | "ror" | "rolw" | "rorw" => {
+            let (rd, rs1, rs2) = three_regs(ops, mn)?;
+            let f3 = if mn.starts_with("rol") { 1 } else { 5 };
+            let opc = if mn.ends_with('w') { OPC_OP + 8 } else { OPC_OP };
+            enc.push(enc_r(0x30, rs2, rs1, f3, rd, opc));
+        }
+        "rori" | "roriw" => {
+            let (rd, rs1) = two_regs(ops, mn)?;
+            let Operand::Imm(Expr::Int(v)) = &ops[2] else { return Err(err_op(mn)) };
+            let max = if mn.ends_with('w') { 32 } else { 64 };
+            if !(0..max).contains(v) {
+                return Err(format!("{mn}: shift amount {v} out of range"));
+            }
+            let opc = if mn.ends_with('w') { OPC_OP_IMM + 8 } else { OPC_OP_IMM };
+            enc.push(enc_r(0x30, *v as u8, rs1, 5, rd, opc));
+        }
+        "orc.b" => {
+            let (rd, rs) = two_regs(ops, mn)?;
+            enc.push(enc_r(0x14, 7, rs, 5, rd, OPC_OP_IMM));
+        }
+        "zext.b" => {
+            let (rd, rs) = two_regs(ops, mn)?;
+            enc.push(enc_i(0xff, rs, 0x7, rd, OPC_OP_IMM));
+        }
+        "zext.h" => {
+            let (rd, rs) = two_regs(ops, mn)?;
+            enc.push(enc_r(0x04, 0, rs, 4, rd, OPC_OP + 8));
+        }
+        "sext.b" | "sext.h" => {
+            let (rd, rs) = two_regs(ops, mn)?;
+            let rs2f = if mn == "sext.b" { 4 } else { 5 };
+            enc.push(enc_r(0x30, rs2f, rs, 1, rd, OPC_OP_IMM));
+        }
+        "sext.w" => {
+            let (rd, rs) = two_regs(ops, mn)?;
+            enc.push(enc_i(0, rs, 0, rd, OPC_OP_IMM + 8));
+        }
+        "min" | "max" | "minu" | "maxu" => {
+            let (rd, rs1, rs2) = three_regs(ops, mn)?;
+            let f3 = match mn { "min" => 4, "minu" => 5, "max" => 6, _ => 7 };
+            enc.push(enc_r(0x05, rs2, rs1, f3, rd, OPC_OP));
+        }
+        "bset" | "bclr" | "binv" | "bext" => {
+            let (rd, rs1, rs2) = three_regs(ops, mn)?;
+            let (f7, f3) = match mn { "bset" => (0x14, 1), "bclr" => (0x24, 1), "binv" => (0x34, 1), _ => (0x24, 5) };
+            enc.push(enc_r(f7, rs2, rs1, f3, rd, OPC_OP));
+        }
+        "bseti" | "bclri" | "binvi" | "bexti" => {
+            let (rd, rs1) = two_regs(ops, mn)?;
+            let Operand::Imm(Expr::Int(v)) = &ops[2] else { return Err(err_op(mn)) };
+            if !(0..64).contains(v) {
+                return Err(format!("{mn}: bit index {v} out of range"));
+            }
+            let (f7, f3) = match mn { "bseti" => (0x14, 1), "bclri" => (0x24, 1), "binvi" => (0x34, 1), _ => (0x24, 5) };
+            enc.push(enc_r(f7, *v as u8, rs1, f3, rd, OPC_OP_IMM));
         }
         _ => {
             let amo = amo_fields(mn);
@@ -1056,16 +1551,18 @@ fn encode_csr(enc: &mut Enc, mn: &str, ops: &[Operand]) -> Result<(), String> {
             Err(format!("{mn}: zimm {z} out of range"))
         }
     };
+    // An immediate operand selects the `i` form (GAS accepts it for
+    // the register mnemonics; GCC's `rK` constraints render both).
     let word = match (rd, rs) {
         (Some(_), Some(_)) => match &ops[2] {
             Operand::Reg(r) if !imm_form => enc_r(0, 0, *r, f3, rd_of(ops)?, OPC_SYSTEM),
-            Operand::Imm(Expr::Int(z)) if imm_form => enc_r(0, 0, zimm(z)?, f3, rd_of(ops)?, OPC_SYSTEM),
+            Operand::Imm(Expr::Int(z)) => enc_r(0, 0, zimm(z)?, if imm_form { f3 } else { f3 + 4 }, rd_of(ops)?, OPC_SYSTEM),
             _ => return Err(err_op(base)),
         },
         (Some(_), None) => enc_r(0, 0, 0, f3, rd_of(ops)?, OPC_SYSTEM),
         (None, Some(_)) => match &ops[1] {
             Operand::Reg(r) if !imm_form => enc_r(0, 0, *r, f3, 0, OPC_SYSTEM),
-            Operand::Imm(Expr::Int(z)) if imm_form => enc_r(0, 0, zimm(z)?, f3, 0, OPC_SYSTEM),
+            Operand::Imm(Expr::Int(z)) => enc_r(0, 0, zimm(z)?, if imm_form { f3 } else { f3 + 4 }, 0, OPC_SYSTEM),
             _ => return Err(err_op(base)),
         },
         _ => unreachable!(),
@@ -1107,6 +1604,22 @@ fn three_regs(ops: &[Operand], mn: &str) -> Result<(u8, u8, u8), String> {
     match (&ops[0], &ops[1], &ops[2]) {
         (Operand::Reg(a), Operand::Reg(b), Operand::Reg(c)) => Ok((*a, *b, *c)),
         _ => Err(format!("`{mn}': operands must be registers")),
+    }
+}
+
+fn two_fregs(ops: &[Operand], mn: &str) -> Result<(u8, u8), String> {
+    expect_ops_min(ops, 2, mn)?;
+    match (&ops[0], &ops[1]) {
+        (Operand::FReg(a), Operand::FReg(b)) => Ok((*a, *b)),
+        _ => Err(format!("`{mn}': operands must be floating-point registers")),
+    }
+}
+
+fn three_fregs(ops: &[Operand], mn: &str) -> Result<(u8, u8, u8), String> {
+    match ops {
+        [Operand::FReg(a), Operand::FReg(b), Operand::FReg(c)] => Ok((*a, *b, *c)),
+        [Operand::FReg(a), Operand::FReg(b)] => Ok((*a, *b, *b)),
+        _ => Err(format!("`{mn}': operands must be floating-point registers")),
     }
 }
 
@@ -1502,6 +2015,7 @@ fn branch_val(target: &Imm) -> RValue {
 /// expands to auipc rd, %pcrel_hi(sym); lw rd, %pcrel_lo(here)(rd).
 fn emit_load(enc: &mut Enc, rd: u8, op: &Operand, funct3: u32, ctx: &EvalCtx) -> Result<(), String> {
     match op {
+        Operand::FReg(_) => return Err("load: floating-point register operand".into()),
         Operand::Mem { base, disp } => {
             match disp.eval_mod(ctx)? {
                 (None, RValue::Const(c)) => {
@@ -1603,6 +2117,7 @@ fn emit_store(enc: &mut Enc, ops: &[Operand], funct3: u32, ctx: &EvalCtx) -> Res
         return Err("store: first operand must be a register".into());
     };
     match &ops[1] {
+        Operand::FReg(_) => return Err("store: floating-point register operand".into()),
         Operand::Mem { base, disp } => {
             match disp.eval_mod(ctx)? {
                 (None, RValue::Const(c)) => {
@@ -1921,6 +2436,92 @@ fn finalize_fixup(
             push_relax(relocs, f, relax_sym, 0);
             Ok(())
         }
+        FieldLayout::Flat => {
+            match &f.val {
+                RValue::Const(_) => Ok(()),
+                RValue::AbsDiff { pos, neg } => {
+                    // ADD/SUB relocation pair (GNU as's shape for
+                    // cross-section differences in data directives).
+                    let (add_ty, sub_ty) = match f.size {
+                        4 => (R_RISCV_ADD32, R_RISCV_SUB32),
+                        8 => (R_RISCV_ADD64, R_RISCV_SUB64),
+                        _ => return Err(vec!["unsupported data relocation size".into()]),
+                    };
+                    let term = |t: &crate::expr::AbsTerm| -> (Target, i64) {
+                        match (t.sect, t.sym) {
+                            (Some(sect), _) => (Target::Section(sect), t.off),
+                            (None, Some(i)) => {
+                                let base = symbols.get(i).map(|s| s.value).unwrap_or(0);
+                                (Target::Symbol(i), t.off - base)
+                            }
+                            (None, None) => (Target::Section(f.section), t.off),
+                        }
+                    };
+                    let (pt, pa) = term(pos);
+                    let (nt, na) = term(neg);
+                    relocs.push(Reloc {
+                        section: f.section,
+                        offset: f.offset,
+                        size: f.size,
+                        pcrel: f.pcrel,
+                        addend: pa,
+                        target: pt,
+                        r_type: add_ty,
+                        elf_type: 0,
+                    });
+                    relocs.push(Reloc {
+                        section: f.section,
+                        offset: f.offset,
+                        size: f.size,
+                        pcrel: f.pcrel,
+                        addend: na,
+                        target: nt,
+                        r_type: sub_ty,
+                        elf_type: 0,
+                    });
+                    Ok(())
+                }
+                v => {
+                    // Same-section targets resolve in place and keep
+                    // their relocation; others stay zero.
+                    if let RValue::SectVal { sect, .. } = v
+                        && *sect == f.section
+                    {
+                        let val = sym_off(v);
+                        let pos = f.offset as usize;
+                        for i in 0..f.size as usize {
+                            data[pos + i] = (val >> (i * 8)) as u8;
+                        }
+                    }
+                    // 64-bit differences have no single PC-relative
+                    // relocation: emit an ADD64/SUB64 pair (the
+                    // subtrahend term is the place itself for the
+                    // RelDiff forms).
+                    if f.size == 8 && matches!(v, RValue::RelDiff { .. } | RValue::RelDiffExtern { .. }) {
+                        push_reloc(relocs, symbols, f, v, R_RISCV_ADD64);
+                        relocs.push(Reloc {
+                            section: f.section,
+                            offset: f.offset,
+                            size: f.size,
+                            pcrel: f.pcrel,
+                            addend: f.offset,
+                            target: Target::Section(f.section),
+                            r_type: R_RISCV_SUB64,
+                            elf_type: 0,
+                        });
+                        return Ok(());
+                    }
+                    let r_type = match (f.size, v) {
+                        (4, RValue::RelDiff { .. } | RValue::RelDiffExtern { .. }) => R_RISCV_32_PCREL,
+                        (4, _) => R_RISCV_32,
+                        (8, _) => R_RISCV_64,
+                        _ => return Err(vec!["unsupported data relocation size".into()]),
+                    };
+                    push_reloc(relocs, symbols, f, v, r_type);
+                    Ok(())
+                }
+            }
+        }
         _ => Err(vec!["internal error: unexpected fixup layout".into()]),
     }
 }
@@ -2001,6 +2602,7 @@ fn resolve_delta(f: &Fixup) -> Option<i64> {
 fn est_delta(f: &Fixup) -> i64 {
     match &f.val {
         RValue::ExternRef { off, .. } | RValue::SectVal { off, .. } | RValue::RelDiff { off, .. } | RValue::RelDiffExtern { off, .. } => off - f.pcrel_base(),
+        RValue::AbsDiff { pos, neg } => (pos.off - neg.off) - f.pcrel_base(),
         RValue::Const(_) => 0,
     }
 }
@@ -2010,6 +2612,7 @@ fn sym_off(v: &RValue) -> i64 {
         RValue::Const(c) => *c,
         RValue::SectVal { off, .. } | RValue::RelDiff { off, .. } | RValue::RelDiffExtern { off, .. } => *off,
         RValue::ExternRef { off, .. } => *off,
+        RValue::AbsDiff { pos, neg } => pos.off - neg.off,
     }
 }
 
@@ -2053,6 +2656,7 @@ fn push_reloc(relocs: &mut Vec<Reloc>, symbols: &[Symbol], f: &Fixup, val: &RVal
         RValue::SectVal { sect, off, sym: None } => (Target::Section(*sect), *off),
         RValue::RelDiff { sect, off, .. } => (Target::Section(*sect), *off),
         RValue::RelDiffExtern { sym, off } => (Target::Symbol(*sym), *off),
+        RValue::AbsDiff { .. } => panic!("glcc glasm: AbsDiff handled by the Flat finalizer pair emitter"),
         RValue::Const(_) => return 0,
     };
     relocs.push(Reloc {

@@ -35,9 +35,12 @@ use crate::sel::FuncSel;
 
 use tables::{Op, op_id, op_of};
 
-pub struct Riscv64;
+pub struct Riscv64 {
+    soft_float: bool,
+}
 
-pub static RISCV64_ISA: Riscv64 = Riscv64;
+pub static RISCV64_ISA: Riscv64 = Riscv64 { soft_float: false };
+pub static RISCV64_SOFT_ISA: Riscv64 = Riscv64 { soft_float: true };
 
 impl TargetIsa for Riscv64 {
     fn name(&self) -> &'static str {
@@ -213,6 +216,9 @@ impl TargetIsa for Riscv64 {
             K::RvHi20 => (26, false, 4),
             K::RvLo12I => (27, false, 4),
             K::RvLo12S => (28, false, 4),
+            K::RvRvcBranch => (44, true, 2),
+            K::RvRvcJal => (45, true, 2),
+            K::Rv32Pcrel => (57, true, 4),
             K::Plt32 => (19, true, 8),
             K::Abs64 => (2, false, 8),
             K::Abs32 => (1, false, 4),
@@ -225,6 +231,10 @@ impl TargetIsa for Riscv64 {
     }
 
     fn asm_arch(&self) -> glasm::Arch {
-        glasm::Arch::Riscv64
+        if self.soft_float {
+            glasm::Arch::Riscv64Soft
+        } else {
+            glasm::Arch::Riscv64
+        }
     }
 }

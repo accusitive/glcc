@@ -621,6 +621,26 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             ));
             true
         }
+        InstKind::ReadRegister { reg } => {
+            let preg = reg_by_name_generic(reg, &super::tables::REGINFO);
+            let dst = result_vreg(sel, mir, inst);
+            sel.emit(MInst::new(
+                op_id(Op::MovRR),
+                result_width(mir, inst),
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::P(preg))],
+            ));
+            true
+        }
+        InstKind::WriteRegister { reg, val } => {
+            let preg = reg_by_name_generic(reg, &super::tables::REGINFO);
+            let src = sel.value_vreg(mir, *val);
+            sel.emit(MInst::new(
+                op_id(Op::MovRR),
+                value_width(&mir.values[*val].ty),
+                smallvec::smallvec![Operand::Reg(Reg::P(preg)), Operand::Reg(Reg::V(src))],
+            ));
+            true
+        }
         InstKind::EhTypeId { typeinfo } => {
             // The selector is the clause's 1-based position in the LSDA
             // type table, which holds only catch and catch-all entries in
@@ -1357,4 +1377,13 @@ fn atomic_rmw(sel: &mut FuncSel, mir: &Function, inst: Inst, op: glcc_mir::Atomi
         &[&[], &[dst]],
     );
     sel.set_cur(exit_block);
+}
+
+fn reg_by_name_generic(name: &str, reginfo: &crate::isa::RegInfo) -> crate::machine::PReg {
+    reginfo
+        .pregs
+        .iter()
+        .find(|info| info.name == name)
+        .map(|info| info.preg)
+        .unwrap_or_else(|| panic!("glcc native backend: register variable `{name}` is not a known register on this target"))
 }

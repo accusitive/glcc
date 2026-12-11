@@ -17,6 +17,40 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     ) -> mir::Value {
         use fe::parse::UnaryOp::*;
         if matches!(op, PreInc | PreDec | PostInc | PostDec) {
+            if let fe::check::CheckedExprKind::Ident(id) = &inner.kind
+                && let Some(reg) = self.register_var_name(*id)
+            {
+                let inner_ty = lower_ty(&inner.ty, self.sema, self.interner);
+                let cur = self.emit(func, frame, mir::InstKind::ReadRegister { reg: reg.clone() }, inner_ty.clone());
+                let next = if let mir::Ty::Ptr { pointee, .. } = &inner_ty {
+                    let fe::parse::Ty::Pointer { pointee: fe_pointee, .. } = inner.ty.unqualified().clone() else {
+                        panic!("pointer step without a pointer");
+                    };
+                    let scale = match fe_pointee.unqualified() {
+                        fe::parse::Ty::Void | fe::parse::Ty::Func { .. } => 1,
+                        _ => self.sema.type_size(&fe_pointee, self.interner).expect("step over sized pointee"),
+                    };
+                    let one = self.iconst(func, 64, 1);
+                    let mag = if matches!(op, PreInc | PostInc) {
+                        one
+                    } else {
+                        self.emit(func, frame, mir::InstKind::Neg(one), mir::Ty::int(64))
+                    };
+                    let (next, _) = self.scaled_index_addr(func, frame, cur, mag, &fe::parse::Ty::LongLong, scale, pointee.as_ref().clone());
+                    next
+                } else {
+                    let one = self.one_value(func, &inner_ty);
+                    let kind = match (op, &inner_ty) {
+                        (PreInc | PostInc, mir::Ty::Float(_)) => mir::InstKind::FAdd(cur, one),
+                        (PreDec | PostDec, mir::Ty::Float(_)) => mir::InstKind::FSub(cur, one),
+                        (PreInc | PostInc, _) => mir::InstKind::Add(cur, one),
+                        _ => mir::InstKind::Sub(cur, one),
+                    };
+                    self.emit(func, frame, kind, inner_ty)
+                };
+                self.emit_unit(func, frame, mir::InstKind::WriteRegister { reg, val: next });
+                return if matches!(op, PreInc | PreDec) { next } else { cur };
+            }
             let (addr, _) = self.place(module, func, frame, funcs, externs, globals, inner);
             let inner_ty = lower_ty(&inner.ty, self.sema, self.interner);
             // Pointer steps scale by the frontend pointee size

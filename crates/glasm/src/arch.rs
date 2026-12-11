@@ -13,6 +13,9 @@ pub enum Arch {
     X86_64,
     Riscv32,
     Riscv64,
+    /// RV64 with soft-float ELF flags (the Linux kernel's `-mabi=lp64`
+    /// objects): same encodings, EF_RISCV_FLOAT_ABI_SOFT.
+    Riscv64Soft,
     Aarch64,
     /// 64-bit big-endian PowerPC (object identity only for now; the
     /// GAS frontend is not implemented).
@@ -31,6 +34,7 @@ impl Arch {
             "x86_64" | "x86-64" | "amd64" => Some(Arch::X86_64),
             "riscv32" | "riscv" => Some(Arch::Riscv32),
             "riscv64" => Some(Arch::Riscv64),
+            "riscv64-soft" => Some(Arch::Riscv64Soft),
             "aarch64" | "arm64" => Some(Arch::Aarch64),
             "ppc64" | "powerpc64" => Some(Arch::Ppc64),
             "ppc64ps3" | "powerpc64-ps3" => Some(Arch::Ppc64Ps3),
@@ -44,6 +48,7 @@ impl Arch {
             Arch::X86_64 => "x86_64",
             Arch::Riscv32 => "riscv32",
             Arch::Riscv64 => "riscv64",
+            Arch::Riscv64Soft => "riscv64-soft",
             Arch::Aarch64 => "aarch64",
             Arch::Ppc64 => "ppc64",
             Arch::Ppc64Ps3 => "ppc64ps3",
@@ -57,7 +62,11 @@ impl Arch {
             Arch::X86_64 => Box::new(crate::x86::X86Backend),
             #[cfg(not(feature = "text-asm"))]
             Arch::X86_64 => Box::new(DisabledX86Backend),
-            Arch::Riscv32 | Arch::Riscv64 => Box::new(crate::riscv::RiscvBackend { arch: *self }),
+            Arch::Riscv32 | Arch::Riscv64 => Box::new(crate::riscv::RiscvBackend { arch: *self, soft_float: false }),
+            Arch::Riscv64Soft => Box::new(crate::riscv::RiscvBackend {
+                arch: Arch::Riscv64,
+                soft_float: true,
+            }),
             Arch::Aarch64 => Box::new(crate::aarch64::A64Backend),
             Arch::Ppc64 => Box::new(crate::ppc64::Ppc64Backend),
             Arch::Ppc64Ps3 | Arch::Ppc64Xenon => Box::new(crate::ppc64::Ppc64Ps3Backend),
@@ -194,7 +203,7 @@ pub fn parse_gas_insn(
 ) -> Result<crate::insn::Stmt, String> {
     match arch {
         Arch::X86_64 => crate::gas::parse_x86_insn(g, line_no, lineno, numlabels, aliases, noprefix, arch_name, bits, equ_defs),
-        Arch::Riscv32 | Arch::Riscv64 => crate::riscv::parse_insn(g, line_no, lineno, numlabels),
+        Arch::Riscv32 | Arch::Riscv64 | Arch::Riscv64Soft => crate::riscv::parse_insn(g, line_no, lineno, numlabels),
         Arch::Aarch64 => crate::aarch64::parse_insn(g, line_no, lineno, numlabels, aliases),
         Arch::Ppc64 | Arch::Ppc64Ps3 | Arch::Ppc64Xenon => crate::ppc64::parse_insn(g, line_no, lineno, numlabels),
     }

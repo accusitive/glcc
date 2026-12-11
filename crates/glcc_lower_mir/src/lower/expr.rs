@@ -88,6 +88,12 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                         }
                     }
                     fe::sema::BindingKind::Var => {
+                        if let Some(reg) = self.register_var_name(*id) {
+                            if matches!(mir_ty, mir::Ty::Struct { .. } | mir::Ty::Array { .. }) {
+                                panic!("register variable `{reg}` of aggregate type is not supported");
+                            }
+                            return self.emit(func, frame, mir::InstKind::ReadRegister { reg }, mir_ty);
+                        }
                         let addr = self.place_of_var(func, frame, globals, *id);
                         let array = self.expr_denotes_array(expr);
                         self.rvalue_of_place(func, frame, addr, array, mir_ty, access_volatile(expr, &self.sema.decls))

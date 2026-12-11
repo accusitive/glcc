@@ -435,6 +435,7 @@ impl X86Backend {
                 });
                 Ok(())
             }
+            RValue::AbsDiff { .. } => Err(vec!["cross-section difference is not supported in x86 data directives".into()]),
         }
     }
 }

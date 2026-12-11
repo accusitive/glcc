@@ -73,7 +73,7 @@ pub(crate) fn frame_base_register(isa: &dyn TargetIsa) -> u16 {
         glasm::Arch::X86_64 => 6,                                                   // DWARF %rbp
         glasm::Arch::Aarch64 => 29,                                                 // DWARF x29
         glasm::Arch::Ppc64 | glasm::Arch::Ppc64Ps3 | glasm::Arch::Ppc64Xenon => 31, // DWARF r31
-        glasm::Arch::Riscv64 => 8,                                                 // DWARF x8 (s0)
+        glasm::Arch::Riscv64 | glasm::Arch::Riscv64Soft => 8,                                                 // DWARF x8 (s0)
         other => panic!("glcc native backend: no DWARF frame base for {}", other.name()),
     }
 }

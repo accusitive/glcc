@@ -1271,7 +1271,20 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         }
     }
 
+    /// The physical register name a register-variable declaration is
+    /// bound to, resolved through the interner.
+    pub(crate) fn register_var_name(&self, id: fe::sema::DeclId) -> Option<String> {
+        self.sema
+            .register_vars
+            .get(&id)
+            .and_then(|reg| self.interner.resolve(*reg))
+            .map(|s| s.to_string())
+    }
+
     pub(crate) fn place_of_var(&self, func: &mut mir::Function, frame: &mut Frame, globals: &HashMap<fe::sema::DeclId, mir::Global>, id: fe::sema::DeclId) -> mir::Value {
+        if let Some(reg) = self.register_var_name(id) {
+            panic!("register variable `{reg}` has no address (cannot take its address or use it as an lvalue place)");
+        }
         if let Some(slot) = frame.slots.get(&id) {
             // A VLA object's home is the slot holding its heap pointer:
             // the address of the object is the loaded value.

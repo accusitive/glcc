@@ -2831,6 +2831,7 @@ fn sym_off(v: &RValue) -> i64 {
     match v {
         RValue::Const(c) => *c,
         RValue::SectVal { off, .. } | RValue::RelDiff { off, .. } | RValue::RelDiffExtern { off, .. } => *off,
+        RValue::AbsDiff { .. } => 0,
         RValue::ExternRef { off, .. } => *off,
     }
 }
@@ -2845,6 +2846,7 @@ fn push_reloc(relocs: &mut Vec<Reloc>, f: &Fixup, val: &RValue, r_type: u32) {
         RValue::SectVal { sect, off, .. } => (Target::Section(*sect), *off),
         RValue::RelDiff { sect, off, .. } => (Target::Section(*sect), *off),
         RValue::RelDiffExtern { sym, off } => (Target::Symbol(*sym), *off),
+        RValue::AbsDiff { .. } => panic!("glcc glasm: cross-section difference has no single relocation on aarch64"),
         RValue::Const(_) => return,
     };
     relocs.push(Reloc {
