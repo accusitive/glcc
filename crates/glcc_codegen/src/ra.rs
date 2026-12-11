@@ -576,6 +576,77 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         }
     }
 
+    // The spare save slots reserved above are only borrowed by
+    // scratch reloads that run out of fixed scratch registers; most
+    // functions with any spill never touch them. Drop the unused
+    // ones (and remap the used ones down) so they don't inflate
+    // every spilling function's frame by 8 * 16 bytes.
+    if spare_count > 0 {
+        let base = spare_spill_base;
+        let mut used = vec![false; spare_count as usize];
+        let mut mark = |r: &Reg| {
+            if let Reg::Spill(s) = r
+                && *s >= base
+            {
+                used[(*s - base) as usize] = true;
+            }
+        };
+        for block in &f.blocks {
+            for inst in &block.insts {
+                for op in &inst.ops {
+                    match op {
+                        Operand::Reg(r) | Operand::FixedReg(r, _) => mark(r),
+                        Operand::Mem(m) => {
+                            for r in [m.base, m.index] {
+                                if let Some(r) = &r {
+                                    mark(r);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut remap = vec![0u32; spare_count as usize];
+        let mut next = base;
+        for (i, u) in used.iter().enumerate() {
+            if *u {
+                remap[i] = next;
+                next += 1;
+            }
+        }
+        let kept = (next - base) as usize;
+        if kept < spare_count as usize {
+            let mut rewrite = |r: &mut Reg| {
+                if let Reg::Spill(s) = r
+                    && *s >= base
+                {
+                    *s = remap[(*s - base) as usize];
+                }
+            };
+            for block in &mut f.blocks {
+                for inst in &mut block.insts {
+                    for op in &mut inst.ops {
+                        match op {
+                            Operand::Reg(r) | Operand::FixedReg(r, _) => rewrite(r),
+                            Operand::Mem(m) => {
+                                if let Some(r) = &mut m.base {
+                                    rewrite(r);
+                                }
+                                if let Some(r) = &mut m.index {
+                                    rewrite(r);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            f.frame.slots.truncate(f.frame.spill_start as usize + base as usize + kept);
+        }
+    }
+
     if std::env::var_os("GLCC_NATIVE_TRACE").is_some() {
         eprintln!("TRACE: spillslots {} = {}", f.name, out.num_spillslots);
     }
