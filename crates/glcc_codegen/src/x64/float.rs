@@ -21,6 +21,21 @@ fn is_f80(mir: &Function, v: Value) -> bool {
     matches!(mir.values[v].ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F80))
 }
 
+/// A RIP-relative memory operand naming a float-pool entry.
+fn pool_mem(name: &'static str) -> MemOperand {
+    MemOperand {
+        base: None,
+        index: None,
+        scale: 0,
+        disp: 0,
+        sym: Some(SymOperand {
+            target: SymTarget::Named(name),
+            reloc: crate::machine::RelocKind::PcRel32,
+            addend: 0,
+        }),
+    }
+}
+
 fn slot_mem(slot: u32) -> MemOperand {
     MemOperand {
         base: Some(Reg::FI(slot)),
@@ -151,21 +166,7 @@ pub(super) fn fneg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         sel.emit(MInst::new(
             op_id(op),
             crate::machine::Width::W32,
-            smallvec::smallvec![
-                Operand::Reg(Reg::V(dst)),
-                Operand::Reg(Reg::V(src)),
-                Operand::Mem(crate::machine::MemOperand {
-                    base: None,
-                    index: None,
-                    scale: 0,
-                    disp: 0,
-                    sym: Some(crate::machine::SymOperand {
-                        target: crate::machine::SymTarget::Named(name),
-                        reloc: crate::machine::RelocKind::PcRel32,
-                        addend: 0,
-                    }),
-                }),
-            ],
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Mem(pool_mem(name))],
         ));
         return true;
     }
@@ -189,6 +190,55 @@ pub(super) fn fneg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(neg0)), Operand::Reg(Reg::V(src))],
     ));
     true
+}
+
+/// Unsigned float-to-int. There is no unsigned cvtt on x86-64, and the
+/// signed one returns the indefinite 0x8000... for inputs >= 2^63.
+/// For 32-bit destinations a 64-bit signed convert is exact over the
+/// whole valid range (< 2^32), so convert wide and truncate. For
+/// 64-bit destinations, branchlessly select: convert directly, and
+/// also convert `x - 2^63` (exact by Sterbenz for x >= 2^63, where
+/// the direct convert is the indefinite value with its sign bit set);
+/// when the direct result is negative, take the biased result with
+/// its sign bit set by the OR. The 2^63 bias rides the float pool.
+pub(super) fn uf_to_i(sel: &mut FuncSel, dst: VReg, src: VReg, f64src: bool, dst_bits: u32) {
+    let cvt = if f64src { Op::CvtSD2si } else { Op::CvtSS2si };
+    if dst_bits <= 32 {
+        let c = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(cvt), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(c)), Operand::Reg(Reg::V(src))]));
+        sel.emit(MInst::new(crate::machine::OpId::MOVE, Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(c))]));
+        return;
+    }
+    let bias_bits = if f64src { 0x43E0_0000_0000_0000 } else { 0x5F00_0000 };
+    let bias = sel
+        .float_pool
+        .get(&(bias_bits, f64src))
+        .copied()
+        .expect("glcc native backend: conversion bias missing from the float pool");
+    let direct = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(cvt), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(direct)), Operand::Reg(Reg::V(src))]));
+    let mask = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::SarI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(mask)), Operand::Reg(Reg::V(direct)), Operand::Imm(63)]));
+    let t = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
+    let sub = if f64src { Op::SubSD } else { Op::SubSS };
+    sel.emit(MInst::new(
+        op_id(sub),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(src)), Operand::Mem(pool_mem(bias))],
+    ));
+    let biased = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(cvt), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(biased)), Operand::Reg(Reg::V(t))]));
+    let masked = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::AndRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(masked)), Operand::Reg(Reg::V(biased)), Operand::Reg(Reg::V(mask))],
+    ));
+    sel.emit(MInst::new(
+        op_id(Op::OrRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(masked)), Operand::Reg(Reg::V(direct))],
+    ));
 }
 
 /// `FAdd`/`FSub`/`FMul`/`FDiv` on F80/F128. F128 rides the vendored

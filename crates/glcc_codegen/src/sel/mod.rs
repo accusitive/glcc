@@ -181,6 +181,10 @@ pub fn float_pool_entries(module: &glcc_mir::Module) -> Vec<(String, Vec<u8>)> {
     mask16(0x8000_0000_0000_0000, true, &mut seen);
     mask16(0x7FFF_FFFF, false, &mut seen);
     mask16(0x7FFF_FFFF_FFFF_FFFF, true, &mut seen);
+    // 2^63 biases for the unsigned float->int conversion sequence
+    // (convert x - 2^63 and select it when x >= 2^63).
+    add(0x43E0_0000_0000_0000, true, &mut seen);
+    add(0x5F00_0000, false, &mut seen);
     for func in module.funcs.iter() {
         for (v, _) in func.values.iter_enumerated() {
             let data = &func.values[v];

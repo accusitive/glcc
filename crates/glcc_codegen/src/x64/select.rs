@@ -8,7 +8,7 @@ use super::arith::{divide, mulh};
 use super::asm::select_asm;
 use super::call::call;
 use super::cond::{emit_icmp, icc, select_cc};
-use super::float::{fcmp, fneg, load_float, store_float, wide_float_binop, wide_float_conv, wide_float_fcmp, wide_float_unop, widen_sse};
+use super::float::{fcmp, fneg, load_float, store_float, uf_to_i, wide_float_binop, wide_float_conv, wide_float_fcmp, wide_float_unop, widen_sse};
 use super::mem::{addr, copy_bytes, gep, mem_intrinsic};
 use super::regs;
 use super::tables::{Op, op_id};
@@ -743,8 +743,12 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 return wide_float_conv(sel, mir, inst);
             }
             let (dst, src) = (result_vreg(sel, mir, inst), single_operand(sel, mir, inst));
-            let op = if is_f64(mir, single_value(mir, inst)) { Op::CvtSD2si } else { Op::CvtSS2si };
             let dst_bits = scalar_bits_of(mir, mir.insts[inst].result.expect("cast has a result"));
+            if matches!(kind, InstKind::UFtoI(_)) {
+                uf_to_i(sel, dst, src, is_f64(mir, single_value(mir, inst)), dst_bits);
+                return true;
+            }
+            let op = if is_f64(mir, single_value(mir, inst)) { Op::CvtSD2si } else { Op::CvtSS2si };
             let w = if dst_bits <= 32 { Width::W32 } else { Width::W64 };
             sel.emit(MInst::new(op_id(op), w, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
             true
