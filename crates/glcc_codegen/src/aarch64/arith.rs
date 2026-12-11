@@ -19,21 +19,23 @@ pub(super) fn alu(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let rhs_const = const_of(mir, b);
     match &kind {
         InstKind::Add(..) => {
-            if let Some(c) = rhs_const.filter(|c| (0..=4095).contains(c)) {
-                return imm_op(sel, mir, op_id(Op::AddI), width, dst, a, c);
-            }
-            if let Some(c) = rhs_const.filter(|c| (-4095..=-1).contains(c)) {
-                return imm_op(sel, mir, op_id(Op::SubI), width, dst, a, -c);
+            if rhs_const.is_some_and(|c| imm_add_seq(sel, mir, width, dst, a, c)) {
+                return;
             }
             rr(sel, mir, op_id(Op::AddRR), width, dst, a, b)
         }
         InstKind::Sub(..) => {
-            if let Some(c) = rhs_const.filter(|c| (0..=4095).contains(c)) {
-                return imm_op(sel, mir, op_id(Op::SubI), width, dst, a, c);
+            if rhs_const.is_some_and(|c| c.checked_neg().is_some_and(|neg| imm_add_seq(sel, mir, width, dst, a, neg))) {
+                return;
             }
             rr(sel, mir, op_id(Op::SubRR), width, dst, a, b)
         }
         InstKind::Mul(..) => {
+            if let Some(c) = rhs_const.filter(|c| matches!(c.unsigned_abs(), 3 | 5 | 6 | 7 | 9 | 10)) {
+                let av = sel.value_vreg(mir, a);
+                mul_small_const(sel, width, dst, av, c);
+                return;
+            }
             if let Some(c) = rhs_const.filter(|c| (0..=4095).contains(c)) {
                 let av = sel.value_vreg(mir, a);
                 sel.emit(MInst::new(
@@ -45,13 +47,70 @@ pub(super) fn alu(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             }
             rr(sel, mir, op_id(Op::MulRR), width, dst, a, b)
         }
-        // Logic ops have no cheap immediate encoding (bitmask
-        // immediates need a mask search): constants materialize into
-        // registers.
-        InstKind::And(..) => rr(sel, mir, op_id(Op::AndRR), width, dst, a, b),
-        InstKind::Or(..) => rr(sel, mir, op_id(Op::OrRR), width, dst, a, b),
-        InstKind::Xor(..) => rr(sel, mir, op_id(Op::EorRR), width, dst, a, b),
+        // Logic immediates when the constant is a bitmask immediate.
+        InstKind::And(..) => {
+            if let Some(c) = rhs_const.filter(|&c| super::enc::logical_imm(c as u64, width).is_some()) {
+                let av = sel.value_vreg(mir, a);
+                sel.emit(MInst::new(op_id(Op::AndI), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Imm(c)]));
+                return;
+            }
+            rr(sel, mir, op_id(Op::AndRR), width, dst, a, b)
+        }
+        InstKind::Or(..) => {
+            if let Some(c) = rhs_const.filter(|&c| super::enc::logical_imm(c as u64, width).is_some()) {
+                let av = sel.value_vreg(mir, a);
+                sel.emit(MInst::new(op_id(Op::OrI), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Imm(c)]));
+                return;
+            }
+            rr(sel, mir, op_id(Op::OrRR), width, dst, a, b)
+        }
+        InstKind::Xor(..) => {
+            if let Some(c) = rhs_const.filter(|&c| super::enc::logical_imm(c as u64, width).is_some()) {
+                let av = sel.value_vreg(mir, a);
+                sel.emit(MInst::new(op_id(Op::EorI), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Imm(c)]));
+                return;
+            }
+            rr(sel, mir, op_id(Op::EorRR), width, dst, a, b)
+        }
         _ => unreachable!(),
+    }
+}
+
+/// `av * c` for the small constants a shifted-register add reaches
+/// in one or two instructions, negated forms via a final `neg`.
+fn mul_small_const(sel: &mut FuncSel, width: Width, dst: crate::machine::VReg, av: crate::machine::VReg, c: i64) {
+    fn emit(sel: &mut FuncSel, op: Op, width: Width, _dst: crate::machine::VReg, ops: smallvec::SmallVec<[Operand; 4]>) {
+        sel.emit(MInst::new(op_id(op), width, ops));
+    }
+    fn mag_into(sel: &mut FuncSel, width: Width, dst: crate::machine::VReg, av: crate::machine::VReg, mag: u64) {
+        match mag {
+            3 => emit(sel, Op::AddLsl, width, dst, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(av)), Operand::Imm(1)]),
+            5 => emit(sel, Op::AddLsl, width, dst, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(av)), Operand::Imm(2)]),
+            9 => emit(sel, Op::AddLsl, width, dst, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(av)), Operand::Imm(3)]),
+            6 => {
+                let t = sel.alloc_vreg();
+                emit(sel, Op::AddLsl, width, t, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(av)), Operand::Imm(1)]);
+                emit(sel, Op::AddRR, width, dst, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(t))]);
+            }
+            10 => {
+                let t = sel.alloc_vreg();
+                emit(sel, Op::AddLsl, width, t, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(av)), Operand::Imm(2)]);
+                emit(sel, Op::AddRR, width, dst, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(t))]);
+            }
+            _ => {
+                debug_assert_eq!(mag, 7);
+                let t = sel.alloc_vreg();
+                emit(sel, Op::AddLsl, width, t, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(av)), Operand::Imm(3)]);
+                emit(sel, Op::SubRR, width, dst, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(av))]);
+            }
+        }
+    }
+    if c < 0 {
+        let t = sel.alloc_vreg();
+        mag_into(sel, width, t, av, c.unsigned_abs());
+        emit(sel, Op::Neg, width, dst, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(t))]);
+    } else {
+        mag_into(sel, width, dst, av, c.unsigned_abs());
     }
 }
 
@@ -62,6 +121,36 @@ fn imm_op(sel: &mut FuncSel, mir: &Function, op: OpId, width: Width, dst: crate:
         width,
         smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Imm(c)],
     ));
+}
+
+/// `a + delta` through add/sub-immediate forms: one instruction for
+/// imm12 and shifted-imm12 (`#1, lsl #12`) magnitudes, two for
+/// anything below 2^24 (low imm12 plus the shifted high part).
+/// Wider constants fall back to the register form.
+fn imm_add_seq(sel: &mut FuncSel, mir: &Function, width: Width, dst: crate::machine::VReg, a: Value, delta: i64) -> bool {
+    let op = op_id(if delta < 0 { Op::SubI } else { Op::AddI });
+    let mag = delta.unsigned_abs();
+    if mag <= 4095 {
+        imm_op(sel, mir, op, width, dst, a, mag as i64);
+        return true;
+    }
+    if mag % 4096 == 0 && mag / 4096 <= 4095 {
+        imm_op(sel, mir, op, width, dst, a, mag as i64);
+        return true;
+    }
+    if mag < (1 << 24) {
+        let (lo, hi) = ((mag & 4095) as i64, (mag >> 12) as i64);
+        if lo == 0 {
+            imm_op(sel, mir, op, width, dst, a, (hi << 12) as i64);
+            return true;
+        }
+        let tmp = sel.alloc_vreg();
+        imm_op(sel, mir, op, width, tmp, a, lo);
+        let tv = tmp;
+        sel.emit(MInst::new(op, width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(tv)), Operand::Imm(hi << 12)]));
+        return true;
+    }
+    false
 }
 
 pub(super) fn rr(sel: &mut FuncSel, mir: &Function, op: OpId, width: Width, dst: crate::machine::VReg, a: Value, b: Value) {
@@ -95,12 +184,16 @@ pub(super) fn shift(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         InstKind::AShr(..) => (Op::AsrRR, Op::AsrI),
         _ => unreachable!(),
     };
-    // Right shifts interpret the value: narrow widths canonicalize
-    // first (asr sign-extends; lsl's count may also be narrow but the
-    // shifted value is what canonicalization protects).
+    // Right shifts interpret the whole value register, so narrow
+    // values canonicalize first (asr sign-extends); left shifts
+    // only read the low bits. A constant count is checked before
+    // anything is materialized for it.
     let signed = matches!(&kind, InstKind::AShr(..));
-    let a2 = canonicalize(sel, mir, a, signed);
-    let b2 = canonicalize(sel, mir, b, false);
+    let a2 = if matches!(&kind, InstKind::Shl(..)) {
+        sel.value_vreg(mir, a)
+    } else {
+        canonicalize(sel, mir, a, signed)
+    };
     if let Some(c) = const_of(mir, b).filter(|c| (0..=63).contains(c)) {
         sel.emit(MInst::new(
             op_id(i_op),
@@ -109,6 +202,7 @@ pub(super) fn shift(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         ));
         return;
     }
+    let b2 = canonicalize(sel, mir, b, false);
     sel.emit(MInst::new(
         op_id(rr_op),
         width,
@@ -226,6 +320,66 @@ pub(super) fn count_zeros(sel: &mut FuncSel, mir: &Function, inst: Inst, leading
         result_width(mir, inst),
         smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(counted))],
     ));
+}
+
+/// Population count by SWAR parallel-bit summation (the NEON
+/// `cnt`/`uaddlv` pair is not encodable through this backend's
+/// tables yet): pairwise sums collapse each field to a byte count,
+/// one multiply gathers the bytes, and the top byte is shifted down.
+pub(super) fn popcount(sel: &mut FuncSel, mir: &Function, inst: Inst) {
+    let src = single_value(mir, inst);
+    let dst = result_vreg(sel, mir, inst);
+    let bits = scalar_bits_of(mir, src);
+    let (width, reg_bits, x) = if bits <= 32 {
+        (Width::W32, 32, canonicalize(sel, mir, src, false))
+    } else {
+        (Width::W64, 64, sel.value_vreg(mir, src))
+    };
+    let const_reg = |sel: &mut FuncSel, value: i64| {
+        let r = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::Const64), width, smallvec::smallvec![Operand::Reg(Reg::V(r)), Operand::Imm(value)]));
+        r
+    };
+    let rr = |sel: &mut FuncSel, op: Op, a: crate::machine::VReg, b: crate::machine::VReg| {
+        let r = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(r)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
+        r
+    };
+    let shr = |sel: &mut FuncSel, a: crate::machine::VReg, n: i64| {
+        let r = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::LshrI), width, smallvec::smallvec![Operand::Reg(Reg::V(r)), Operand::Reg(Reg::V(a)), Operand::Imm(n)]));
+        r
+    };
+    let rep = |byte: u64, reg_bits: u32| -> i64 {
+        let mut m: u64 = 0;
+        let mut i = 0;
+        while i < reg_bits / 8 {
+            m |= byte << (8 * i);
+            i += 1;
+        }
+        m as i64
+    };
+    // x -= (x >> 1) & 0101...
+    let t = shr(sel, x, 1);
+    let m = const_reg(sel, rep(0x55, reg_bits));
+    let a = rr(sel, Op::AndRR, t, m);
+    let x = rr(sel, Op::SubRR, x, a);
+    // x = (x & 0011...) + ((x >> 2) & 0011...)
+    let t = shr(sel, x, 2);
+    let m = const_reg(sel, rep(0x33, reg_bits));
+    let a = rr(sel, Op::AndRR, t, m);
+    let b = rr(sel, Op::AndRR, x, m);
+    let x = rr(sel, Op::AddRR, b, a);
+    // x = (x + (x >> 4)) & 00001111...
+    let t = shr(sel, x, 4);
+    let a = rr(sel, Op::AddRR, x, t);
+    let m = const_reg(sel, rep(0x0F, reg_bits));
+    let x = rr(sel, Op::AndRR, a, m);
+    // Gather the byte counts to the top and shift them down.
+    let m = const_reg(sel, rep(0x01, reg_bits));
+    let x = rr(sel, Op::MulRR, x, m);
+    let counted = shr(sel, x, i64::from(reg_bits - 8));
+    sel.emit(MInst::new(op_id(Op::MovRR), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(counted))]));
 }
 
 /// Widening multiply high half: `smulh`/`umulh` write the high 64 bits

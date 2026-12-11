@@ -364,6 +364,230 @@ b0:
     assert!(asm.contains("add "), "expected an add instruction:\n{asm}");
 }
 
+/// A variable shift count is entered in %rsi and must be moved to
+/// %rcx: the count slot is pinned by the opcode table, so post-RA
+/// copy forwarding must not rename it back to the entry register
+/// (the encoder hardcodes %cl and would read garbage).
+/// A compare materialized as a value (`icmp` -> `zext` -> `sext`)
+/// must not pay a `setcc` plus a zero-extend plus a sign-extend:
+/// zero the destination, compare, and `setcc` into the cleared byte.
+#[test]
+fn compare_as_value_fuses_into_its_extension() {
+    let asm = listing(
+        r#"
+.func @bval sig=(i32, i32) -> i64
+.params %0:i32, %1:i32
+b0:
+  %2:bool = icmp.slt %0, %1
+  %3:i32 = zext %2
+  %4:i64 = sext %3
+  ret %4
+"#,
+    );
+    assert!(!asm.contains("movzx"), "no zero-extend after the fused setcc:\n{asm}");
+    assert!(!asm.contains("movsx"), "sign-extending 0/1 is the identity:\n{asm}");
+    assert!(asm.contains("setcc"), "expected a setcc:\n{asm}");
+    assert!(asm.contains("xor"), "expected the zeroing xor:\n{asm}");
+}
+
+/// Comparing against zero uses `test r, r` for ordered predicates
+/// too, not only equality: the flag results are identical.
+#[test]
+fn compare_against_zero_uses_test_for_all_predicates() {
+    let asm = listing(
+        r#"
+.func @gt0 sig=(i64) -> i64
+.params %0:i64
+b0:
+  %1:bool = icmp.sgt %0, 0
+  brif %1 b1 b2
+b1:
+  ret 1
+b2:
+  ret 0
+"#,
+    );
+    assert!(asm.contains("test"), "expected a test against zero:\n{asm}");
+    assert!(!asm.contains("cmp "), "no cmp-immediate against zero:\n{asm}");
+}
+
+/// `x*3` is one scaled `lea`, richer constants a `lea` plus one
+/// add/sub; none of them is an `imul` (one cycle vs three).
+#[test]
+fn small_constant_multiplies_become_lea_sequences() {
+    let one = |k: i64| {
+        listing(&format!(
+            r#"
+.func @mulc sig=(i64) -> i64
+.params %0:i64
+b0:
+  %1:i64 = mul %0, {k}
+  ret %1
+"#
+        ))
+    };
+    let mul3 = one(3);
+    assert!(mul3.contains("lea "), "x*3 should be a lea:\n{mul3}");
+    assert!(mul3.contains("*2)"), "x*3 leas (x,x,2):\n{mul3}");
+    assert!(!mul3.contains("imul"), "x*3 must not imul:\n{mul3}");
+    let mul9 = one(9);
+    assert!(mul9.contains("*8)"), "x*9 leas (x,x,8):\n{mul9}");
+    assert!(!mul9.contains("imul"), "x*9 must not imul:\n{mul9}");
+    let mul10 = one(10);
+    assert!(mul10.contains("lea ") && mul10.contains("add "), "x*10 is lea+add:\n{mul10}");
+    assert!(!mul10.contains("imul"), "x*10 must not imul:\n{mul10}");
+    let mul7 = one(7);
+    assert!(mul7.contains("lea ") && mul7.contains("sub "), "x*7 is lea+sub:\n{mul7}");
+    assert!(!mul7.contains("imul"), "x*7 must not imul:\n{mul7}");
+    let mul11 = one(11);
+    assert!(mul11.contains("imul"), "x*11 stays an imul:\n{mul11}");
+}
+
+/// A 32-bit divide runs at 32 bits (`cdq` + `idiv %e`), not through
+/// the 64-bit widening detour (`movslq` operands, `cqo`, `idiv %r`).
+#[test]
+fn narrow_divide_selects_cdq() {
+    let asm = listing(
+        r#"
+.func @idiv32 sig=(i32, i32) -> i32
+.params %0:i32, %1:i32
+b0:
+  %2:i32 = sdiv %0, %1
+  ret %2
+"#,
+    );
+    assert!(asm.contains("cdq"), "expected a cdq:\n{asm}");
+    assert!(!asm.contains("cqo"), "no 64-bit widening:\n{asm}");
+    assert!(!asm.contains("movslq"), "no operand widening:\n{asm}");
+}
+
+/// A load feeding the *left* operand of a commutative add folds
+/// into the add's memory operand after an operand swap: the
+/// destination ties to the right operand instead.
+#[test]
+fn load_feeding_left_operand_folds_after_swap() {
+    let asm = listing(
+        r#"
+.func @addlhs sig=(ptr(i32), i32) -> i32
+.params %0:ptr(i32), %1:i32
+b0:
+  %2:i32 = load %0
+  %3:i32 = add %2, %1
+  ret %3
+"#,
+    );
+    assert!(!asm.contains("load "), "load should fold into the add:\n{asm}");
+    let add = asm.lines().find(|l| l.contains("add ")).expect("an add");
+    assert!(add.contains("(%"), "add should read its operand from memory:\n{asm}");
+}
+
+/// A load feeding the left side of a register compare compares
+/// straight from memory (operands swapped, predicate flipped).
+#[test]
+fn load_feeding_compare_left_folds_into_cmp() {
+    let asm = listing(
+        r#"
+.func @cmplhs sig=(ptr(i32), i32) -> i32
+.params %0:ptr(i32), %1:i32
+b0:
+  %2:i32 = load %0
+  %3:bool = icmp.slt %2, %1
+  %4:i32 = zext %3
+  ret %4
+"#,
+    );
+    assert!(!asm.contains("load "), "load should fold into the cmp:\n{asm}");
+    let cmp = asm.lines().find(|l| l.contains("cmp ")).expect("a cmp");
+    assert!(cmp.contains("(%"), "cmp should read its operand from memory:\n{asm}");
+}
+
+/// `a<b ? a : b` on doubles is one `minsd` (the fused fcmp emits
+/// nothing of its own); an ordered fcmp materialized as a value is
+/// a single `setcc` with swapped `ucomisd` operands.
+#[test]
+fn float_min_selects_minsd_and_ordered_fcmp_is_one_setcc() {
+    let asm = listing(
+        r#"
+.func @fmn sig=(f64, f64) -> f64
+.params %0:f64, %1:f64
+b0:
+  %2:bool = fcmp.lt %0, %1
+  %3:f64 = select %2, %0, %1
+  ret %3
+"#,
+    );
+    assert!(asm.contains("min.sd"), "expected a minsd:\n{asm}");
+    assert!(!asm.contains("ucomis"), "the fused fcmp must not materialize:\n{asm}");
+    assert!(!asm.contains("cmov"), "no bitcast cmov path:\n{asm}");
+
+    let asm = listing(
+        r#"
+.func @flt sig=(f64, f64) -> i32
+.params %0:f64, %1:f64
+b0:
+  %2:bool = fcmp.lt %0, %1
+  %3:i32 = zext %2
+  ret %3
+"#,
+    );
+    assert_eq!(asm.matches("setcc").count(), 1, "ordered fcmp is one setcc:\n{asm}");
+    assert!(!asm.contains("setnp"), "no parity fixup setcc:\n{asm}");
+}
+
+/// Rotate idioms collapse to one `rol`: constant counts summing to
+/// the width, and the variable chain `n&31` / `(32-(n&31))&31`.
+#[test]
+fn rotate_idioms_become_rol() {
+    let asm = listing(
+        r#"
+.func @rc sig=(i32) -> i32
+.params %0:i32
+b0:
+  %1:i32 = shl %0, 7
+  %2:i32 = lshr %0, 25
+  %3:i32 = or %1, %2
+  ret %3
+"#,
+    );
+    assert!(asm.contains("rol"), "expected a rol:\n{asm}");
+    assert!(!asm.contains("shl") && !asm.contains("shr"), "shifts should be gone:\n{asm}");
+
+    let asm = listing(
+        r#"
+.func @rv sig=(i32, i32) -> i32
+.params %0:i32, %1:i32
+b0:
+  %2:i32 = and %1, 31
+  %3:i32 = sub 32, %2
+  %4:i32 = and %3, 31
+  %5:i32 = shl %0, %2
+  %6:i32 = lshr %0, %4
+  %7:i32 = or %5, %6
+  ret %7
+"#,
+    );
+    assert!(asm.contains("rol.cl"), "expected a rol by cl:\n{asm}");
+    assert!(!asm.contains("shl.cl") && !asm.contains("shr.cl"), "shift pair should be gone:\n{asm}");
+}
+
+#[test]
+fn variable_shift_count_lands_in_rcx() {
+    for op in ["shl", "lshr", "ashr"] {
+        let asm = listing(&format!(
+            r#"
+.func @shiftvar sig=(i64, i64) -> i64
+.params %0:i64, %1:i64
+b0:
+  %2:i64 = {op} %0, %1
+  ret %2
+"#
+        ));
+        let shift = asm.lines().find(|l| l.contains(".cl ")).expect("a shift by cl");
+        assert!(shift.contains("rcx"), "shift count must be in rcx:\n{asm}");
+        assert!(asm.contains("mov rcx, rsi"), "entry count must move to rcx:\n{asm}");
+    }
+}
+
 #[test]
 fn call_argument_reads_the_incoming_register_directly() {
     let asm = listing(

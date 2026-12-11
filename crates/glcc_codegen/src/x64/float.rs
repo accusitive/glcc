@@ -447,11 +447,32 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let InstKind::Fcmp { pred, .. } = mir.insts[inst].kind else { unreachable!() };
     let mut ops: Vec<Value> = Vec::new();
     mir.insts[inst].kind.for_each_operand(&mut |v| ops.push(v));
-    let (a, b) = (ops[0], ops[1]);
-    let op = if is_f64(mir, a) { Op::UcomisD } else { Op::UcomisS };
-    let a = sel.value_vreg(mir, a);
-    let b = sel.value_vreg(mir, b);
-    sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
+    let (a_val, b_val) = (ops[0], ops[1]);
+    let op = if is_f64(mir, a_val) { Op::UcomisD } else { Op::UcomisS };
+    // Ordered predicates are one `setcc` when the operand order
+    // makes the unordered flags (CF=ZF=PF=1) read false: `a<b` is
+    // `b>a` (`seta`), `a<=b` is `b>=a` (`setae`), and dually for
+    // `>`/`>=` unswapped. Equality needs the pair form below.
+    if let Some(cc) = match pred {
+        glcc_mir::FcmpPred::Lt | glcc_mir::FcmpPred::Gt => Some(0x7),
+        glcc_mir::FcmpPred::Le | glcc_mir::FcmpPred::Ge => Some(0x3),
+        _ => None,
+    } {
+        let (x, y) = if matches!(pred, glcc_mir::FcmpPred::Lt | glcc_mir::FcmpPred::Le) {
+            (b_val, a_val)
+        } else {
+            (a_val, b_val)
+        };
+        let x = sel.value_vreg(mir, x);
+        let y = sel.value_vreg(mir, y);
+        sel.emit(MInst::new(op_id(op), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(x)), Operand::Reg(Reg::V(y))]));
+        let dst = result_vreg(sel, mir, inst);
+        sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc as i64)]));
+        return;
+    }
+    let a = sel.value_vreg(mir, a_val);
+    let b = sel.value_vreg(mir, b_val);
+    sel.emit(MInst::new(op_id(op), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
     let dst = result_vreg(sel, mir, inst);
     let (cc1, cc2): (u8, u8) = match pred {
         glcc_mir::FcmpPred::Eq => (0x4, 0xB),      // e & np
@@ -491,6 +512,27 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     ));
 }
 
+/// Emit an ordered `fcmp` for a fused branch/select and return the
+/// single condition code that reads it (see `fcmp` for the operand
+/// swing that makes the unordered flags read false).
+pub(super) fn fcmp_cc(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::FcmpPred) -> u8 {
+    let mut ops: Vec<Value> = Vec::new();
+    mir.insts[inst].kind.for_each_operand(&mut |v| ops.push(v));
+    let (a_val, b_val) = (ops[0], ops[1]);
+    let op = if is_f64(mir, a_val) { Op::UcomisD } else { Op::UcomisS };
+    let (x_val, y_val, cc) = match pred {
+        glcc_mir::FcmpPred::Lt => (b_val, a_val, 0x7),
+        glcc_mir::FcmpPred::Le => (b_val, a_val, 0x3),
+        glcc_mir::FcmpPred::Gt => (a_val, b_val, 0x7),
+        glcc_mir::FcmpPred::Ge => (a_val, b_val, 0x3),
+        _ => unreachable!("fcmp_cc on unordered-capable predicate"),
+    };
+    let x = sel.value_vreg(mir, x_val);
+    let y = sel.value_vreg(mir, y_val);
+    sel.emit(MInst::new(op_id(op), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(x)), Operand::Reg(Reg::V(y))]));
+    cc
+}
+
 pub(super) fn load_float(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let InstKind::Load { addr, .. } = mir.insts[inst].kind else { unreachable!() };
     let dst = result_vreg(sel, mir, inst);
@@ -503,7 +545,8 @@ pub(super) fn load_float(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         Op::MovssL
     };
     let mem = sel.mem_of(mir, addr);
-    sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+    let width = if matches!(op, Op::MovssL) { Width::W32 } else { Width::W64 };
+    sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
 }
 
 pub(super) fn store_float(sel: &mut FuncSel, mir: &Function, addr: Value, val: Value) {
@@ -516,5 +559,6 @@ pub(super) fn store_float(sel: &mut FuncSel, mir: &Function, addr: Value, val: V
     };
     let v = sel.value_vreg(mir, val);
     let mem = sel.mem_of(mir, addr);
-    sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(mem)]));
+    let width = if matches!(op, Op::MovssS) { Width::W32 } else { Width::W64 };
+    sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(mem)]));
 }

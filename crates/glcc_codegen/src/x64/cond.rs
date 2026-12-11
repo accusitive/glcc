@@ -1,7 +1,7 @@
 use glcc_mir::{Def, Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, Operand, Reg, VReg, Width};
-use crate::sel::{FuncSel, cmp_operands as neutral_cmp_operands, const_int, value_width};
+use crate::sel::{FuncSel, cmp_operands as neutral_cmp_operands, const_int, swap_pred, value_width};
 
 use super::tables::{Op, op_id};
 
@@ -38,19 +38,41 @@ fn cmp_rhs(sel: &mut FuncSel, mir: &Function, v: Value) -> Rhs {
 
 /// Emit the flags-setting compare for an `Icmp` and return the
 /// condition code. A constant right operand uses the immediate form;
-/// comparing against zero uses `test` for equality/inequality.
+/// comparing against zero uses `test r, r` for every predicate: it
+/// sets SF/ZF identically to `cmp r, 0` and clears OF/CF the same way.
 pub(super) fn emit_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::IcmpPred) -> u8 {
     let (pred, lhs, rhs) = neutral_cmp_operands(mir, inst, pred);
     let width = icmp_width(mir, inst);
-    let a = sel.value_vreg(mir, lhs);
+    // A fused load on the left compares straight from memory with
+    // the operands (and predicate) swapped; its definition was
+    // skipped, so its vreg must never be materialized here.
+    let fused_load_addr = if sel.is_fused(lhs) {
+        match mir.values[lhs].def {
+            Def::Inst(li) => match mir.insts[li].kind {
+                InstKind::Load { addr, .. } => Some(addr),
+                _ => None,
+            },
+            _ => None,
+        }
+    } else {
+        None
+    };
     match cmp_rhs(sel, mir, rhs) {
-        Rhs::Imm(0) if matches!(pred, glcc_mir::IcmpPred::Eq | glcc_mir::IcmpPred::Ne) => {
+        Rhs::Reg(b) if fused_load_addr.is_some() => {
+            let mem = sel.mem_of(mir, fused_load_addr.expect("checked above"));
+            sel.emit(MInst::new(op_id(Op::CmpRR), width, smallvec::smallvec![Operand::Reg(Reg::V(b)), Operand::Mem(mem)]));
+            return icc(swap_pred(pred));
+        }
+        Rhs::Imm(0) => {
+            let a = sel.value_vreg(mir, lhs);
             sel.emit(MInst::new(op_id(Op::TestRR), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(a))]));
         }
         Rhs::Imm(imm) => {
+            let a = sel.value_vreg(mir, lhs);
             sel.emit(MInst::new(op_id(Op::CmpI), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Imm(imm)]));
         }
         Rhs::Reg(b) => {
+            let a = sel.value_vreg(mir, lhs);
             sel.emit(MInst::new(op_id(Op::CmpRR), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
         }
     }
@@ -66,6 +88,12 @@ pub(super) fn select_cc(sel: &mut FuncSel, mir: &Function, cond: Value) -> u8 {
         && sel.is_fused(cond)
     {
         return emit_icmp(sel, mir, cmp_inst, pred);
+    }
+    if let Def::Inst(cmp_inst) = mir.values[cond].def
+        && let InstKind::Fcmp { pred, .. } = mir.insts[cmp_inst].kind
+        && sel.is_fused(cond)
+    {
+        return super::float::fcmp_cc(sel, mir, cmp_inst, pred);
     }
     let vr = sel.value_vreg(mir, cond);
     sel.emit(MInst::new(

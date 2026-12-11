@@ -154,9 +154,27 @@ pub enum Op {
     /// replacement, mem]; the memory operand is a plain register
     /// base (exclusives have no offset or index forms).
     Cas,
+    /// Sign-extending load (`ldrsb`/`ldrsh`/`ldrsw`): slots
+    /// [def, mem, imm]; the imm selects the 64-bit (1) or 32-bit (0)
+    /// destination form, the instruction width is the access size.
+    LoadS,
+    /// Shifted-register add/sub: `add dst, a, b, lsl #imm`.
+    AddLsl,
+    SubLsl,
+    /// Compare-and-add immediate (`cmn a, #imm`): flags of `a + imm`.
+    CmnI,
+    /// Logical-immediate ops: the imm operand carries the raw
+    /// constant; the encoder derives the bitmask encoding.
+    AndI,
+    OrI,
+    EorI,
+    TstI,
+    /// Conditional neg/increment: `csneg`/`csinc dst, a, b, cc`.
+    Cneg,
+    Csinc,
 }
 
-pub const OP_COUNT: u32 = Op::Cas as u32 + 1;
+pub const OP_COUNT: u32 = Op::Csinc as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -361,6 +379,16 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
             "cas",
             vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), reg(false, Constraint::Reg), mem_slot()],
         ), // Cas
+        plain("loads", vec![reg(true, Constraint::Reg), mem_slot(), imm(Constraint::Any)]),                          // LoadS
+        plain("add.lsl", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), reg(false, Constraint::Reg), imm(Constraint::Any)]), // AddLsl
+        plain("sub.lsl", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), reg(false, Constraint::Reg), imm(Constraint::Any)]), // SubLsl
+        plain("cmn.i", vec![reg(false, Constraint::Reg), imm(Constraint::ImmRange(0, 4095))]),                             // CmnI
+        plain("and.i", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), imm(Constraint::Any)]),             // AndI
+        plain("orr.i", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), imm(Constraint::Any)]),             // OrI
+        plain("eor.i", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), imm(Constraint::Any)]),             // EorI
+        plain("tst.i", vec![reg(false, Constraint::Reg), imm(Constraint::Any)]),                                          // TstI
+        plain("csneg", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), reg(false, Constraint::Reg), imm(Constraint::Any)]), // Cneg
+        plain("csinc", vec![reg(true, Constraint::Reg), reg(false, Constraint::Reg), reg(false, Constraint::Reg), imm(Constraint::Any)]), // Csinc
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }

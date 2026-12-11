@@ -1,7 +1,7 @@
 use glcc_mir::{Const, Def, Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, Operand, PReg, Reg, SymOperand, SymTarget, Width};
-use crate::sel::{FuncSel, result_vreg, result_width};
+use crate::sel::{FuncSel, result_vreg, result_width, scalar_bits_of, single_value};
 
 use super::helpers::{adjust_sp, canonicalize};
 use super::tables::{Op, op_id};
@@ -210,6 +210,77 @@ pub(super) fn divide(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     adjust_sp(sel, -112);
     sel.emit(call);
     adjust_sp(sel, 112);
+}
+
+fn const_reg(sel: &mut FuncSel, value: i64) -> crate::machine::VReg {
+    let dst = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::Const64), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(value)]));
+    dst
+}
+
+fn rr_vr(sel: &mut FuncSel, op: Op, dst: crate::machine::VReg, a: crate::machine::VReg, b: crate::machine::VReg) {
+    sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
+}
+
+/// Leading/trailing zero counts on the canonical 64-bit value.
+/// `clz` over-counts a zero-extended narrow value by `64 - bits`.
+/// `ctz` counts the low bit via `x & -x`: `63 - cntlzd(lowbit)`,
+/// with a sentinel bit above narrow values so zero counts `bits`;
+/// at 64 bits zero gives `63 - 64 = -1`, and `(p >>a 63) & 65`
+/// adds the missing 65 (wrapping to 64) exactly then.
+pub(super) fn count_zeros(sel: &mut FuncSel, mir: &Function, inst: Inst, leading: bool) {
+    let src = single_value(mir, inst);
+    let dst = result_vreg(sel, mir, inst);
+    let bits = scalar_bits_of(mir, src);
+    let src64 = canonicalize(sel, mir, src, false);
+    let counted = if leading {
+        let c = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::Cntlzd), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(c)), Operand::Reg(Reg::V(src64))]));
+        if bits < 64 {
+            let adjusted = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::SubI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(adjusted)), Operand::Reg(Reg::V(c)), Operand::Imm(i64::from(64 - bits))]));
+            adjusted
+        } else {
+            c
+        }
+    } else {
+        let marked = if bits < 64 {
+            let sentinel = const_reg(sel, 1i64 << bits);
+            let m = sel.alloc_vreg();
+            rr_vr(sel, Op::OrRR, m, src64, sentinel);
+            m
+        } else {
+            src64
+        };
+        let negated = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::Neg), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(negated)), Operand::Reg(Reg::V(marked))]));
+        let lowbit = sel.alloc_vreg();
+        rr_vr(sel, Op::AndRR, lowbit, marked, negated);
+        let c = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::Cntlzd), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(c)), Operand::Reg(Reg::V(lowbit))]));
+        let sixty_three = const_reg(sel, 63);
+        let p = sel.alloc_vreg();
+        rr_vr(sel, Op::SubRR, p, sixty_three, c);
+        let sign = sel.alloc_vreg();
+        sel.emit(MInst::new(op_id(Op::AsrI), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(sign)), Operand::Reg(Reg::V(p)), Operand::Imm(63)]));
+        let sixty_five = const_reg(sel, 65);
+        let fix = sel.alloc_vreg();
+        rr_vr(sel, Op::AndRR, fix, sign, sixty_five);
+        let total = sel.alloc_vreg();
+        rr_vr(sel, Op::AddRR, total, p, fix);
+        total
+    };
+    sel.emit(MInst::new(op_id(Op::MovRR), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(counted))]));
+}
+
+pub(super) fn popcount(sel: &mut FuncSel, mir: &Function, inst: Inst) {
+    let src = single_value(mir, inst);
+    let dst = result_vreg(sel, mir, inst);
+    let bits = scalar_bits_of(mir, src);
+    let src64 = if bits < 64 { canonicalize(sel, mir, src, false) } else { sel.value_vreg(mir, src) };
+    let counted = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::Popcntb), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(counted)), Operand::Reg(Reg::V(src64))]));
+    sel.emit(MInst::new(op_id(Op::MovRR), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(counted))]));
 }
 
 pub(super) fn mulh(sel: &mut FuncSel, mir: &Function, inst: Inst) {

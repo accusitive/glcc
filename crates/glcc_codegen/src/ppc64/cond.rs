@@ -1,7 +1,7 @@
 use glcc_mir::{Def, Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, Operand, Reg, Width};
-use crate::sel::{FuncSel, cmp_operands as neutral_cmp_operands, value_width};
+use crate::sel::{FuncSel, cmp_operands as neutral_cmp_operands, const_int, value_width};
 
 use super::helpers::canonicalize;
 use super::tables::{Op, op_id};
@@ -32,13 +32,36 @@ pub(super) fn emit_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glc
     let (pred, a_val, b_val) = cmp_operands(sel, mir, inst, pred);
     let width = value_width(&mir.values[a_val].ty);
     let signed = is_signed_pred(pred);
-    let (a, b) = if matches!(width, Width::W8 | Width::W16) {
-        (canonicalize(sel, mir, a_val, signed), canonicalize(sel, mir, b_val, signed))
+    let narrow = matches!(width, Width::W8 | Width::W16);
+    // Immediate compare when the constant fits: `cmpi` sign-extends
+    // its 16-bit field (any predicate), `cmpli` zero-extends (only
+    // unsigned-ordering and equality, where the widened constant is
+    // the exact comparison value). Narrow operands canonicalize to
+    // a clean doubleword first, so they compare at W64.
+    let imm_op = const_int(mir, b_val).and_then(|imm| {
+        if narrow && !signed && imm < 0 {
+            None
+        } else if (-32768..=32767).contains(&imm) {
+            Some((Op::CmpI, imm))
+        } else if (0..=65535).contains(&imm) && !matches!(pred, glcc_mir::IcmpPred::Slt | glcc_mir::IcmpPred::Sle | glcc_mir::IcmpPred::Sgt | glcc_mir::IcmpPred::Sge) {
+            Some((Op::CmplI, imm))
+        } else {
+            None
+        }
+    });
+    if let Some((op, imm)) = imm_op {
+        let a = if narrow { canonicalize(sel, mir, a_val, signed) } else { sel.value_vreg(mir, a_val) };
+        let w = if narrow { Width::W64 } else { width };
+        sel.emit(MInst::new(op_id(op), w, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Imm(imm)]));
     } else {
-        (sel.value_vreg(mir, a_val), sel.value_vreg(mir, b_val))
-    };
-    let op = if signed { Op::Cmp } else { Op::Cmpl };
-    sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
+        let (a, b) = if narrow {
+            (canonicalize(sel, mir, a_val, signed), canonicalize(sel, mir, b_val, signed))
+        } else {
+            (sel.value_vreg(mir, a_val), sel.value_vreg(mir, b_val))
+        };
+        let op = if signed { Op::Cmp } else { Op::Cmpl };
+        sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
+    }
     use glcc_mir::IcmpPred::*;
     match pred {
         Eq => EQ,

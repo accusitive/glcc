@@ -37,7 +37,7 @@ fn cmp_case(sel: &mut FuncSel, scrut: crate::machine::VReg, width: Width, bits: 
 /// spare entries per case. The low immediate fields (`sub`/`cmp`) keep
 /// the base and span inside 0..=4095.
 fn dense_range(sorted: &[(u64, Block)]) -> Option<(u64, u64)> {
-    if sorted.len() < 8 {
+    if sorted.len() < 4 {
         return None;
     }
     let (min, max) = (sorted[0].0, sorted[sorted.len() - 1].0);

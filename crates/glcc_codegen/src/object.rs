@@ -254,6 +254,9 @@ pub fn emit(
         let mut tb = TextBuilder::new();
         encode_function(isa, &mf, &mut tb, func_align as usize);
         emit_refptrs(&mut asm, &mut named_syms, &global_syms, &mf.refptrs, data_reloc64);
+        if isa.float_pool_load_ops().is_some() {
+            emit_float_pool(&mut asm, &mut named_syms, mir, isa.big_endian());
+        }
         resolve_function_refs(
             isa,
             &mut tb,
@@ -411,7 +414,10 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
         }
     }
     crate::peephole::fold_loads(&mut mf, isa);
+    crate::peephole::lea_multiply(&mut mf, isa);
+    crate::peephole::fold_rotates(&mut mf, isa);
     crate::peephole::fold_addresses(&mut mf, isa);
+    crate::peephole::fold_shifted_adds(&mut mf, isa);
     if trace {
         eprintln!("TRACE: ra {}", f.name);
     }
@@ -1370,6 +1376,46 @@ fn emit_refptrs(asm: &mut AsmModule, named_syms: &mut NamedSyms, global_syms: &[
             r_type: r_type64,
             elf_type: 0,
         });
+    }
+}
+
+/// Float-constant pool: deduplicated F32/F64 images as local
+/// symbols in `.rdata`, named so selection can reference them by
+/// the same deterministic names (`sel::float_pool_entries`).
+fn emit_float_pool(asm: &mut AsmModule, named_syms: &mut NamedSyms, module: &glcc_mir::Module, big_endian: bool) {
+    let entries = crate::sel::float_pool_entries(module);
+    if entries.is_empty() {
+        return;
+    }
+    let section = ensure_section(asm, ".rdata", SectionFlags::Rodata);
+    for (name, mut bytes) in entries {
+        if named_syms.contains_key(&name) {
+            continue;
+        }
+        let align = bytes.len();
+        let current = asm.sections[section].data.len();
+        let off = current.next_multiple_of(align);
+        asm.sections[section].data.resize(off, 0);
+        asm.sections[section].align = asm.sections[section].align.max(align as u64);
+        if big_endian {
+            bytes.reverse();
+        }
+        asm.sections[section].data.extend_from_slice(&bytes);
+        asm.symbols.push(Symbol {
+            name: name.clone(),
+            defined: true,
+            seen: true,
+            extern_: false,
+            global: false,
+            weak: false,
+            vis: 0,
+            common: None,
+            tls: false,
+            sect: Some(section),
+            value: off as i64,
+            alias_of: None,
+        });
+        named_syms.insert(name, asm.symbols.len() - 1);
     }
 }
 

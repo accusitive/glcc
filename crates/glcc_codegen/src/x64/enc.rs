@@ -423,7 +423,12 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             }
         }
         Enc::Setcc => {
-            let cc = ops_imm(inst, 1) as u8;
+            // The cc immediate is the last operand: plain `setcc`
+            // carries `[dst, cc]`, the tied `SetccZ` `[dst, src, cc]`.
+            let cc = inst.ops.iter().rev().find_map(|op| match op {
+                Operand::Imm(i) => Some(*i as u8),
+                _ => None,
+            }).expect("setcc without a cc immediate");
             emit_rm(f, inst, out, &[0x0F, 0x90 + cc], 0, 0);
         }
         Enc::Cmov { rm_slot, cc_slot } => {

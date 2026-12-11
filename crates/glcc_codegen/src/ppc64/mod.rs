@@ -90,6 +90,10 @@ impl TargetIsa for Ppc64 {
         op_id(Op::Const64)
     }
 
+    fn is_pure_materialize_op(&self, op: OpId) -> bool {
+        !op.is_pseudo() && op == op_id(Op::Const64)
+    }
+
     fn store_op(&self) -> OpId {
         op_id(Op::Store)
     }

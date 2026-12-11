@@ -303,6 +303,10 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, flavor: Flavor) {
         }
         Op::MulI => {
             let (d, a, imm) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_imm(inst, 2));
+            if inst.width == Width::W64 && (-32768..=32767).contains(&imm) {
+                word(out, 0x1C00_0000 | (d as u32) << 21 | (a as u32) << 16 | (imm as u32 & 0xFFFF));
+                return;
+            }
             const64(imm as u64, regs::SCRATCH, out);
             let base = if inst.width == Width::W32 { 0x7C00_01D6 } else { 0x7C00_01D2 };
             word(out, base | (d as u32) << 21 | (a as u32) << 16 | (regs::SCRATCH as u32) << 11);
@@ -314,6 +318,14 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut, flavor: Flavor) {
         Op::Not => {
             let (d, a) = (ops_reg(inst, 0), ops_reg(inst, 1));
             word(out, 0x7C00_00F8 | (a as u32) << 21 | (d as u32) << 16 | (a as u32) << 11);
+        }
+        Op::Cntlzd => {
+            let (d, a) = (ops_reg(inst, 0), ops_reg(inst, 1));
+            word(out, 0x7C00_0074 | (a as u32) << 21 | (d as u32) << 16);
+        }
+        Op::Popcntb => {
+            let (d, a) = (ops_reg(inst, 0), ops_reg(inst, 1));
+            word(out, 0x7C00_00F4 | (a as u32) << 21 | (d as u32) << 16);
         }
         // X-form shifts take the value in RS and the destination in RA.
         Op::ShlRR => shift_rr(inst, out, 0x7C00_0036),
@@ -1124,6 +1136,9 @@ mod tests {
         expect(&enc1(m(Op::EorRR, Width::W64, vec![g(3), g(4), g(5)])), &[0x7C83_2A78]);
         expect(&enc1(m(Op::Not, Width::W64, vec![g(3), g(4)])), &[0x7C83_20F8]);
         expect(&enc1(m(Op::Neg, Width::W64, vec![g(3), g(4)])), &[0x7C64_00D0]);
+        // cntlzd/popcntb r3, r4 (verified against clang's assembler).
+        expect(&enc1(m(Op::Cntlzd, Width::W64, vec![g(3), g(4)])), &[0x7C83_0074]);
+        expect(&enc1(m(Op::Popcntb, Width::W64, vec![g(3), g(4)])), &[0x7C83_00F4]);
     }
 
     #[test]

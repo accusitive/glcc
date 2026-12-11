@@ -273,9 +273,27 @@ pub enum Op {
     /// Rotate left by an immediate (`rol`), used for the 16-bit
     /// byte swap `BSWAP r16` cannot express.
     RolI,
+    /// `setcc` tied to a zeroing source operand: the result must
+    /// share the register an `xor r, r` just cleared, so the
+    /// byte write leaves a clean 0/1 in the whole register. The
+    /// middle operand is that (already dead) source; the encoder
+    /// ignores it, exactly like a two-address ALU form's tied use.
+    SetccZ,
+    /// `cdq`: sign-extend EAX into EDX for a 32-bit divide (the
+    /// 32-bit sibling of `Cqo`, without the REX.W prefix).
+    Cdq,
+    /// Scalar float min/max (`minss`/`minsd`/`maxss`/`maxsd`).
+    MinSS,
+    MinSD,
+    MaxSS,
+    MaxSD,
+    /// Rotate right by an immediate / left or right by `%cl`.
+    RorI,
+    RolCl,
+    RorCl,
 }
 
-pub const OP_COUNT: u32 = Op::RolI as u32 + 1;
+pub const OP_COUNT: u32 = Op::RorCl as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -775,6 +793,19 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("mov.gs58", vec![reg(true, Constraint::Reg)]),                                           // MovGs58
         plain("mov.fs0", vec![reg(true, Constraint::Reg)]),                                            // MovFs0
         plain("rol.i", alu_i()),                                                                       // RolI
+        plain("setcc.z", vec![reg(true, Constraint::Reuse(1)), reg(false, Constraint::Reg), imm(Constraint::Any)]), // SetccZ
+        spec(
+            "cdq",
+            vec![reg(true, Constraint::Fixed(PReg::gpr(regs::RDX))), reg(false, Constraint::Fixed(PReg::gpr(regs::RAX)))],
+            OpFlags::default(),
+        ), // Cdq: scratch <- sext(eax)
+        plain("min.ss", f2addr()),                                                                       // MinSS
+        plain("min.sd", f2addr()),                                                                       // MinSD
+        plain("max.ss", f2addr()),                                                                       // MaxSS
+        plain("max.sd", f2addr()),                                                                       // MaxSD
+        plain("ror.i", alu_i()),                                                                       // RorI
+        plain("rol.cl", alu_cl()),                                                                     // RolCl
+        plain("ror.cl", alu_cl()),                                                                     // RorCl
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -2518,5 +2549,52 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             rm_slot: 0,
             imm_slot: 2,
         }, // RolI
+        Enc::Setcc, // SetccZ (cc immediate located by operand scan)
+        Enc::Fixed(&[0x99]), // Cdq (cdq)
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x5D,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // MinSS
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x5D,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // MinSD
+        Enc::Sse {
+            prefix: 0xF3,
+            opc: 0x5F,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // MaxSS
+        Enc::Sse {
+            prefix: 0xF2,
+            opc: 0x5F,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // MaxSD
+        Enc::ShiftI {
+            digit: 1,
+            rm_slot: 0,
+            imm_slot: 2,
+        }, // RorI
+        Enc::Grp0 {
+            opc: 0xD3,
+            opc8: 0xD2,
+            digit: 0,
+            rm_slot: 0,
+        }, // RolCl
+        Enc::Grp0 {
+            opc: 0xD3,
+            opc8: 0xD2,
+            digit: 1,
+            rm_slot: 0,
+        }, // RorCl
     ]
 });

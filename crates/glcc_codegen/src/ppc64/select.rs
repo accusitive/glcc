@@ -3,7 +3,7 @@ use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, Ty};
 use crate::machine::{MInst, OpId, Operand, PReg, Reg, SymOperand, SymTarget, Width};
 use crate::sel::{FuncSel, is_f64, result_vreg, result_width, scalar_bits_of, single_operand, single_value, value_width};
 
-use super::arith::{alu, divide, mulh, shift};
+use super::arith::{alu, count_zeros, divide, mulh, popcount, shift};
 use super::call::call;
 use super::cond::{cond_cc, emit_icmp};
 use super::float::{cond_bit, fcmp, fusable_fcmp};
@@ -616,6 +616,14 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 result_width(mir, inst),
                 smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))],
             ));
+            true
+        }
+        InstKind::Clz(_) | InstKind::Ctz(_) => {
+            count_zeros(sel, mir, inst, matches!(kind, InstKind::Clz(_)));
+            true
+        }
+        InstKind::Popcnt(_) => {
+            popcount(sel, mir, inst);
             true
         }
         InstKind::Splat(scalar) => {

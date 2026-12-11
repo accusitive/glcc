@@ -149,6 +149,45 @@ pub struct FuncSel<'a> {
     /// Position-independent code: external data addresses come from
     /// the GOT where the target supports it (x86-64 ELF).
     pub pic: bool,
+    /// Float-constant pool symbols by (bits, is_f64); empty when the
+    /// target has no pool loads.
+    pub float_pool: HashMap<(u64, bool), &'static str>,
+}
+
+/// Pool symbol name for a float constant.
+fn float_pool_name(bits: u64, is_f64: bool) -> String {
+    format!(".Lglcc_fc{}{:x}", if is_f64 { "d" } else { "s" }, bits)
+}
+
+/// Every float constant the module needs pooled, deduplicated and
+/// sorted: (symbol name, little-endian image bytes). Always
+/// includes the two sign masks `fneg` flips with.
+pub fn float_pool_entries(module: &glcc_mir::Module) -> Vec<(String, Vec<u8>)> {
+    let mut seen: std::collections::BTreeMap<(bool, u64), Vec<u8>> = std::collections::BTreeMap::new();
+    let add = |bits: u64, is_f64: bool, seen: &mut std::collections::BTreeMap<(bool, u64), Vec<u8>>| {
+        let (bits, bytes): (u64, Vec<u8>) = if is_f64 { (bits, bits.to_le_bytes().to_vec()) } else { (bits & 0xFFFF_FFFF, (bits as u32).to_le_bytes().to_vec()) };
+        seen.entry((is_f64, bits)).or_insert(bytes);
+    };
+    add(0x8000_0000, false, &mut seen);
+    add(0x8000_0000_0000_0000, true, &mut seen);
+    for func in module.funcs.iter() {
+        for (v, _) in func.values.iter_enumerated() {
+            let data = &func.values[v];
+            let is_f64 = match &data.ty {
+                glcc_mir::Ty::Float(glcc_mir::FloatKind::F64) => Some(true),
+                glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) => Some(false),
+                _ => None,
+            };
+            if let Some(is_f64) = is_f64 {
+                match &data.def {
+                    Def::Const(Const::Float { bits, .. }) => add(*bits as u64, is_f64, &mut seen),
+                    Def::Const(Const::Undef | Const::Null | Const::Zero) => add(0, is_f64, &mut seen),
+                    _ => {}
+                }
+            }
+        }
+    }
+    seen.into_iter().map(|((is_f64, bits), bytes)| (float_pool_name(bits, is_f64), bytes)).collect()
 }
 
 impl<'a> FuncSel<'a> {
@@ -236,6 +275,19 @@ impl<'a> FuncSel<'a> {
             cur_loc: None,
             kernel_code_model,
             pic,
+            float_pool: if isa.float_pool_load_ops().is_some() {
+                float_pool_entries(module)
+                    .into_iter()
+                    .map(|(name, bytes)| {
+                        let is_f64 = name.starts_with(".Lglcc_fcd");
+                        let bits = u64::from_str_radix(&name[".Lglcc_fc".len() + 1..], 16).expect("pool name shape");
+                        let _ = bytes;
+                        ((bits, is_f64), Box::leak(name.into_boxed_str()) as &'static str)
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            },
         }
     }
 
@@ -400,6 +452,32 @@ impl<'a> FuncSel<'a> {
                 glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) => crate::machine::Width::W32,
                 _ => crate::machine::Width::W64,
             };
+            // Pool load: one RIP-relative load with the constant's
+            // bytes in .rdata, foldable into the consuming float op.
+            let is_f64 = width == crate::machine::Width::W64;
+            let key_bits = if is_f64 { bits as u64 } else { bits as u64 & 0xFFFF_FFFF };
+            if let (Some((op32, op64)), Some(name)) = (self.isa.float_pool_load_ops(), self.float_pool.get(&(key_bits, is_f64))) {
+                let op = if is_f64 { op64 } else { op32 };
+                self.emit(MInst::new(
+                    op,
+                    width,
+                    smallvec::smallvec![
+                        Operand::Reg(Reg::V(dst)),
+                        Operand::Mem(crate::machine::MemOperand {
+                            base: None,
+                            index: None,
+                            scale: 0,
+                            disp: 0,
+                            sym: Some(crate::machine::SymOperand {
+                                target: crate::machine::SymTarget::Named(name),
+                                reloc: crate::machine::RelocKind::PcRel32,
+                                addend: 0,
+                            }),
+                        }),
+                    ],
+                ));
+                return;
+            }
             let gpr = self.alloc_vreg();
             self.emit(MInst::new(self.isa.const_move_op(bits), width, smallvec![Operand::Reg(Reg::V(gpr)), Operand::Imm(bits)]));
             self.emit(MInst::new(self.isa.gpr_to_vec_op(), width, smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(gpr))]));
@@ -696,14 +774,17 @@ impl<'a> FuncSel<'a> {
             }
             match &data.ty {
                 glcc_mir::Ty::Float(_) if !is_wide_float(&data.ty) => {
-                    if floats < MAX_FLOATS {
+                    // Single-use constants rematerialize in their one
+                    // block for the same instruction count, without a
+                    // function-wide live range (and the spills it forces).
+                    if floats < MAX_FLOATS && self.use_count(v) >= 2 {
                         let vr = self.alloc_vreg_class(crate::machine::RegClass::Vec);
                         self.locs.insert(v, ValLoc::Reg(vr));
                         self.materialize_const(mir, v, vr);
                         floats += 1;
                     }
                 }
-                glcc_mir::Ty::Int { .. } | glcc_mir::Ty::Bool => ints.push(v),
+                glcc_mir::Ty::Int { .. } | glcc_mir::Ty::Bool if self.use_count(v) >= 2 => ints.push(v),
                 _ => {}
             }
         }
@@ -912,6 +993,115 @@ fn premark_fused_compares(sel: &mut FuncSel, mir: &Function) {
         let Def::Inst(inst) = mir.values[value].def else { continue };
         if matches!(mir.insts[inst].kind, InstKind::Icmp { .. }) {
             sel.mark_fused(value);
+        } else if let InstKind::Fcmp { pred, lhs, .. } = mir.insts[inst].kind
+            && sel.isa.fuse_fcmp_branch_pred(pred)
+            && matches!(mir.values[lhs].ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F32 | glcc_mir::FloatKind::F64))
+        {
+            sel.mark_fused(value);
+        }
+    }
+    // A load whose only use is the left operand of a register
+    // compare can disappear into the compare's memory operand.
+    if sel.isa.fuse_cmp_load_operand() {
+        for block in mir.blocks.iter() {
+            for &inst in &block.insts {
+                if let InstKind::Icmp { pred, .. } = mir.insts[inst].kind {
+                    let (_, lhs, rhs) = cmp_operands(mir, inst, pred);
+                    let rhs_is_reg = const_int(mir, rhs).is_none_or(|i| !(i32::MIN as i64..=i32::MAX as i64).contains(&i));
+                    if rhs_is_reg && sel.use_count(lhs) == 1 && matches!(mir.values[lhs].ty, glcc_mir::Ty::Int { .. } | glcc_mir::Ty::Bool) && matches!(mir.values[lhs].def, Def::Inst(li) if matches!(mir.insts[li].kind, InstKind::Load { .. })) {
+                        sel.mark_fused(lhs);
+                    }
+                }
+            }
+        }
+    }
+    // A load whose only use extends it can disappear into the
+    // extension's widened load form.
+    if sel.isa.fuse_load_into_extend() {
+        for block in mir.blocks.iter() {
+            for &inst in &block.insts {
+                let (src, is_sext) = match mir.insts[inst].kind {
+                    InstKind::Zext(s) => (s, false),
+                    InstKind::Sext(s) => (s, true),
+                    _ => continue,
+                };
+                if sel.use_count(src) != 1 {
+                    continue;
+                }
+                let Def::Inst(load) = mir.values[src].def else { continue };
+                if !matches!(mir.insts[load].kind, InstKind::Load { .. }) {
+                    continue;
+                }
+                let src_bits = scalar_bits_of(mir, src);
+                let dst_bits = scalar_bits_of(mir, mir.insts[inst].result.expect("extend has a result"));
+                let ok = if is_sext {
+                    src_bits <= 16 || (src_bits == 32 && dst_bits == 64)
+                } else {
+                    src_bits <= 32 && dst_bits >= src_bits
+                };
+                if ok && matches!(mir.values[src].ty, glcc_mir::Ty::Int { .. }) {
+                    sel.mark_fused(src);
+                }
+            }
+        }
+    }
+    // An `fcmp` whose only use is a min/max-shaped select can be
+    // skipped entirely: the select emits one min/max instruction.
+    if sel.isa.fuse_fcmp_minmax() {
+        for block in mir.blocks.iter() {
+            for &inst in &block.insts {
+                if let InstKind::Select { cond, then_val, else_val } = mir.insts[inst].kind
+                    && matches!(mir.values[mir.insts[inst].result.expect("select has a result")].ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F32 | glcc_mir::FloatKind::F64))
+                    && sel.use_count(cond) == 1
+                    && let Def::Inst(fcmp) = mir.values[cond].def
+                    && let InstKind::Fcmp { pred, lhs, rhs } = mir.insts[fcmp].kind
+                    && matches!(pred, glcc_mir::FcmpPred::Lt | glcc_mir::FcmpPred::Gt)
+                    && ((then_val == lhs && else_val == rhs) || (then_val == rhs && else_val == lhs))
+                {
+                    sel.mark_fused(cond);
+                }
+            }
+        }
+    }
+    // A `neg`/`add-one` whose only use is one arm of a select
+    // against its own operand fuses into the select.
+    if sel.isa.fuse_neg_add_select() {
+        let increment_of = |mir: &Function, v: Value| -> Option<Value> {
+            let Def::Inst(i) = mir.values[v].def else { return None };
+            match mir.insts[i].kind {
+                InstKind::Neg(x) => Some(x),
+                InstKind::Add(a, b) if const_int(mir, a) == Some(1) => Some(b),
+                InstKind::Add(a, b) if const_int(mir, b) == Some(1) => Some(a),
+                _ => None,
+            }
+        };
+        for block in mir.blocks.iter() {
+            for &inst in &block.insts {
+                if let InstKind::Select { then_val, else_val, .. } = mir.insts[inst].kind
+                    && matches!(mir.values[mir.insts[inst].result.expect("select has a result")].ty, glcc_mir::Ty::Int { .. })
+                {
+                    for (arm, other) in [(then_val, else_val), (else_val, then_val)] {
+                        if increment_of(mir, arm) == Some(other) && sel.use_count(arm) == 1 {
+                            sel.mark_fused(arm);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Targets that fuse a boolean extension can also skip an `icmp`
+    // whose only use extends it, re-emitting the compare there.
+    if sel.isa.fuse_icmp_into_extend() {
+        for block in mir.blocks.iter() {
+            for &inst in &block.insts {
+                if let InstKind::Zext(src) | InstKind::Sext(src) = mir.insts[inst].kind
+                    && sel.use_count(src) == 1
+                    && let Def::Inst(cmp) = mir.values[src].def
+                    && matches!(mir.insts[cmp].kind, InstKind::Icmp { .. })
+                {
+                    sel.mark_fused(src);
+                }
+            }
         }
     }
 }

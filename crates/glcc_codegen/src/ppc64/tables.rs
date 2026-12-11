@@ -164,9 +164,13 @@ pub enum Op {
     TrapLeZ,
     /// Trap-if-equal-minus-one overflow check (`tdlgei`/`twlgei`).
     TrapGeM1,
+    /// `cntlzd dst, src`.
+    Cntlzd,
+    /// `popcntb dst, src`.
+    Popcntb,
 }
 
-pub const OP_COUNT: u32 = Op::TrapGeM1 as u32 + 1;
+pub const OP_COUNT: u32 = Op::Popcntb as u32 + 1;
 
 pub fn op_of(id: OpId) -> Op {
     debug_assert!((16..16 + OP_COUNT).contains(&id.0), "not a ppc64 opcode: {:?}", id);
@@ -399,6 +403,8 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("rldicl", vec![rd(), rg(Constraint::Reg), imm(Constraint::ImmRange(0, 63))]),                  // RotlI64
         plain("tdllei", vec![rg(Constraint::Reg)]),                                                          // TrapLeZ
         plain("tdlgei", vec![rg(Constraint::Reg)]),                                                          // TrapGeM1
+        plain("cntlzd", un_g()),                                                                             // Cntlzd
+        plain("popcntb", un_g()),                                                                            // Popcntb
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }

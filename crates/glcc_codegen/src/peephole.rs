@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::isa::{SlotKind, TargetIsa};
+use crate::isa::{Constraint, SlotKind, TargetIsa};
 use crate::machine::{AddrExpr, BlockId, MFunction, MInst, MemOperand, Operand, Reg, VReg, Width};
 
 /// One place a virtual register is read: `f.blocks[block].insts[inst]`
@@ -460,6 +460,18 @@ fn foldable_copy(f: &MFunction, isa: &'static dyn TargetIsa, bi: usize, i: usize
                         if b != bi || j <= i {
                             return None;
                         }
+                        // A use pinned to a physical register by the
+                        // opcode table (the x86 %cl shift count, div's
+                        // %rax/%rdx) must stay in that register: renaming
+                        // it to the copy's source would leave the encoder
+                        // reading the pinned register, now holding garbage.
+                        if !inst.op.is_pseudo()
+                            && !isa.opcodes().spec(inst.op).flags.call
+                            && let Some(Constraint::Fixed(pinned)) = isa.opcodes().spec(inst.op).slots.get(k).map(|s| s.constraint)
+                            && pinned != src
+                        {
+                            return None;
+                        }
                         if operand_is_def(isa, inst, k) {
                             // A redefinition ends the copied value's
                             // life. Keep the copy if the same
@@ -713,7 +725,22 @@ pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
             let consumer = &mut block.insts[i + 1];
             let slot = isa.memory_source_slot(consumer);
             let source_width = isa.memory_source_width(consumer);
-            let foldable = slot.is_some_and(|slot| source_width == width && matches!(consumer.ops.get(slot), Some(Operand::Reg(Reg::V(v))) if *v == result));
+            let mut foldable = slot.is_some_and(|slot| source_width == width && matches!(consumer.ops.get(slot), Some(Operand::Reg(Reg::V(v))) if *v == result));
+            // A load feeding the tied left operand of a commutative
+            // two-address op (`*p + v`) folds after swapping operands:
+            // the destination then ties to the right operand and the
+            // load becomes the memory source (`add (%rdi), %rsi`).
+            if !foldable && isa.name() == "x86_64" && source_width == width && slot == Some(2) {
+                use crate::x64::tables::{Op, op_id};
+                let commutative = matches!(
+                    consumer.op,
+                    x if [op_id(Op::AddRR), op_id(Op::AndRR), op_id(Op::OrRR), op_id(Op::XorRR), op_id(Op::ImulRR), op_id(Op::AddSS), op_id(Op::AddSD), op_id(Op::MulSS), op_id(Op::MulSD)].contains(&x)
+                );
+                if commutative && matches!(consumer.ops.get(1), Some(Operand::Reg(Reg::V(v))) if *v == result) && matches!(consumer.ops.get(2), Some(Operand::Reg(_))) {
+                    consumer.ops.swap(1, 2);
+                    foldable = true;
+                }
+            }
             if !foldable {
                 i += 1;
                 continue;
@@ -721,6 +748,379 @@ pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
             consumer.ops[slot.expect("checked")] = Operand::Mem(mem);
             block.insts.remove(i);
             i += 1;
+        }
+    }
+}
+
+/// Multiply by a small constant as `lea` sequences (`x*3` is
+/// `lea (x,x,2)`, `x*10` a `lea` plus an add), which are one-cycle
+/// and flag-free where `imul` is three. Only constants a single
+/// scaled `lea` (or one such plus an add/sub/neg) can reach are
+/// rewritten; `imul`'s flags are never consumed (compares always
+/// re-emit their own `cmp`/`test`), so dropping them is safe.
+pub fn lea_multiply(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    if isa.name() != "x86_64" {
+        return;
+    }
+    use crate::machine::VReg;
+    use crate::x64::tables::{Op, op_id};
+    fn fresh(f: &mut MFunction) -> VReg {
+        let v = VReg(f.num_vregs);
+        f.num_vregs += 1;
+        f.vreg_class.push(crate::machine::RegClass::Gpr);
+        v
+    }
+    fn lea(dst: VReg, src: VReg, scale: u8, width: Width, loc: Option<glcc_mir::Location>) -> MInst {
+        let mut inst = MInst::new(
+            op_id(Op::Lea),
+            width,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Mem(MemOperand { base: Some(Reg::V(src)), index: Some(Reg::V(src)), scale, disp: 0, sym: None }),
+            ],
+        );
+        inst.loc = loc;
+        inst
+    }
+    fn binop(op: Op, dst: VReg, a: VReg, b: VReg, width: Width, loc: Option<glcc_mir::Location>) -> MInst {
+        let mut inst = MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]);
+        inst.loc = loc;
+        inst
+    }
+    fn neg(dst: VReg, src: VReg, width: Width, loc: Option<glcc_mir::Location>) -> MInst {
+        let mut inst = MInst::new(op_id(Op::Neg), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]);
+        inst.loc = loc;
+        inst
+    }
+    for bi in 0..f.blocks.len() {
+        let insts = std::mem::take(&mut f.blocks[bi].insts);
+        let mut out: Vec<MInst> = Vec::with_capacity(insts.len());
+        for inst in insts {
+            let shape = match (&inst.ops[..], inst.width) {
+                ([Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(k)], Width::W32 | Width::W64) if inst.op == op_id(Op::ImulI) => Some((*dst, *src, *k)),
+                _ => None,
+            };
+            let Some((dst, src, k)) = shape else {
+                out.push(inst);
+                continue;
+            };
+            let (mag, negated) = if k < 0 { (-k, true) } else { (k, false) };
+            // MemOperand scale is log2 of the index multiplier.
+            let scale: u8 = match mag {
+                3 | 6 => 1,
+                5 | 10 => 2,
+                9 | 7 => 3,
+                _ => {
+                    out.push(inst);
+                    continue;
+                }
+            };
+            let width = inst.width;
+            let loc = inst.loc;
+            match mag {
+                3 | 5 | 9 => {
+                    if negated {
+                        let t = fresh(f);
+                        out.push(lea(t, src, scale, width, loc));
+                        out.push(neg(dst, t, width, loc));
+                    } else {
+                        out.push(lea(dst, src, scale, width, loc));
+                    }
+                }
+                6 | 10 => {
+                    let t = fresh(f);
+                    out.push(lea(t, src, scale, width, loc));
+                    let mid = if negated { fresh(f) } else { dst };
+                    out.push(binop(Op::AddRR, mid, t, t, width, loc));
+                    if negated {
+                        out.push(neg(dst, mid, width, loc));
+                    }
+                }
+                _ => {
+                    // 7: 8x - x, the lea carries no base.
+                    debug_assert_eq!(mag, 7);
+                    let t = fresh(f);
+                    let mut inst = MInst::new(
+                        op_id(Op::Lea),
+                        width,
+                        smallvec::smallvec![
+                            Operand::Reg(Reg::V(t)),
+                            Operand::Mem(MemOperand { base: None, index: Some(Reg::V(src)), scale: 3, disp: 0, sym: None }),
+                        ],
+                    );
+                    inst.loc = loc;
+                    out.push(inst);
+                    let mid = if negated { fresh(f) } else { dst };
+                    out.push(binop(Op::SubRR, mid, t, src, width, loc));
+                    if negated {
+                        out.push(neg(dst, mid, width, loc));
+                    }
+                }
+            }
+        }
+        f.blocks[bi].insts = out;
+    }
+}
+
+/// Rotate idioms (`(x << n) | (x >> (w-n))` and its mirror) as one
+/// `rol`/`ror`. The shifts must be adjacent in effect: single-use
+/// results of one source, combined by one `or`, either with
+/// constant counts summing to the width or with the variable count
+/// chains the lowering emits (`n & mask`, `(w - (n & mask)) & mask`;
+/// the chain's dead instructions are deleted with the shift pair).
+pub fn fold_rotates(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    if isa.name() != "x86_64" {
+        return;
+    }
+    use crate::x64::tables::{Op, op_id};
+    for block in &mut f.blocks {
+        loop {
+            let mut defs: HashMap<VReg, usize> = HashMap::new();
+            let mut uses: HashMap<VReg, u32> = HashMap::new();
+            for (i, inst) in block.insts.iter().enumerate() {
+                for (oi, op) in inst.ops.iter().enumerate() {
+                    match op {
+                        Operand::Reg(Reg::V(v)) => {
+                            if operand_is_def(isa, inst, oi) {
+                                defs.insert(*v, i);
+                            } else {
+                                *uses.entry(*v).or_insert(0) += 1;
+                            }
+                        }
+                        Operand::Mem(m) => {
+                            for r in [m.base, m.index] {
+                                if let Some(Reg::V(v)) = r {
+                                    *uses.entry(v).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let is_and_mask = |idx: usize, bits: i64| -> Option<VReg> {
+                let inst = &block.insts[idx];
+                match (&inst.ops[..], inst.op) {
+                    ([Operand::Reg(Reg::V(_)), Operand::Reg(Reg::V(src)), Operand::Imm(m)], op) if op == op_id(Op::AndI) && *m == bits - 1 => Some(*src),
+                    _ => None,
+                }
+            };
+            let mut rewritten: Option<(usize, MInst, Vec<usize>)> = None;
+            'scan: for oi in 0..block.insts.len() {
+                let inst = &block.insts[oi];
+                if inst.op != op_id(Op::OrRR) {
+                    continue;
+                }
+                let bits: i64 = match inst.width {
+                    Width::W32 => 32,
+                    Width::W64 => 64,
+                    _ => continue,
+                };
+                let [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(l)), Operand::Reg(Reg::V(r))] = &inst.ops[..] else { continue };
+                let (dst, l, r) = (*dst, *l, *r);
+                let (Some(&ldi), Some(&rdi)) = (defs.get(&l), defs.get(&r)) else { continue };
+                if uses.get(&l).copied().unwrap_or(0) != 1 || uses.get(&r).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                // (is_left, source, count operand)
+                let or_width = inst.width;
+                let classify = |idx: usize| -> Option<(bool, VReg, Operand)> {
+                    let inst = &block.insts[idx];
+                    match (&inst.ops[..], inst.op, inst.width) {
+                        ([Operand::Reg(Reg::V(_)), Operand::Reg(Reg::V(x)), c], op, w) if w == or_width => {
+                            let left = if op == op_id(Op::ShlI) || op == op_id(Op::ShlCl) {
+                                Some(true)
+                            } else if op == op_id(Op::ShrI) || op == op_id(Op::ShrCl) {
+                                Some(false)
+                            } else {
+                                None
+                            }?;
+                            Some((left, *x, c.clone()))
+                        }
+                        _ => None,
+                    }
+                };
+                let Some((l_left, lx, lcount)) = classify(ldi) else { continue };
+                let Some((r_left, rx, rcount)) = classify(rdi) else { continue };
+                if lx != rx || l_left == r_left {
+                    continue;
+                }
+                let (shl_idx, shr_idx, shl_count, shr_count) = if l_left { (ldi, rdi, &lcount, &rcount) } else { (rdi, ldi, &rcount, &lcount) };
+                let make = |op: Op, count: Operand| {
+                    let mut m = MInst::new(op_id(op), inst.width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(lx)), count]);
+                    m.loc = inst.loc;
+                    m
+                };
+                // Constant counts summing to the operand width.
+                if let (Operand::Imm(ks), Operand::Imm(kr)) = (shl_count, shr_count) {
+                    if ks + kr == bits && (1..bits).contains(ks) {
+                        let op = if l_left { Op::RolI } else { Op::RorI };
+                        rewritten = Some((oi, make(op, Operand::Imm(*ks)), vec![shl_idx, shr_idx]));
+                        break 'scan;
+                    }
+                    continue;
+                }
+                let (Operand::Reg(Reg::V(cn_shl)), Operand::Reg(Reg::V(cn_shr))) = (shl_count, shr_count) else { continue };
+                // Variable counts: one side is `n & mask` directly, the
+                // other is `(bits - that) & mask`.
+                let chain = |other_count: VReg, base_count: VReg| -> Option<Vec<usize>> {
+                    let and_idx = *defs.get(&other_count)?;
+                    is_and_mask(and_idx, bits)?;
+                    let s = match &block.insts[and_idx].ops[1] {
+                        Operand::Reg(Reg::V(s)) => *s,
+                        _ => return None,
+                    };
+                    if uses.get(&s).copied().unwrap_or(0) != 1 {
+                        return None;
+                    }
+                    let sub_idx = *defs.get(&s)?;
+                    let sub = &block.insts[sub_idx];
+                    let ok = match (&sub.ops[..], sub.op) {
+                        ([Operand::Reg(Reg::V(_)), Operand::Imm(k), Operand::Reg(Reg::V(b))], op) if op == op_id(Op::SubI) => *k == bits && *b == base_count,
+                        ([Operand::Reg(Reg::V(_)), Operand::Reg(Reg::V(kreg)), Operand::Reg(Reg::V(b))], op) if op == op_id(Op::SubRR) && *b == base_count => {
+                            let kidx = *defs.get(kreg)?;
+                            matches!(&block.insts[kidx].ops[1], Operand::Imm(k) if *k == bits)
+                                && matches!(block.insts[kidx].op, x if x == op_id(Op::MovRI) || x == op_id(Op::MovRI64))
+                        }
+                        _ => false,
+                    };
+                    ok.then_some(vec![and_idx, sub_idx])
+                };
+                // Count operands may pass through copies (`mov c, n&mask`
+                // before the shift): chase to the producing insts.
+                let chase = |v: VReg| -> (VReg, Vec<usize>) {
+                    let mut cur = v;
+                    let mut copies = Vec::new();
+                    for _ in 0..4 {
+                        let Some(&idx) = defs.get(&cur) else { break };
+                        let inst = &block.insts[idx];
+                        let is_copy = inst.op == crate::machine::OpId::MOVE || inst.op == op_id(Op::MovRR);
+                        match (&inst.ops[..], is_copy) {
+                            ([Operand::Reg(Reg::V(_)), Operand::Reg(Reg::V(s))], true) => {
+                                copies.push(idx);
+                                cur = *s;
+                            }
+                            _ => break,
+                        }
+                    }
+                    (cur, copies)
+                };
+                let (cn_shl_u, shl_copies) = chase(*cn_shl);
+                let (cn_shr_u, shr_copies) = chase(*cn_shr);
+                let single_use_copies = |copies: &[usize]| -> Vec<usize> {
+                    let mut out = Vec::new();
+                    for &i in copies {
+                        if let Operand::Reg(Reg::V(v)) = &block.insts[i].ops[0]
+                            && uses.get(v).copied().unwrap_or(0) == 1
+                        {
+                            out.push(i);
+                        }
+                    }
+                    out
+                };
+                if let Some(mut dead) = chain(cn_shl_u, cn_shr_u)
+                    && defs.get(&cn_shr_u).is_some_and(|&i| is_and_mask(i, bits).is_some())
+                {
+                    // shr count is the direct `n & mask`: rotate right.
+                    dead.extend(single_use_copies(&shl_copies));
+                    dead.extend(single_use_copies(&shr_copies));
+                    dead.extend([shl_idx, shr_idx]);
+                    rewritten = Some((oi, make(Op::RorCl, Operand::Reg(Reg::V(cn_shr_u))), dead));
+                    break 'scan;
+                }
+                if let Some(mut dead) = chain(cn_shr_u, cn_shl_u)
+                    && defs.get(&cn_shl_u).is_some_and(|&i| is_and_mask(i, bits).is_some())
+                {
+                    dead.extend(single_use_copies(&shl_copies));
+                    dead.extend(single_use_copies(&shr_copies));
+                    dead.extend([shl_idx, shr_idx]);
+                    rewritten = Some((oi, make(Op::RolCl, Operand::Reg(Reg::V(cn_shl_u))), dead));
+                    break 'scan;
+                }
+            }
+            let Some((oi, replacement, dead)) = rewritten else { break };
+            let mut out: Vec<MInst> = Vec::with_capacity(block.insts.len());
+            for (i, inst) in std::mem::take(&mut block.insts).into_iter().enumerate() {
+                if i == oi {
+                    out.push(replacement.clone());
+                } else if !dead.contains(&i) {
+                    out.push(inst);
+                }
+            }
+            block.insts = out;
+        }
+    }
+}
+
+/// `t = x << k; r = a + t` (or `a - t`) as one shifted-register
+/// add/sub (`add r, a, x, lsl #k`). Runs after address folding, so
+/// remaining pairs are value arithmetic, not addressing. Adjacent
+/// single-use pairs only, like `fold_loads`.
+pub fn fold_shifted_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    if isa.name() != "aarch64" {
+        return;
+    }
+    use crate::aarch64::tables::{Op, op_id};
+    let mut uses: HashMap<VReg, u32> = HashMap::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            for (i, op) in inst.ops.iter().enumerate() {
+                if operand_is_def(isa, inst, i) {
+                    continue;
+                }
+                match op {
+                    Operand::Reg(Reg::V(v)) => *uses.entry(*v).or_insert(0) += 1,
+                    Operand::Mem(m) => {
+                        for r in [m.base, m.index] {
+                            if let Some(Reg::V(v)) = r {
+                                *uses.entry(v).or_insert(0) += 1;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    for block in &mut f.blocks {
+        let mut i = 0;
+        while i + 1 < block.insts.len() {
+            let pair = match (&block.insts[i].ops[..], &block.insts[i + 1].ops[..]) {
+                (
+                    [Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(src)), Operand::Imm(k)],
+                    [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(x)), Operand::Reg(Reg::V(y))],
+                ) if block.insts[i].op == op_id(Op::ShlI)
+                    && block.insts[i].width == block.insts[i + 1].width
+                    && (0..=63).contains(k)
+                    && uses.get(t).copied().unwrap_or(0) == 1 =>
+                    Some((*t, *src, *k, *dst, *x, *y, block.insts[i + 1].op)),
+                _ => None,
+            };
+            let Some((t, src, k, dst, x, y, add_op)) = pair else {
+                i += 1;
+                continue;
+            };
+            let shifted = if add_op == op_id(Op::AddRR) {
+                let other = if x == t && y != t {
+                    y
+                } else if y == t && x != t {
+                    x
+                } else {
+                    i += 1;
+                    continue;
+                };
+                MInst::new(op_id(Op::AddLsl), block.insts[i + 1].width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(other)), Operand::Reg(Reg::V(src)), Operand::Imm(k)])
+            } else if add_op == op_id(Op::SubRR) && y == t && x != t {
+                MInst::new(op_id(Op::SubLsl), block.insts[i + 1].width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(x)), Operand::Reg(Reg::V(src)), Operand::Imm(k)])
+            } else {
+                i += 1;
+                continue;
+            };
+            let loc = block.insts[i + 1].loc;
+            let mut shifted = shifted;
+            shifted.loc = loc;
+            block.insts[i + 1] = shifted;
+            block.insts.remove(i);
         }
     }
 }

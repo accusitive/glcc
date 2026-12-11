@@ -3,7 +3,7 @@ use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, Ty, Value};
 use crate::machine::{MInst, Operand, Reg, SymOperand, SymTarget, Width};
 use crate::sel::{FuncSel, is_f64, result_vreg, result_width, scalar_bits_of, single_operand, single_value, value_width};
 
-use super::arith::{alu, count_zeros, divide, mulh, shift};
+use super::arith::{alu, count_zeros, divide, mulh, popcount, shift};
 use super::call::call;
 use super::cond::{cond_cc, emit_icmp, icc};
 use super::enc;
@@ -84,6 +84,22 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Zext(_) => {
             let dst = result_vreg(sel, mir, inst);
+            // A fused load zero-extends by construction: load it
+            // straight into the destination at its access width.
+            if sel.is_fused(single_value(mir, inst))
+                && let Def::Inst(li) = mir.values[single_value(mir, inst)].def
+                && let InstKind::Load { addr, .. } = mir.insts[li].kind
+            {
+                let src_bits = scalar_bits_of(mir, single_value(mir, inst));
+                let width = match src_bits {
+                    b if b <= 8 => Width::W8,
+                    b if b <= 16 => Width::W16,
+                    _ => Width::W32,
+                };
+                let mem = sel.mem_of(mir, addr);
+                sel.emit(MInst::new(op_id(Op::Load), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+                return true;
+            }
             let src = single_operand(sel, mir, inst);
             let src_bits = scalar_bits_of(mir, single_value(mir, inst));
             // A 32-bit write zero-extends into the upper half, which
@@ -99,6 +115,23 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Sext(_) => {
             let dst = result_vreg(sel, mir, inst);
+            // A fused load sign-extends in the addressing form
+            // (`ldrsb`/`ldrsh`/`ldrsw`) at its access width.
+            if sel.is_fused(single_value(mir, inst))
+                && let Def::Inst(li) = mir.values[single_value(mir, inst)].def
+                && let InstKind::Load { addr, .. } = mir.insts[li].kind
+            {
+                let src_bits = scalar_bits_of(mir, single_value(mir, inst));
+                let width = match src_bits {
+                    b if b <= 8 => Width::W8,
+                    b if b <= 16 => Width::W16,
+                    _ => Width::W32,
+                };
+                let dest_wide = scalar_bits_of(mir, mir.insts[inst].result.expect("sext has a result")) > 32;
+                let mem = sel.mem_of(mir, addr);
+                sel.emit(MInst::new(op_id(Op::LoadS), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem), Operand::Imm(i64::from(dest_wide))]));
+                return true;
+            }
             let src = single_operand(sel, mir, inst);
             let src_ty = &mir.values[single_value(mir, inst)].ty;
             // A Bool is one bit: sign-extending true means all ones,
@@ -341,6 +374,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::Fcmp { .. } => {
+            if sel.is_fused(mir.insts[inst].result.expect("fcmp has a result")) {
+                return true;
+            }
             fcmp(sel, mir, inst);
             true
         }
@@ -597,6 +633,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             count_zeros(sel, mir, inst, matches!(kind, InstKind::Clz(_)));
             true
         }
+        InstKind::Popcnt(_) => {
+            popcount(sel, mir, inst);
+            true
+        }
         _ => panic!("glcc native backend: cannot select {:?}", kind),
     }
 }
@@ -610,6 +650,42 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         unreachable!()
     };
     let dst = result_vreg(sel, mir, inst);
+    // Conditional negate/increment: the fused arm's definition was
+    // skipped, so detect the shape before materializing either arm.
+    if !matches!(mir.values[mir.insts[inst].result.expect("select has a result")].ty, Ty::Float(_)) {
+        let shape_of = |v: Value| -> Option<(Value, bool)> {
+            let Def::Inst(i) = mir.values[v].def else { return None };
+            match mir.insts[i].kind {
+                InstKind::Neg(x) => Some((x, false)),
+                InstKind::Add(a, b) if crate::sel::const_int(mir, a) == Some(1) => Some((b, true)),
+                InstKind::Add(a, b) if crate::sel::const_int(mir, b) == Some(1) => Some((a, true)),
+                _ => None,
+            }
+        };
+        let fused_shape = [(then_val, else_val, false), (else_val, then_val, true)].into_iter().find_map(|(arm, other, invert)| {
+            if sel.is_fused(arm)
+                && let Some((x, is_inc)) = shape_of(arm)
+                && x == other
+            {
+                Some((x, is_inc, invert))
+            } else {
+                None
+            }
+        });
+        if let Some((x, is_inc, invert)) = fused_shape {
+            let mut cc = cond_cc(sel, mir, cond);
+            if invert {
+                cc = enc::cc::invert(cc);
+            }
+            let xv = sel.value_vreg(mir, x);
+            sel.emit(MInst::new(
+                op_id(if is_inc { Op::Csinc } else { Op::Cneg }),
+                result_width(mir, inst),
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(xv)), Operand::Reg(Reg::V(xv)), Operand::Imm(cc as i64)],
+            ));
+            return;
+        }
+    }
     let then_vr = sel.value_vreg(mir, then_val);
     let else_vr = sel.value_vreg(mir, else_val);
     if matches!(mir.values[mir.insts[inst].result.expect("select has a result")].ty, Ty::Float(_)) {
@@ -677,35 +753,19 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             ));
             cc = Some(enc::cc::NE);
         }
+        // Flags are live here on every path above (the pair-predicate
+        // tst, or cond_cc's compare): select in the vector register
+        // directly instead of round-tripping through GPRs.
         let cc = cc.unwrap_or_else(|| cond_cc(sel, mir, cond));
-        let g_else = sel.alloc_vreg();
-        let g_then = sel.alloc_vreg();
-        let wv = if is_f64(mir, then_val) { Width::W64 } else { Width::W32 };
         sel.emit(MInst::new(
-            op_id(Op::VecToGpr),
-            wv,
-            smallvec::smallvec![Operand::Reg(Reg::V(g_else)), Operand::Reg(Reg::V(else_vr))],
-        ));
-        sel.emit(MInst::new(
-            op_id(Op::VecToGpr),
-            wv,
-            smallvec::smallvec![Operand::Reg(Reg::V(g_then)), Operand::Reg(Reg::V(then_vr))],
-        ));
-        let g_res = sel.alloc_vreg();
-        sel.emit(MInst::new(
-            op_id(Op::Csel),
-            Width::W64,
+            op_id(Op::FCsel),
+            width,
             smallvec::smallvec![
-                Operand::Reg(Reg::V(g_res)),
-                Operand::Reg(Reg::V(g_then)),
-                Operand::Reg(Reg::V(g_else)),
+                Operand::Reg(Reg::V(dst)),
+                Operand::Reg(Reg::V(then_vr)),
+                Operand::Reg(Reg::V(else_vr)),
                 Operand::Imm(cc as i64)
             ],
-        ));
-        sel.emit(MInst::new(
-            op_id(Op::GprToVec),
-            wv,
-            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(g_res))],
         ));
         return;
     }

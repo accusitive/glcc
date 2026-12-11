@@ -63,14 +63,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             let d = ops_reg(inst, 0);
             let v = ops_imm(inst, 1) as u64;
             match inst.width {
-                Width::W32 => {
-                    let lo = v as u16;
-                    let hi = (v >> 16) as u16;
-                    word(out, 0x52800000 | (lo as u32) << 5 | d as u32); // movz w
-                    if hi != 0 {
-                        word(out, 0x72800000 | 1 << 21 | (hi as u32) << 5 | d as u32); // movk w
-                    }
-                }
+                Width::W32 => const_word32(v, d, out),
                 _ => const_words(v, d, out),
             }
         }
@@ -235,7 +228,15 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             let Operand::Mem(m) = &inst.ops[1] else {
                 panic!("glcc native backend: load without a memory operand")
             };
-            load_store(inst, out, rt, m, false, op_of(inst.op) == Op::FLoad);
+            load_store(inst, out, rt, m, false, op_of(inst.op) == Op::FLoad, None);
+        }
+        Op::LoadS => {
+            let rt = ops_reg(inst, 0);
+            let Operand::Mem(m) = &inst.ops[1] else {
+                panic!("glcc native backend: sign-extending load without a memory operand")
+            };
+            let opc = if ops_imm(inst, 2) != 0 { 0b10 } else { 0b11 };
+            load_store(inst, out, rt, m, false, false, Some(opc));
         }
         Op::FLoadQ => {
             let rt = ops_reg(inst, 0);
@@ -244,17 +245,19 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             };
             let mut q = inst.clone();
             q.width = Width::W128;
-            load_store(&q, out, rt, m, false, true);
+            load_store(&q, out, rt, m, false, true, None);
         }
         Op::Store | Op::FStore => {
             let rt = ops_reg(inst, 0);
             let Operand::Mem(m) = &inst.ops[1] else {
                 panic!("glcc native backend: store without a memory operand")
             };
-            load_store(inst, out, rt, m, true, op_of(inst.op) == Op::FStore);
+            load_store(inst, out, rt, m, true, op_of(inst.op) == Op::FStore, None);
         }
         Op::AddRR => alu3(inst, out, 0x0B000000),
         Op::SubRR => alu3(inst, out, 0x4B000000),
+        Op::AddLsl => alu_shifted(inst, out, 0x0B000000),
+        Op::SubLsl => alu_shifted(inst, out, 0x4B000000),
         Op::AndRR => alu3(inst, out, 0x0A000000),
         Op::OrRR => alu3(inst, out, 0x2A000000),
         Op::EorRR => alu3(inst, out, 0x4A000000),
@@ -326,6 +329,25 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             let (a, imm) = (ops_reg(inst, 0), ops_imm(inst, 1));
             word(out, log_shift(0x71000000, inst.width) | (imm as u32 & 0xFFF) << 10 | (a as u32) << 5 | 31);
         }
+        Op::CmnI => {
+            let (a, imm) = (ops_reg(inst, 0), ops_imm(inst, 1));
+            word(out, log_shift(0x31000000, inst.width) | (imm as u32 & 0xFFF) << 10 | (a as u32) << 5 | 31);
+        }
+        Op::AndI | Op::OrI | Op::EorI | Op::TstI => {
+            let base = match op_of(inst.op) {
+                Op::AndI => 0x12000000,
+                Op::OrI => 0x32000000,
+                Op::EorI => 0x52000000,
+                _ => 0x72000000,
+            };
+            let (d, a, imm) = if op_of(inst.op) == Op::TstI {
+                (31u8, ops_reg(inst, 0), ops_imm(inst, 1))
+            } else {
+                (ops_reg(inst, 0), ops_reg(inst, 1), ops_imm(inst, 2))
+            };
+            let (n, immr, imms) = logical_imm(imm as u64, inst.width).expect("glcc native backend: logical immediate not encodable (selector lied)");
+            word(out, log_shift(base, inst.width) | n << 22 | immr << 16 | imms << 10 | (a as u32) << 5 | d as u32);
+        }
         Op::TstRR => {
             let (a, b) = (ops_reg(inst, 0), ops_reg(inst, 1));
             word(out, log_shift(0x6A000000, inst.width) | (b as u32) << 16 | (a as u32) << 5 | 31);
@@ -338,6 +360,11 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         Op::Csel => {
             let (d, t, e, cond) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2), ops_imm(inst, 3) as u8);
             word(out, log_shift(0x1A800000, inst.width) | (e as u32) << 16 | (cond as u32) << 12 | (t as u32) << 5 | d as u32);
+        }
+        Op::Cneg | Op::Csinc => {
+            let base = if op_of(inst.op) == Op::Cneg { 0x5A800400 } else { 0x1A800400 };
+            let (d, t, e, cond) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2), ops_imm(inst, 3) as u8);
+            word(out, log_shift(base, inst.width) | (e as u32) << 16 | (cond as u32) << 12 | (t as u32) << 5 | d as u32);
         }
         Op::Sxtb | Op::Sxth | Op::Sxtw | Op::Uxtb | Op::Uxth => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
@@ -571,6 +598,69 @@ fn alu3(inst: &MInst, out: &mut EncOut, base: u32) {
     word(out, log_shift(base, inst.width) | (b as u32) << 16 | (a as u32) << 5 | d as u32);
 }
 
+/// Add/sub with an LSL-shifted register operand: `op dst, a, b, lsl #imm6`.
+fn alu_shifted(inst: &MInst, out: &mut EncOut, base: u32) {
+    let (d, a, b, imm) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2), ops_imm(inst, 3));
+    assert!((0..=63).contains(&imm), "glcc native backend: shifted-register amount {imm} out of range");
+    word(out, log_shift(base, inst.width) | (b as u32) << 16 | ((imm as u32 & 0x3F) << 10) | (a as u32) << 5 | d as u32);
+}
+
+/// Forward `DecodeBitMasks`: the value a logical-immediate encoding
+/// (n, immr, imms) produces at `width` bits.
+fn decode_bitmask(n: u32, immr: u32, imms: u32, width: Width) -> u64 {
+    let bits = match width {
+        Width::W32 => 32,
+        _ => 64,
+    };
+    let x = (n << 6) | ((!imms) & 0x3F);
+    if x == 0 {
+        return 0;
+    }
+    let len = 31 - x.leading_zeros();
+    let esize = 1u32 << len;
+    let levels = esize - 1;
+    let s = imms & levels;
+    let r = immr & levels;
+    let ones: u64 = if s + 1 >= esize { u64::MAX } else { (1u64 << (s + 1)) - 1 };
+    let elem = if esize == 64 {
+        ones.rotate_right(r)
+    } else {
+        let e = ones & ((1u64 << esize) - 1);
+        ((e >> r) | (e << (esize - r))) & ((1u64 << esize) - 1)
+    };
+    let mut v = 0u64;
+    let mut i = 0;
+    while i < bits {
+        v |= elem << i;
+        i += esize;
+    }
+    v
+}
+
+/// The logical-immediate encoding of `value` at `width`, found by
+/// searching the (small) encoding space against `DecodeBitMasks`.
+pub(super) fn logical_imm(value: u64, width: Width) -> Option<(u32, u32, u32)> {
+    let bits = match width {
+        Width::W32 => 32,
+        Width::W64 => 64,
+        _ => return None,
+    };
+    let masked = if bits == 32 { value & 0xFFFF_FFFF } else { value };
+    if masked == 0 {
+        return None;
+    }
+    for n in [0u32, 1] {
+        for immr in 0..64u32 {
+            for imms in 0..64u32 {
+                if decode_bitmask(n, immr, imms, width) == masked {
+                    return Some((n, immr, imms));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Add/sub-immediate: `op dst, a, #imm12` (Rd/Rn=31 reads/writes SP).
 /// Multiples of 4096 use the shift field (imm12 << 12), which stack
 /// adjustments on deep frames rely on.
@@ -617,6 +707,19 @@ fn ops_imm(inst: &MInst, slot: usize) -> i64 {
 
 fn const_words(v: u64, d: u8, out: &mut EncOut) {
     let hw = [(v & 0xffff) as u16, (v >> 16) as u16, (v >> 32) as u16, (v >> 48) as u16];
+    let nhw = [(!v & 0xffff) as u16, (!v >> 16) as u16, (!v >> 32) as u16, (!v >> 48) as u16];
+    let cost_z = 1 + hw[1..].iter().filter(|&&h| h != 0).count();
+    let cost_n = 1 + nhw[1..].iter().filter(|&&h| h != 0).count();
+    if cost_n < cost_z {
+        // movn inverts: sparse-top constants like -1 cost one word.
+        word(out, 0x92800000 | (nhw[0] as u32) << 5 | d as u32); // movn x
+        for (k, &h) in nhw.iter().enumerate().skip(1) {
+            if h != 0 {
+                word(out, 0xF2800000 | (k as u32) << 21 | (h as u32) << 5 | d as u32); // movk x
+            }
+        }
+        return;
+    }
     word(out, 0xD2800000 | (hw[0] as u32) << 5 | d as u32); // movz x
     for (k, &h) in hw.iter().enumerate().skip(1) {
         if h != 0 {
@@ -625,19 +728,25 @@ fn const_words(v: u64, d: u8, out: &mut EncOut) {
     }
 }
 
+fn const_word32(v: u64, d: u8, out: &mut EncOut) {
+    let lo = v as u16;
+    let hi = (v >> 16) as u16;
+    if hi == 0xFFFF {
+        word(out, 0x12800000 | ((!lo) as u32) << 5 | d as u32); // movn w
+        return;
+    }
+    word(out, 0x52800000 | (lo as u32) << 5 | d as u32); // movz w
+    if hi != 0 {
+        word(out, 0x72800000 | 1 << 21 | (hi as u32) << 5 | d as u32); // movk w
+    }
+}
+
 /// Materialize an immediate into a register (movz/movk chain), used by
 /// encodings that need a constant in the encoder scratch.
 fn const_into(width: Width, hw: u8, value: i64, out: &mut EncOut) {
     let v = value as u64;
     match width {
-        Width::W32 => {
-            let lo = v as u16;
-            let hi = (v >> 16) as u16;
-            word(out, 0x52800000 | (lo as u32) << 5 | hw as u32);
-            if hi != 0 {
-                word(out, 0x72800000 | 1 << 21 | (hi as u32) << 5 | hw as u32);
-            }
-        }
+        Width::W32 => const_word32(v, hw, out),
         _ => const_words(v, hw, out),
     }
 }
@@ -703,8 +812,7 @@ fn encode_jmp_table(inst: &MInst, out: &mut EncOut) {
 /// load/store differ by opc. Displacement forms: unsigned offset
 /// (scaled imm12), unscaled (ldur/stur, -256..255), or scratch
 /// materialization for deep frames.
-fn load_store(inst: &MInst, out: &mut EncOut, rt: u8, m: &crate::machine::MemOperand, is_store: bool, is_float: bool) {
-    assert!(m.index.is_none(), "glcc native backend: indexed load/store not supported");
+fn load_store(inst: &MInst, out: &mut EncOut, rt: u8, m: &crate::machine::MemOperand, is_store: bool, is_float: bool, opc_override: Option<u32>) {
     assert!(m.sym.is_none(), "glcc native backend: symbolic load/store not supported");
     let base = mem_base(m);
     let (size_log2, v) = match (inst.width, is_float) {
@@ -717,7 +825,7 @@ fn load_store(inst: &MInst, out: &mut EncOut, rt: u8, m: &crate::machine::MemOpe
         (Width::W128, true) => (4, 1),
         (w, f) => panic!("glcc native backend: load/store at width {w:?} float {f}"),
     };
-    let opc = if is_store { 0b00 } else { 0b01 };
+    let opc = opc_override.unwrap_or(if is_store { 0b00 } else { 0b01 });
     let size = 1u32 << size_log2;
     let disp = m.disp;
     // 128-bit transfers encode size as 00 with bit 23 set; the
@@ -728,6 +836,33 @@ fn load_store(inst: &MInst, out: &mut EncOut, rt: u8, m: &crate::machine::MemOpe
         assert!((-256..=255).contains(&imm9));
         ((size_log2 << 30) | qbit | 0b111 << 27 | (v << 26)) | opc << 22 | ((imm9 & 0x1FF) as u32) << 12 | (base as u32) << 5 | rt as u32
     };
+    // Register-offset form `[base, index, lsl #s]`: the S bit
+    // shifts by exactly the access size, so other scales shift the
+    // index into the scratch first; a displacement pre-adds into
+    // the base scratch.
+    if let Some(Reg::P(rm_p)) = m.index {
+        let rm = rm_p.hw;
+        let (idx, s) = if m.scale == 0 || u32::from(m.scale) == size_log2 {
+            (rm, u32::from(m.scale != 0))
+        } else {
+            // `lsl ip1, rm, #scale` (UBFM alias), 64-bit form.
+            let sh = u32::from(m.scale);
+            word(out, 0xD340_0000 | ((64 - sh) << 16) | (63 << 10) | (rm as u32) << 5 | regs::IP1 as u32);
+            (regs::IP1, 0)
+        };
+        let eff_base = if disp == 0 {
+            base
+        } else {
+            const_into(Width::W64, regs::IP0, disp, out);
+            word(out, 0x8B000000 | (regs::IP0 as u32) << 16 | (base as u32) << 5 | regs::IP0 as u32);
+            regs::IP0
+        };
+        let indexed_word = |base: u8, rm: u8| {
+            (size_log2 << 30) | qbit | 0b111 << 27 | (v << 26) | opc << 22 | 1 << 21 | (rm as u32) << 16 | 0b011 << 13 | s << 12 | 0b10 << 10 | (base as u32) << 5 | rt as u32
+        };
+        word(out, indexed_word(eff_base, idx));
+        return;
+    }
     if disp >= 0 && (disp as u32).is_multiple_of(size) && (disp as u32) / size < 4096 {
         word(out, unsigned_word((disp as u32) / size, base));
     } else if (-256..=255).contains(&disp) {
@@ -769,11 +904,11 @@ fn move_encoded(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         (Reg::P(d), Reg::Spill(s)) => {
             let m = fp_spill(f, s);
-            load_store(inst, out, d.hw, &m, false, false);
+            load_store(inst, out, d.hw, &m, false, false, None);
         }
         (Reg::Spill(s), Reg::P(src)) => {
             let m = fp_spill(f, s);
-            load_store(inst, out, src.hw, &m, true, false);
+            load_store(inst, out, src.hw, &m, true, false, None);
         }
         _ => panic!("glcc native backend: unresolved MOVE operand ({dst:?}, {src:?})"),
     }
@@ -786,7 +921,7 @@ fn spill_move(f: &MFunction, inst: &MInst, out: &mut EncOut, slot: u32, hw: u8, 
     let m = fp_spill(f, slot + 1);
     let mut q = inst.clone();
     q.width = Width::W128;
-    load_store(&q, out, hw, &m, is_store, true);
+    load_store(&q, out, hw, &m, is_store, true, None);
 }
 
 fn fp_spill(f: &MFunction, slot: u32) -> crate::machine::MemOperand {
@@ -888,20 +1023,16 @@ mod tests {
             &enc1(m(Op::Const64, Width::W64, vec![g(0), imm(0x5678_1234_0000)])),
             &[0xD280_0000, 0xF2A2_4680, 0xF2CA_CF00],
         );
-        expect(
-            &enc1(m(Op::Const64, Width::W64, vec![g(0), imm(-1)])),
-            &[
-                0xD282_0000 | 0xFFFF << 5,
-                0xF282_0000 | 1 << 21 | 0xFFFF << 5,
-                0xF282_0000 | 2 << 21 | 0xFFFF << 5,
-                0xF282_0000 | 3 << 21 | 0xFFFF << 5,
-            ],
-        );
+        // -1 is a single movn (movn x0, #0)
+        expect(&enc1(m(Op::Const64, Width::W64, vec![g(0), imm(-1)])), &[0x9280_0000]);
     }
 
     #[test]
     fn alu() {
         expect(&enc1(m(Op::AddRR, Width::W64, vec![g(0), g(1), g(2)])), &[0x8B02_0020]);
+        // add/sub x0, x1, x2, lsl #3 (verified against llvm-mc)
+        expect(&enc1(m(Op::AddLsl, Width::W64, vec![g(0), g(1), g(2), imm(3)])), &[0x8B02_0C20]);
+        expect(&enc1(m(Op::SubLsl, Width::W64, vec![g(0), g(1), g(2), imm(3)])), &[0xCB02_0C20]);
         expect(&enc1(m(Op::AddRR, Width::W32, vec![g(0), g(1), g(2)])), &[0x0B02_0020]);
         expect(&enc1(m(Op::AddI, Width::W64, vec![g(0), g(1), imm(42)])), &[0x9100_A820]);
         expect(&enc1(m(Op::SubI, Width::W64, vec![g(0), g(1), imm(42)])), &[0xD100_A820]);
@@ -957,11 +1088,22 @@ mod tests {
         expect(&enc1(m(Op::CmpRR, Width::W64, vec![g(0), g(1)])), &[0xEB01_001F]);
         expect(&enc1(m(Op::CmpRR, Width::W32, vec![g(0), g(1)])), &[0x6B01_001F]);
         expect(&enc1(m(Op::CmpI, Width::W64, vec![g(0), imm(42)])), &[0xF100_A81F]);
+        // cmn x0, #5 (verified against llvm-mc)
+        expect(&enc1(m(Op::CmnI, Width::W64, vec![g(0), imm(5)])), &[0xB100_141F]);
+        // Logical immediates (verified against llvm-mc):
+        // and x0, x1, #0xff; orr x0, x0, #0x8000; eor w0, w0, #0xff; tst x0, #0x8
+        expect(&enc1(m(Op::AndI, Width::W64, vec![g(0), g(1), imm(0xFF)])), &[0x9240_1C20]);
+        expect(&enc1(m(Op::OrI, Width::W64, vec![g(0), g(0), imm(0x8000)])), &[0xB271_0000]);
+        expect(&enc1(m(Op::EorI, Width::W32, vec![g(0), g(0), imm(0xFF)])), &[0x5200_1C00]);
+        expect(&enc1(m(Op::TstI, Width::W64, vec![g(0), imm(8)])), &[0xF27D_001F]);
         expect(&enc1(m(Op::TstRR, Width::W64, vec![g(0), g(1)])), &[0xEA01_001F]);
         expect(&enc1(m(Op::TstRR, Width::W32, vec![g(0), g(1)])), &[0x6A01_001F]);
         expect(&enc1(m(Op::Cset, Width::W64, vec![g(0), imm(cc::NE as i64)])), &[0x9A9F_07E0]);
         expect(&enc1(m(Op::Cset, Width::W32, vec![g(0), imm(cc::EQ as i64)])), &[0x1A9F_17E0]);
         expect(&enc1(m(Op::Csel, Width::W64, vec![g(0), g(1), g(2), imm(cc::LT as i64)])), &[0x9A82_B020]);
+        // csneg x0, x1, x2, lt; csinc x0, x1, x2, ge (verified against llvm-mc)
+        expect(&enc1(m(Op::Cneg, Width::W64, vec![g(0), g(1), g(2), imm(cc::LT as i64)])), &[0xDA82_B420]);
+        expect(&enc1(m(Op::Csinc, Width::W64, vec![g(0), g(1), g(2), imm(cc::GE as i64)])), &[0x9A82_A420]);
         expect(&enc1(m(Op::Csel, Width::W32, vec![g(0), g(1), g(2), imm(cc::GT as i64)])), &[0x1A82_C020]);
     }
 
@@ -1011,6 +1153,25 @@ mod tests {
         expect(&enc1(m(Op::FLoad, Width::W128, vec![v(0), mem(1, 0)])), &[0x3DC0_0020]);
         expect(&enc1(m(Op::FStore, Width::W128, vec![v(0), mem(1, 0)])), &[0x3D80_0020]);
         expect(&enc1(m(Op::FLoadQ, Width::W64, vec![v(0), mem(1, 0)])), &[0x3DC0_0020]);
+        // Register-offset forms (verified against llvm-mc):
+        // ldr x0, [x1, x3, lsl #3]; str w0, [x1, x2]; ldr w0, [x1, x3, lsl #2]
+        let memi = |base: u8, index: u8, scale: u8| {
+            Operand::Mem(crate::machine::MemOperand {
+                base: Some(Reg::P(PReg::gpr(base))),
+                index: Some(Reg::P(PReg::gpr(index))),
+                scale,
+                disp: 0,
+                sym: None,
+            })
+        };
+        expect(&enc1(m(Op::Load, Width::W64, vec![g(0), memi(1, 3, 3)])), &[0xF863_7820]);
+        expect(&enc1(m(Op::Store, Width::W32, vec![g(0), memi(1, 2, 0)])), &[0xB822_6820]);
+        expect(&enc1(m(Op::Load, Width::W32, vec![g(0), memi(1, 3, 2)])), &[0xB863_7820]);
+        // Sign-extending loads (verified against llvm-mc):
+        // ldrsw x0, [x1]; ldrsb w0, [x1]; ldrsh x0, [x1, #8]
+        expect(&enc1(m(Op::LoadS, Width::W32, vec![g(0), mem(1, 0), imm(1)])), &[0xB980_0020]);
+        expect(&enc1(m(Op::LoadS, Width::W8, vec![g(0), mem(1, 0), imm(0)])), &[0x39C0_0020]);
+        expect(&enc1(m(Op::LoadS, Width::W16, vec![g(0), mem(1, 8), imm(1)])), &[0x7980_1020]);
     }
 
     #[test]

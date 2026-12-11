@@ -127,6 +127,27 @@ fn add_via_lea(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Value
     true
 }
 
+/// Materialize a fused `icmp` (see `sel::premark_fused_compares`:
+/// its only use is this extension) as `xor` + compare + `setcc` into
+/// `dst`, in that order: the 32-bit xor zeroes the whole register
+/// (upper half included), then the compare sets flags, then `setcc`
+/// writes the low byte. Returns false when `src` is not a fused icmp.
+fn fused_icmp_into_dst(sel: &mut FuncSel, mir: &Function, src: Value, dst: crate::machine::VReg) -> bool {
+    if !sel.is_fused(src) {
+        return false;
+    }
+    let Def::Inst(cmp) = mir.values[src].def else { return false };
+    let InstKind::Icmp { pred, .. } = mir.insts[cmp].kind else { return false };
+    // The xor defines a fresh temporary (one SSA definition per
+    // vreg); `SetccZ`'s tied operand forces the result into the same
+    // physical register, so the byte write lands in a cleared byte.
+    let zero = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::XorSelf), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(zero))]));
+    let cc = emit_icmp(sel, mir, cmp, pred);
+    sel.emit(MInst::new(op_id(Op::SetccZ), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(zero)), Operand::Imm(cc as i64)]));
+    true
+}
+
 pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     if super::vector::handles(mir, inst) {
         return super::vector::select(sel, mir, inst);
@@ -225,6 +246,9 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Zext(_) => {
             let dst = result_vreg(sel, mir, inst);
+            if fused_icmp_into_dst(sel, mir, single_value(mir, inst), dst) {
+                return true;
+            }
             let src = single_operand(sel, mir, inst);
             let src_bits = scalar_bits_of(mir, single_value(mir, inst));
             let op = match src_bits {
@@ -241,6 +265,25 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Sext(_) => {
             let dst = result_vreg(sel, mir, inst);
+            let src_val = single_value(mir, inst);
+            // `sext(zext(icmp))`: the zext already landed 0/1 in a
+            // zeroed register, and sign-extending 0/1 is the identity.
+            if let Def::Inst(z) = mir.values[src_val].def
+                && let InstKind::Zext(inner) = mir.insts[z].kind
+                && sel.is_fused(inner)
+            {
+                let zr = sel.value_vreg(mir, src_val);
+                sel.set_reg(mir.insts[inst].result.expect("sext has a result"), zr);
+                return true;
+            }
+            // `sext` of a fused bool: 0/1 in a zeroed register, negated
+            // into a fresh tied temporary the result aliases.
+            if mir.values[src_val].ty == glcc_mir::Ty::Bool && fused_icmp_into_dst(sel, mir, src_val, dst) {
+                let negated = sel.alloc_vreg();
+                sel.emit(MInst::new(op_id(Op::Neg), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(negated)), Operand::Reg(Reg::V(dst))]));
+                sel.set_reg(mir.insts[inst].result.expect("sext has a result"), negated);
+                return true;
+            }
             let src = single_operand(sel, mir, inst);
             let src_ty = &mir.values[single_value(mir, inst)].ty;
             // A Bool is one bit: sign-extending true means all ones,
@@ -591,7 +634,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let b = sel.value_vreg(mir, b);
             sel.emit(MInst::new(
                 op_id(op),
-                Width::W64,
+                Width::W32,
                 smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))],
             ));
             true
@@ -604,10 +647,13 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let src = single_operand(sel, mir, inst);
             let op = if is_f64(mir, src_v) { Op::SqrtSD } else { Op::SqrtSS };
             let dst = result_vreg(sel, mir, inst);
-            sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            sel.emit(MInst::new(op_id(op), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
             true
         }
         InstKind::Fcmp { .. } => {
+            if sel.is_fused(mir.insts[inst].result.expect("fcmp has a result")) {
+                return true;
+            }
             let mut operands: Vec<glcc_mir::Value> = Vec::new();
             mir.insts[inst].kind.for_each_operand(&mut |v| operands.push(v));
             if is_wide_float(&mir.values[operands[0]].ty) {
@@ -670,7 +716,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                         let dhi2 = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
                         sel.emit(MInst::new(
                             op_id(add),
-                            Width::W64,
+                            Width::W32,
                             smallvec::smallvec![Operand::Reg(Reg::V(dhi2)), Operand::Reg(Reg::V(dhi)), Operand::Reg(Reg::V(dhi))],
                         ));
                         let lo = sel.alloc_vreg();
@@ -683,7 +729,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                         sel.emit(MInst::new(op_id(cvt), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dlo)), Operand::Reg(Reg::V(lo))]));
                         sel.emit(MInst::new(
                             op_id(add),
-                            Width::W64,
+                            Width::W32,
                             smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(dhi2)), Operand::Reg(Reg::V(dlo))],
                         ));
                         true
@@ -713,7 +759,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 InstKind::Fptrunc(_) => Op::CvtSD2ss, // f64 -> f32
                 _ => Op::CvtSS2sd,                    // f32 -> f64
             };
-            sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            sel.emit(MInst::new(op_id(op), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
             true
         }
         InstKind::Load { addr, .. } => {
@@ -906,6 +952,33 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         unreachable!()
     };
     let result_ty = &mir.values[mir.insts[inst].result.expect("select has a result")].ty;
+    // Min/max idiom: `a<b ? a : b` (and its symmetric/Gt forms) is
+    // one scalar min/max. The operand tied to the destination is the
+    // `then` arm, so the source operand is the `else` arm: unordered
+    // (false) yields the source, exactly the C result, and ordered
+    // equality likewise yields the source, matching the false arm.
+    // Le/Ge are excluded: their ±0 demands conflict with min/max's.
+    if let glcc_mir::Ty::Float(kind) = result_ty
+        && matches!(kind, glcc_mir::FloatKind::F32 | glcc_mir::FloatKind::F64)
+        && sel.is_fused(cond)
+        && let Def::Inst(fcmp_inst) = mir.values[cond].def
+        && let InstKind::Fcmp { pred, lhs, rhs: _ } = mir.insts[fcmp_inst].kind
+        && matches!(pred, glcc_mir::FcmpPred::Lt | glcc_mir::FcmpPred::Gt)
+    {
+        let is_min = matches!(pred, glcc_mir::FcmpPred::Lt) == (then_val == lhs);
+        let op = match (kind, is_min) {
+            (glcc_mir::FloatKind::F32, true) => Op::MinSS,
+            (glcc_mir::FloatKind::F32, false) => Op::MaxSS,
+            (glcc_mir::FloatKind::F64, true) => Op::MinSD,
+            (glcc_mir::FloatKind::F64, false) => Op::MaxSD,
+            _ => unreachable!("wide float select is handled by the bitcast path"),
+        };
+        let dst = result_vreg(sel, mir, inst);
+        let then_vr = sel.value_vreg(mir, then_val);
+        let else_vr = sel.value_vreg(mir, else_val);
+        sel.emit(MInst::new(op_id(op), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(then_vr)), Operand::Reg(Reg::V(else_vr))]));
+        return;
+    }
     if let glcc_mir::Ty::Float(kind) = result_ty {
         // Two constant arms need no vector registers: materialize each as
         // an integer immediate, `cmov` the winner in a GPR, and move it

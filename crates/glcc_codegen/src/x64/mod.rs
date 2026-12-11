@@ -249,7 +249,7 @@ impl TargetIsa for X64 {
             // otherwise), and a computed address cannot prove that
             // here -- the unaligned `movups` load they replace could.
             Op::AddRR | Op::SubRR | Op::AndRR | Op::OrRR | Op::XorRR | Op::ImulRR => Some(2),
-            Op::AddSS | Op::AddSD | Op::SubSS | Op::SubSD | Op::MulSS | Op::MulSD | Op::DivSS | Op::DivSD => Some(2),
+            Op::AddSS | Op::AddSD | Op::SubSS | Op::SubSD | Op::MulSS | Op::MulSD | Op::DivSS | Op::DivSD | Op::MinSS | Op::MinSD | Op::MaxSS | Op::MaxSD => Some(2),
             // Unary SSE forms read their only source from the r/m
             // field (`sqrtss (%rax), %xmm0`, `ucomisd (%rax), %xmm0`).
             Op::SqrtSS | Op::SqrtSD | Op::CvtSi2ss | Op::CvtSi2sd | Op::CvtSS2si | Op::CvtSD2si | Op::CvtSS2sd | Op::CvtSD2ss => Some(1),
@@ -271,6 +271,11 @@ impl TargetIsa for X64 {
                 Op::Movzx8 | Op::Movsx8 => Width::W8,
                 Op::Movzx16 | Op::Movsx16 => Width::W16,
                 Op::Movsxd => Width::W32,
+                // Scalar SSE ops carry a dummy W32 width (a W64 would
+                // only add a spurious REX.W); the folded load's size
+                // follows precision instead.
+                Op::AddSS | Op::SubSS | Op::MulSS | Op::DivSS | Op::SqrtSS | Op::UcomisS | Op::CvtSS2si | Op::CvtSS2sd | Op::MinSS | Op::MaxSS => Width::W32,
+                Op::AddSD | Op::SubSD | Op::MulSD | Op::DivSD | Op::SqrtSD | Op::UcomisD | Op::CvtSD2si | Op::CvtSD2ss | Op::MinSD | Op::MaxSD => Width::W64,
                 _ => inst.width,
             };
         }
@@ -279,6 +284,26 @@ impl TargetIsa for X64 {
 
     fn is_pure_materialize_op(&self, op: OpId) -> bool {
         !op.is_pseudo() && matches!(op_of(op), Op::MovRI | Op::MovRI64 | Op::Lea)
+    }
+
+    fn fuse_icmp_into_extend(&self) -> bool {
+        true
+    }
+
+    fn fuse_cmp_load_operand(&self) -> bool {
+        true
+    }
+
+    fn fuse_fcmp_minmax(&self) -> bool {
+        true
+    }
+
+    fn fuse_fcmp_branch_pred(&self, pred: glcc_mir::FcmpPred) -> bool {
+        matches!(pred, glcc_mir::FcmpPred::Lt | glcc_mir::FcmpPred::Le | glcc_mir::FcmpPred::Gt | glcc_mir::FcmpPred::Ge)
+    }
+
+    fn float_pool_load_ops(&self) -> Option<(crate::machine::OpId, crate::machine::OpId)> {
+        Some((op_id(Op::MovssL), op_id(Op::MovsdL)))
     }
 
     /// Generic x86-64 latencies (Skylake/Zen-class): L1 loads ~4,
@@ -352,6 +377,7 @@ impl TargetIsa for X64 {
                 | Op::UcomisD
                 | Op::Jcc
                 | Op::Setcc
+                | Op::SetccZ
                 | Op::Cmov
                 // Push/pop adjust rsp (implicit, not in their operand
                 // lists), so the scheduler keeps them fixed.

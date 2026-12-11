@@ -279,6 +279,57 @@ pub trait TargetIsa: Sync {
         false
     }
 
+    /// Whether an `icmp` whose only use extends its boolean result
+    /// (`zext`/`sext`) may be fused into that extension, skipping the
+    /// standalone `setcc` definition. Targets whose extension hook
+    /// re-emits the compare into a zeroed destination opt in.
+    fn fuse_icmp_into_extend(&self) -> bool {
+        false
+    }
+
+    /// Whether a load feeding the left operand of a register
+    /// compare may be fused into the compare's memory operand
+    /// (the load's definition is then skipped). Targets whose
+    /// compare hook emits the memory form opt in.
+    fn fuse_cmp_load_operand(&self) -> bool {
+        false
+    }
+
+    /// Whether a load whose only use extends it (`zext`/`sext`) may
+    /// be fused into the extension (the load's definition is then
+    /// skipped and the extension hook re-emits it, widened).
+    fn fuse_load_into_extend(&self) -> bool {
+        false
+    }
+
+    /// Whether an `fcmp` feeding a min/max-shaped float `select`
+    /// may be fused into the select (its definition is skipped).
+    fn fuse_fcmp_minmax(&self) -> bool {
+        false
+    }
+
+    /// Whether an `fcmp` with this predicate feeding only
+    /// branches/selects may be fused into its consumer (re-emitted
+    /// there as one compare whose flags a single condition code
+    /// reads). Only predicates with a single-code reading qualify.
+    fn fuse_fcmp_branch_pred(&self, _pred: glcc_mir::FcmpPred) -> bool {
+        false
+    }
+
+    /// Whether a `neg`/`add-one` feeding only a conditional select
+    /// against its operand may be fused into the select (one
+    /// conditional-negate/increment instruction).
+    fn fuse_neg_add_select(&self) -> bool {
+        false
+    }
+
+    /// Load ops for pool-resident float constants (F32, F64):
+    /// materializing a float constant becomes one pool load
+    /// instead of an immediate move plus a GPR-to-vector copy.
+    fn float_pool_load_ops(&self) -> Option<(OpId, OpId)> {
+        None
+    }
+
     /// The address expression an instruction computes, when it is a
     /// pure `base + disp (+ scaled index)` form that a memory consumer
     /// can absorb. `None` for everything else.

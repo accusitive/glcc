@@ -69,6 +69,24 @@ impl TargetIsa for A64 {
         op_id(Op::Const64)
     }
 
+    fn is_pure_materialize_op(&self, op: OpId) -> bool {
+        // Logical immediates are flag-neutral single definitions, so
+        // a dead one (e.g. an AND folded into a `tst`) is removable.
+        !op.is_pseudo() && matches!(op_of(op), Op::Const64 | Op::AndI | Op::OrI | Op::EorI)
+    }
+
+    fn fuse_load_into_extend(&self) -> bool {
+        true
+    }
+
+    fn fuse_fcmp_branch_pred(&self, pred: glcc_mir::FcmpPred) -> bool {
+        matches!(pred, glcc_mir::FcmpPred::Lt | glcc_mir::FcmpPred::Gt | glcc_mir::FcmpPred::Ge | glcc_mir::FcmpPred::Uno | glcc_mir::FcmpPred::Ord)
+    }
+
+    fn fuse_neg_add_select(&self) -> bool {
+        true
+    }
+
     fn store_op(&self) -> OpId {
         op_id(Op::Store)
     }
@@ -93,22 +111,52 @@ impl TargetIsa for A64 {
         }
     }
 
+    fn address_add(&self, inst: &MInst) -> Option<(crate::machine::VReg, crate::machine::VReg, crate::machine::VReg)> {
+        if inst.op.is_pseudo() || op_of(inst.op) != Op::AddRR || inst.width != Width::W64 {
+            return None;
+        }
+        let [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))] = &inst.ops[..] else {
+            return None;
+        };
+        Some((*dst, *a, *b))
+    }
+
+    fn scaled_index(&self, inst: &MInst) -> Option<(crate::machine::VReg, crate::machine::VReg, u8)> {
+        if inst.op.is_pseudo() || inst.width != Width::W64 {
+            return None;
+        }
+        match (op_of(inst.op), &inst.ops[..]) {
+            (Op::ShlI, [Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(k)]) if (0..=63).contains(k) => Some((*dst, *src, *k as u8)),
+            _ => None,
+        }
+    }
+
     fn addr_expr(&self, inst: &MInst) -> Option<AddrExpr> {
         if inst.op.is_pseudo() {
             return None;
         }
         match op_of(inst.op) {
-            // AArch64 loads and stores have no register-indexed form
-            // here, so an indexed GEP stays a real address computation.
             Op::Lea => {
                 let [Operand::Reg(Reg::V(dst)), Operand::Mem(m)] = &inst.ops[..] else { return None };
-                let base = m.base.filter(|_| m.sym.is_none() && m.index.is_none())?;
+                let base = m.base.filter(|_| m.sym.is_none())?;
                 Some(AddrExpr {
                     dst: *dst,
                     base,
-                    index: None,
-                    scale: 0,
+                    index: m.index,
+                    scale: m.scale,
                     disp: m.disp,
+                })
+            }
+            Op::AddRR if inst.width == Width::W64 => {
+                let [Operand::Reg(Reg::V(dst)), Operand::Reg(a), Operand::Reg(b)] = &inst.ops[..] else {
+                    return None;
+                };
+                Some(AddrExpr {
+                    dst: *dst,
+                    base: *a,
+                    index: Some(*b),
+                    scale: 0,
+                    disp: 0,
                 })
             }
             Op::AddI | Op::SubI if inst.width == Width::W64 => {
