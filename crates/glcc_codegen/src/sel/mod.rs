@@ -929,6 +929,7 @@ pub fn select_function(isa: &'static dyn TargetIsa, module: &glcc_mir::Module, f
     }
     premark_fused_compares(&mut sel, mir);
     premark_store_ops(&mut sel, mir);
+    premark_fabs(&mut sel, mir);
 
     for (b, data) in mir.blocks.iter_enumerated() {
         sel.cur = b.index() as BlockId;
@@ -1251,6 +1252,89 @@ fn premark_store_ops(sel: &mut FuncSel, mir: &Function) {
             if let Some(shape) = store_op_shape(sel, mir, inst) {
                 sel.mark_fused(shape.load);
                 sel.mark_fused(shape.binop);
+            }
+        }
+    }
+}
+
+/// The `fabs` bitcast chain behind a float-to-float bitcast:
+/// `bitcast(float) -> and(raw, signmask) -> xor(raw, set) -> bitcast`.
+/// Lowering emits this shape for `fabs`/`__builtin_fabs` (see
+/// `float_magnitude` in glcc_lower_mir); the fused form is one masked
+/// AND against the pooled abs mask.
+pub(crate) struct FabsShape {
+    /// The original float value.
+    pub orig: Value,
+    /// Whether the value is f64 (else f32).
+    pub is_f64: bool,
+    /// The integer chain values to skip: [raw, set, cleared].
+    pub chain: [Value; 3],
+}
+
+pub(crate) fn fabs_shape(mir: &Function, bitcast: Inst) -> Option<FabsShape> {
+    use glcc_mir::InstKind::*;
+    let Bitcast(cleared) = mir.insts[bitcast].kind else { return None };
+    let res = mir.insts[bitcast].result?;
+    let is_f64 = match &mir.values[res].ty {
+        glcc_mir::Ty::Float(glcc_mir::FloatKind::F64) => true,
+        glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) => false,
+        _ => return None,
+    };
+    let bits: u32 = if is_f64 { 64 } else { 32 };
+    let sign_bit = |v: Value| -> bool {
+        if let Some(c) = const_int(mir, v) {
+            // Constants may be sign-extended to i64; mask to width.
+            let masked = if bits == 64 { c as u64 } else { (c as u64) & ((1u64 << bits) - 1) };
+            return masked == (1u64 << (bits - 1));
+        }
+        // Unoptimized MIR keeps the shift: `1 << (bits-1)`.
+        matches!(mir.values[v].def, Def::Inst(si) if matches!(mir.insts[si].kind, Shl(one, top) if const_int(mir, one) == Some(1) && const_int(mir, top) == Some((bits - 1) as i64)))
+    };
+    let Def::Inst(xi) = mir.values[cleared].def else { return None };
+    let Xor(a, b) = mir.insts[xi].kind else { return None };
+    // One xor operand is `raw`, the other is `and(raw, signmask)`.
+    let split = |raw_c: Value, set_c: Value| -> Option<(Value, Value, Value)> {
+        let Def::Inst(ai) = mir.values[set_c].def else { return None };
+        let And(x, y) = mir.insts[ai].kind else { return None };
+        if x == raw_c && sign_bit(y) {
+            Some((raw_c, set_c, cleared))
+        } else if y == raw_c && sign_bit(x) {
+            Some((raw_c, set_c, cleared))
+        } else {
+            None
+        }
+    };
+    let (raw, set, _) = split(a, b).or_else(|| split(b, a))?;
+    let Def::Inst(bi) = mir.values[raw].def else { return None };
+    let Bitcast(orig) = mir.insts[bi].kind else { return None };
+    let orig_is_f64 = match &mir.values[orig].ty {
+        glcc_mir::Ty::Float(glcc_mir::FloatKind::F64) => true,
+        glcc_mir::Ty::Float(glcc_mir::FloatKind::F32) => false,
+        _ => return None,
+    };
+    if orig_is_f64 != is_f64 {
+        return None;
+    }
+    Some(FabsShape { orig, is_f64, chain: [raw, set, cleared] })
+}
+
+/// Mark the integer chain behind every `fabs`-shaped bitcast (see
+/// [`fabs_shape`]) so its definitions are skipped; the bitcast hook
+/// re-emits the shape as one masked AND.
+fn premark_fabs(sel: &mut FuncSel, mir: &Function) {
+    if !sel.isa.fuse_fabs() {
+        return;
+    }
+    for block in mir.blocks.iter() {
+        for &inst in &block.insts {
+            if let Some(shape) = fabs_shape(mir, inst)
+                && sel.use_count(shape.chain[0]) == 2
+                && sel.use_count(shape.chain[1]) == 1
+                && sel.use_count(shape.chain[2]) == 1
+            {
+                for v in shape.chain {
+                    sel.mark_fused(v);
+                }
             }
         }
     }

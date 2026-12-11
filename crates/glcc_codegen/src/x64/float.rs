@@ -192,6 +192,24 @@ pub(super) fn fneg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     true
 }
 
+/// `fabs` as one packed AND against the pooled abs mask. Called from
+/// the bitcast hook when the lowering's integer chain matches
+/// [`crate::sel::fabs_shape`]; the chain's definitions were marked
+/// fused and are skipped.
+pub(super) fn fabs(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
+    let Some(shape) = crate::sel::fabs_shape(mir, inst) else { return false };
+    let (op, mask_bits) = if shape.is_f64 { (Op::AndPD, 0x7FFF_FFFF_FFFF_FFFFu64) } else { (Op::AndPS, 0x7FFF_FFFFu64) };
+    let Some(name) = sel.float_pool.get(&(mask_bits, shape.is_f64)).copied() else { return false };
+    let dst = result_vreg(sel, mir, inst);
+    let src = sel.value_vreg(mir, shape.orig);
+    sel.emit(MInst::new(
+        op_id(op),
+        Width::W32,
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Mem(pool_mem(name))],
+    ));
+    true
+}
+
 /// Unsigned float-to-int. There is no unsigned cvtt on x86-64, and the
 /// signed one returns the indefinite 0x8000... for inputs >= 2^63.
 /// For 32-bit destinations a 64-bit signed convert is exact over the

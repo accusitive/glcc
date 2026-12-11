@@ -312,9 +312,13 @@ pub enum Op {
     ShlIM,
     ShrIM,
     SarIM,
+    /// Packed AND with a pool mask: scalar `fabs` (`andps`/`andpd`
+    /// with the 0x7fff... constant).
+    AndPS,
+    AndPD,
 }
 
-pub const OP_COUNT: u32 = Op::SarIM as u32 + 1;
+pub const OP_COUNT: u32 = Op::AndPD as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -842,6 +846,8 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("shl.mi", vec![mem_slot(), imm(Constraint::ImmRange(0, u8::MAX as i64))]),                    // ShlIM
         plain("shr.mi", vec![mem_slot(), imm(Constraint::ImmRange(0, u8::MAX as i64))]),                    // ShrIM
         plain("sar.mi", vec![mem_slot(), imm(Constraint::ImmRange(0, u8::MAX as i64))]),                    // SarIM
+        plain("andps", vec![vreg(true, Constraint::Reuse(1)), vreg(false, Constraint::Reg), mem_slot()]), // AndPS
+        plain("andpd", vec![vreg(true, Constraint::Reuse(1)), vreg(false, Constraint::Reg), mem_slot()]), // AndPD
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -2731,5 +2737,19 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             rm_slot: 0,
             imm_slot: 1,
         }, // SarIM
+        Enc::Sse {
+            prefix: 0x00,
+            opc: 0x54,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AndPS
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x54,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // AndPD
     ]
 });

@@ -8,7 +8,7 @@ use super::arith::{divide, mulh};
 use super::asm::select_asm;
 use super::call::call;
 use super::cond::{emit_icmp, icc, select_cc};
-use super::float::{fcmp, fneg, load_float, store_float, uf_to_i, wide_float_binop, wide_float_conv, wide_float_fcmp, wide_float_unop, widen_sse};
+use super::float::{fabs, fcmp, fneg, load_float, store_float, uf_to_i, wide_float_binop, wide_float_conv, wide_float_fcmp, wide_float_unop, widen_sse};
 use super::mem::{addr, copy_bytes, gep, mem_intrinsic, memset_inline};
 use super::regs;
 use super::tables::{Op, op_id};
@@ -408,6 +408,13 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::PtrToInt(_) | InstKind::IntToPtr(_) | InstKind::Bitcast(_) => {
+            // The `fabs` integer chain collapses to one masked AND.
+            if sel.isa.fuse_fabs()
+                && let Some(shape) = crate::sel::fabs_shape(mir, inst)
+                && sel.is_fused(shape.chain[2])
+            {
+                return fabs(sel, mir, inst);
+            }
             let dst = result_vreg(sel, mir, inst);
             let src_v = single_value(mir, inst);
             let src = single_operand(sel, mir, inst);

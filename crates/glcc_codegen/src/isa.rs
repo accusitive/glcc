@@ -310,6 +310,13 @@ pub trait TargetIsa: Sync {
         false
     }
 
+    /// Whether the `fabs` bitcast chain (bitcast, and with the sign
+    /// mask, xor, bitcast back) may collapse into one masked AND
+    /// (the integer chain's definitions are then skipped).
+    fn fuse_fabs(&self) -> bool {
+        false
+    }
+
     /// Whether an `fcmp` feeding a min/max-shaped float `select`
     /// may be fused into the select (its definition is skipped).
     fn fuse_fcmp_minmax(&self) -> bool {
