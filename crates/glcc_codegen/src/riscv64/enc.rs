@@ -28,7 +28,9 @@ const OPC_FP_STORE: u32 = 0x27;
 const OPC_FP_OP: u32 = 0x53;
 
 fn enc_r(funct7: u32, rs2: u32, rs1: u32, funct3: u32, rd: u32, opc: u32) -> u32 {
-    (funct7 << 25) | ((rs2 & 31) << 20) | ((rs1 & 31) << 15) | (funct3 << 12) | ((rd & 31) << 7) | opc
+    // rs2 carries both register numbers (5 bits) and RV64 shift
+    // amounts (6 bits, bits[25:20]): mask to 6 bits.
+    (funct7 << 25) | ((rs2 & 63) << 20) | ((rs1 & 31) << 15) | (funct3 << 12) | ((rd & 31) << 7) | opc
 }
 fn enc_i(imm12: i64, rs1: u32, funct3: u32, rd: u32, opc: u32) -> u32 {
     (((imm12 as u32) & 0xfff) << 20) | ((rs1 & 31) << 15) | (funct3 << 12) | ((rd & 31) << 7) | opc
