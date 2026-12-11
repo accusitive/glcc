@@ -255,6 +255,9 @@ fn function_pipeline(cfg: OptConfig, level: OptLevel) -> PassManager {
             .add_func_pass(passes::ConstFold)
             .add_func_pass(passes::Sccp)
             .add_func_pass(passes::Licm)
+            // Interchange perfect nests first so the new inner loop
+            // is contiguous and LoopVec can take it.
+            .add_func_pass(passes::LoopInterchange)
             .add_func_pass(passes::LoopVec);
     }
     pm = pm

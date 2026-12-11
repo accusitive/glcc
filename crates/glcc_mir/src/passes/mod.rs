@@ -61,7 +61,7 @@ pub use simplifycfg::{RotateLoops, SimplifyCfg, SinkBranchArgs};
 pub use slp::Slp;
 pub use sroa::Sroa;
 pub use strength::StrengthReduce;
-pub use unroll::LoopUnroll;
+pub use unroll::{LoopInterchange, LoopUnroll};
 pub use wide_int::LegalizeWideInts;
 
 pub(crate) use common::{
