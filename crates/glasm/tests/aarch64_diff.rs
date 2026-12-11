@@ -522,6 +522,7 @@ loc:    .word 1
         (
             "system",
             r"
+        .arch armv8.1-a
         mrs x0, tcr_el1
         mrs x1, spsr_el1
         mrs x2, cntvct_el0

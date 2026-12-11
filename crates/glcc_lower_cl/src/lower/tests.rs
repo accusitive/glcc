@@ -3301,7 +3301,7 @@ fn build_runtime_loop() -> mir::Module {
         args: smallvec![next],
     });
     f.blocks[exit].term = Some(mir::Terminator::Return { val: None });
-    assert!(mir::pass::FunctionPass::run(&mut mir::passes::LoopVec, &mut f), "loop should vectorize");
+    assert!(mir::pass::FunctionPass::run(&mut mir::passes::LoopVec::default(), &mut f), "loop should vectorize");
     let errors = mir::verify::verify_func(&f);
     assert!(errors.is_empty(), "verifier: {errors:?}");
     module.push_func(f);
@@ -3435,7 +3435,7 @@ fn vectorized_reduction_executes_across_trip_counts() {
         args: smallvec![next, acc],
     });
     f.blocks[exit].term = Some(mir::Terminator::Return { val: Some(sum) });
-    assert!(mir::pass::FunctionPass::run(&mut mir::passes::LoopVec, &mut f), "loop should vectorize");
+    assert!(mir::pass::FunctionPass::run(&mut mir::passes::LoopVec::default(), &mut f), "loop should vectorize");
     let errors = mir::verify::verify_func(&f);
     assert!(errors.is_empty(), "verifier: {errors:?}");
     module.push_func(f);
