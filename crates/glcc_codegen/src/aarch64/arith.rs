@@ -100,7 +100,7 @@ fn mul_small_const(sel: &mut FuncSel, width: Width, dst: crate::machine::VReg, a
             _ => {
                 debug_assert_eq!(mag, 7);
                 let t = sel.alloc_vreg();
-                emit(sel, Op::AddLsl, width, t, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(av)), Operand::Imm(3)]);
+                emit(sel, Op::ShlI, width, t, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(av)), Operand::Imm(3)]);
                 emit(sel, Op::SubRR, width, dst, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(av))]);
             }
         }

@@ -114,9 +114,12 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 None => lea_disp(inst, out, d, base, m.disp),
                 Some(ix) => {
                     // add dst, base, ix, lsl #scale; then the disp.
+                    // The shifted-register form encodes any imm6; do
+                    // not clamp (fold_scaled_adds creates larger shifts).
+                    assert!(m.scale <= 63, "glcc native backend: lea shift {} out of range", m.scale);
                     word(
                         out,
-                        log_shift(0x0B000000, inst.width) | (ix as u32) << 16 | (m.scale.min(3) as u32) << 10 | (base as u32) << 5 | d as u32,
+                        log_shift(0x0B000000, inst.width) | (ix as u32) << 16 | (m.scale as u32) << 10 | (base as u32) << 5 | d as u32,
                     );
                     if m.disp != 0 {
                         lea_disp(inst, out, d, d, m.disp);
@@ -362,9 +365,12 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             word(out, log_shift(0x1A800000, inst.width) | (e as u32) << 16 | (cond as u32) << 12 | (t as u32) << 5 | d as u32);
         }
         Op::Cneg | Op::Csinc => {
+            // The encoded cond field is inverted: the negate/increment
+            // fires when the field condition is false (the `cneg`/`cinc`
+            // alias syntax shows the executed condition directly).
             let base = if op_of(inst.op) == Op::Cneg { 0x5A800400 } else { 0x1A800400 };
             let (d, t, e, cond) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2), ops_imm(inst, 3) as u8);
-            word(out, log_shift(base, inst.width) | (e as u32) << 16 | (cond as u32) << 12 | (t as u32) << 5 | d as u32);
+            word(out, log_shift(base, inst.width) | (e as u32) << 16 | (cc::invert(cond) as u32) << 12 | (t as u32) << 5 | d as u32);
         }
         Op::Sxtb | Op::Sxth | Op::Sxtw | Op::Uxtb | Op::Uxth => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
@@ -712,10 +718,12 @@ fn const_words(v: u64, d: u8, out: &mut EncOut) {
     let cost_n = 1 + nhw[1..].iter().filter(|&&h| h != 0).count();
     if cost_n < cost_z {
         // movn inverts: sparse-top constants like -1 cost one word.
+        // Halfwords the movn already set to all-ones need no movk;
+        // the rest take the *target* halfword via movk.
         word(out, 0x92800000 | (nhw[0] as u32) << 5 | d as u32); // movn x
-        for (k, &h) in nhw.iter().enumerate().skip(1) {
-            if h != 0 {
-                word(out, 0xF2800000 | (k as u32) << 21 | (h as u32) << 5 | d as u32); // movk x
+        for k in 1..4 {
+            if nhw[k] != 0 {
+                word(out, 0xF2800000 | (k as u32) << 21 | (hw[k] as u32) << 5 | d as u32); // movk x
             }
         }
         return;
@@ -845,9 +853,10 @@ fn load_store(inst: &MInst, out: &mut EncOut, rt: u8, m: &crate::machine::MemOpe
         let (idx, s) = if m.scale == 0 || u32::from(m.scale) == size_log2 {
             (rm, u32::from(m.scale != 0))
         } else {
-            // `lsl ip1, rm, #scale` (UBFM alias), 64-bit form.
+            // `lsl ip1, rm, #scale` (UBFM alias: immr = 64-scale,
+            // imms = 63-scale), 64-bit form.
             let sh = u32::from(m.scale);
-            word(out, 0xD340_0000 | ((64 - sh) << 16) | (63 << 10) | (rm as u32) << 5 | regs::IP1 as u32);
+            word(out, 0xD340_0000 | ((64 - sh) << 16) | ((63 - sh) << 10) | (rm as u32) << 5 | regs::IP1 as u32);
             (regs::IP1, 0)
         };
         let eff_base = if disp == 0 {
@@ -1025,6 +1034,8 @@ mod tests {
         );
         // -1 is a single movn (movn x0, #0)
         expect(&enc1(m(Op::Const64, Width::W64, vec![g(0), imm(-1)])), &[0x9280_0000]);
+        // movn+movk chain writes target halfwords (movn x0, #0x116f; movk x0, #0xfffe, lsl #16)
+        expect(&enc1(m(Op::Const64, Width::W64, vec![g(0), imm(-70000)])), &[0x9282_2DE0, 0xF2BF_FFC0]);
     }
 
     #[test]
@@ -1101,9 +1112,10 @@ mod tests {
         expect(&enc1(m(Op::Cset, Width::W64, vec![g(0), imm(cc::NE as i64)])), &[0x9A9F_07E0]);
         expect(&enc1(m(Op::Cset, Width::W32, vec![g(0), imm(cc::EQ as i64)])), &[0x1A9F_17E0]);
         expect(&enc1(m(Op::Csel, Width::W64, vec![g(0), g(1), g(2), imm(cc::LT as i64)])), &[0x9A82_B020]);
-        // csneg x0, x1, x2, lt; csinc x0, x1, x2, ge (verified against llvm-mc)
-        expect(&enc1(m(Op::Cneg, Width::W64, vec![g(0), g(1), g(2), imm(cc::LT as i64)])), &[0xDA82_B420]);
-        expect(&enc1(m(Op::Csinc, Width::W64, vec![g(0), g(1), g(2), imm(cc::GE as i64)])), &[0x9A82_A420]);
+        // csneg/csinc store the inverted cond field: negate-on-LT and
+        // increment-on-GE (verified against llvm-mc/clang `cneg` output)
+        expect(&enc1(m(Op::Cneg, Width::W64, vec![g(0), g(1), g(2), imm(cc::LT as i64)])), &[0xDA82_A420]);
+        expect(&enc1(m(Op::Csinc, Width::W64, vec![g(0), g(1), g(2), imm(cc::GE as i64)])), &[0x9A82_B420]);
         expect(&enc1(m(Op::Csel, Width::W32, vec![g(0), g(1), g(2), imm(cc::GT as i64)])), &[0x1A82_C020]);
     }
 
