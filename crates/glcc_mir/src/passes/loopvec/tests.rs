@@ -132,13 +132,13 @@ fn debug_shape() {
     let shape = analyze(&func, &dom, *header, set);
     eprintln!("shape ok: {}", shape.is_some());
     assert!(shape.is_some(), "analyze failed");
-    let p = plan(&func, shape.as_ref().unwrap());
+    let p = plan(&func, shape.as_ref().unwrap(), true);
     eprintln!("plan ok: {}", p.is_some());
     assert!(p.is_some(), "plan failed");
 }
 
 fn run(func: &mut Function) -> bool {
-    let mut pass = LoopVec;
+    let mut pass = LoopVec::default();
     let changed = crate::pass::FunctionPass::run(&mut pass, func);
     let errors = verify_func(func);
     assert!(errors.is_empty(), "verifier: {errors:?}");
@@ -271,7 +271,7 @@ fn derived_invariant_load_does_not_double_count_offset() {
     let loops = super::super::licm::natural_loops(&func, &dom);
     let (header, set) = loops.first().expect("loop found");
     let shape = analyze(&func, &dom, *header, set).expect("shape recognized");
-    let p = plan(&func, &shape).expect("plan built");
+    let p = plan(&func, &shape, true).expect("plan built");
     let access = p.loads.iter().find(|a| a.invariant).expect("broadcast load");
     assert_eq!(access.root, ctx, "root must be the object base, not the derived address");
     assert_eq!(access.abs_off, 36);

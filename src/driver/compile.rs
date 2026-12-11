@@ -128,6 +128,7 @@ pub(crate) fn lower_source_to_mir(
         _ => glcc_mir::OptConfig::default(),
     };
     config.memcpy_idiom = memcpy_idiom;
+    config.fp_reassociate = lang.fast_math;
     // SSE is unavailable where -mno-sse* says so (early-boot code runs
     // before CR4.OSFXSR exists): the vectorizers must not mint
     // `Ty::Vector` values the x86-64 selection would emit as xmm ops.

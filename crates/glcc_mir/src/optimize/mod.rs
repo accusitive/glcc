@@ -124,6 +124,10 @@ pub struct OptConfig {
     /// lower to `Ty::WideInt` limb operations. Backends whose widest
     /// integer register is 64 bits pass [`crate::ty::LIMB_BITS`].
     pub max_scalar_int_bits: u32,
+    /// Permit floating-point reassociation (vectorized FP
+    /// reductions change last-ulp results): `-ffast-math`. `-O3`
+    /// (`Aggressive`) implies it in the pipeline regardless.
+    pub fp_reassociate: bool,
     /// Recognize copy loops and replace them with `memcpy` calls.
     /// Off where a libc memcpy cannot be assumed to exist
     /// (freestanding/kernel targets, shader backends): introducing
@@ -136,6 +140,7 @@ impl Default for OptConfig {
         OptConfig {
             vectorize: true,
             max_scalar_int_bits: crate::ty::MAX_SCALAR_INT_BITS,
+            fp_reassociate: false,
             memcpy_idiom: true,
         }
     }
@@ -149,6 +154,7 @@ impl OptConfig {
         OptConfig {
             vectorize: false,
             max_scalar_int_bits: crate::ty::LIMB_BITS,
+            fp_reassociate: false,
             memcpy_idiom: true,
         }
     }
@@ -241,6 +247,9 @@ fn function_pipeline(cfg: OptConfig, level: OptLevel) -> PassManager {
     // plus a scalar epilogue) and LoopUnroll (one body copy per
     // trip) -- run only where the level asks for speed.
     let vectorize = cfg.vectorize && level.vectorizes();
+    // FP reassociation is not transparent: only `-O3`/`-Ofast`
+    // (Aggressive) or an explicit `-ffast-math` permit it.
+    let fp_reassociate = cfg.fp_reassociate || level == OptLevel::Aggressive;
     let mut pm = PassManager::new().add_func_pass(passes::InsertPreheaders);
     if vectorize {
         // Mem2Reg first: LoopVec recognizes header-param induction
@@ -258,7 +267,7 @@ fn function_pipeline(cfg: OptConfig, level: OptLevel) -> PassManager {
             // Interchange perfect nests first so the new inner loop
             // is contiguous and LoopVec can take it.
             .add_func_pass(passes::LoopInterchange)
-            .add_func_pass(passes::LoopVec);
+            .add_func_pass(passes::LoopVec::new(fp_reassociate));
     }
     pm = pm
         .add_func_pass(passes::Sroa)

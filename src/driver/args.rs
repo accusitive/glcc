@@ -288,6 +288,8 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
             "-undef" | "-nostdinc" | "-nostdinc++" | "-H" | "-C" | "-CC" | "-P" | "-dM" | "-dD" | "-dN" | "-trigraphs" | "-no-trigraphs" => job.cpp.push(arg.clone()),
             "-pedantic" | "-w" | "-pipe" | "-time" | "-Q" => {}
             "-pedantic-errors" => job.pedantic_errors = true,
+            "-ffast-math" => job.fast_math = true,
+            "-fno-fast-math" => job.fast_math = false,
             "-o" | "-x" | "-e" | "-u" | "-z" | "-T" | "-Xlinker" | "-Xpreprocessor" | "-MF" | "-MT" | "-MQ" | "-include" | "-imacros" | "-isystem" | "-idirafter" | "-iquote"
             | "-l" | "-L" | "-I" | "-D" | "-U" => {
                 let flag = s.into_owned();

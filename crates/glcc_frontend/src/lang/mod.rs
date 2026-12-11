@@ -120,6 +120,11 @@ pub struct LangOpts {
     /// Currently used for the C89 implicit `int` and implicit function
     /// declarations that C99 removed.
     pub strict: bool,
+    /// `-ffast-math`: the source permits floating-point
+    /// reassociation (and other non-transparent FP transforms).
+    /// The frontend itself does not act on it; the driver feeds
+    /// it to the MIR pipeline's `fp_reassociate` gate.
+    pub fast_math: bool,
     /// `-fprism`: the prism shader dialect. Enables `[[prism::*]]`
     /// attributes, vector swizzles (`v.xy`), and the `tex2D` builtin;
     /// the checker rejects the constructs shaders cannot express
@@ -137,6 +142,7 @@ impl Default for LangOpts {
             ms: true,
             clang: true,
             strict: false,
+            fast_math: false,
             prism: false,
         }
     }

@@ -189,6 +189,9 @@ pub struct Job {
     pub ext_clang: Option<bool>,
     /// `-pedantic-errors`: standard constraint violations are fatal.
     pub pedantic_errors: bool,
+    /// `-ffast-math` / `-fno-fast-math` (last wins): permit
+    /// floating-point reassociation in the MIR pipeline.
+    pub fast_math: bool,
     /// `-fglcc-async`: enables the async extension (`__attribute__((async))`,
     /// `_Future(T)`, `__builtin_await`). Off by default so no existing
     /// code can accidentally compile as coroutines.
@@ -256,6 +259,7 @@ pub fn language(job: &Job) -> LangOpts {
         lang.clang = clang;
     }
     lang.strict = job.pedantic_errors;
+    lang.fast_math = job.fast_math;
     lang.prism = job.prism;
     lang
 }
@@ -308,6 +312,7 @@ impl Default for Job {
             ext_ms: None,
             ext_clang: None,
             pedantic_errors: false,
+            fast_math: false,
             pp_native: None,
             async_enabled: false,
             prism: false,

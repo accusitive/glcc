@@ -1220,6 +1220,24 @@ fn float_neg(sel: &mut FuncSel, mir: &Function, inst: Inst, v: Value) {
 
 fn shuffle(sel: &mut FuncSel, mir: &Function, inst: Inst, lhs: Value, rhs: Value, lanes: &[u8]) {
     let (elem, lhs_lanes) = vector_ty(&mir.values[lhs].ty).expect("shufflevector lhs");
+    // Same-source i32 swizzle is one pshufd.
+    if lhs == rhs
+        && matches!(elem, Ty::Int { bits: 32 })
+        && lhs_lanes == 4
+        && !lanes.is_empty()
+        && lanes.len() <= 4
+        && lanes.iter().all(|&i| i < 4)
+    {
+        let dst = result_vreg(sel, mir, inst);
+        let src = vec_reg(sel, mir, lhs);
+        let mut imm: i64 = 0;
+        for i in 0..4 {
+            let pick = if i < lanes.len() { lanes[i] as i64 } else { 0 };
+            imm |= pick << (2 * i);
+        }
+        emit_imm_op(sel, Op::PShufD, dst, src, imm);
+        return;
+    }
     let rhs_lanes = vector_ty(&mir.values[rhs].ty).expect("shufflevector rhs").1;
     let dst = result_vreg(sel, mir, inst);
     let lhs_v = vec_reg(sel, mir, lhs);

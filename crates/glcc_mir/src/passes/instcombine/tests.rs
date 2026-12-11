@@ -56,42 +56,38 @@ fn int_func() -> (Function, Block, Value) {
 /// `sext(select c, x, -1)` becomes `select c, sext(x), -1(i64)`:
 /// the extension distributes onto the arms, folding constant arms.
 #[test]
-fn sext_of_select_distributes_over_arms() {
+fn select_of_sexts_squeezes_to_sext_of_select() {
     let sig = Signature::new(vec![Ty::int(32), Ty::Bool], Ty::int(64));
     let (mut func, entry) = Function::new("f", sig);
     let x = param(&mut func, entry, Ty::int(32), 0);
     let c = param(&mut func, entry, Ty::Bool, 1);
     let neg1 = iconst(&mut func, 32, -1);
+    let sx = emit(&mut func, entry, InstKind::Sext(x), Ty::int(64));
+    let sneg1 = emit(&mut func, entry, InstKind::Sext(neg1), Ty::int(64));
     let sel = emit(
         &mut func,
         entry,
         InstKind::Select {
             cond: c,
-            then_val: x,
-            else_val: neg1,
+            then_val: sx,
+            else_val: sneg1,
         },
-        Ty::int(32),
+        Ty::int(64),
     );
-    let wide = emit(&mut func, entry, InstKind::Sext(sel), Ty::int(64));
-    func.blocks[entry].term = Some(Terminator::Return { val: Some(wide) });
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(sel) });
     assert!(run(&mut func));
     let ret = returned(&func);
     let Def::Inst(inst) = func.values[ret].def else {
         panic!("return is not a rebuilt inst")
     };
-    let InstKind::Select { then_val, else_val, .. } = func.insts[inst].kind else {
-        panic!("expected select, got {:?}", func.insts[inst].kind);
+    let InstKind::Sext(inner) = func.insts[inst].kind else {
+        panic!("expected sext of narrow select, got {:?}", func.insts[inst].kind);
     };
-    assert_eq!(func.values[then_val].ty, Ty::int(64));
-    match &func.values[then_val].def {
-        Def::Inst(i) => assert!(matches!(func.insts[*i].kind, InstKind::Sext(_)), "then arm should be sext"),
-        other => panic!("then arm def: {other:?}"),
-    }
-    assert_eq!(
-        func.values[else_val].def,
-        Def::Const(Const::Int { bits: 64, value: -1 }),
-        "else arm const folds to the widened width"
-    );
+    assert_eq!(func.values[inner].ty, Ty::int(32));
+    let Def::Inst(sel_inst) = func.values[inner].def else {
+        panic!("sext operand is not a select")
+    };
+    assert!(matches!(func.insts[sel_inst].kind, InstKind::Select { .. }));
     assert!(!run(&mut func), "second run is a no-op");
 }
 
