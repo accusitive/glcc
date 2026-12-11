@@ -1503,6 +1503,14 @@ pub struct Function {
     /// that section instead of `.text` (the kernel's `.init.text`).
     /// Backends without per-function sections (Cranelift) reject it.
     pub section: Option<String>,
+    /// `__attribute__((alias("target")))`: this function's symbol
+    /// denotes the target function's body in this module. The body
+    /// below is a plain forwarder for backends without symbol
+    /// aliases; the native backend instead binds the symbol to the
+    /// target definition itself, so an alias of a weak definition
+    /// keeps this TU's instance even when a strong definition of
+    /// the target wins the link.
+    pub alias_of: Option<Func>,
     /// `__attribute__((naked))`: the body is a single basic-asm block and
     /// the backend emits no prologue, epilogue, or implicit return. Only
     /// backends that encode the asm in place (the native backend) lower
@@ -1554,6 +1562,7 @@ impl Function {
             force_inline: false,
             noinline: false,
             section: None,
+            alias_of: None,
             naked: false,
             returns_twice: false,
             coroutine: None,
@@ -2019,6 +2028,9 @@ pub struct GlobalData {
     pub init: Option<Const>,
     pub external: bool,
     pub local: bool,
+    /// Hidden visibility: non-preemptible even when `external`
+    /// (direct PC-relative addressing, no GOT entry).
+    pub hidden: bool,
     pub weak: bool,
     pub tls: bool,
     pub writable: bool,
@@ -2110,6 +2122,8 @@ pub struct ExternData {
     /// marks the undefined symbol `STB_WEAK`, so the linker resolves it
     /// to zero instead of reporting it (GCC's `extern ... __attribute__((weak))`).
     pub weak: bool,
+    /// Hidden visibility: non-preemptible (see `GlobalData::hidden`).
+    pub hidden: bool,
     /// Memory behavior an optimizer may assume at call sites.
     pub effect: ExternEffect,
 }
@@ -2150,6 +2164,7 @@ impl Module {
             init,
             external: false,
             local: false,
+            hidden: false,
             weak: false,
             tls: false,
             writable: true,
@@ -2169,6 +2184,7 @@ impl Module {
             init: None,
             external: true,
             local: false,
+            hidden: false,
             weak: false,
             tls: false,
             writable: true,
@@ -2185,6 +2201,7 @@ impl Module {
             name: name.to_string(),
             sig,
             weak: false,
+            hidden: false,
             effect: ExternEffect::clobber(),
         })
     }

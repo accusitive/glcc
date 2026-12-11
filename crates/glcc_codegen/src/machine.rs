@@ -193,6 +193,20 @@ pub enum RelocKind {
     /// AArch64 26-bit PC-relative call/branch field (b/bl), in units of
     /// instructions.
     Call26,
+    /// AArch64 conditional-branch imm19 field (`b.cond`/`cbz`/`cbnz`
+    /// in inline-asm fragments), in units of instructions.
+    A64CondBr19,
+    /// AArch64 test-branch imm14 field (`tbz`/`tbnz` in fragments).
+    A64TstBr14,
+    /// AArch64 `adr` imm21 field (`R_AARCH64_ADR_PREL_LO21`).
+    A64AdrPrelLo21,
+    /// AArch64 load/store unsigned-offset imm12 of a symbol
+    /// (`R_AARCH64_LDST{8,16,32,64}_ABS_LO12_NC` in fragments), by
+    /// access size.
+    A64Ldst8Lo12,
+    A64Ldst16Lo12,
+    A64Ldst32Lo12,
+    A64Ldst64Lo12,
     /// AArch64 GOT-indirect pair: page-of(GOT entry) for the `adrp`,
     /// then a 64-bit load of the entry.
     GotPage,

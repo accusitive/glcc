@@ -41,6 +41,108 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             crate::machine::OpId::NOP => {}
             crate::machine::OpId::RET => word(out, 0xD65F0000 | (regs::X30 as u32) << 5), // ret x30
             crate::machine::OpId::UNREACHABLE => word(out, 0xD4200000),                   // brk #0
+            #[cfg(not(feature = "inline-asm"))]
+            crate::machine::OpId::ASM => {
+                panic!("glcc native backend: inline asm is disabled in this build (glcc_codegen `inline-asm` feature)");
+            }
+            #[cfg(feature = "inline-asm")]
+            crate::machine::OpId::ASM => {
+                // Render the template with the registers the
+                // allocator chose and splice the glasm-assembled
+                // bytes in. The selection-time probe validated this
+                // shape, so an error here is a render bug, not a
+                // user error.
+                let blob = inst.asm.as_ref().expect("ASM inst without a blob");
+                fn preg_of(blob: &crate::machine::AsmBlob, inst: &MInst, i: usize) -> PReg {
+                    if let Some(target) = blob.slots[i].rides {
+                        return preg_of(blob, inst, target);
+                    }
+                    let mut cursor = 0usize;
+                    for (j, slot) in blob.slots.iter().enumerate() {
+                        if j == i {
+                            break;
+                        }
+                        cursor += blob.ops_of(slot);
+                    }
+                    // A read-modify-write pair renders the output side.
+                    let last = cursor + blob.ops_of(&blob.slots[i]) - 1;
+                    match &inst.ops[last] {
+                        Operand::Reg(Reg::P(p)) | Operand::FixedReg(Reg::P(p), _) => *p,
+                        other => panic!("glcc native backend: asm operand {other:?} was not allocated"),
+                    }
+                }
+                let (bytes, relocs, sides, text_symbols) = crate::asm::blob_aarch64(&blob.template, &blob.slots, &blob.labels, blob.is_basic, blob.is_goto, blob.unique, &|i: usize| preg_of(blob, inst, i))
+                    .unwrap_or_else(|reason| panic!("glcc native backend: inline asm encoding failed: {reason}"));
+                out.bytes.extend_from_slice(&bytes);
+                // The probe at selection time used stand-in registers,
+                // whose identities do not change AArch64 encodings'
+                // lengths, but re-pair offsets with symbols resolved
+                // at selection time all the same (the fresh offsets
+                // are authoritative).
+                assert_eq!(relocs.len(), blob.sym_relocs.len());
+                for (rel, (resolved, symop)) in relocs.iter().zip(&blob.sym_relocs) {
+                    out.relocs.push(RelocReq {
+                        at: rel.offset,
+                        size: rel.size,
+                        pcrel: rel.pcrel,
+                        addend: rel.addend,
+                        local: resolved.local.clone(),
+                        sym: symop.clone(),
+                    });
+                }
+                assert_eq!(sides.len(), blob.side_sections.len());
+                out.sides = sides
+                    .into_iter()
+                    .zip(blob.side_sections.iter())
+                    .map(|(side, resolved)| {
+                        assert_eq!(side.relocs.len(), resolved.relocs.len());
+                        crate::machine::AsmSideSection {
+                            name: side.name,
+                            write: side.write,
+                            exec: side.exec,
+                            nobits: side.nobits,
+                            data: side.data,
+                            relocs: side
+                                .relocs
+                                .into_iter()
+                                .zip(resolved.relocs.iter())
+                                .map(|(rel, (resolved, symop))| {
+                                    (
+                                        crate::machine::AsmSymReloc {
+                                            offset: rel.offset,
+                                            size: rel.size,
+                                            pcrel: rel.pcrel,
+                                            addend: rel.addend,
+                                            local: resolved.local.clone(),
+                                            sym: resolved.sym.clone(),
+                                        },
+                                        symop.clone(),
+                                    )
+                                })
+                                .collect(),
+                            symbols: side
+                                .symbols
+                                .into_iter()
+                                .map(|sym| crate::machine::AsmSideSymbol {
+                                    name: sym.name,
+                                    value: sym.value,
+                                    global: sym.global,
+                                    weak: sym.weak,
+                                })
+                                .collect(),
+                        }
+                    })
+                    .collect();
+                out.text_symbols = text_symbols
+                    .into_iter()
+                    .map(|sym| crate::machine::AsmSideSymbol {
+                        name: sym.name,
+                        value: sym.value,
+                        global: sym.global,
+                        weak: sym.weak,
+                    })
+                    .collect();
+            }
             crate::machine::OpId::JMP => {
                 let target = inst.branch.as_ref().expect("JMP branch").targets[0];
                 if inst.fallthrough == Some(target) {

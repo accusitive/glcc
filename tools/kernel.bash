@@ -6,10 +6,14 @@
 # x86-64 Linux runner as the end-to-end native-backend gate.
 #
 # Usage:
-#   ./tools/kernel.bash download [--version=X.Y.Z] [--dir=DIR]
-#   ./tools/kernel.bash config   [--dir=DIR]
-#   ./tools/kernel.bash build    [-j N] [--dir=DIR] [--v=1]
+#   ./tools/kernel.bash download [--arch=x86_64|arm64] [--version=X.Y.Z] [--dir=DIR]
+#   ./tools/kernel.bash config   [--arch=...] [--dir=DIR]
+#   ./tools/kernel.bash build    [--arch=...] [-j N] [--dir=DIR] [--v=1]
 #   ./tools/kernel.bash all      (download + config + build)
+#
+# --arch=arm64 builds an aarch64 kernel (ARCH=arm64, aarch64 cross
+# toolchain for the -S delegation and CC-driven links); the x86_64
+# build remains the default and keeps its legacy cache directory.
 #
 # The kernel tree is kept outside the repo (default
 # ~/.cache/glcc-kernel/linux-<version>); everything else needed for the
@@ -31,9 +35,8 @@ dir=
 # OOMs a 27GB box, so the default stays memory-bounded (-j overrides).
 jobs=$(( $(nproc) > 8 ? 8 : $(nproc) ))
 v=
-# Cross prefix for the kernel build. Empty is valid on a native x86-64 host;
-# the reference aarch64 host uses the x86_64-linux-gnu- cross toolchain.
-cross=${CROSS_COMPILE-x86_64-linux-gnu-}
+arch=
+dir_given=
 
 glcc=${GLCC:-$repo/target/release/glcc}
 glcc=$(readlink -f "$glcc")
@@ -44,7 +47,8 @@ shift
 while [[ $# -gt 0 ]]; do
 	case $1 in
 	--version=*) version=${1#*=} ;;
-	--dir=*) dir=${1#*=} ;;
+	--arch=*) arch=${1#*=} ;;
+	--dir=*) dir=${1#*=}; dir_given=1 ;;
 	-j*) jobs=${1#-j} ;;
 	--v=*) v=${1#--v=} ;;
 	*) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -52,7 +56,33 @@ while [[ $# -gt 0 ]]; do
 	shift
 done
 
-dir=${dir:-$HOME/.cache/glcc-kernel}
+arch=${arch:-x86_64}
+# Per-arch target triple, cross prefix, and workaround patch. The
+# cross prefix is what the shim delegates -S and CC-driven links to;
+# on a native x86-64 host the x86_64 prefix names the host toolchain.
+case $arch in
+x86_64)
+	target=x86_64-unknown-linux-gnu
+	cross=${CROSS_COMPILE-x86_64-linux-gnu-}
+	patch=kernel-glcc.patch
+	vdso_dir=arch/x86/entry/vdso/
+	;;
+arm64)
+	target=aarch64-unknown-linux-gnu
+	cross=${CROSS_COMPILE-aarch64-linux-gnu-}
+	patch=kernel-glcc-arm64.patch
+	vdso_dir=arch/arm64/kernel/vdso/
+	;;
+*) echo "unknown arch: $arch (want x86_64 or arm64)" >&2; exit 2 ;;
+esac
+
+if [[ -z $dir ]]; then
+	if [[ $arch == arm64 ]]; then
+		dir=$HOME/.cache/glcc-kernel-arm64
+	else
+		dir=$HOME/.cache/glcc-kernel
+	fi
+fi
 tree=$dir/linux-$version
 baseurl=https://cdn.kernel.org/pub/linux/kernel/v6.x
 shim=$dir/cc-glcc.sh
@@ -74,8 +104,8 @@ fetch() {
 apply_workarounds() {
 	[[ -d $tree ]] || { echo "no tree at $tree; run download first" >&2; exit 1; }
 	if ! grep -q 'glcc_stubs.o' "$tree/lib/Makefile"; then
-		patch -d "$tree" -p1 --forward <"$repo/tools/kernel-glcc.patch" || {
-			echo "failed to apply $repo/tools/kernel-glcc.patch to $tree" >&2
+		patch -d "$tree" -p1 --forward <"$repo/tools/$patch" || {
+			echo "failed to apply $repo/tools/$patch to $tree" >&2
 			exit 1
 		}
 	fi
@@ -86,7 +116,7 @@ write_shim() {
 #!/bin/bash
 echo "ARGS: \$*" >> \${GLCC_SHIM_LOG:-/dev/null}
 # kbuild shim for glcc. Workarounds, all fixable in glcc itself:
-# - --target=x86_64-unknown-linux-gnu/-fbackend=native/-fintegrated-as forced (kbuild's
+# - --target=$target/-fbackend=native/-fintegrated-as forced (kbuild's
 #   CC= takes one word; the build host arch is irrelevant)
 # - stdin: kbuild probes pipe snippets to the compiler ("-" input),
 #   which glcc does not support; splice into a temp file
@@ -102,7 +132,7 @@ echo "ARGS: \$*" >> \${GLCC_SHIM_LOG:-/dev/null}
 # freestanding link rules; glasm/glcc do not cover those yet. This is
 # assembly/link plumbing, not compiler codegen, so use GNU as/ld for
 # those paths.
-if [[ " \$* " == *"arch/x86/realmode/"* || " \$* " == *"arch/x86/boot/"* || " \$* " == *"arch/x86/entry/vdso/"* ]]; then
+if [[ " \$* " == *"arch/x86/realmode/"* || " \$* " == *"arch/x86/boot/"* || " \$* " == *"$vdso_dir"* ]]; then
 	args=()
 	for a in "\$@"; do
 		case \$a in
@@ -110,7 +140,7 @@ if [[ " \$* " == *"arch/x86/realmode/"* || " \$* " == *"arch/x86/boot/"* || " \$
 		esac
 		args+=("\$a")
 	done
-	exec \${GLCC_HOSTCC:-x86_64-linux-gnu-gcc} "\${args[@]}"
+	exec \${GLCC_HOSTCC:-${cross}gcc} "\${args[@]}"
 fi
 if [[ " \$* " == *" -S "* ]]; then
 	args=()
@@ -120,7 +150,7 @@ if [[ " \$* " == *" -S "* ]]; then
 		esac
 		args+=("\$a")
 	done
-	exec \${GLCC_HOSTCC:-x86_64-linux-gnu-gcc} "\${args[@]}"
+	exec \${GLCC_HOSTCC:-${cross}gcc} "\${args[@]}"
 fi
 args=()
 for a in "\$@"; do
@@ -139,7 +169,7 @@ done
 # file in the build log) instead of dragging the whole build into the
 # OOM killer. 3GB virtual is generous for any healthy TU.
 ulimit -v 3000000
-exec env GLCC_NO_SSE=1 GLCC_CC=\${GLCC_CC:-x86_64-linux-gnu-gcc} GLCC_NATIVE_CENSUS=\${GLCC_NATIVE_CENSUS:-0} $glcc --target=x86_64-unknown-linux-gnu -fbackend=native -fintegrated-as \\
+exec env GLCC_NO_SSE=1 GLCC_CC=\${GLCC_CC:-${cross}gcc} GLCC_NATIVE_CENSUS=\${GLCC_NATIVE_CENSUS:-0} $glcc --target=$target -fbackend=native -fintegrated-as \\
 	-D__GNUC__=8 -D__GNUC_MINOR__=2 -D__GNUC_PATCHLEVEL__=0 \\
 	"\${args[@]}"
 EOF
@@ -149,11 +179,19 @@ EOF
 configure() {
 	[[ -d $tree ]] || { echo "no tree at $tree; run download first" >&2; exit 1; }
 	apply_workarounds
-	# ARCH=x86_64 pins the kernel architecture (kbuild would otherwise
+	# ARCH= pins the kernel architecture (kbuild would otherwise
 	# derive it from the host; glcc cross-compiles, so the host arch
 	# is irrelevant). 64BIT is implied by x86_64; olddefconfig answers
 	# any new symbols non-interactively.
-	(cd "$tree" && make ARCH=x86_64 tinyconfig && ./scripts/config -e 64BIT && make ARCH=x86_64 olddefconfig) || {
+	# The arm64 boot proof additionally needs printk, an initrd, ELF
+	# exec, and the QEMU virt PL011 console (tinyconfig omits all).
+	(
+		cd "$tree" &&
+			make ARCH=$arch tinyconfig &&
+			./scripts/config -e 64BIT &&
+			{ [[ $arch != arm64 ]] || ./scripts/config -e PRINTK -e BLK_DEV_INITRD -e BINFMT_ELF -e TTY -e SERIAL_AMBA_PL011 -e SERIAL_AMBA_PL011_CONSOLE -e SERIAL_EARLYCON -e DEVTMPFS; } &&
+			make ARCH=$arch olddefconfig
+	) || {
 		echo "kernel configuration failed" >&2
 		exit 1
 	}
@@ -175,7 +213,7 @@ build() {
 	# probes (scripts/as-version.sh / as-instr): glcc is an
 	# integrated assembler (glasm), so the "integrated" probe path
 	# is the truthful one to take.
-	if ! (cd "$tree" && make ARCH=x86_64 -j "$jobs" -k V=$v CC="$shim" HOSTCC=gcc \
+	if ! (cd "$tree" && make ARCH=$arch -j "$jobs" -k V=$v CC="$shim" HOSTCC=gcc \
 			CROSS_COMPILE="$cross" CLANG_FLAGS=-fintegrated-as >"$log" 2>&1); then
 		echo "BUILD FAILED (log: $log)"
 		echo
@@ -199,5 +237,5 @@ all)
 	configure
 	build
 	;;
-*) echo "usage: $0 download|config|build|all [--version=V] [--dir=DIR] [-j N] [--v=1]" >&2; exit 2 ;;
+*) echo "usage: $0 download|config|build|all [--arch=x86_64|arm64] [--version=V] [--dir=DIR] [-j N] [--v=1]" >&2; exit 2 ;;
 esac

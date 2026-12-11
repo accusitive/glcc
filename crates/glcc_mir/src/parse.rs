@@ -777,6 +777,7 @@ fn parse_global_decl(builder: &mut ModuleBuilder, names: &mut Names, c: &mut Cur
     let name = symbol(&word).ok_or_else(|| c.err(format!("expected @name after .global, found `{word}`")))?;
     let mut local = false;
     let mut weak = false;
+    let mut hidden = false;
     let mut tls = false;
     let mut writable = true;
     let mut align: Option<u64> = None;
@@ -793,6 +794,10 @@ fn parse_global_decl(builder: &mut ModuleBuilder, names: &mut Names, c: &mut Cur
             Some("weak") => {
                 c.next();
                 weak = true;
+            }
+            Some("hidden") => {
+                c.next();
+                hidden = true;
             }
             Some("tls") => {
                 c.next();
@@ -833,6 +838,7 @@ fn parse_global_decl(builder: &mut ModuleBuilder, names: &mut Names, c: &mut Cur
     let global = &mut builder.module.globals[id];
     global.local = local;
     global.weak = weak;
+    global.hidden = hidden;
     global.tls = tls;
     global.writable = writable;
     // Every definition needs a `set_align`; without an explicit

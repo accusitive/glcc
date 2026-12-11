@@ -56,6 +56,9 @@ struct TextBuilder {
     eh_sites: Vec<(u32, Option<BlockId>)>,
     /// End offset of each prologue instruction, function-relative.
     prologue_ends: Vec<u32>,
+    /// `text` already appended to its section by the side-layout
+    /// pass (subsection sides land after the function bytes).
+    text_appended: bool,
 }
 
 /// Pad `data` with NOPs to an `align`-byte boundary. At speed
@@ -95,6 +98,7 @@ impl TextBuilder {
             srclocs: Vec::new(),
             eh_sites: Vec::new(),
             prologue_ends: Vec::new(),
+            text_appended: false,
         }
     }
 }
@@ -189,6 +193,12 @@ pub fn emit(
     let mut frames: Vec<crate::eh::FuncFrame> = Vec::new();
 
     for (fi, f) in mir.funcs.iter_enumerated() {
+        if f.alias_of.is_some() {
+            // Symbol aliases bind to the target definition after the
+            // loop; emitting the forwarder body would re-resolve a
+            // weak target to a strong override at link time.
+            continue;
+        }
         let lowered = if census {
             let prev = std::panic::take_hook();
             std::panic::set_hook(Box::new(|_| {}));
@@ -274,7 +284,9 @@ pub fn emit(
             mir,
             f.weak,
         );
-        asm.sections[sect].data.extend_from_slice(&tb.text);
+        if !tb.text_appended {
+            asm.sections[sect].data.extend_from_slice(&tb.text);
+        }
         asm.relocs.append(&mut tb.out_relocs);
         define_function(
             &mut asm,
@@ -318,6 +330,42 @@ pub fn emit(
             stack_adjust: mf.frame.stack_adjust,
             eh,
         });
+    }
+
+    // Bind each alias symbol to its target definition's section and
+    // offset (following chains), so the alias names this TU's body
+    // even when the target is weak and a strong definition of the
+    // target name wins the link.
+    for (fi, f) in mir.funcs.iter_enumerated() {
+        let Some(mut target) = f.alias_of else { continue };
+        for _ in 0..mir.funcs.len() {
+            match mir.funcs[target.index()].alias_of {
+                Some(next) if next != target => target = next,
+                _ => break,
+            }
+        }
+        func_sections[fi.index()] = func_sections[target.index()];
+        func_text_offset[fi.index()] = func_text_offset[target.index()];
+        let sym = func_syms[fi.index()].expect("alias function symbol");
+        let tsym = func_syms[target.index()].expect("alias target symbol");
+        let (sect, value) = {
+            let t = &asm.symbols[tsym];
+            (t.sect, t.value)
+        };
+        asm.symbols[sym].sect = sect;
+        asm.symbols[sym].value = value;
+        asm.symbols[sym].defined = true;
+        if descriptors {
+            let csym = func_code_syms[fi.index()].expect("alias function code symbol");
+            let ctsym = func_code_syms[target.index()].expect("alias target code symbol");
+            let (csect, cvalue) = {
+                let t = &asm.symbols[ctsym];
+                (t.sect, t.value)
+            };
+            asm.symbols[csym].sect = csect;
+            asm.symbols[csym].value = cvalue;
+            asm.symbols[csym].defined = true;
+        }
     }
 
     for (gi, g) in mir.globals.iter_enumerated() {
@@ -545,6 +593,15 @@ fn encode_function(isa: &'static dyn TargetIsa, f: &MFunction, tb: &mut TextBuil
     }
 }
 
+/// Output section a side section actually lands in: inline-asm
+/// `.subsection` content (`.text.subsection1` and friends) belongs
+/// to the base section's stream, appended after the enclosing
+/// function, so the suffix strips off for placement while reloc
+/// bases keep keying on the full side name.
+fn base_section_name(name: &str) -> &str {
+    name.strip_suffix(".subsection1").unwrap_or(name)
+}
+
 /// COFF PPCBE REFHI/REFLO relocation addresses name the whole
 /// instruction; our internal field offsets name the low halfword
 /// inside it, so those two kinds shift back by one halfword.
@@ -594,9 +651,28 @@ fn resolve_function_refs(
     // `.pushsection` moved into a side section (the kernel's
     // ALTERNATIVE blocks), and both kinds of relocation need the
     // output offset of every side section.
+    // Inline-asm `.subsection` content rides in `<sect>.subsection1`
+    // side sections; it belongs to the base section's stream (after
+    // the enclosing function), so strip the suffix for placement.
+    for (field_off, target) in &tb.block_refs {
+        let target_off = tb.block_offsets[*target as usize];
+        let value = target_off as i64 - *field_off as i64 - 4;
+        isa.patch_branch_field(&mut tb.text, *field_off, value);
+    }
+    for (base, field_off, target) in &tb.table_refs {
+        let target_off = tb.block_offsets[*target as usize] as i64;
+        let value = (target_off - *base as i64) as i32;
+        tb.text[*field_off as usize..*field_off as usize + 4].copy_from_slice(&value.to_le_bytes());
+    }
     let mut side_layout: Vec<(usize, i64)> = Vec::with_capacity(tb.sides.len());
     for side in &tb.sides {
-        let idx = match asm.sections.iter().position(|s| s.name == side.name) {
+        // A fragment `.text` subsection belongs to the enclosing
+        // function's own output section (which may be `.init.text`),
+        // exactly like the fragment main text stream.
+        let idx = if side.name.ends_with(".subsection1") && base_section_name(&side.name) == ".text" {
+            func_sect
+        } else {
+            match asm.sections.iter().position(|s| s.name == base_section_name(&side.name)) {
             Some(idx) => idx,
             None => {
                 let flags = if side.nobits {
@@ -609,14 +685,22 @@ fn resolve_function_refs(
                     SectionFlags::Rodata
                 };
                 asm.sections.push(Section {
-                    name: side.name.clone(),
+                    name: base_section_name(&side.name).to_string(),
                     flags,
                     align: 1,
                     data: Vec::new(),
                 });
                 asm.sections.len() - 1
             }
+            }
         };
+        if idx == func_sect && !tb.text_appended {
+            // Subsection sides targeting this section land after
+            // the function's own bytes (never in the fallthrough
+            // stream): append the patched text first.
+            asm.sections[idx].data.extend_from_slice(&tb.text);
+            tb.text_appended = true;
+        }
         let base = asm.sections[idx].data.len() as i64;
         if !side.nobits {
             asm.sections[idx].data.extend_from_slice(&side.data);
@@ -664,16 +748,6 @@ fn resolve_function_refs(
             .unwrap_or(SectionFlags::Data)
     };
 
-    for (field_off, target) in &tb.block_refs {
-        let target_off = tb.block_offsets[*target as usize];
-        let value = target_off as i64 - *field_off as i64 - 4;
-        isa.patch_branch_field(&mut tb.text, *field_off, value);
-    }
-    for (base, field_off, target) in &tb.table_refs {
-        let target_off = tb.block_offsets[*target as usize] as i64;
-        let value = (target_off - *base as i64) as i32;
-        tb.text[*field_off as usize..*field_off as usize + 4].copy_from_slice(&value.to_le_bytes());
-    }
     // Symbols defined by inline asm in the function's text. A C
     // reference to one (the kernel's `int3_selftest_ip`) is an extern
     // in MIR; bind that extern's symbol table row to the definition.
@@ -717,7 +791,7 @@ fn resolve_function_refs(
                 let inst_start = *field_off as i64 - req.at as i64;
                 (func_sect, func_start as i64 + inst_start + *label + req.addend)
             } else {
-                let target_sect = ensure_section(asm, section, side_flags(section));
+                let target_sect = ensure_section(asm, base_section_name(section), side_flags(section));
                 let base = side_ref.map(|i| side_layout[i].1).unwrap_or_else(|| *side_bases.get(section.as_str()).unwrap_or(&0));
                 (target_sect, base + *label + req.addend)
             };
@@ -842,7 +916,7 @@ fn resolve_function_refs(
                 let target_idx = if section == ".text" {
                     func_sect
                 } else {
-                    ensure_section(asm, section, side_flags(section))
+                    ensure_section(asm, base_section_name(section), side_flags(section))
                 };
                 let target_base = if section == ".text" {
                     func_start as i64
@@ -914,6 +988,13 @@ fn resolve_function_refs(
                 },
             );
         }
+    }
+    // The side-layout pass appends `tb.text` early (so subsection
+    // sides land after it); copy the fully patched bytes back over
+    // that range now that reloc patching is done.
+    if tb.text_appended {
+        let start = func_start as usize;
+        asm.sections[func_sect].data[start..start + tb.text.len()].copy_from_slice(&tb.text);
     }
 }
 

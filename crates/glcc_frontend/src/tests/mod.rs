@@ -1178,6 +1178,7 @@ fn try_declare_var(sema: &mut Sema, intern: &mut Interner, name: &str, ty: Ty) -
     sema.declare(
         symbol,
         Binding {
+            hidden: false,
             name: Some(symbol),
             ty,
             kind: BindingKind::Var,
@@ -1244,6 +1245,7 @@ fn sema_inner_scope_shadows() {
         .declare(
             sym,
             Binding {
+                hidden: false,
                 name: Some(sym),
                 ty: Ty::Float,
                 kind: BindingKind::Var,
@@ -8676,6 +8678,7 @@ fn block_extern_reuses_file_entity() {
         .declare(
             x,
             Binding {
+                hidden: false,
                 name: Some(x),
                 ty: Ty::Int,
                 kind: BindingKind::Var,
@@ -8707,6 +8710,7 @@ fn block_extern_reuses_file_entity() {
         .declare(
             x,
             Binding {
+                hidden: false,
                 name: Some(x),
                 ty: Ty::Int,
                 kind: BindingKind::Var,
@@ -8747,6 +8751,7 @@ fn block_extern_after_local_reports() {
     sema.declare(
         x,
         Binding {
+            hidden: false,
             name: Some(x),
             ty: Ty::Int,
             kind: BindingKind::Var,
@@ -8777,6 +8782,7 @@ fn block_extern_after_local_reports() {
         .declare(
             x,
             Binding {
+                hidden: false,
                 name: Some(x),
                 ty: Ty::Int,
                 kind: BindingKind::Var,
@@ -9013,6 +9019,7 @@ fn conflicting_redeclaration_renders_both_sites() {
     let ok = parser.sema.declare(
         a,
         Binding {
+            hidden: false,
             name: Some(a),
             ty: Ty::Int,
             kind: BindingKind::Var,
@@ -9044,6 +9051,7 @@ fn conflicting_redeclaration_renders_both_sites() {
         .declare(
             a,
             Binding {
+                hidden: false,
                 name: Some(a),
                 ty: Ty::Float,
                 kind: BindingKind::Var,

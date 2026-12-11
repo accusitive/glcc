@@ -238,6 +238,27 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             "rsi" | "esi" | "si" | "sil" => "S".to_string(),
             "rdi" | "edi" | "di" | "dil" => "D".to_string(),
             _ => {
+                if self.sema.target.arch == fe::target::Arch::Aarch64 {
+                    // `x5`/`w5` (also `fp`/`lr`): the pin spelling the
+                    // AArch64 planner parses. `sp`/`wsp` name the stack
+                    // pointer, which the planner must refuse loudly
+                    // rather than silently drop.
+                    let canon = match name {
+                        "fp" => Some("x29".to_string()),
+                        "lr" => Some("x30".to_string()),
+                        _ => {
+                            let (prefix, digits) = name.split_at(1.min(name.len()));
+                            let valid = matches!(prefix, "x" | "w")
+                                && !digits.is_empty()
+                                && digits.chars().all(|c| c.is_ascii_digit())
+                                && digits.parse::<u32>().is_ok_and(|n| n <= 30);
+                            valid.then(|| name.to_string())
+                        }
+                    };
+                    if canon.is_some() {
+                        return canon;
+                    }
+                }
                 if self.sema.target.arch == fe::target::Arch::Ppc64 {
                     let valid = matches!(name.as_bytes().first(), Some(b'r' | b'f' | b'v'))
                         && name.len() > 1

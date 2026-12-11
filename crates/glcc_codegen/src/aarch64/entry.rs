@@ -234,11 +234,19 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         for (k, vr) in tail_gp.iter() {
             spill_save_area(sel, save_slot, (*k * 8) as i64, *vr, false);
         }
-        for (at, vr) in fp_save.iter() {
-            spill_save_area(sel, save_slot, 64 + *at, *vr, true);
-        }
-        for (k, vr) in tail_fp.iter() {
-            spill_save_area(sel, save_slot, 64 + (*k as i64) * 16, *vr, true);
+        // FP registers spill only when the body consumes FP varargs
+        // (GCC's rule): an unconditional spill traps in kernel
+        // printk-family calls made before FP is enabled.
+        let needs_fp_spill = mir.insts.iter().any(|inst| {
+            matches!(inst.kind, glcc_mir::InstKind::VaArg { .. }) && matches!(inst.result.map(|r| &mir.values[r].ty), Some(Ty::Float(_)))
+        });
+        if needs_fp_spill {
+            for (at, vr) in fp_save.iter() {
+                spill_save_area(sel, save_slot, 64 + *at, *vr, true);
+            }
+            for (k, vr) in tail_fp.iter() {
+                spill_save_area(sel, save_slot, 64 + (*k as i64) * 16, *vr, true);
+            }
         }
         // Descending signed cursors: negative means registers remain.
         sel.va_gp_off = (named_gp as i64 - 8) * 8;

@@ -17,7 +17,7 @@
 //!   `ldr/str :lo12:`, ABS32/ABS64 for data.
 //!
 //! Not yet supported: literal pools (`ldr =expr`), branch relaxation
-//! (out-of-range displacements error), MSR/MRS, FP/SIMD.
+//! (out-of-range displacements error), FP/SIMD.
 
 use crate::arch::Backend;
 use crate::assemble::{Fixup, Reloc, Section, Symbol, Target};
@@ -31,7 +31,8 @@ use crate::gas::cursor::{GToks, eval_expr_toks, numeric_ref_name};
 use object::elf::{
     R_AARCH64_ABS32, R_AARCH64_ABS64, R_AARCH64_ADD_ABS_LO12_NC, R_AARCH64_ADR_GOT_PAGE, R_AARCH64_ADR_PREL_LO21, R_AARCH64_ADR_PREL_PG_HI21, R_AARCH64_CALL26, R_AARCH64_CONDBR19,
     R_AARCH64_JUMP26, R_AARCH64_LD64_GOT_LO12_NC, R_AARCH64_LDST8_ABS_LO12_NC, R_AARCH64_LDST16_ABS_LO12_NC, R_AARCH64_LDST32_ABS_LO12_NC, R_AARCH64_LDST64_ABS_LO12_NC,
-    R_AARCH64_TSTBR14,
+    R_AARCH64_MOVW_SABS_G1, R_AARCH64_MOVW_SABS_G2, R_AARCH64_MOVW_UABS_G0, R_AARCH64_MOVW_UABS_G0_NC, R_AARCH64_MOVW_UABS_G1, R_AARCH64_MOVW_UABS_G1_NC,
+    R_AARCH64_MOVW_UABS_G2, R_AARCH64_MOVW_UABS_G2_NC, R_AARCH64_MOVW_UABS_G3, R_AARCH64_PREL32, R_AARCH64_PREL64, R_AARCH64_TSTBR14,
 };
 use object::{Architecture, Endianness};
 
@@ -160,11 +161,17 @@ pub enum Operand {
         kind: ShiftKind,
         amount: Expr,
     },
+    /// FP/SIMD scalar register (`s0`/`d0`/`q0`): number and log2
+    /// of the access size in bytes (2/3/4).
+    VecReg(u8, u8),
+    /// Literal-pool operand (`ldr x8, =expr`): the address rides in
+    /// an 8-byte pool entry appended to the section at assembly time.
+    LitPool(Expr),
     Mem(MemOp),
 }
 
 #[cfg(feature = "text-asm")]
-pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<crate::insn::Stmt, String> {
+pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::gas::NumLabels, aliases: &crate::gas::RegAliases) -> Result<crate::insn::Stmt, String> {
     let mut t = GToks { g, pos: 0 };
     let GTok::Ident(mn) = t.bump().ok_or("expected instruction")? else {
         return Err("expected instruction".into());
@@ -173,7 +180,7 @@ pub fn parse_insn(g: &[GTok], line_no: u32, lineno: usize, numlabels: &crate::ga
     let mut operands = Vec::new();
     if t.pos < t.g.len() {
         loop {
-            operands.push(parse_operand(&mut t, lineno, numlabels)?);
+            operands.push(parse_operand(&mut t, lineno, numlabels, aliases)?);
             if !t.eat_punct(",") {
                 break;
             }
@@ -250,6 +257,13 @@ fn reg(name: &str) -> Option<Reg> {
         if let Ok(n) = rest.parse::<u8>() {
             return (n <= 30).then_some(Reg::plain(n, false));
         }
+        if rest == "sp" {
+            return Some(Reg {
+                num: 31,
+                wide: false,
+                kind: RegKind::Sp,
+            });
+        }
         if rest == "zr" {
             return Some(Reg {
                 num: 31,
@@ -276,15 +290,82 @@ fn reg(name: &str) -> Option<Reg> {
     }
 }
 
+/// Packed register-alias encoding for the shared `RegAliases` map:
+/// register number in bits[7:0], `wide` at bit 8, `RegKind` at
+/// bits[17:16] (Plain=0, Sp=1, Zr=2). Only the AArch64 operand
+/// parser interprets the packed form.
 #[cfg(feature = "text-asm")]
-fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<Operand, String> {
+pub(crate) fn alias_number(name: &str) -> Option<i32> {
+    let r = reg(name)?;
+    let kind = match r.kind {
+        RegKind::Plain => 0,
+        RegKind::Sp => 1,
+        RegKind::Zr => 2,
+    };
+    Some(r.num as i32 | ((r.wide as i32) << 8) | (kind << 16))
+}
+
+#[cfg(feature = "text-asm")]
+fn reg_or_alias(name: &str, aliases: &crate::gas::RegAliases) -> Option<Reg> {
+    if let Some(r) = reg(name) {
+        return Some(r);
+    }
+    let v = *aliases.get(name)?;
+    Some(Reg {
+        num: (v & 0xff) as u8,
+        wide: (v >> 8) & 1 == 1,
+        kind: match (v >> 16) & 3 {
+            1 => RegKind::Sp,
+            2 => RegKind::Zr,
+            _ => RegKind::Plain,
+        },
+    })
+}
+
+/// FP/SIMD scalar register spelling (`s0`..`s31`, `d0`.., `q0`..)
+/// to (number, log2 access size in bytes).
+#[cfg(feature = "text-asm")]
+fn vec_reg(name: &str) -> Option<(u8, u8)> {
+    let (prefix, digits) = name.split_at(1.min(name.len()));
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let n: u8 = digits.parse().ok()?;
+    if n > 31 {
+        return None;
+    }
+    match prefix {
+        "s" => Some((n, 2)),
+        "d" => Some((n, 3)),
+        "q" => Some((n, 4)),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "text-asm")]
+fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels, aliases: &crate::gas::RegAliases) -> Result<Operand, String> {
+    // Literal-pool form (`=expr`, optionally `#=expr`).
+    {
+        let mut probe = t.pos;
+        if matches!(t.g.get(probe), Some(GTok::Imm)) {
+            probe += 1;
+        }
+        if matches!(t.g.get(probe), Some(GTok::Punct("="))) {
+            t.pos = probe + 1;
+            let (expr, _) = t.expr_opt(lineno, numlabels)?;
+            return Ok(Operand::LitPool(expr));
+        }
+    }
     match t.peek() {
-        Some(GTok::Punct("[")) => parse_mem(t, lineno, numlabels).map(Operand::Mem),
+        Some(GTok::Punct("[")) => parse_mem(t, lineno, numlabels, aliases).map(Operand::Mem),
         Some(GTok::Ident(n)) => {
-            if let Some(r) = reg(n) {
+            if let Some(r) = reg_or_alias(n, aliases) {
                 // Bare register names shadow symbols in operand position.
                 t.bump();
                 Ok(Operand::Reg(r))
+            } else if let Some(v) = vec_reg(n) {
+                t.bump();
+                Ok(Operand::VecReg(v.0, v.1))
             } else {
                 let (expr, _had_hash) = t.expr_opt(lineno, numlabels)?;
                 Ok(Operand::Imm { expr, lsl: None })
@@ -300,17 +381,17 @@ fn parse_operand(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels
 /// `[base]`, `[base, off]`, `[base, off]!`, `[base], off`,
 /// `[base, reg, lsl #3]`.
 #[cfg(feature = "text-asm")]
-fn parse_mem(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<MemOp, String> {
+fn parse_mem(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels, aliases: &crate::gas::RegAliases) -> Result<MemOp, String> {
     if !t.eat_punct("[") {
         return Err("expected `['".into());
     }
     let base = match t.bump() {
-        Some(GTok::Ident(n)) => reg(n).ok_or_else(|| format!("unknown register `{n}'"))?,
+        Some(GTok::Ident(n)) => reg_or_alias(n, aliases).ok_or_else(|| format!("unknown register `{n}'"))?,
         _ => return Err("expected base register".into()),
     };
     let mut off = None;
     if t.eat_punct(",") {
-        off = Some(parse_mem_off(t, lineno, numlabels)?);
+        off = Some(parse_mem_off(t, lineno, numlabels, aliases)?);
     }
     if !t.eat_punct("]") {
         return Err("expected `]'".into());
@@ -337,16 +418,16 @@ fn parse_mem(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) ->
 }
 
 #[cfg(feature = "text-asm")]
-fn parse_mem_off(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels) -> Result<MemOff, String> {
+fn parse_mem_off(t: &mut GToks, lineno: usize, numlabels: &crate::gas::NumLabels, aliases: &crate::gas::RegAliases) -> Result<MemOff, String> {
     // `:lo12:`-style modifiers lex as `:` `name` `:`.
     if let Some(GTok::Punct(":")) = t.peek() {
         let e = t.a64_expr(lineno, numlabels)?;
         return Ok(MemOff::Expr(e));
     }
     if let Some(GTok::Ident(n)) = t.peek()
-        && reg(n).is_some()
+        && reg_or_alias(n, aliases).is_some()
     {
-        let r = reg(n).unwrap();
+        let r = reg_or_alias(n, aliases).unwrap();
         t.bump();
         let mut kind = ShiftKind::Lsl;
         let mut amount = 0i64;
@@ -417,6 +498,15 @@ impl GToks<'_> {
                 "lo12" => ModKind::Lo12,
                 "got" => ModKind::Got,
                 "got_lo12" => ModKind::GotLo12,
+                "abs_g0_nc" => ModKind::AbsG0Nc,
+                "abs_g1_nc" => ModKind::AbsG1Nc,
+                "abs_g2_nc" => ModKind::AbsG2Nc,
+                "abs_g3" => ModKind::AbsG3,
+                "abs_g0" => ModKind::AbsG0,
+                "abs_g1" => ModKind::AbsG1,
+                "abs_g2" => ModKind::AbsG2,
+                "abs_g1_s" => ModKind::AbsG1S,
+                "abs_g2_s" => ModKind::AbsG2S,
                 _ => return Err(format!("unknown relocation modifier `:{name}:'")),
             };
             if !self.eat_punct(":") {
@@ -438,7 +528,13 @@ impl GToks<'_> {
                 GTok::BigInt(_) | GTok::Float(_) | GTok::FloatBits(..) => break,
                 GTok::Reg(_) => break,
                 GTok::Ident(n) => {
-                    toks.push(crate::parse::Tok::Ident(n.clone()));
+                    // GAS's `.` (current location) maps onto `$`, as
+                    // in the shared statement-expression path.
+                    if n == "." {
+                        toks.push(crate::parse::Tok::Punct("$"));
+                    } else {
+                        toks.push(crate::parse::Tok::Ident(n.clone()));
+                    }
                     self.pos += 1;
                 }
                 GTok::Int(v) => {
@@ -603,6 +699,16 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
     let mn = insn.mnemonic.as_str();
     let ops = &insn.operands;
 
+    // Dot-less conditional-branch aliases (`bne`, `beq`, ...): GNU as
+    // accepts them alongside `b.ne`.
+    if mn.len() > 1
+        && mn.starts_with('b')
+        && let Some(cond) = cond_code(&mn[1..])
+    {
+        expect_ops(ops, 1, mn)?;
+        return emit_branch(enc, ops, Some(cond), false, ctx);
+    }
+
     // b.cond / other dotted suffixes.
     if let Some(cond_name) = mn.strip_prefix("b.") {
         let cond = cond_code(cond_name).ok_or_else(|| format!("unknown condition `{cond_name}'"))?;
@@ -624,7 +730,6 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
         "cmn" => arith(enc, mn, ops, ctx, false, true, 31)?,
         "neg" | "negs" => {
             expect_ops(ops, 2, mn)?;
-            let rm = reg_of(&ops[1], mn)?;
             let rd = reg_of(&ops[0], mn)?;
             let is_sub = true;
             let sets_flags = mn == "negs";
@@ -642,7 +747,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
                         rd.field(),
                     ));
                 }
-                (Operand::Reg(_), _) => {
+                (Operand::Reg(rm), _) => {
                     enc.push(arith_reg_word(rd.wide, is_sub, sets_flags, 0, false, rm.field(), 0, 31, rd.field()));
                 }
                 _ => return Err(err_op(mn)),
@@ -656,10 +761,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
                 Operand::Imm { expr, lsl } => (expr, lsl),
                 _ => return Err(err_op(mn)),
             };
-            let imm = imm_const_val(expr, None, ctx, mn)?;
-            if !(0..=0xffff).contains(&imm) {
-                return Err(format!("{mn}: immediate {imm} out of range"));
-            }
+            let (kind, val) = expr.eval_mod(ctx)?;
             let hw = match lsl {
                 Some(e) => {
                     let sh = imm_const(e, ctx, mn)?;
@@ -675,7 +777,31 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
                 "movz" => 0b10,
                 _ => 0b11,
             };
-            enc.push(movw_word(rd.wide, opc, hw as u32, imm as u32, rd.field()));
+            if let Some(layout) = kind.and_then(movw_abs_layout) {
+                let FieldLayout::A64MovwAbs { group, .. } = layout else { unreachable!() };
+                let hw = if lsl.is_some() { hw } else { group as i64 };
+                match val {
+                    RValue::Const(c) => {
+                        let imm16 = ((c >> (16 * group as i64)) & 0xffff) as u32;
+                        enc.push(movw_word(rd.wide, opc, hw as u32, imm16, rd.field()));
+                    }
+                    v => {
+                        enc.push(movw_word(rd.wide, opc, hw as u32, 0, rd.field()));
+                        enc.fixup(0, 4, v, false, layout);
+                    }
+                }
+            } else if kind.is_some() {
+                return Err(format!("{mn}: unsupported relocation modifier"));
+            } else {
+                let imm = match val {
+                    RValue::Const(c) => c,
+                    _ => return Err(format!("{mn}: immediate must be constant")),
+                };
+                if !(0..=0xffff).contains(&imm) {
+                    return Err(format!("{mn}: immediate {imm} out of range"));
+                }
+                enc.push(movw_word(rd.wide, opc, hw as u32, imm as u32, rd.field()));
+            }
         }
         "mvn" => {
             expect_ops(ops, 2, mn)?;
@@ -707,7 +833,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
                 _ => return Err(err_op(mn)),
             }
         }
-        "and" | "orr" | "eor" | "ands" | "bic" | "orn" | "eon" => {
+        "and" | "orr" | "eor" | "ands" | "bic" | "bics" | "orn" | "eon" => {
             let (opc, n) = match mn {
                 "and" => (0b00, false),
                 "orr" => (0b01, false),
@@ -716,6 +842,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
                 "bic" => (0b00, true),
                 "orn" => (0b01, true),
                 "eon" => (0b10, true),
+                "bics" => (0b11, true),
                 _ => unreachable!(),
             };
             expect_ops(ops, 3, mn)?;
@@ -741,14 +868,19 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
                     ));
                 }
                 Operand::Imm { expr, lsl } => {
-                    if n {
+                    // `bic` immediate is ANDN: the logical-immediate
+                    // encoding of the inverted operand under opc=AND
+                    // (verified against GNU as). `orn`/`eon` have no
+                    // immediate form.
+                    if n && opc != 0b00 {
                         return Err(format!("{mn} has no immediate form"));
                     }
                     if lsl.is_some() {
                         return Err(format!("{mn}: immediate does not take an `lsl' suffix"));
                     }
                     let c = imm_const_val(expr, None, ctx, mn)?;
-                    let (n32, immr, imms) = encode_logical_imm(c as u64, rd.wide).ok_or_else(|| format!("{mn}: invalid logical immediate {c:#x}"))?;
+                    let bits = if n { !(c as u64) } else { c as u64 };
+                    let (n32, immr, imms) = encode_logical_imm(bits, rd.wide).ok_or_else(|| format!("{mn}: invalid logical immediate {c:#x}"))?;
                     enc.push(logical_imm_word(rd.wide, opc, n32, immr, imms, rn.field(), rd.field()));
                 }
                 _ => return Err(err_op(mn)),
@@ -787,8 +919,8 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
         "cset" | "csetm" | "cinc" | "cinv" | "cneg" => cond_alias(enc, mn, ops)?,
         "csel" | "csinc" | "csinv" | "csneg" => cond_sel(enc, mn, ops)?,
         "ldr" | "ldrb" | "ldrh" | "ldrsb" | "ldrsh" | "ldrsw" | "str" | "strb" | "strh" | "ldur" | "stur" | "ldurb" | "sturb" | "ldurh" | "sturh" | "ldursb" | "ldursh"
-        | "ldursw" => ldst(enc, mn, ops, ctx)?,
-        "ldp" | "stp" => ldp_stp(enc, mn, ops, ctx)?,
+        | "ldursw" => ldst(enc, mn, ops, ctx, insn.line)?,
+        "ldp" | "stp" | "ldnp" | "stnp" => ldp_stp(enc, mn, ops, ctx)?,
         "adr" | "adrp" => adr(enc, mn, ops, ctx)?,
         "b" | "bl" => {
             expect_ops(ops, 1, mn)?;
@@ -840,10 +972,526 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx) -> Result<(), String> {
             }
             emit_imm14(enc, word, rt.field(), &ops[2], ctx)?;
         }
+        "crc32b" | "crc32h" | "crc32w" | "crc32x" | "crc32cb" | "crc32ch" | "crc32cw" | "crc32cx" => {
+            expect_ops(ops, 3, mn)?;
+            let rd = reg_of(&ops[0], mn)?;
+            let rn = reg_of(&ops[1], mn)?;
+            let rm = reg_of(&ops[2], mn)?;
+            let (sz_enc, cast, wide): (u32, u32, bool) = match mn {
+                "crc32b" => (16, 0, false),
+                "crc32h" => (17, 0, false),
+                "crc32w" => (18, 0, false),
+                "crc32x" => (19, 0, true),
+                "crc32cb" => (16, 1, false),
+                "crc32ch" => (17, 1, false),
+                "crc32cw" => (18, 1, false),
+                _ => (19, 1, true),
+            };
+            if rd.wide || rn.wide {
+                return Err(format!("{mn}: destination and accumulator must be w registers"));
+            }
+            if rm.wide != wide {
+                return Err(format!("{mn}: data register width mismatch"));
+            }
+            enc.push(
+                ((wide as u32) << 31)
+                    | 0x1ac04000
+                    | cast << 12
+                    | sz_enc << 10
+                    | (rm.field() as u32) << 16
+                    | (rn.field() as u32) << 5
+                    | rd.field() as u32,
+            );
+        }
+        "ubfm" | "sbfm" | "ubfx" | "sbfx" | "bfi" | "bfxil" => {
+            expect_ops(ops, 4, mn)?;
+            let rd = reg_of(&ops[0], mn)?;
+            let rn = reg_of(&ops[1], mn)?;
+            if rd.wide != rn.wide {
+                return Err(format!("{mn}: operand widths differ"));
+            }
+            let imm_of = |op: &Operand| -> Result<i64, String> {
+                match op {
+                    Operand::Imm { expr, lsl: None } => imm_const_val(expr, None, ctx, mn),
+                    _ => Err(err_op(mn)),
+                }
+            };
+            let width = if rd.wide { 64 } else { 32 };
+            let (a, b) = (imm_of(&ops[2])?, imm_of(&ops[3])?);
+            let signed = mn.starts_with('s');
+            // Aliases in (immr, imms) terms: ubfx/sbfx take
+            // (lsb, width); bfi/bfxil take (lsb, width) with immr
+            // negated for bfi.
+            let (immr, imms) = match mn {
+                "ubfm" | "sbfm" => (a, b),
+                "ubfx" | "sbfx" | "bfxil" => {
+                    if a < 0 || b < 1 || a + b > width {
+                        return Err(format!("{mn}: bitfield out of range"));
+                    }
+                    (a, a + b - 1)
+                }
+                _ => {
+                    // bfi: UBFM with immr = -lsb, imms = width-1
+                    // (verified against GNU as: `bfi x0, x1, #8, #4`
+                    // encodes immr=56, imms=3).
+                    if a < 0 || b < 1 || a + b > width {
+                        return Err(format!("{mn}: bitfield out of range"));
+                    }
+                    ((width - a) % width, b - 1)
+                }
+            };
+            if immr < 0 || immr >= width || imms < 0 || imms >= width {
+                return Err(format!("{mn}: bitfield parameters out of range"));
+            }
+            // BFI/BFXIL carry opc=01 (UBFM is 10, SBFM is 00).
+            let opc2 = match mn {
+                "bfi" | "bfxil" => 0b01,
+                _ if signed => 0b00,
+                _ => 0b10,
+            };
+            enc.push(bitfield_word(rd.wide, opc2, rd.wide, immr as u32, imms as u32, rn.field(), rd.field()));
+        }
         "dmb" | "dsb" | "isb" => barrier(enc, mn, ops)?,
-        "ldxr" | "stxr" | "ldar" | "stlr" => ldstx(enc, mn, ops)?,
+        "ldxr" | "ldxrb" | "ldxrh" | "ldaxr" | "ldaxrb" | "ldaxrh" | "ldarb" | "ldarh" | "ldar" | "stxr" | "stxrb" | "stxrh" | "stlxr" | "stlxrb" | "stlxrh" | "stlrb" | "stlrh" | "stlr" => ldstx(enc, mn, ops)?,
+        "svc" | "hvc" | "smc" | "brk" | "hlt" | "dcps1" | "dcps2" | "dcps3" => {
+            expect_ops(ops, 1, mn)?;
+            let base = match mn {
+                "svc" => 0xd4000001,
+                "hvc" => 0xd4000002,
+                "smc" => 0xd4000003,
+                "brk" => 0xd4200000,
+                "hlt" => 0xd4400000,
+                "dcps1" => 0xd4a00001,
+                "dcps2" => 0xd4a00002,
+                _ => 0xd4a00003,
+            };
+            let imm = match &ops[0] {
+                Operand::Imm { expr, lsl: None } => imm_const_val(expr, None, ctx, mn)?,
+                _ => return Err(err_op(mn)),
+            };
+            if !(0..=0xffff).contains(&imm) {
+                return Err(format!("{mn}: immediate {imm} out of range"));
+            }
+            enc.push(base | (imm as u32) << 5);
+        }
+        "hint" => {
+            expect_ops(ops, 1, mn)?;
+            let imm = match &ops[0] {
+                Operand::Imm { expr, lsl: None } => imm_const_val(expr, None, ctx, mn)?,
+                _ => return Err(err_op(mn)),
+            };
+            if !(0..=127).contains(&imm) {
+                return Err(format!("{mn}: immediate {imm} out of range"));
+            }
+            enc.push(0xd503201f | (imm as u32) << 5);
+        }
+        "yield" | "wfe" | "wfi" | "sev" | "sevl" | "dgh" | "xpaclri" | "paciasp" | "pacibsp" | "autiasp" | "autibsp" => {
+            expect_ops(ops, 0, mn)?;
+            let imm = match mn {
+                "yield" => 1,
+                "wfe" => 2,
+                "wfi" => 3,
+                "sev" => 4,
+                "sevl" => 5,
+                "dgh" => 6,
+                "xpaclri" => 7,
+                "paciasp" => 25,
+                "pacibsp" => 27,
+                "autiasp" => 29,
+                _ => 31,
+            };
+            enc.push(0xd503201f | imm << 5);
+        }
+        "bti" => {
+            let target = match ops.first() {
+                None => 0,
+                Some(Operand::Imm { expr: Expr::Sym(name), lsl: None }) => match name.as_str() {
+                    "c" => 1,
+                    "j" => 2,
+                    "jc" => 3,
+                    _ => return Err(format!("{mn}: operand must be BTI targets `c', `j' or `jc'")),
+                },
+                _ => return Err(err_op(mn)),
+            };
+            if ops.len() > 1 {
+                return Err(err_op(mn));
+            }
+            enc.push(0xd503241f | target << 6);
+        }
+        "eret" | "drps" | "clrex" => {
+            expect_ops(ops, 0, mn)?;
+            enc.push(match mn {
+                "eret" => 0xd69f03e0,
+                "drps" => 0xd6bf03e0,
+                _ => 0xd5033f5f,
+            });
+        }
+        "rev" | "rev16" | "rbit" | "clz" | "cls" => {
+            expect_ops(ops, 2, mn)?;
+            let rd = reg_of(&ops[0], mn)?;
+            let rn = reg_of(&ops[1], mn)?;
+            let opc2 = match mn {
+                "rbit" => 0b000,
+                "rev16" => 0b001,
+                "rev" => {
+                    if rd.wide {
+                        0b011
+                    } else {
+                        0b010
+                    }
+                }
+                "clz" => 0b100,
+                _ => 0b101,
+            };
+            let base = if rd.wide { 0xdac00000 } else { 0x5ac00000 };
+            enc.push(base | opc2 << 10 | (rn.field() as u32) << 5 | rd.field() as u32);
+        }
+        "adc" | "adcs" | "sbc" | "sbcs" | "ngc" => {
+            let (rd, rn, rm) = if mn == "ngc" {
+                expect_ops(ops, 2, mn)?;
+                (reg_of(&ops[0], mn)?, 31u8, reg_of(&ops[1], mn)?)
+            } else {
+                expect_ops(ops, 3, mn)?;
+                (reg_of(&ops[0], mn)?, reg_of(&ops[1], mn)?.field(), reg_of(&ops[2], mn)?)
+            };
+            let base = match mn {
+                "adc" => {
+                    if rd.wide {
+                        0x9a000000
+                    } else {
+                        0x1a000000
+                    }
+                }
+                "adcs" => {
+                    if rd.wide {
+                        0xba000000
+                    } else {
+                        0x3a000000
+                    }
+                }
+                "sbc" | "ngc" => {
+                    if rd.wide {
+                        0xda000000
+                    } else {
+                        0x5a000000
+                    }
+                }
+                _ => {
+                    if rd.wide {
+                        0xfa000000
+                    } else {
+                        0x7a000000
+                    }
+                }
+            };
+            enc.push(base | (rm.field() as u32) << 16 | (rn as u32) << 5 | rd.field() as u32);
+        }
+        "ccmp" | "ccmn" => cond_cmp(enc, mn, ops, ctx)?,
+        "prfm" => prfm(enc, ops, ctx)?,
+        "mrs" | "msr" => {
+            expect_ops(ops, 2, mn)?;
+            if mn == "mrs" {
+                let rt = reg_of(&ops[0], mn)?;
+                let name = sym_of(&ops[1]).ok_or_else(|| err_op(mn))?;
+                let w = sysreg_mrs_word(&name).ok_or_else(|| format!("unknown system register `{name}'"))?;
+                enc.push(w | rt.field() as u32);
+            } else {
+                let name = sym_of(&ops[0]).ok_or_else(|| err_op(mn))?;
+                match &ops[1] {
+                    Operand::Reg(rt) => {
+                        let w = sysreg_mrs_word(&name).ok_or_else(|| format!("unknown system register `{name}'"))?;
+                        enc.push((w & !0x200000) | rt.field() as u32);
+                    }
+                    Operand::Imm { expr, lsl: None } => {
+                        let base = pstate_imm_word(&name).ok_or_else(|| err_op(mn))?;
+                        let imm = imm_const_val(expr, None, ctx, mn)?;
+                        if !(0..=15).contains(&imm) {
+                            return Err(format!("{mn}: immediate {imm} out of range"));
+                        }
+                        enc.push(base | (imm as u32) << 8);
+                    }
+                    _ => return Err(err_op(mn)),
+                }
+            }
+        }
+        "dc" | "ic" | "at" | "tlbi" => sys_op(enc, mn, ops)?,
+        "sys" | "sysl" => sys_generic(enc, mn, ops, ctx)?,
+        "ldtr" | "ldtrb" | "ldtrh" | "ldtrsb" | "ldtrsh" | "ldtrsw" | "sttr" | "sttrb" | "sttrh" => ldst(enc, mn, ops, ctx, insn.line)?,
         _ => return Err(format!("unknown or unsupported instruction `{mn}'")),
     }
+    Ok(())
+}
+
+// Named system registers and system-operation names. Words are
+// the encoding with Rt=0, extracted from GNU as (binutils 2.44)
+// output for the names the Linux arm64 tree uses; the generic
+// `s<op0>_<op1>_c<CRn>_c<CRm>_<op2>` form is computed instead.
+static SYSREG_NAMES: &[(&str, u32)] = &[
+    ("actlr_el1", 0xd5381020),
+    ("amair_el1", 0xd538a300),
+    ("clidr_el1", 0xd5390020),
+    ("cntfrq_el0", 0xd53be000),
+    ("cnthctl_el2", 0xd53ce100),
+    ("cntkctl_el1", 0xd538e100),
+    ("cntp_ctl_el0", 0xd53be220),
+    ("cntp_cval_el0", 0xd53be240),
+    ("cntp_tval_el0", 0xd53be200),
+    ("cntpct_el0", 0xd53be020),
+    ("cntps_cval_el1", 0xd53fe240),
+    ("cntv_ctl_el0", 0xd53be320),
+    ("cntv_cval_el0", 0xd53be340),
+    ("cntv_tval_el0", 0xd53be300),
+    ("cntvct_el0", 0xd53be040),
+    ("cntvoff_el2", 0xd53ce060),
+    ("contextidr_el1", 0xd538d020),
+    ("cpacr_el1", 0xd5381040),
+    ("cptr_el2", 0xd53c1140),
+    ("ctr_el0", 0xd53b0020),
+    ("currentel", 0xd5384240),
+    ("dacr32_el2", 0xd53c3000),
+    ("daif", 0xd53b4220),
+    ("dbgauthstatus_el1", 0xd5307ec0),
+    ("dbgdtrrx_el0", 0xd5330500),
+    ("dbgvcr32_el2", 0xd5340700),
+    ("dczid_el0", 0xd53b00e0),
+    ("elr_el1", 0xd5384020),
+    ("elr_el2", 0xd53c4020),
+    ("esr_el1", 0xd5385200),
+    ("esr_el2", 0xd53c5200),
+    ("far_el1", 0xd5386000),
+    ("far_el2", 0xd53c6000),
+    ("fpcr", 0xd53b4400),
+    ("fpexc32_el2", 0xd53c5300),
+    ("fpsr", 0xd53b4420),
+    ("hcr_el2", 0xd53c1100),
+    ("hpfar_el2", 0xd53c6080),
+    ("hstr_el2", 0xd53c1160),
+    ("id_aa64dfr0_el1", 0xd5380500),
+    ("id_aa64dfr1_el1", 0xd5380520),
+    ("id_aa64mmfr0_el1", 0xd5380700),
+    ("id_aa64mmfr1_el1", 0xd5380720),
+    ("id_aa64pfr0_el1", 0xd5380400),
+    ("id_aa64pfr1_el1", 0xd5380420),
+    ("ifsr32_el2", 0xd53c5020),
+    ("isr_el1", 0xd538c100),
+    ("mair_el1", 0xd538a200),
+    ("mair_el2", 0xd53ca200),
+    ("mdccint_el1", 0xd5300200),
+    ("mdccsr_el0", 0xd5330100),
+    ("mdcr_el2", 0xd53c1120),
+    ("mdscr_el1", 0xd5300240),
+    ("midr_el1", 0xd5380000),
+    ("mpidr_el1", 0xd53800a0),
+    ("nzcv", 0xd53b4200),
+    ("osdlr_el1", 0xd5301380),
+    ("oslar_el1", 0xd5301080),
+    ("oslsr_el1", 0xd5301180),
+    ("par_el1", 0xd5387400),
+    ("pmccfiltr_el0", 0xd53befe0),
+    ("pmccntr_el0", 0xd53b9d00),
+    ("pmceid0_el0", 0xd53b9cc0),
+    ("pmceid1_el0", 0xd53b9ce0),
+    ("pmcr_el0", 0xd53b9c00),
+    ("pmovsclr_el0", 0xd53b9c60),
+    ("pmuserenr_el0", 0xd53b9e00),
+    ("s0_3_c1_c0_0", 0xd5231000),
+    ("s0_3_c1_c0_1", 0xd5231020),
+    ("sctlr_el1", 0xd5381000),
+    ("sctlr_el2", 0xd53c1000),
+    ("sp_el0", 0xd5384100),
+    ("sp_el1", 0xd53c4100),
+    ("spsel", 0xd5384200),
+    ("spsr_abt", 0xd53c4320),
+    ("spsr_el1", 0xd5384000),
+    ("spsr_el2", 0xd53c4000),
+    ("spsr_fiq", 0xd53c4360),
+    ("spsr_irq", 0xd53c4300),
+    ("spsr_und", 0xd53c4340),
+    ("tcr_el1", 0xd5382040),
+    ("tcr_el2", 0xd53c2040),
+    ("tpidr_el0", 0xd53bd040),
+    ("tpidr_el1", 0xd538d080),
+    ("tpidr_el2", 0xd53cd040),
+    ("tpidrro_el0", 0xd53bd060),
+    ("ttbr0_el1", 0xd5382000),
+    ("ttbr0_el2", 0xd53c2000),
+    ("ttbr1_el1", 0xd5382020),
+    ("vbar_el1", 0xd538c000),
+    ("vbar_el2", 0xd53cc000),
+    ("vmpidr_el2", 0xd53c00a0),
+    ("vpidr_el2", 0xd53c0000),
+    ("vtcr_el2", 0xd53c2140),
+    ("vttbr_el2", 0xd53c2100),
+];
+static DC_OPS: &[(&str, u32)] = &[
+    ("cisw", 0xd5087e40),
+    ("civac", 0xd50b7e20),
+    ("csw", 0xd5087a40),
+    ("cvac", 0xd50b7a20),
+    ("cvau", 0xd50b7b20),
+    ("isw", 0xd5087640),
+    ("ivac", 0xd5087620),
+    ("zva", 0xd50b7420),
+];
+static IC_OPS: &[(&str, u32)] = &[
+    ("iallu", 0xd5087500),
+    ("ialluis", 0xd5087100),
+    ("ivau", 0xd50b7520),
+];
+static AT_OPS: &[(&str, u32)] = &[
+    ("s12e0r", 0xd50c78c0),
+    ("s12e0w", 0xd50c78e0),
+    ("s12e1r", 0xd50c7880),
+    ("s12e1w", 0xd50c78a0),
+    ("s1e0r", 0xd5087840),
+    ("s1e0w", 0xd5087860),
+    ("s1e1r", 0xd5087800),
+    ("s1e1w", 0xd5087820),
+    ("s1e2r", 0xd50c7800),
+    ("s1e2w", 0xd50c7820),
+    ("s1e3r", 0xd50e7800),
+    ("s1e3w", 0xd50e7820),
+];
+static TLBI_OPS: &[(&str, u32)] = &[
+    ("alle1", 0xd50c8780),
+    ("alle1is", 0xd50c8380),
+    ("alle2", 0xd50c8700),
+    ("alle2is", 0xd50c8300),
+    ("aside1", 0xd5088740),
+    ("aside1is", 0xd5088340),
+    ("rvaae1is", 0xd5088260),
+    ("rvaale1", 0xd50886e0),
+    ("rvaale1is", 0xd50882e0),
+    ("rvae1is", 0xd5088220),
+    ("rvale1", 0xd50886a0),
+    ("rvale1is", 0xd50882a0),
+    ("rvale2is", 0xd50c82a0),
+    ("vaae1", 0xd5088760),
+    ("vaae1is", 0xd5088360),
+    ("vaale1", 0xd50887e0),
+    ("vaale1is", 0xd50883e0),
+    ("vae1", 0xd5088720),
+    ("vae1is", 0xd5088320),
+    ("vae2", 0xd50c8720),
+    ("vae2is", 0xd50c8320),
+    ("vale1", 0xd50887a0),
+    ("vale1is", 0xd50883a0),
+    ("vale2", 0xd50c87a0),
+    ("vale2is", 0xd50c83a0),
+    ("vmalle1", 0xd5088700),
+    ("vmalle1is", 0xd5088300),
+    ("vmalls12e1", 0xd50c87c0),
+    ("vmalls12e1is", 0xd50c83c0),
+];
+
+/// MRS-form word (Rt=0) for a system register name: the named table,
+/// or the generic `s<op0>_<op1>_c<CRn>_c<CRm>_<op2>` encoding
+/// (verified against GNU as for op0 in 0..4).
+fn sysreg_mrs_word(name: &str) -> Option<u32> {
+    let lower = name.to_ascii_lowercase();
+    if let Ok(i) = SYSREG_NAMES.binary_search_by(|(n, _)| (*n).cmp(lower.as_str())) {
+        return Some(SYSREG_NAMES[i].1);
+    }
+    let parts: Vec<&str> = lower.split('_').collect();
+    if parts.len() != 5 {
+        return None;
+    }
+    let op0: u32 = parts[0].strip_prefix('s')?.parse().ok()?;
+    let op1: u32 = parts[1].parse().ok()?;
+    let crn: u32 = parts[2].strip_prefix('c')?.parse().ok()?;
+    let crm: u32 = parts[3].strip_prefix('c')?.parse().ok()?;
+    let op2: u32 = parts[4].parse().ok()?;
+    if op0 > 3 || op1 > 7 || crn > 15 || crm > 15 || op2 > 7 {
+        return None;
+    }
+    let field = ((op0 & 1) << 14) | (op1 << 11) | (crn << 7) | (crm << 3) | op2;
+    Some((if op0 >= 2 { 0xd5300000 } else { 0xd5200000 }) | field << 5)
+}
+
+/// MSR-immediate base word (imm3=0) for a PSTATE field name; the
+/// immediate occupies bits[10:8] (verified against GNU as).
+fn pstate_imm_word(name: &str) -> Option<u32> {
+    Some(match name.to_ascii_lowercase().as_str() {
+        "daifset" => 0xd50340df,
+        "daifclr" => 0xd50340ff,
+        "spsel" => 0xd50040bf,
+        "pan" => 0xd500409f,
+        "uao" => 0xd500407f,
+        "dit" => 0xd503405f,
+        "ssbs" => 0xd503403f,
+        "tco" => 0xd503409f,
+        _ => return None,
+    })
+}
+
+fn sym_of(op: &Operand) -> Option<String> {
+    match op {
+        Operand::Imm { expr: Expr::Sym(name), lsl: None } => Some(name.clone()),
+        _ => None,
+    }
+}
+
+fn sys_op(enc: &mut Enc, mn: &str, ops: &[Operand]) -> Result<(), String> {
+    let table = match mn {
+        "dc" => DC_OPS,
+        "ic" => IC_OPS,
+        "at" => AT_OPS,
+        _ => TLBI_OPS,
+    };
+    if ops.is_empty() || ops.len() > 2 {
+        return Err(err_op(mn));
+    }
+    let name = sym_of(&ops[0]).ok_or_else(|| err_op(mn))?;
+    let lower = name.to_ascii_lowercase();
+    let base = table
+        .binary_search_by(|(n, _)| (*n).cmp(lower.as_str()))
+        .map(|i| table[i].1)
+        .map_err(|_| format!("unknown or missing operation name at operand 1 -- `{mn} {name}'"))?;
+    let rt = match ops.get(1) {
+        None => 31,
+        Some(Operand::Reg(r)) => r.field() as u32,
+        Some(_) => return Err(err_op(mn)),
+    };
+    enc.push(base | rt);
+    Ok(())
+}
+
+fn sys_generic(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), String> {
+    // `sys #op1, c<CRn>, c<CRm>, #op2{, Xt}` /
+    // `sysl Xt, #op1, c<CRn>, c<CRm>, #op2`.
+    let (rt, base_ops): (u32, &[Operand]) = if mn == "sysl" {
+        expect_ops(ops, 5, mn)?;
+        (reg_of(&ops[0], mn)?.field() as u32, &ops[1..])
+    } else {
+        if ops.len() != 4 && ops.len() != 5 {
+            return Err(err_op(mn));
+        }
+        let rt = match ops.get(4) {
+            None => 31,
+            Some(Operand::Reg(r)) => r.field() as u32,
+            Some(_) => return Err(err_op(mn)),
+        };
+        (rt, &ops[..4])
+    };
+    let imm_of = |op: &Operand| -> Result<i64, String> {
+        match op {
+            Operand::Imm { expr, lsl: None } => imm_const_val(expr, None, ctx, mn),
+            _ => Err(err_op(mn)),
+        }
+    };
+    let cr_of = |op: &Operand| -> Result<u32, String> {
+        let name = sym_of(op).ok_or_else(|| err_op(mn))?;
+        name.strip_prefix('c')
+            .and_then(|d| d.parse::<u32>().ok())
+            .filter(|v| *v <= 15)
+            .ok_or_else(|| format!("{mn}: `{name}' is not a CRn/CRm operand"))
+    };
+    let (op1, crn, crm, op2) = (imm_of(&base_ops[0])?, cr_of(&base_ops[1])?, cr_of(&base_ops[2])?, imm_of(&base_ops[3])?);
+    if !(0..=7).contains(&op1) || !(0..=7).contains(&op2) {
+        return Err(format!("{mn}: op1/op2 out of range"));
+    }
+    let base = if mn == "sysl" { 0xd5280000 } else { 0xd5080000 };
+    enc.push(base | (op1 as u32) << 16 | crn << 12 | crm << 8 | (op2 as u32) << 5 | rt);
     Ok(())
 }
 
@@ -890,7 +1538,24 @@ fn arith(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx, is_sub: bool, 
                     }
                     (imm, (sh != 0) as u32)
                 }
+                // GNU as picks the shifted imm12 form for values that
+                // only fit as `imm12 << 12` (`add sp, x, #16384`).
+                None if imm > 0xfff && imm % 4096 == 0 && imm / 4096 <= 0xfff => (imm / 4096, 1),
                 None => (imm, 0),
+            };
+            // Negative immediates flip add<->sub (and cmp<->cmn), as
+            // GNU as encodes them (`add x, #-1` is `sub x, #1`).
+            let (is_sub, imm12, sh) = if imm12 == i64::MIN {
+                return Err(format!("{mn}: immediate {imm12} out of range"));
+            } else if imm12 < 0 {
+                let mag = -imm12;
+                if sh == 0 && mag > 0xfff && mag % 4096 == 0 && mag / 4096 <= 0xfff {
+                    (!is_sub, mag / 4096, 1)
+                } else {
+                    (!is_sub, mag, sh)
+                }
+            } else {
+                (is_sub, imm12, sh)
             };
             if !(0..=0xfff).contains(&imm12) {
                 return Err(format!("{mn}: immediate {imm12} out of range"));
@@ -901,9 +1566,19 @@ fn arith(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx, is_sub: bool, 
             if r.wide != rn.wide {
                 return Err(format!("{mn}: operand widths differ"));
             }
-            enc.push(arith_reg_word(rn.wide, is_sub, sets_flags, 0, false, r.field(), 0, rn.field(), rd.field()));
+            if r.kind == RegKind::Sp {
+                return Err(format!("{mn}: unexpected register in the immediate operand"));
+            }
+            // With sp as Rn/Rd the shifted form would read/write xzr;
+            // GNU as uses the extended-register form (Rn/Rd 31 is sp).
+            let sp_form = rn.kind == RegKind::Sp || rd.kind == RegKind::Sp;
+            let option = if rn.wide { 0b011 } else { 0b010 };
+            enc.push(arith_reg_word(rn.wide, is_sub, sets_flags, if sp_form { option } else { 0 }, sp_form, r.field(), 0, rn.field(), rd.field()));
         }
         Operand::Shifted { reg, kind, amount } => {
+            if reg.kind == RegKind::Sp {
+                return Err(format!("{mn}: unexpected register in the immediate operand"));
+            }
             let is_extend = kind.is_extend();
             let amount = amount_const(amount, mn)?;
             if is_extend {
@@ -928,12 +1603,20 @@ fn arith(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx, is_sub: bool, 
                     return Err(format!("{mn}: shift amount {amount} out of range"));
                 }
             }
+            // With sp as Rn/Rd (or an explicit extend) the encoding is
+            // extended-register: only lsl amounts 0..4 (the imm3
+            // extension shift) are available, other shifts are not.
+            let sp_form = !is_extend && (rn.kind == RegKind::Sp || rd.kind == RegKind::Sp);
+            if sp_form && (*kind != ShiftKind::Lsl || amount > 4) {
+                return Err(format!("{mn}: extend operator expected"));
+            }
+            let option = if rn.wide { 0b011 } else { 0b010 };
             enc.push(arith_reg_word(
                 rn.wide,
                 is_sub,
                 sets_flags,
-                shift_field(*kind)?,
-                is_extend,
+                if sp_form { option } else { shift_field(*kind)? },
+                is_extend || sp_form,
                 reg.field(),
                 amount as u32,
                 rn.field(),
@@ -988,8 +1671,48 @@ fn mov(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), St
 
 /// mov rd, #imm: movz, then movn, then a logical immediate, then a
 /// movz+movk chain — matching GNU as's selection.
+/// MOVW `:abs_g*:` modifier to its finalize layout (ELF type +
+/// 16-bit group), or None for non-MOVW modifiers.
+fn movw_abs_layout(kind: ModKind) -> Option<FieldLayout> {
+    let (r_type, group) = match kind {
+        ModKind::AbsG0Nc => (R_AARCH64_MOVW_UABS_G0_NC.0, 0),
+        ModKind::AbsG1Nc => (R_AARCH64_MOVW_UABS_G1_NC.0, 1),
+        ModKind::AbsG2Nc => (R_AARCH64_MOVW_UABS_G2_NC.0, 2),
+        ModKind::AbsG3 => (R_AARCH64_MOVW_UABS_G3.0, 3),
+        ModKind::AbsG0 => (R_AARCH64_MOVW_UABS_G0.0, 0),
+        ModKind::AbsG1 => (R_AARCH64_MOVW_UABS_G1.0, 1),
+        ModKind::AbsG2 => (R_AARCH64_MOVW_UABS_G2.0, 2),
+        ModKind::AbsG1S => (R_AARCH64_MOVW_SABS_G1.0, 1),
+        ModKind::AbsG2S => (R_AARCH64_MOVW_SABS_G2.0, 2),
+        _ => return None,
+    };
+    Some(FieldLayout::A64MovwAbs { r_type, group })
+}
+
 fn mov_imm(enc: &mut Enc, mn: &str, rd: Reg, expr: &Expr, lsl: Option<Expr>, ctx: &EvalCtx) -> Result<(), String> {
-    let c = match expr.eval(ctx)? {
+    // `:abs_g*:` modifier: MOVZ of the addressed 16-bit group.
+    let (kind, val) = expr.eval_mod(ctx)?;
+    if let Some(layout) = kind.and_then(movw_abs_layout) {
+        if lsl.is_some() {
+            return Err(format!("{mn}: `:abs_g*:' does not take an `lsl' suffix"));
+        }
+        let FieldLayout::A64MovwAbs { group, .. } = layout else { unreachable!() };
+        match val {
+            RValue::Const(c) => {
+                let imm16 = ((c >> (16 * group as i64)) & 0xffff) as u32;
+                enc.push(movw_word(rd.wide, 0b10, group as u32, imm16, rd.field()));
+            }
+            v => {
+                enc.push(movw_word(rd.wide, 0b10, group as u32, 0, rd.field()));
+                enc.fixup(0, 4, v, false, layout);
+            }
+        }
+        return Ok(());
+    }
+    if kind.is_some() {
+        return Err(format!("{mn}: immediate must be constant"));
+    }
+    let c = match val {
         RValue::Const(c) => c,
         _ => return Err(format!("{mn}: immediate must be constant")),
     };
@@ -1047,6 +1770,18 @@ fn shift_alias(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Resul
     let rn = reg_of(&ops[1], mn)?;
     if rd.wide != rn.wide {
         return Err(format!("{mn}: operand widths differ"));
+    }
+    // Variable form (`lsl rd, rn, rm`): the lslv/lsrv/asrv/rorv group.
+    if let Operand::Reg(rm) = &ops[2] {
+        let opc2 = match mn {
+            "lsl" => 0b00,
+            "lsr" => 0b01,
+            "asr" => 0b10,
+            _ => 0b11,
+        };
+        let base = if rd.wide { 0x9ac02000 } else { 0x1ac02000 };
+        enc.push(base | opc2 << 10 | (rm.field() as u32) << 16 | (rn.field() as u32) << 5 | rd.field() as u32);
+        return Ok(());
     }
     let n = imm_const(
         &match &ops[2] {
@@ -1256,8 +1991,112 @@ fn cond_sel_word(wide: bool, op: u32, rm: u8, cond: u32, rn: u8, rd: u8) -> u32 
 
 /// Loads/stores. `ldur/stur`-family mnemonics force the unscaled form;
 /// plain `ldr/str` auto-select scaled vs unscaled like GNU as.
-fn ldst(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), String> {
+/// FP/SIMD scalar load/store (`ldr`/`str`/`ldur`/`stur` with an
+/// `s`/`d`/`q` register): the GPR encoding with V=1, where the
+/// 128-bit form moves size bits to 00 and opc to 3 (load) / 2
+/// (store) with imm12 scaled by 16.
+fn fp_ldst(enc: &mut Enc, mn: &str, rt: u8, szlog: u8, op: &Operand, ctx: &EvalCtx, line: u32) -> Result<(), String> {
+    if !matches!(mn, "ldr" | "str" | "ldur" | "stur") {
+        return Err(err_op(mn));
+    }
+    let (size_bits, opc_load): (u32, u32) = match szlog {
+        2 => (2, 1),
+        3 => (3, 1),
+        _ => (0, 3),
+    };
+    let opc = if mn.starts_with("ld") { opc_load } else { opc_load - 1 };
+    if mn == "ldr" && matches!(op, Operand::Imm { .. }) {
+        let base = match szlog {
+            2 => 0x1c000000,
+            3 => 0x5c000000,
+            _ => 0x9c000000,
+        };
+        return emit_imm19(enc, base, rt, op, ctx);
+    }
+    if mn == "ldr" {
+        if let Operand::LitPool(expr) = op {
+            let base = match szlog {
+                2 => 0x1c000000,
+                3 => 0x5c000000,
+                _ => 0x9c000000,
+            };
+            let pool_op = Operand::Imm {
+                expr: Expr::Sym(pool_sym_name(line, expr)),
+                lsl: None,
+            };
+            return emit_imm19(enc, base, rt, &pool_op, ctx);
+        }
+    }
+    let Operand::Mem(mem) = op else {
+        return Err(format!("{mn}: needs a memory operand"));
+    };
+    let scale = 1i64 << szlog;
+    let scaled_word = |imm12: u32| -> u32 { size_bits << 30 | 0b111 << 27 | 1 << 26 | 1 << 24 | opc << 22 | imm12 << 10 | (mem.base.field() as u32) << 5 | rt as u32 };
+    let unscaled_word = |imm9: u32, bit10: u32| -> u32 { size_bits << 30 | 0b111 << 27 | 1 << 26 | opc << 22 | (imm9 & 0x1ff) << 12 | bit10 << 10 | (mem.base.field() as u32) << 5 | rt as u32 };
+    match (&mem.off, mem.mode) {
+        (Some(MemOff::Expr(e)), MemMode::Offset) => {
+            let c = imm_const(e, ctx, mn)?;
+            if mn.contains("ur") {
+                if !(-256..=255).contains(&c) {
+                    return Err(format!("{mn}: offset {c} out of range"));
+                }
+                enc.push(unscaled_word(c as u32, 0));
+            } else if c >= 0 && c < 4096 * scale && c % scale == 0 {
+                enc.push(scaled_word((c / scale) as u32));
+            } else if (-256..=255).contains(&c) {
+                enc.push(unscaled_word(c as u32, 0));
+            } else {
+                return Err(format!("{mn}: offset {c} out of range"));
+            }
+        }
+        (Some(MemOff::Expr(e)), MemMode::PreIndex | MemMode::PostIndex) => {
+            let c = imm_const(e, ctx, mn)?;
+            if !(-256..=255).contains(&c) {
+                return Err(format!("{mn}: offset {c} out of range"));
+            }
+            enc.push(unscaled_word(c as u32, if mem.mode == MemMode::PreIndex { 3 } else { 1 }));
+        }
+        (Some(MemOff::RegIndex(rm, kind, amount)), MemMode::Offset) => {
+            let amount = *amount;
+            if rm.wide != matches!(kind, ShiftKind::Lsl | ShiftKind::Uxtx | ShiftKind::Sxtx) {
+                return Err(format!("{mn}: index register width does not match the extend type"));
+            }
+            if amount != 0 && amount != szlog as i64 {
+                return Err(format!("{mn}: index shift must be 0 or {szlog}"));
+            }
+            let opt = match kind {
+                ShiftKind::Lsl | ShiftKind::Uxtx => 0b011,
+                ShiftKind::Uxtw => 0b010,
+                ShiftKind::Sxtw => 0b110,
+                ShiftKind::Sxtx => 0b111,
+                _ => return Err(format!("{mn}: invalid index extend type")),
+            };
+            let s_bit = (amount != 0) as u32;
+            enc.push(size_bits << 30 | 0b111 << 27 | 1 << 26 | opc << 22 | 1 << 21 | (rm.field() as u32) << 16 | opt << 13 | s_bit << 12 | 0b10 << 10 | (mem.base.field() as u32) << 5 | rt as u32);
+        }
+        (None, MemMode::Offset) => enc.push(scaled_word(0)),
+        _ => return Err(err_op(mn)),
+    }
+    Ok(())
+}
+
+/// Synthetic symbol naming a literal-pool entry: unique per
+/// (source line, expression), so the encoder's fixup and the
+/// assembler's appended entry agree across passes.
+pub(crate) fn pool_sym_name(line: u32, expr: &Expr) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in format!("{expr:?}").bytes() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!(".Lglccpool{line}_{hash:x}")
+}
+
+fn ldst(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx, line: u32) -> Result<(), String> {
     let force_unscaled = mn.contains("ur");
+    // Unprivileged forms (`ldtr`/`sttr`): the unscaled encoding with
+    // bits[11:10] = 0b10, offset form only.
+    let unpriv = mn.starts_with("ldtr") || mn.starts_with("sttr");
     let base_mn = match mn {
         "ldur" => "ldr",
         "stur" => "str",
@@ -1268,11 +2107,47 @@ fn ldst(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), S
         "ldursb" => "ldrsb",
         "ldursh" => "ldrsh",
         "ldursw" => "ldrsw",
+        "ldtr" => "ldr",
+        "ldtrb" => "ldrb",
+        "ldtrh" => "ldrh",
+        "ldtrsb" => "ldrsb",
+        "ldtrsh" => "ldrsh",
+        "ldtrsw" => "ldrsw",
+        "sttr" => "str",
+        "sttrb" => "strb",
+        "sttrh" => "strh",
         _ => mn,
     };
     let is_load = base_mn.starts_with("ld");
     expect_ops(ops, 2, mn)?;
+    if let Operand::VecReg(n, sz) = ops[0] {
+        return fp_ldst(enc, mn, n, sz, &ops[1], ctx, line);
+    }
+    if let Operand::LitPool(expr) = &ops[1] {
+        if mn != "ldr" {
+            return Err(err_op(mn));
+        }
+        let rt = reg_of(&ops[0], mn)?;
+        let base = if rt.wide { 0x58000000 } else { 0x18000000 };
+        let pool_op = Operand::Imm {
+            expr: Expr::Sym(pool_sym_name(line, expr)),
+            lsl: None,
+        };
+        return emit_imm19(enc, base, rt.field(), &pool_op, ctx);
+    }
     let rt = reg_of(&ops[0], mn)?;
+    // Literal form: `ldr rt, label` is PC-relative imm19, not memory.
+    if matches!(mn, "ldr" | "ldrsw") && matches!(&ops[1], Operand::Imm { .. }) {
+        if mn == "ldrsw" && !rt.wide {
+            return Err("ldrsw needs an x register".into());
+        }
+        let base = match mn {
+            "ldrsw" => 0x98000000,
+            _ if rt.wide => 0x58000000,
+            _ => 0x18000000,
+        };
+        return emit_imm19(enc, base, rt.field(), &ops[1], ctx);
+    }
     let Operand::Mem(mem) = &ops[1] else {
         return Err(format!("{mn}: needs a memory operand"));
     };
@@ -1331,7 +2206,12 @@ fn ldst(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), S
             let (kind, val) = e.eval_mod(ctx)?;
             match (kind, val) {
                 (None, RValue::Const(c)) => {
-                    if force_unscaled {
+                    if unpriv {
+                        if !(-256..=255).contains(&c) {
+                            return Err(format!("{mn}: offset {c} out of range"));
+                        }
+                        enc.push(unscaled_word(c as u32, 2));
+                    } else if force_unscaled {
                         if !(-256..=255).contains(&c) {
                             return Err(format!("{mn}: offset {c} out of range"));
                         }
@@ -1345,8 +2225,8 @@ fn ldst(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), S
                     }
                 }
                 (Some(ModKind::Lo12), v) => {
-                    if force_unscaled {
-                        return Err(format!("{mn}: :lo12: needs the scaled form"));
+                    if force_unscaled || unpriv {
+                        return Err(err_op(mn));
                     }
                     enc.push(scaled_word(0));
                     enc.fixup(0, 4, v, false, FieldLayout::A64LdstImm12);
@@ -1359,6 +2239,9 @@ fn ldst(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), S
             }
         }
         (Some(MemOff::Expr(e)), MemMode::PreIndex | MemMode::PostIndex) => {
+            if unpriv {
+                return Err(err_op(mn));
+            }
             let c = imm_const(e, ctx, mn)?;
             if !(-256..=255).contains(&c) {
                 return Err(format!("{mn}: offset {c} out of range"));
@@ -1394,7 +2277,13 @@ fn ldst(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), S
                     | rt.field() as u32,
             );
         }
-        (None, MemMode::Offset) => enc.push(scaled_word(0)),
+        (None, MemMode::Offset) => {
+            if unpriv {
+                enc.push(unscaled_word(0, 2));
+            } else {
+                enc.push(scaled_word(0));
+            }
+        }
         _ => return Err(err_op(mn)),
     }
     Ok(())
@@ -1402,32 +2291,50 @@ fn ldst(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), S
 
 fn ldp_stp(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), String> {
     expect_ops(ops, 3, mn)?;
-    let rt1 = reg_of(&ops[0], mn)?;
-    let rt2 = reg_of(&ops[1], mn)?;
-    if rt1.wide != rt2.wide {
-        return Err(format!("{mn}: operand widths differ"));
-    }
     let Operand::Mem(mem) = &ops[2] else {
         return Err(format!("{mn}: needs a memory operand"));
     };
     if matches!(mem.off, Some(MemOff::RegIndex(..))) {
         return Err(format!("{mn}: register-index addressing is not supported"));
     }
-    let is_load = mn == "ldp";
-    let _size_log2: u32 = if rt1.wide { 3 } else { 2 };
-    let step = if rt1.wide { 8 } else { 4 };
-    let base = match (is_load, mem.mode) {
-        (true, MemMode::Offset) => 0xa9400000,
-        (false, MemMode::Offset) => 0xa9000000,
-        (true, MemMode::PostIndex) => 0xa8c00000,
-        (false, MemMode::PostIndex) => 0xa8800000,
-        (true, MemMode::PreIndex) => 0xa9c00000,
-        (false, MemMode::PreIndex) => 0xa9800000,
-    };
-    let mut word = base | (rt2.field() as u32) << 10 | (mem.base.field() as u32) << 5 | rt1.field() as u32;
-    if !rt1.wide {
-        word &= !0x80000000;
+    let non_temp = mn.ends_with("np");
+    if non_temp && mem.mode != MemMode::Offset {
+        return Err(err_op(mn));
     }
+    let gpr_base = match (mn, mem.mode) {
+        ("ldp", MemMode::Offset) => 0xa9400000,
+        ("stp", MemMode::Offset) => 0xa9000000,
+        ("ldp", MemMode::PostIndex) => 0xa8c00000,
+        ("stp", MemMode::PostIndex) => 0xa8800000,
+        ("ldp", MemMode::PreIndex) => 0xa9c00000,
+        ("stp", MemMode::PreIndex) => 0xa9800000,
+        ("ldnp", _) => 0xa8400000,
+        ("stnp", _) => 0xa8000000,
+        _ => unreachable!(),
+    };
+    let (rt1f, rt2f, step, mut word): (u32, u32, i64, u32) = match (&ops[0], &ops[1]) {
+        (Operand::Reg(r1), Operand::Reg(r2)) => {
+            if r1.wide != r2.wide {
+                return Err(format!("{mn}: operand widths differ"));
+            }
+            let mut w = gpr_base;
+            if !r1.wide {
+                w &= !0x80000000;
+            }
+            (r1.field() as u32, r2.field() as u32, if r1.wide { 8 } else { 4 }, w)
+        }
+        (Operand::VecReg(n1, sz1), Operand::VecReg(n2, sz2)) => {
+            if sz1 != sz2 {
+                return Err(format!("{mn}: operand sizes differ"));
+            }
+            // FP pair: size class (S=0, D=1, Q=2) in bits[31:30]
+            // with V=1, over the GPR base's mode/opc bits.
+            let w = (gpr_base & 0x3bff_ffff) | (((*sz1 - 2) as u32) << 30) | (1 << 26);
+            (*n1 as u32, *n2 as u32, 1i64 << *sz1, w)
+        }
+        _ => return Err(format!("`{mn}': operand must be a register")),
+    };
+    word |= rt2f << 10 | (mem.base.field() as u32) << 5 | rt1f;
     match &mem.off {
         None => enc.push(word),
         Some(MemOff::Expr(e)) => {
@@ -1583,59 +2490,161 @@ fn barrier(enc: &mut Enc, mn: &str, ops: &[Operand]) -> Result<(), String> {
     Ok(())
 }
 
-fn ldstx(enc: &mut Enc, mn: &str, ops: &[Operand]) -> Result<(), String> {
-    match (mn, ops) {
-        (
-            "ldxr" | "ldar",
-            [
-                Operand::Reg(rt),
-                Operand::Mem(MemOp {
-                    base,
-                    off: None,
-                    mode: MemMode::Offset,
-                }),
-            ],
-        ) => {
-            // size bits [31:30] follow the data register width.
-            let base_word = match (mn, rt.wide) {
-                ("ldxr", true) => 0xc85f7c00,
-                ("ldxr", false) => 0x885f7c00,
-                (_, true) => 0xc8dffc00,
-                (_, false) => 0x88dffc00,
-            };
-            enc.push(base_word | (base.field() as u32) << 5 | rt.field() as u32);
+/// ccmp/ccmn: register form (`ccmp rn, rm, #nzcv, cond`) and
+/// immediate form (`ccmp rn, #imm5, #nzcv, cond`).
+fn cond_cmp(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(), String> {
+    expect_ops(ops, 4, mn)?;
+    let rn = reg_of(&ops[0], mn)?;
+    let cond = match &ops[3] {
+        Operand::Imm { expr: Expr::Sym(name), lsl: None } => cond_code(name).ok_or_else(|| format!("unknown condition `{name}'"))?,
+        _ => return Err(err_op(mn)),
+    };
+    let nzcv = match &ops[2] {
+        Operand::Imm { expr, lsl: None } => imm_const_val(expr, None, ctx, mn)?,
+        _ => return Err(err_op(mn)),
+    };
+    if !(0..=15).contains(&nzcv) {
+        return Err(format!("{mn}: condition flags #nzcv {nzcv} out of range"));
+    }
+    let base = match (mn, rn.wide) {
+        ("ccmp", true) => 0xfa400000,
+        ("ccmp", false) => 0x7a400000,
+        (_, true) => 0xba400000,
+        _ => 0x3a400000,
+    };
+    enc.push(match &ops[1] {
+        Operand::Reg(rm) => base | (rm.field() as u32) << 16 | cond << 12 | nzcv as u32,
+        Operand::Imm { expr, lsl: None } => {
+            let imm5 = imm_const_val(expr, None, ctx, mn)?;
+            if !(0..=31).contains(&imm5) {
+                return Err(format!("{mn}: immediate {imm5} out of range"));
+            }
+            base | (imm5 as u32) << 16 | cond << 12 | 1 << 11 | nzcv as u32
         }
-        (
-            "stxr",
-            [
-                Operand::Reg(rs),
-                Operand::Reg(rt),
-                Operand::Mem(MemOp {
-                    base,
-                    off: None,
-                    mode: MemMode::Offset,
-                }),
-            ],
-        ) => {
+        _ => return Err(err_op(mn)),
+    });
+    Ok(())
+}
+
+/// prfm: the Rt field carries the prefetch operation (imm5).
+fn prfm(enc: &mut Enc, ops: &[Operand], ctx: &EvalCtx) -> Result<(), String> {
+    let mn = "prfm";
+    expect_ops(ops, 2, mn)?;
+    let imm5: u32 = match &ops[0] {
+        Operand::Imm { expr: Expr::Sym(name), lsl: None } => prfop(name).ok_or_else(|| format!("unknown prefetch operation `{name}'"))?,
+        Operand::Imm { expr, lsl: None } => {
+            let v = imm_const_val(expr, None, ctx, mn)?;
+            if !(0..=31).contains(&v) {
+                return Err(format!("{mn}: prefetch operation {v} out of range"));
+            }
+            v as u32
+        }
+        _ => return Err(err_op(mn)),
+    };
+    let Operand::Mem(mem) = &ops[1] else {
+        return Err(format!("{mn}: needs a memory operand"));
+    };
+    // Size field is 3 (8-byte access scaling); opc[23:22] = 2.
+    let scaled_word = |imm12: u32| -> u32 { 3 << 30 | 0b111 << 27 | 1 << 24 | 2 << 22 | imm12 << 10 | (mem.base.field() as u32) << 5 | imm5 };
+    let unscaled_word = |imm9: u32| -> u32 { 3 << 30 | 0b111 << 27 | 2 << 22 | (imm9 & 0x1ff) << 12 | (mem.base.field() as u32) << 5 | imm5 };
+    match (&mem.off, mem.mode) {
+        (Some(MemOff::Expr(e)), MemMode::Offset) => {
+            let c = imm_const(e, ctx, mn)?;
+            if c >= 0 && c < 4096 * 8 && c % 8 == 0 {
+                enc.push(scaled_word((c / 8) as u32));
+            } else if (-256..=255).contains(&c) {
+                enc.push(unscaled_word(c as u32));
+            } else {
+                return Err(format!("{mn}: offset {c} out of range"));
+            }
+        }
+        (Some(MemOff::RegIndex(rm, kind, amount)), MemMode::Offset) => {
+            let amount = *amount;
+            if rm.wide != matches!(kind, ShiftKind::Lsl | ShiftKind::Uxtx | ShiftKind::Sxtx) {
+                return Err(format!("{mn}: index register width does not match the extend type"));
+            }
+            if amount != 0 && amount != 3 {
+                return Err(format!("{mn}: index shift must be 0 or 3"));
+            }
+            let opt = match kind {
+                ShiftKind::Lsl | ShiftKind::Uxtx => 0b011,
+                ShiftKind::Uxtw => 0b010,
+                ShiftKind::Sxtw => 0b110,
+                ShiftKind::Sxtx => 0b111,
+                _ => return Err(format!("{mn}: invalid index extend type")),
+            };
+            let s = (amount != 0) as u32;
+            enc.push(3 << 30 | 0b111 << 27 | 2 << 22 | 1 << 21 | (rm.field() as u32) << 16 | opt << 13 | s << 12 | 0b10 << 10 | (mem.base.field() as u32) << 5 | imm5);
+        }
+        (None, MemMode::Offset) => enc.push(scaled_word(0)),
+        _ => return Err(err_op(mn)),
+    }
+    Ok(())
+}
+
+/// Prefetch-operation names to their imm5 field:
+/// `type[4:3] | (level-1)[2:1] | stream`.
+fn prfop(name: &str) -> Option<u32> {
+    let (ty, rest) = name.strip_prefix("pld").map(|r| (0, r)).or_else(|| name.strip_prefix("pli").map(|r| (1, r))).or_else(|| name.strip_prefix("pst").map(|r| (2, r)))?;
+    let (level, stream) = match rest {
+        "l1keep" => (1, 0),
+        "l1strm" => (1, 1),
+        "l2keep" => (2, 0),
+        "l2strm" => (2, 1),
+        "l3keep" => (3, 0),
+        "l3strm" => (3, 1),
+        _ => return None,
+    };
+    Some(ty << 3 | (level - 1) << 1 | stream)
+}
+
+fn ldstx(enc: &mut Enc, mn: &str, ops: &[Operand]) -> Result<(), String> {
+    // (family remainder with size bits cleared, sized?)
+    let (rem, sized): (u32, Option<u32>) = match mn {
+        "ldxr" => (0x085f7c00, None),
+        "ldxrb" => (0x085f7c00, Some(0)),
+        "ldxrh" => (0x085f7c00, Some(1)),
+        "ldaxr" => (0x085ffc00, None),
+        "ldaxrb" => (0x085ffc00, Some(0)),
+        "ldaxrh" => (0x085ffc00, Some(1)),
+        "ldarb" => (0x08dffc00, Some(0)),
+        "ldarh" | "ldar" => (0x08dffc00, if mn == "ldarh" { Some(1) } else { None }),
+        "stxr" => (0x08007c00, None),
+        "stxrb" => (0x08007c00, Some(0)),
+        "stxrh" => (0x08007c00, Some(1)),
+        "stlxr" => (0x0800fc00, None),
+        "stlxrb" => (0x0800fc00, Some(0)),
+        "stlxrh" => (0x0800fc00, Some(1)),
+        "stlrb" => (0x089ffc00, Some(0)),
+        "stlrh" | "stlr" => (0x089ffc00, if mn == "stlrh" { Some(1) } else { None }),
+        _ => return Err(err_op(mn)),
+    };
+    let plain_mem = |op: &Operand| match op {
+        Operand::Mem(MemOp { base, off: None, mode: MemMode::Offset }) => Some(*base),
+        _ => None,
+    };
+    match ops {
+        [Operand::Reg(rt), mem_op] if mn.starts_with("ld") || mn.starts_with("stlr") => {
+            let Some(base) = plain_mem(mem_op) else { return Err(err_op(mn)) };
+            // Unsuffixed forms take size from the data register width;
+            // the `b`/`h` forms are sized (w registers only, and for
+            // `ldar`/`stlr` that is also GNU's rule).
+            let size_log2 = sized.unwrap_or(if rt.wide { 3 } else { 2 });
+            if sized.is_some() && rt.wide {
+                return Err(format!("`{mn}': operand must be a w register"));
+            }
+            enc.push(size_log2 << 30 | rem | (base.field() as u32) << 5 | rt.field() as u32);
+        }
+        [Operand::Reg(rs), Operand::Reg(rt), mem_op] if mn.starts_with("stxr") || mn.starts_with("stlxr") => {
+            let Some(base) = plain_mem(mem_op) else { return Err(err_op(mn)) };
             if rs.wide {
                 return Err("stxr status register must be a w register".into());
             }
-            let base_word = if rt.wide { 0xc8007c00 } else { 0x88007c00 };
-            enc.push(base_word | (rs.field() as u32) << 16 | (base.field() as u32) << 5 | rt.field() as u32);
-        }
-        (
-            "stlr",
-            [
-                Operand::Reg(rt),
-                Operand::Mem(MemOp {
-                    base,
-                    off: None,
-                    mode: MemMode::Offset,
-                }),
-            ],
-        ) => {
-            let base_word = if rt.wide { 0xc89ffc00 } else { 0x889ffc00 };
-            enc.push(base_word | (base.field() as u32) << 5 | rt.field() as u32);
+            if sized.is_some() && rt.wide {
+                return Err(format!("`{mn}': operand must be a w register"));
+            }
+            let size_log2 = sized.unwrap_or(if rt.wide { 3 } else { 2 });
+            enc.push(size_log2 << 30 | rem | (rs.field() as u32) << 16 | (base.field() as u32) << 5 | rt.field() as u32);
         }
         _ => return Err(err_op(mn)),
     }
@@ -1663,9 +2672,13 @@ fn finalize_fixup(data: &mut [u8], f: &Fixup, relocs: &mut Vec<Reloc>) -> Result
                             data[pos + i] = (val >> (i * 8)) as u8;
                         }
                     }
-                    let r_type = match f.size {
-                        4 => R_AARCH64_ABS32.0,
-                        8 => R_AARCH64_ABS64.0,
+                    // Cross-section `sym - .` is PC-relative (PREL32/64),
+                    // like GNU as; plain symbol references are absolute.
+                    let r_type = match (f.size, v) {
+                        (4, RValue::RelDiff { .. } | RValue::RelDiffExtern { .. }) => R_AARCH64_PREL32.0,
+                        (8, RValue::RelDiff { .. } | RValue::RelDiffExtern { .. }) => R_AARCH64_PREL64.0,
+                        (4, _) => R_AARCH64_ABS32.0,
+                        (8, _) => R_AARCH64_ABS64.0,
                         _ => return Err(vec!["unsupported data relocation size".into()]),
                     };
                     push_reloc(relocs, f, v, r_type);
@@ -1746,6 +2759,18 @@ fn finalize_fixup(data: &mut [u8], f: &Fixup, relocs: &mut Vec<Reloc>) -> Result
                     && *sect == f.section
                 {
                     patch_bits(data, f.offset, 0x003ffc00, 10, ((sym_off(v) & 0xfff) >> scale) as u32);
+                }
+                push_reloc(relocs, f, v, r_type);
+                Ok(())
+            }
+        },
+        FieldLayout::A64MovwAbs { r_type, group } => match &f.val {
+            RValue::Const(_) => Ok(()),
+            v => {
+                if let RValue::SectVal { sect, .. } = v
+                    && *sect == f.section
+                {
+                    patch_bits(data, f.offset, 0x001fffe0, 5, ((sym_off(v) >> (16 * group as i64)) & 0xffff) as u32);
                 }
                 push_reloc(relocs, f, v, r_type);
                 Ok(())

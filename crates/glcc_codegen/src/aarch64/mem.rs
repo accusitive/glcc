@@ -44,8 +44,8 @@ pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTar
         return;
     }
     let preemptible = match target {
-        SymTarget::Global(g) => sel.module.globals[g.index()].external,
-        SymTarget::Extern(_) => true,
+        SymTarget::Global(g) => sel.module.globals[g.index()].external && !sel.module.globals[g.index()].hidden,
+        SymTarget::Extern(e) => !sel.module.externs[e.index()].hidden,
         SymTarget::Func(_) | SymTarget::Named(_) => false,
     };
     let mem = crate::machine::MemOperand {

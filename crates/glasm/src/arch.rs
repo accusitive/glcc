@@ -195,7 +195,7 @@ pub fn parse_gas_insn(
     match arch {
         Arch::X86_64 => crate::gas::parse_x86_insn(g, line_no, lineno, numlabels, aliases, noprefix, arch_name, bits, equ_defs),
         Arch::Riscv32 | Arch::Riscv64 => crate::riscv::parse_insn(g, line_no, lineno, numlabels),
-        Arch::Aarch64 => crate::aarch64::parse_insn(g, line_no, lineno, numlabels),
+        Arch::Aarch64 => crate::aarch64::parse_insn(g, line_no, lineno, numlabels, aliases),
         Arch::Ppc64 | Arch::Ppc64Ps3 | Arch::Ppc64Xenon => crate::ppc64::parse_insn(g, line_no, lineno, numlabels),
     }
 }

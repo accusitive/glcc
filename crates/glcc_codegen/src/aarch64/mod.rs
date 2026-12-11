@@ -22,6 +22,7 @@ pub mod regs;
 pub mod tables;
 
 mod arith;
+mod asm;
 mod call;
 mod cond;
 mod entry;
@@ -203,6 +204,13 @@ impl TargetIsa for A64 {
             K::TlsIeLo12 => (object::elf::R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC.0, false, 4),
             K::PcRel32 => (object::elf::R_AARCH64_PREL32.0, true, 4),
             K::Plt32 => (object::elf::R_AARCH64_JUMP26.0, true, 4),
+            K::A64CondBr19 => (object::elf::R_AARCH64_CONDBR19.0, true, 4),
+            K::A64TstBr14 => (object::elf::R_AARCH64_TSTBR14.0, true, 4),
+            K::A64AdrPrelLo21 => (object::elf::R_AARCH64_ADR_PREL_LO21.0, true, 4),
+            K::A64Ldst8Lo12 => (object::elf::R_AARCH64_LDST8_ABS_LO12_NC.0, false, 4),
+            K::A64Ldst16Lo12 => (object::elf::R_AARCH64_LDST16_ABS_LO12_NC.0, false, 4),
+            K::A64Ldst32Lo12 => (object::elf::R_AARCH64_LDST32_ABS_LO12_NC.0, false, 4),
+            K::A64Ldst64Lo12 => (object::elf::R_AARCH64_LDST64_ABS_LO12_NC.0, false, 4),
             K::Abs64 => (object::elf::R_AARCH64_ABS64.0, false, 8),
             K::Abs32 => (object::elf::R_AARCH64_ABS32.0, false, 4),
             K::PpcAddrHi | K::PpcAddrLo | K::PpcTocHa | K::PpcTocLo | K::PpcTocLoDs | K::PpcToc | K::PpcGotHa | K::PpcGotLo | K::PpcGotLoDs | K::PpcGot | K::PpcGotDs => {

@@ -1341,6 +1341,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let declared = self.sema.declare(
             symbol,
             Binding {
+                hidden: false,
                 name: Some(symbol),
                 ty,
                 kind: BindingKind::Func,
@@ -1413,6 +1414,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let declared = self.sema.declare(
                     name,
                     Binding {
+                        hidden: false,
                         name: Some(name),
                         ty: param.body_ty.clone().unwrap_or_else(|| param.ty.clone()),
                         kind: BindingKind::Var,
@@ -1667,6 +1669,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             let declared = self.sema.declare(
                 name,
                 Binding {
+                    hidden: false,
                     name: Some(name),
                     ty: ty.clone(),
                     kind: BindingKind::Var,
@@ -3545,6 +3548,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let declared = self.sema.declare_global(
             *name,
             Binding {
+                hidden: false,
                 name: Some(*name),
                 ty: Ty::Func {
                     ret: Box::new(ret),
@@ -3645,6 +3649,7 @@ impl<'a, 'b> Parser<'a, 'b> {
         let declared = self.sema.declare_global(
             *name,
             Binding {
+                hidden: false,
                 name: Some(*name),
                 ty: Ty::Func {
                     ret: Box::new(ret),
@@ -4342,6 +4347,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 constructor: if kind == BindingKind::Func { suffix.constructor } else { None },
                 destructor: if kind == BindingKind::Func { suffix.destructor } else { None },
                 weak: suffix.is_weak() || specifiers.attrs.is_weak() || self.weak_annotation,
+                hidden: self.tokens.visibility_in_effect(self.tokens.pos()) == crate::lexer::Visibility::Hidden,
                 alias,
                 cleanup: if !file_scope && kind == BindingKind::Var && !block_static {
                     suffix.cleanup.or(specifiers.attrs.cleanup).and_then(|name| self.sema.lookup_symbol(name))
@@ -5012,6 +5018,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 let declared = self.sema.declare(
                     name,
                     Binding {
+                        hidden: false,
                         name: Some(name),
                         ty: param.ty.clone(),
                         kind: BindingKind::Var,
@@ -6658,6 +6665,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             let declared = self.sema.declare(
                 name,
                 Binding {
+                    hidden: false,
                     name: Some(name),
                     ty: const_ty,
                     kind: BindingKind::EnumConst { value: const_value },

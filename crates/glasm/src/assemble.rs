@@ -208,6 +208,20 @@ pub fn assemble(stmts: &[Stmt], arch: crate::arch::Arch) -> Result<Module, Vec<A
 
 /// `strict_undefined` on rejects referenced-but-undeclared symbols.
 pub fn assemble_with(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: bool) -> Result<Module, Vec<AsmError>> {
+    assemble_impl(stmts, arch, strict_undefined, true)
+}
+
+/// Like `assemble_with`, but `.subsection` contents stay in their
+/// shadow sections instead of merging into the main section. Inline
+/// asm fragments need this: merged subsection bytes would land in
+/// the middle of the enclosing function's instruction stream
+/// (fallthrough into the alternative replacement), so the caller
+/// re-homes them as a side section instead.
+pub fn assemble_keep_subsections(stmts: &[Stmt], arch: crate::arch::Arch) -> Result<Module, Vec<AsmError>> {
+    assemble_impl(stmts, arch, false, false)
+}
+
+fn assemble_impl(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: bool, merge_subs: bool) -> Result<Module, Vec<AsmError>> {
     let backend = arch.backend();
     let backend = backend.as_ref();
     let mut sections: Vec<Section> = Vec::new();
@@ -271,7 +285,7 @@ pub fn assemble_with(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: 
             // estimates; only definedness resets each pass.
             s.defined = false;
         }
-        let (fixups, mut errors) = run_pass(&mut sections, &mut symbols, stmts, &force_long, &undefined, backend);
+        let (mut fixups, mut errors) = run_pass(&mut sections, &mut symbols, stmts, &force_long, &undefined, backend);
         // A pass converges once no section grew/shrank and no symbol
         // moved relative to the previous pass.
         let lens_changed = sections.iter().map(|s| s.data.len() as i64).collect::<Vec<_>>() != prev_lens;
@@ -331,6 +345,9 @@ pub fn assemble_with(stmts: &[Stmt], arch: crate::arch::Arch, strict_undefined: 
                 // The pass loop must re-run so fixups see the externs.
                 continue;
             }
+            if merge_subs {
+                merge_subsections(&mut sections, &mut symbols, &mut fixups);
+            }
             let mut relocs = Vec::new();
             backend
                 .finalize_all(sections.as_mut_slice(), &mut symbols, fixups, &mut relocs)
@@ -366,6 +383,72 @@ fn intern(symbols: &mut Vec<Symbol>, name: &str) -> usize {
         alias_of: None,
     });
     symbols.len() - 1
+}
+
+/// Concatenate subsection shadow sections (`<name>\u{1}sub<n>`) into
+/// their main section (main first, then subsections in numeric
+/// order — GNU as's layout), remapping symbol sections/values and
+/// fixup offsets to the merged section. Runs once, on the converged
+/// pass layout, before fixup finalization patches section bytes.
+fn merge_subsections(sections: &mut Vec<Section>, symbols: &mut Vec<Symbol>, fixups: &mut Vec<Fixup>) {
+    if !sections.iter().any(|s| s.name.contains('\u{1}')) {
+        return;
+    }
+    let real_of = |name: &str| name.split('\u{1}').next().unwrap_or("").to_string();
+    let sub_no = |name: &str| -> usize { name.split('\u{1}').nth(1).and_then(|t| t.strip_prefix("sub")).and_then(|d| d.parse().ok()).unwrap_or(0) };
+    let mut order: Vec<String> = Vec::new();
+    for s in sections.iter() {
+        let r = real_of(&s.name);
+        if !order.contains(&r) {
+            order.push(r);
+        }
+    }
+    let mut new_sections: Vec<Section> = Vec::new();
+    let mut remap: Vec<(usize, i64)> = vec![(0, 0); sections.len()];
+    for real in &order {
+        let mut idxs: Vec<usize> = sections
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| real_of(&s.name) == *real)
+            .map(|(i, _)| i)
+            .collect();
+        idxs.sort_by_key(|&i| (sub_no(&sections[i].name), i));
+        let new_idx = new_sections.len();
+        let mut data = Vec::new();
+        let mut align = 1u64;
+        for &i in &idxs {
+            remap[i] = (new_idx, data.len() as i64);
+            data.extend_from_slice(&sections[i].data);
+            align = align.max(sections[i].align);
+        }
+        new_sections.push(Section {
+            name: real.clone(),
+            flags: sections[idxs[0]].flags.clone(),
+            align,
+            data,
+        });
+    }
+    for sym in symbols.iter_mut() {
+        if let Some(old) = sym.sect {
+            let (nidx, base) = remap[old];
+            sym.sect = Some(nidx);
+            sym.value += base;
+        }
+    }
+    for f in fixups.iter_mut() {
+        let (nidx, base) = remap[f.section];
+        f.section = nidx;
+        f.offset += base;
+        match &mut f.val {
+            RValue::SectVal { sect, off, .. } | RValue::RelDiff { sect, off, .. } => {
+                let (n2, b2) = remap[*sect];
+                *sect = n2;
+                *off += b2;
+            }
+            _ => {}
+        }
+    }
+    *sections = new_sections;
 }
 
 fn ensure_section(sections: &mut Vec<Section>, name: &str, flags: SectionFlags) -> usize {
@@ -405,7 +488,41 @@ fn run_pass(
     let mut prev_insn: HashMap<usize, bool> = HashMap::new();
     // `.bundle_lock` alignment state (bundle size 2^exp, default 32).
     let mut bundle_align: i64 = 32;
-    for (stmt_idx, stmt) in stmts.iter().enumerate() {
+    // Literal-pool requests (`ldr x, =expr`) collected during the
+    // pass; entries are appended to their sections at pass end.
+    let mut pools: Vec<(String, Expr, usize)> = Vec::new();
+    // Deferred `.rept` blocks (label-difference counts the
+    // preprocessor cannot evaluate) splice their body into the
+    // stream `count` times; the multi-pass loop re-evaluates the
+    // count as label offsets converge.
+    let mut work: Vec<Stmt> = stmts.to_vec();
+    let mut stmt_idx = 0usize;
+    while stmt_idx < work.len() {
+        if let Stmt::Rept { count, body, line } = &work[stmt_idx] {
+            let (count, body, line) = (count.clone(), body.clone(), *line);
+            let n = match eval_expr(symbols, undefined, cur_sect, cur_off, &count) {
+                Ok(RValue::Const(n)) => n.max(0),
+                Ok(_) => {
+                    errors.push(AsmError {
+                        line,
+                        msg: "rept count must be constant".into(),
+                    });
+                    0
+                }
+                Err(m) => {
+                    errors.push(AsmError { line, msg: m });
+                    0
+                }
+            };
+            let mut repeated: Vec<Stmt> = Vec::with_capacity((n as usize).saturating_mul(body.len()));
+            for _ in 0..n {
+                repeated.extend(body.iter().cloned());
+            }
+            work.splice(stmt_idx + 1..stmt_idx + 1, repeated);
+            stmt_idx += 1;
+            continue;
+        }
+        let stmt = &work[stmt_idx];
         match stmt {
             Stmt::Insn(_) => {
                 prev_insn.insert(cur_sect, true);
@@ -440,7 +557,7 @@ fn run_pass(
                     // ahead with current symbol estimates).
                     let mut seq_len: i64 = 0;
                     let mut est_off = cur_off;
-                    for s in &stmts[stmt_idx + 1..] {
+                    for s in &work[stmt_idx + 1..] {
                         match s {
                             Stmt::BundleLock(false, _) => break,
                             Stmt::BundleLock(true, _) => break,
@@ -515,6 +632,21 @@ fn run_pass(
                     msg: ".popsection without matching .pushsection".into(),
                 }),
             },
+            Stmt::Subsection(n, _line) => {
+                // Subsections ride in shadow sections named
+                // `<section>\u{1}sub<n>`, merged into the main section
+                // before fixup finalization (see merge_subsections).
+                let real = sections[cur_sect].name.split('\u{1}').next().unwrap_or("").to_string();
+                prev_sect = Some(cur_sect);
+                cur_sect = if *n == 0 {
+                    sections.iter().position(|s| !s.name.contains('\u{1}') && s.name == real).unwrap_or(cur_sect)
+                } else {
+                    let sub_name = format!("{real}\u{1}sub{n}");
+                    let flags = sections[cur_sect].flags.clone();
+                    ensure_section(sections, &sub_name, flags)
+                };
+                cur_off = sections[cur_sect].data.len() as i64;
+            }
             Stmt::Previous(line) => match prev_sect {
                 Some(sect) => {
                     prev_sect = Some(cur_sect);
@@ -629,7 +761,15 @@ fn run_pass(
                     Ok(RValue::SectVal { sect, off, .. }) if sect == cur_sect => {
                         let target = off;
                         let pad = target - cur_off;
-                        if pad < 0 {
+                        if pad < 0 && target >= 0 {
+                            // GNU as lets `.org` rewind within the
+                            // section (the alternative-patch padding
+                            // idiom pads then rewinds): truncate the
+                            // fill and any fixups in the rewound part.
+                            sections[cur_sect].data.truncate(target as usize);
+                            fixups.retain(|f: &Fixup| f.section != cur_sect || f.offset < target);
+                            cur_off = target;
+                        } else if pad < 0 {
                             errors.push(AsmError {
                                 line: *line,
                                 msg: "org moves the location counter backwards".into(),
@@ -640,7 +780,11 @@ fn run_pass(
                     }
                     Ok(RValue::Const(c)) => {
                         let pad = c - cur_off;
-                        if pad < 0 {
+                        if pad < 0 && c >= 0 {
+                            sections[cur_sect].data.truncate(c as usize);
+                            fixups.retain(|f: &Fixup| f.section != cur_sect || f.offset < c);
+                            cur_off = c;
+                        } else if pad < 0 {
                             errors.push(AsmError {
                                 line: *line,
                                 msg: "org moves the location counter backwards".into(),
@@ -920,6 +1064,7 @@ fn run_pass(
                     }
                 }
             }
+            Stmt::Rept { .. } => unreachable!("deferred rept is spliced before the match"),
             Stmt::Comm { name, size, align, global, line } => {
                 let default_align = |n: i64| (1..=63).find(|p| (1i64 << p) >= n).map_or(16, |p| (1i64 << p).min(16));
                 let (size, align) = match (eval_expr(symbols, undefined, cur_sect, cur_off, size), align) {
@@ -1167,6 +1312,13 @@ fn run_pass(
                 prev_insn.insert(cur_sect, true);
             }
             Stmt::Insn(insn) => {
+                if let Insn::Aarch64(a) = insn {
+                    for op in &a.operands {
+                        if let crate::aarch64::Operand::LitPool(e) = op {
+                            pools.push((crate::aarch64::pool_sym_name(a.line, e), e.clone(), cur_sect));
+                        }
+                    }
+                }
                 emit_insn(
                     backend,
                     sections,
@@ -1181,6 +1333,45 @@ fn run_pass(
                     Some(insn_index),
                 );
                 insn_index += 1;
+            }
+        }
+        stmt_idx += 1;
+    }
+
+    // Append literal pools: 8-byte entries at the end of each
+    // referencing section, 8-aligned (GNU as layout). Pool symbols
+    // defined here carry their offsets into the next pass, where
+    // the `ldr` literal fixups resolve against them.
+    {
+        let mut seen: Vec<String> = Vec::new();
+        let mut sects: Vec<usize> = Vec::new();
+        for (_, _, sect) in &pools {
+            if !sects.contains(sect) {
+                sects.push(*sect);
+            }
+        }
+        for sect in sects {
+            let mut off = sections[sect].data.len() as i64;
+            for _ in 0..(-off).rem_euclid(8) {
+                sections[sect].data.push(0);
+                off += 1;
+            }
+            for (name, expr, s) in &pools {
+                if *s != sect || seen.contains(name) {
+                    continue;
+                }
+                seen.push(name.clone());
+                let i = intern(symbols, name);
+                symbols[i].defined = true;
+                symbols[i].seen = true;
+                symbols[i].extern_ = false;
+                symbols[i].sect = Some(sect);
+                symbols[i].value = off;
+                symbols[i].alias_of = None;
+                match eval_expr(symbols, undefined, sect, off, expr) {
+                    Ok(v) => emit_field(sections, sect, &mut off, &mut fixups, v, 8, backend.endianness() == object::Endianness::Big, None),
+                    Err(m) => errors.push(AsmError { line: 0, msg: m }),
+                }
             }
         }
     }

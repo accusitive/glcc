@@ -259,7 +259,10 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             atomic_rmw(sel, mir, inst, *op, *addr, *val);
             true
         }
-        InstKind::InlineAsm { .. } => panic!("glcc native backend: inline asm is not yet supported"),
+        InstKind::InlineAsm { .. } => {
+            super::asm::select_asm(sel, mir, inst);
+            true
+        }
         InstKind::VaStart { ap } => {
             va_start(sel, mir, *ap);
             true
@@ -283,7 +286,15 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             }
             true
         }
-        InstKind::GetFramePointer => panic!("glcc native backend: GetFramePointer is not yet supported"),
+        InstKind::GetFramePointer => {
+            let dst = result_vreg(sel, mir, inst);
+            sel.emit(MInst::new(
+                crate::machine::OpId::MOVE,
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::P(crate::machine::PReg::gpr(super::regs::X29)))],
+            ));
+            true
+        }
         InstKind::EhTypeId { .. } => panic!("glcc native backend: EH is not yet supported"),
         InstKind::Ceil(_) | InstKind::Floor(_) => {
             // Baseline ARMv8-A has no rounding instruction, so these go

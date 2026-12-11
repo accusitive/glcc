@@ -815,6 +815,9 @@ fn build_map<T: index_vec::Idx>(live: &[bool]) -> (Vec<Option<T>>, usize) {
 }
 
 fn remap_function(func: &mut Function, funcs: &[Option<Func>], globals: &[Option<Global>]) {
+    if let Some(target) = func.alias_of {
+        func.alias_of = funcs[target.index()];
+    }
     // Orphaned instructions never execute and no longer feed liveness,
     // so a target they name may already be gone.
     let resident = func.resident_mask();

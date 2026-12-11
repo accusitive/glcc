@@ -35,6 +35,20 @@ pub enum ModKind {
     Got,
     /// `:got_lo12:sym` — GOT entry offset (ldr).
     GotLo12,
+    /// `:abs_g0_nc:sym` — MOVW bits[15:0] of S+A, unchecked.
+    AbsG0Nc,
+    /// `:abs_g1_nc:sym` — MOVW bits[31:16], unchecked.
+    AbsG1Nc,
+    AbsG2Nc,
+    /// `:abs_g3:sym` — MOVW bits[63:48].
+    AbsG3,
+    /// `:abs_g0:sym` / `:abs_g1:sym` / `:abs_g2:sym` — checked MOVW groups.
+    AbsG0,
+    AbsG1,
+    AbsG2,
+    /// `:abs_g1_s:sym` / `:abs_g2_s:sym` — signed MOVW groups.
+    AbsG1S,
+    AbsG2S,
     // x86-64 `@suffix` relocation modifiers (`foo@plt`, ...).
     Plt,
     Gotpcrel,
@@ -378,8 +392,23 @@ impl Expr {
             }
             Expr::Mul(a, b) => binary(ctx, a, b, |x, y| x * y),
             Expr::Div(a, b) => binary(ctx, a, b, |x, y| x / y),
-            Expr::Shl(a, b) => binary(ctx, a, b, |x, y| x << y),
-            Expr::Shr(a, b) => binary(ctx, a, b, |x, y| x >> y),
+            Expr::Shl(a, b) => binary(ctx, a, b, |x, y| {
+                if (0..64).contains(&y) {
+                    ((x as u64) << y) as i64
+                } else {
+                    0
+                }
+            }),
+            // GAS arithmetic is unsigned 64-bit: `>>` is logical, and
+            // an out-of-range shift count yields 0 (the kernel's
+            // GENMASK idiom relies on both).
+            Expr::Shr(a, b) => binary(ctx, a, b, |x, y| {
+                if (0..64).contains(&y) {
+                    ((x as u64) >> y) as i64
+                } else {
+                    0
+                }
+            }),
             Expr::And(a, b) => binary(ctx, a, b, |x, y| x & y),
             Expr::Or(a, b) => binary(ctx, a, b, |x, y| x | y),
             Expr::Xor(a, b) => binary(ctx, a, b, |x, y| x ^ y),

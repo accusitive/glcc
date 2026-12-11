@@ -78,6 +78,7 @@ fn data_directives(arch: Arch) -> &'static [(&'static str, u8)] {
             ("word", 4),
             ("long", 4),
             ("int", 4),
+            ("inst", 4),
             ("quad", 8),
             ("xword", 8),
         ],
@@ -358,6 +359,26 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
         // .popsection/.previous (assemble.rs keeps the stack).
         "section" => Ok(Stmt::Section(parse_section(&mut t)?)),
         "pushsection" => Ok(Stmt::PushSection(parse_section(&mut t)?)),
+        "unreq" => {
+            // Drop a register alias: modelled as a constant-zero set,
+            // which clears the alias table entry in `parse_module`.
+            let name = match t.bump().cloned() {
+                Some(GTok::Ident(n)) => n,
+                _ => return Err("expected symbol name after .unreq".into()),
+            };
+            Ok(Stmt::Set {
+                name,
+                value: Expr::Int(0),
+                line: line_no,
+            })
+        }
+        "subsection" => {
+            let n = match t.expr(lineno, numlabels)? {
+                Expr::Int(v) if v >= 0 => v as u32,
+                _ => return Err("`.subsection' needs a non-negative integer".into()),
+            };
+            Ok(Stmt::Subsection(n, line_no))
+        }
         "previous" => Ok(Stmt::Previous(line_no)),
         "popsection" => Ok(Stmt::PopSection(line_no)),
         "set" | "equ" | "equiv" | "eqv" => {
@@ -474,7 +495,16 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
         "align" => {
             // On x86 ELF, .align is in bytes. The argument is a full
             // expression (`.align (1 << 6)` shapes in kernel headers).
+            // On AArch64, .align takes a log2 exponent instead.
             let v = t.expr(lineno, numlabels)?;
+            let v = if arch == Arch::Aarch64 {
+                match v {
+                    Expr::Int(k) => Expr::Int(1i64 << k.clamp(0, 40)),
+                    _ => return Err(".align on AArch64 needs a constant exponent".into()),
+                }
+            } else {
+                v
+            };
             let (fill, max) = align_fill_max(&mut t, lineno, numlabels)?;
             Ok(Stmt::Align {
                 value: v,

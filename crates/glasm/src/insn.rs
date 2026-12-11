@@ -278,6 +278,10 @@ pub enum Stmt {
     /// `.pushsection` / `.section`.
     PopSection(u32),
     Previous(u32),
+    /// GAS `.subsection n`: switch to subsection `n` of the current
+    /// section (contents are concatenated after the main section, in
+    /// subsection order, at assembly end).
+    Subsection(u32, u32),
     /// GAS `.set`/`symbol =`: define or reassign a symbol to an
     /// expression value (absolute, or section-relative via `.`).
     Set {
@@ -297,6 +301,14 @@ pub enum Stmt {
         path: String,
         skip: Expr,
         count: Expr,
+        line: u32,
+    },
+    /// GAS `.rept <count>` ... `.endr` whose count only the assembler
+    /// can evaluate (label differences like `(662b-661b) / 4`): the
+    /// body is spliced into the pass `count` times at assembly time.
+    Rept {
+        count: Expr,
+        body: Vec<Stmt>,
         line: u32,
     },
     /// `times N <inner>`; N must eventually be constant.
@@ -391,6 +403,7 @@ impl Stmt {
             | Stmt::Bits(_, l)
             | Stmt::BitsGcc16(_, l)
             | Stmt::Ignored(l)
+            | Stmt::Rept { line: l, .. }
             | Stmt::Times { line: l, .. }
             | Stmt::Comm { line: l, .. }
             | Stmt::Lleb { line: l, .. }
@@ -402,7 +415,8 @@ impl Stmt {
             | Stmt::BundleAlign(_, l)
             | Stmt::InsnRaw { line: l, .. }
             | Stmt::PopSection(l)
-            | Stmt::Previous(l) => *l,
+            | Stmt::Previous(l)
+            | Stmt::Subsection(_, l) => *l,
             Stmt::Set { line: l, .. } => *l,
             Stmt::Insn(i) => i.line(),
             Stmt::Section(_) | Stmt::PushSection(_) => 0,

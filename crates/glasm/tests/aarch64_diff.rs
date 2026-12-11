@@ -449,6 +449,20 @@ fn aarch64_edge_cases() {
         ",
         ),
         (
+            "sp_operands",
+            r"
+        add x0, sp, x1
+        add sp, x0, x1
+        add sp, sp, x1
+        sub x0, sp, x1
+        adds x0, sp, x1
+        add w0, wsp, w1
+        cmp sp, x1
+        cmp wsp, w1
+        add x0, sp, x1, lsl #4
+        ",
+        ),
+        (
             "extended_more",
             r"
         add x0, x1, w2, uxtw
@@ -504,6 +518,151 @@ loc:    .word 1
         .space 400000
 2:      b 1b
         ",
+        ),
+        (
+            "system",
+            r"
+        mrs x0, tcr_el1
+        mrs x1, spsr_el1
+        mrs x2, cntvct_el0
+        msr spsr_el1, x1
+        msr tcr_el1, x2
+        msr s0_3_c1_c0_0, x2
+        mrs x0, s3_0_c2_c0_2
+        msr daifset, #2
+        msr daifclr, #1
+        msr spsel, #1
+        msr pan, #0
+        dc cvau, x0
+        dc civac, x0
+        dc zva, x0
+        ic ivau, x0
+        ic ialluis
+        tlbi vmalle1is
+        tlbi vaae1is, x0
+        at s1e1r, x0
+        sys #3, c7, c12, #1, x0
+        sysl x1, #3, c4, c2, #0
+        svc #0
+        hint #17
+        eret
+        wfi
+        rev w0, w1
+        rev x0, x1
+        clz w0, w1
+        ldtr w0, [x1]
+        ldtrsb x0, [x1, #-8]
+        sttrb w0, [x1, #255]
+        sbc x0, x1, x2
+        ccmp x0, x1, #0, eq
+        ccmp x0, #12, #2, lo
+        prfm pstl1strm, [x0]
+        ldaxr w0, [x1]
+        stlxr w2, x0, [x1]
+        ldarb w0, [x1]
+        stlrh w0, [x1]
+        ",
+        ),
+        (
+            "shifts_bitfield_crc",
+            r"
+        lsl x0, x1, x2
+        lsl w0, w1, w2
+        lsr x0, x1, x2
+        asr x0, x1, x2
+        ror x0, x1, x2
+        ubfm x0, x1, #8, #15
+        sbfm x0, x1, #8, #15
+        ubfx x0, x1, #8, #4
+        sbfx x0, x1, #8, #4
+        bfi x0, x1, #8, #4
+        bfxil x0, x1, #8, #4
+        ubfm w0, w1, #3, #7
+        bics w0, w1, w2
+        bics x0, x1, x2, lsl #3
+        .arch armv8.1-a
+        crc32b w0, w1, w2
+        crc32h w0, w1, w2
+        crc32w w0, w1, w2
+        crc32x w0, w1, x2
+        crc32cb w0, w1, w2
+        crc32ch w0, w1, w2
+        crc32cw w0, w1, w2
+        crc32cx w0, w1, x2
+        ",
+        ),
+        (
+            "fp_pair_nonclass",
+            r"
+        ldr s0, [x1]
+        ldr d0, [x1]
+        ldr q0, [x1]
+        str s0, [x1]
+        str d0, [x1]
+        str q0, [x1]
+        ldr q0, [x1, #16]
+        ldur q0, [x1, #-16]
+        ldr s0, [x1, x2]
+        ldr q0, [x1, x2, lsl #4]
+        stp q0, q1, [sp, #-32]!
+        ldp q0, q1, [sp], #32
+        stp d8, d9, [x0, #16]
+        ldp s0, s1, [x0]
+        stnp q0, q1, [x0]
+        ldnp d0, d1, [x0]
+        stnp x0, x1, [x2]
+        ldnp w0, w1, [x2]
+        stnp x0, x1, [x2, #16]
+        neg x0, x1
+        neg x0, x1, lsl #3
+        bne 1f
+        beq 1f
+        bhi 1f
+        1:
+        ",
+        ),
+        (
+            "movw_abs_groups",
+            r"
+        .extern extsym
+        movz x0, :abs_g2_s:extsym
+        movk x0, :abs_g1_nc:extsym
+        movk x0, :abs_g0_nc:extsym
+        movz x1, :abs_g3:extsym
+        movk x1, :abs_g2_nc:extsym
+        movk x1, :abs_g1_nc:extsym
+        movk x1, :abs_g0_nc:extsym
+        movz x2, :abs_g1_s:extsym
+        movz w3, :abs_g0_nc:extsym
+        ",
+        ),
+        (
+            "alternative_subsection",
+            r#"
+        .text
+        .globl f
+f:
+        .if 1 == 1
+661:
+        nop
+662:
+        .pushsection .altinstructions,"a"
+        .word 661b - .
+        .word 663f - .
+        .hword 42
+        .byte 662b-661b
+        .byte 664f-663f
+        .popsection
+        .subsection 1
+663:
+        isb
+664:
+        .org . - (664b-663b) + (662b-661b)
+        .org . - (662b-661b) + (664b-663b)
+        .previous
+        .endif
+        ret
+        "#,
         ),
     ]);
 }

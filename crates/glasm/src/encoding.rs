@@ -59,6 +59,11 @@ pub enum FieldLayout {
     /// imm16 at bits 20..5 (movz/movk/movn), with an explicit shift
     /// already encoded in the word.
     A64Imm16,
+    /// MOVW group relocation (`:abs_g0_nc:` etc.): imm16 at
+    /// bits[20:5] holds bits[16*group+15:16*group] of S+A; the ELF
+    /// relocation type rides in the layout (finalization differs
+    /// only by group and type).
+    A64MovwAbs { r_type: u32, group: u8 },
     /// Like A64AdrpImm21 but relocating against the GOT entry
     /// (`adrp x, :got:sym`).
     A64GotPage,

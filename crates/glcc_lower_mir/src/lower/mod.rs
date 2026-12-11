@@ -329,6 +329,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
                             let name = lx.symbol_name(binding, *id);
                             let eid = module.module.push_extern(&name, sig);
                             module.module.externs[eid].weak = false;
+                            module.module.externs[eid].hidden = binding.hidden;
                             externs.insert(*id, eid);
                         }
                         continue;
@@ -342,6 +343,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
                             let name = lx.symbol_name(binding, *id);
                             let eid = module.module.push_extern(&name, sig);
                             module.module.externs[eid].weak = binding.weak;
+                            module.module.externs[eid].hidden = binding.hidden;
                             externs.insert(*id, eid);
                         }
                         continue;
@@ -378,6 +380,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
                     let name = lx.symbol_name(binding, *id);
                     let eid = module.module.push_extern(&name, sig);
                     module.module.externs[eid].weak = binding.weak;
+                    module.module.externs[eid].hidden = binding.hidden;
                     externs.insert(*id, eid);
                 }
             }
@@ -420,6 +423,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
         let name = lx.symbol_name(binding, id);
         let eid = module.module.push_extern(&name, sig);
         module.module.externs[eid].weak = binding.weak;
+        module.module.externs[eid].hidden = binding.hidden;
         externs.insert(id, eid);
     }
     // Block-scope `static` objects live in module globals, folded
@@ -622,6 +626,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
             continue;
         }
         let (mut func, entry) = mir::Function::new(&name, sig.clone());
+        func.alias_of = Some(target_fid);
         func.local = binding.linkage == fe::sema::Linkage::Internal;
         func.weak = binding.weak;
         func.section = binding.section.map(|s| lx.interner.resolve(s).expect("section name symbol").to_string());

@@ -71,6 +71,23 @@ pub(crate) fn parse_line(
         return Ok(out);
     }
 
+    // `name .req reg` (ARM GAS register alias form).
+    if let (Some(GTok::Ident(name)), Some(GTok::Ident(dir))) = (g.get(i), g.get(i + 1))
+        && dir == ".req"
+    {
+        let regname = match g.get(i + 2) {
+            Some(GTok::Ident(r)) => r.clone(),
+            Some(GTok::Reg(r)) => r.clone(),
+            _ => return Err("expected register after `.req'".into()),
+        };
+        out.push(Stmt::Set {
+            name: name.clone(),
+            value: Expr::Sym(regname),
+            line: line_no,
+        });
+        return Ok(out);
+    }
+
     match &g[i] {
         GTok::Ident(word) if word.starts_with('.') => {
             out.push(parse_directive(&g[i..], line_no, lineno, numlabels, arch, intel, bits)?);

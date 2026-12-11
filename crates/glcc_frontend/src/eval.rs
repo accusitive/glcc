@@ -961,6 +961,7 @@ enum BitCount {
     Popcount,
     Parity,
     Clrsb,
+    Ffs,
 }
 
 /// GCC's fixed-width bit-count builtins (`__builtin_clzll` and
@@ -977,6 +978,7 @@ fn eval_bitcount_call(func: &CheckedExpr, args: &[CheckedExpr], sema: &Sema, int
         BuiltinClass::Scalar(ScalarKind::Popcnt) => BitCount::Popcount,
         BuiltinClass::Scalar(ScalarKind::Parity) => BitCount::Parity,
         BuiltinClass::Scalar(ScalarKind::Clrsb) => BitCount::Clrsb,
+        BuiltinClass::Scalar(ScalarKind::Ffs) => BitCount::Ffs,
         _ => return None,
     };
     let [arg] = args else { return None };
@@ -990,6 +992,9 @@ fn eval_bitcount_call(func: &CheckedExpr, args: &[CheckedExpr], sema: &Sema, int
             }
         }
         BitCount::Ctz => Value::Int(if v == 0 { width } else { v.trailing_zeros() as i128 }),
+        // `__builtin_ffs*`: index of the lowest set bit, 1-based
+        // (0 for a zero input).
+        BitCount::Ffs => Value::Int(if v == 0 { 0 } else { v.trailing_zeros() as i128 + 1 }),
         BitCount::Popcount => Value::Int(v.count_ones() as i128),
         BitCount::Parity => Value::Int((v.count_ones() & 1) as i128),
         // Redundant sign bits: `clz(x ^ (x >> 1)) - 1` at the operand's

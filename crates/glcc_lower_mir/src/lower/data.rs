@@ -42,6 +42,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         // A weak declaration stays weak when undefined: the object's
         // symbol is `STB_WEAK` and the linker may resolve it to zero.
         module.module.globals[gid].weak = binding.weak;
+        module.module.globals[gid].hidden = binding.hidden;
         module.module.globals[gid].debug = Some(self.global_debug(module, id));
         gid
     }
@@ -123,9 +124,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         // kernel TU; keep each TU's placeholder local so they do not
         // multiply-define `rsp` at link (the register itself is not
         // modeled yet).
-        let register_stack_pointer = binding.asm_label.is_some_and(|sym| self.interner.resolve(sym) == Some("rsp"));
+        let register_stack_pointer = binding.asm_label.is_some_and(|sym| {
+            let label = self.interner.resolve(sym);
+            label == Some("rsp")
+                || (self.sema.target.arch == fe::target::Arch::Aarch64 && matches!(label, Some("sp" | "wsp")))
+        });
         global.local = local || register_stack_pointer;
         global.weak = binding.weak;
+        global.hidden = binding.hidden;
         global.tls = binding.tls;
         // An object's `aligned` attribute sets its alignment, raising
         // or lowering it (like GCC); the type decides without one.

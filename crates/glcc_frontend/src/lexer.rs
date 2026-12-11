@@ -117,6 +117,7 @@ pub struct Lexer<'a> {
     /// occupy) and the `pack` directives lexed from `#pragma` lines.
     emitted: usize,
     packs: Vec<(usize, PackDirective)>,
+    visibilities: Vec<(usize, VisDirective)>,
     /// GNU `$` in identifiers. Off for assembler-with-cpp input, where
     /// `$` is the immediate marker and must not fuse into `FOO` (`gcc
     /// -E -x assembler-with-cpp` expands `FOO` in `btsl $FOO, %ecx`).
@@ -183,6 +184,7 @@ impl<'a> Lexer<'a> {
             char_off: 0,
             emitted: 0,
             packs: Vec::new(),
+            visibilities: Vec::new(),
             dollars_in_idents: true,
         }
     }
@@ -202,6 +204,7 @@ impl<'a> Lexer<'a> {
         }
         let mut stream = TokenStream::with_diagnostics(tokens, self.diagnostics);
         stream.packs = self.packs;
+        stream.visibilities = self.visibilities;
         stream
     }
 
@@ -628,6 +631,63 @@ pub enum PackDirective {
     Pop { id: Option<String>, n: Option<u64> },
 }
 
+/// Symbol visibility (`#pragma GCC visibility ...`): recorded like
+/// `pack` directives, folded by token position. Only `Hidden` vs
+/// the rest matters to codegen (hidden symbols are non-preemptible).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    #[default]
+    Default,
+    Hidden,
+    Internal,
+    Protected,
+}
+
+/// One `#pragma GCC visibility push(x)` / `pop` action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisDirective {
+    Push(Visibility),
+    Pop,
+}
+
+/// Parse a visibility directive out of pragma text (the tail of a
+/// `#pragma` line after `pragma`); `None` for any other pragma.
+pub(crate) fn visibility_directive_from_string(text: &str) -> Option<VisDirective> {
+    let mut c = PragmaChars { it: text.chars().peekable() };
+    c.blanks();
+    match c.ident()?.as_str() {
+        "GCC" | "clang" => {
+            c.blanks();
+            if c.ident()? != "visibility" {
+                return None;
+            }
+        }
+        "visibility" => {}
+        _ => return None,
+    }
+    c.blanks();
+    match c.ident()?.as_str() {
+        "push" => {
+            c.blanks();
+            if c.peek() != Some('(') {
+                return None;
+            }
+            c.next();
+            c.blanks();
+            let v = match c.ident()?.as_str() {
+                "default" => Visibility::Default,
+                "hidden" => Visibility::Hidden,
+                "internal" => Visibility::Internal,
+                "protected" => Visibility::Protected,
+                _ => return None,
+            };
+            Some(VisDirective::Push(v))
+        }
+        "pop" => Some(VisDirective::Pop),
+        _ => None,
+    }
+}
+
 /// Parse a `pack(...)` directive out of pragma text (a `_Pragma` string
 /// operand or the tail of a `#pragma` line); `None` for any other or
 /// malformed pragma. Blanks and comments may separate tokens; anything
@@ -772,6 +832,11 @@ pub struct TokenStream {
     pack_folded: usize,
     pack_current: Option<u64>,
     pack_stack: Vec<(Option<String>, Option<u64>)>,
+    /// `visibility` directives in token order, folded like `packs`.
+    visibilities: Vec<(usize, VisDirective)>,
+    vis_folded: usize,
+    vis_stack: Vec<Visibility>,
+    vis_current: Visibility,
 }
 
 impl TokenStream {
@@ -784,6 +849,10 @@ impl TokenStream {
             pack_folded: 0,
             pack_current: None,
             pack_stack: Vec::new(),
+            visibilities: Vec::new(),
+            vis_folded: 0,
+            vis_stack: Vec::new(),
+            vis_current: Visibility::Default,
         }
     }
 
@@ -796,6 +865,10 @@ impl TokenStream {
             pack_folded: 0,
             pack_current: None,
             pack_stack: Vec::new(),
+            visibilities: Vec::new(),
+            vis_folded: 0,
+            vis_stack: Vec::new(),
+            vis_current: Visibility::Default,
         }
     }
 
@@ -856,6 +929,41 @@ impl TokenStream {
                 }
             }
         }
+    }
+
+    /// Record a `visibility` directive at token `index` (a `#pragma`
+    /// line in the preprocessed stream), kept in token order.
+    pub fn record_visibility(&mut self, index: usize, directive: VisDirective) {
+        let at = self.visibilities.partition_point(|(i, _)| *i <= index);
+        if at < self.vis_folded {
+            self.vis_folded = 0;
+            self.vis_stack.clear();
+            self.vis_current = Visibility::Default;
+        }
+        self.visibilities.insert(at, (index, directive));
+    }
+
+    /// Visibility in effect just before token `pos`.
+    pub fn visibility_in_effect(&mut self, pos: usize) -> Visibility {
+        while self.vis_folded < self.visibilities.len() {
+            let (index, directive) = self.visibilities[self.vis_folded];
+            if index >= pos {
+                break;
+            }
+            match directive {
+                VisDirective::Push(v) => {
+                    self.vis_stack.push(self.vis_current);
+                    self.vis_current = v;
+                }
+                VisDirective::Pop => {
+                    if let Some(prev) = self.vis_stack.pop() {
+                        self.vis_current = prev;
+                    }
+                }
+            }
+            self.vis_folded += 1;
+        }
+        self.vis_current
     }
 
     /// Lexical errors that lexing recovered from (unterminated literals,
@@ -2080,6 +2188,22 @@ impl<'a> Lexer<'a> {
         true
     }
 
+    /// Whether this `#` line is `#pragma (GCC|clang) visibility ...`
+    /// (peek only, mirroring `peek_pack_pragma_line`).
+    fn peek_visibility_pragma_line(&mut self) -> bool {
+        let mut text = String::new();
+        let mut i = 0;
+        while let Some(c) = self.peek_char(i) {
+            if c == '\n' || i >= 128 {
+                break;
+            }
+            text.push(c);
+            i += 1;
+        }
+        let mut words = text.split_whitespace();
+        words.next() == Some("pragma") && matches!(words.next(), Some("GCC" | "clang")) && words.next() == Some("visibility")
+    }
+
     /// Consume to end of line and return the text after `pragma`
     /// (verified by [`Lexer::peek_pack_pragma_line`]).
     fn collect_pragma_line(&mut self) -> String {
@@ -2115,6 +2239,11 @@ impl<'a> Lexer<'a> {
                             let text = self.collect_pragma_line();
                             if let Some(directive) = pack_directive_from_string(&text) {
                                 self.packs.push((self.emitted, directive));
+                            }
+                        } else if self.peek_visibility_pragma_line() {
+                            let text = self.collect_pragma_line();
+                            if let Some(directive) = visibility_directive_from_string(&text) {
+                                self.visibilities.push((self.emitted, directive));
                             }
                         } else {
                             while self.peek_char(0).is_some_and(|c| c != '\n') {

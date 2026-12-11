@@ -272,7 +272,24 @@ impl Preproc {
                 }
                 Some("rept") => {
                     let (count_text, body, end, queued) = self.rept_block(&lines, i, &code, line)?;
-                    let count = self.eval_expr(&count_text, line)?;
+                    let count = match self.eval_expr(&count_text, line) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            // A count mentioning numeric labels
+                            // (`(662b-661b) / 4`, the alternative-pad
+                            // idiom) is only assemblable once label
+                            // offsets exist: pass the block through
+                            // verbatim for the statement parser, which
+                            // defers it to assembly time (Stmt::Rept).
+                            if count_has_numref(&count_text, self.mode) {
+                                out.extend(lines[i..end].iter().cloned());
+                                out.extend(queued);
+                                i = end;
+                                continue;
+                            }
+                            return Err(e);
+                        }
+                    };
                     let mut reps = Vec::new();
                     for _ in 0..count.max(0) {
                         let rep: Vec<PPLine> = body.iter().map(|(text, l)| (text.clone(), *l)).collect();
@@ -366,9 +383,14 @@ impl Preproc {
                         // `MACRO(a, b)` parenthesizes the arguments;
                         // `MACRO a, b` leaves them bare.
                         let tail = rest[first_len..].trim();
+                        // Parenthesized form (`MACRO(a, b)`) only when
+                        // the group spans the whole tail: a leading
+                        // `(expr) | more, ...` is a bare argument list
+                        // whose first field starts with a paren group
+                        // (`update_early_cpu_boot_status (2) | (1 << 8), x0, x1`).
                         let arg_text = match paren_group(tail) {
-                            Some((inside, _)) => inside.to_string(),
-                            None => tail.to_string(),
+                            Some((inside, off)) if tail[off..].trim().is_empty() => inside.to_string(),
+                            _ => tail.to_string(),
                         };
                         let expanded = self.expand(&def, &arg_text, line, depth)?;
                         out.extend(expanded);
@@ -442,7 +464,8 @@ impl Preproc {
         let header = strip_line_comment(&lines[start].0, self.mode);
         let header = header.trim()[".macro".len()..].trim();
         let mut parts = header.splitn(2, [' ', '\t']);
-        let name = parts.next().unwrap_or("").trim().to_string();
+        // GAS allows a comma after the macro name (`.macro name, p1, p2`).
+        let name = parts.next().unwrap_or("").trim().trim_end_matches(',').to_string();
         if name.is_empty() {
             return Err(fatal(line, "`.macro' needs a name"));
         }
@@ -763,6 +786,16 @@ fn include_path(code: &str, line: u32) -> PPResult<String> {
         }
     }
     Err(fatal(line, "unterminated `.include' file name"))
+}
+
+/// Whether an expression text mentions a numeric label reference
+/// (`662b`): such `.rept` counts cannot evaluate in the preprocessor
+/// (label offsets do not exist yet) and defer to assembly time.
+fn count_has_numref(text: &str, mode: LexMode) -> bool {
+    match lex_line(text, mode) {
+        Ok(toks) => toks.iter().any(|t| matches!(t, super::GTok::NumRef(..))),
+        Err(_) => false,
+    }
 }
 
 fn first_word(code: &str) -> Option<String> {

@@ -204,6 +204,11 @@ pub struct Binding {
     /// `__attribute__((weak))`: emit with weak linkage. Merged with OR:
     /// any declaration may mark the symbol weak.
     pub weak: bool,
+    /// Hidden visibility (`#pragma GCC visibility push(hidden)` in
+    /// effect at the declaration): merged with OR like `weak` — any
+    /// hidden declaration makes the symbol non-preemptible, so
+    /// codegen addresses it directly instead of via the GOT.
+    pub hidden: bool,
     /// `__attribute__((alias("name")))`: this declaration denotes the
     /// named entity's storage (GCC requires the target to be declared
     /// in the same translation unit). Uses lower to the target's
@@ -827,6 +832,8 @@ impl<'a> Sema<'a> {
             stored.destructor = stored.destructor.or(binding.destructor);
             // Weakness is sticky the other way: any declaration marks it.
             stored.weak |= binding.weak;
+            // Hidden visibility merges the same way.
+            stored.hidden |= binding.hidden;
             // `inline` merges the same way: any declaration marks it.
             stored.inline |= binding.inline;
             // `__forceinline` merges the same way.
