@@ -291,9 +291,30 @@ pub enum Op {
     RorI,
     RolCl,
     RorCl,
+    /// Packed XOR with a pool sign mask: scalar `fneg` (`xorpd`/`xorps`
+    /// with the 0x8000... constant), FMul-free and single-instruction.
+    XorPS,
+    XorPD,
+    /// Read-modify-write ALU on memory: `op %reg, (%addr)`, the fused
+    /// form of `store addr, binop(load addr, other)` (e.g. `*p += x`).
+    AddRM,
+    SubRM,
+    AndRM,
+    OrRM,
+    XorRM,
+    /// Read-modify-write ALU with an immediate: `op $imm, (%addr)`.
+    AddIM,
+    SubIM,
+    AndIM,
+    OrIM,
+    XorIM,
+    /// Read-modify-write shifts by an immediate on memory.
+    ShlIM,
+    ShrIM,
+    SarIM,
 }
 
-pub const OP_COUNT: u32 = Op::RorCl as u32 + 1;
+pub const OP_COUNT: u32 = Op::SarIM as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -806,6 +827,21 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("ror.i", alu_i()),                                                                       // RorI
         plain("rol.cl", alu_cl()),                                                                     // RolCl
         plain("ror.cl", alu_cl()),                                                                     // RorCl
+        plain("xorps", vec![vreg(true, Constraint::Reuse(1)), vreg(false, Constraint::Reg), mem_slot()]), // XorPS
+        plain("xorpd", vec![vreg(true, Constraint::Reuse(1)), vreg(false, Constraint::Reg), mem_slot()]), // XorPD
+        plain("add.m", vec![mem_slot(), reg(false, Constraint::Reg)]),                                      // AddRM
+        plain("sub.m", vec![mem_slot(), reg(false, Constraint::Reg)]),                                      // SubRM
+        plain("and.m", vec![mem_slot(), reg(false, Constraint::Reg)]),                                      // AndRM
+        plain("or.m", vec![mem_slot(), reg(false, Constraint::Reg)]),                                       // OrRM
+        plain("xor.m", vec![mem_slot(), reg(false, Constraint::Reg)]),                                      // XorRM
+        plain("add.mi", vec![mem_slot(), imm(Constraint::ImmRange(i32::MIN as i64, i32::MAX as i64))]),     // AddIM
+        plain("sub.mi", vec![mem_slot(), imm(Constraint::ImmRange(i32::MIN as i64, i32::MAX as i64))]),     // SubIM
+        plain("and.mi", vec![mem_slot(), imm(Constraint::ImmRange(i32::MIN as i64, i32::MAX as i64))]),     // AndIM
+        plain("or.mi", vec![mem_slot(), imm(Constraint::ImmRange(i32::MIN as i64, i32::MAX as i64))]),       // OrIM
+        plain("xor.mi", vec![mem_slot(), imm(Constraint::ImmRange(i32::MIN as i64, i32::MAX as i64))]),     // XorIM
+        plain("shl.mi", vec![mem_slot(), imm(Constraint::ImmRange(0, u8::MAX as i64))]),                    // ShlIM
+        plain("shr.mi", vec![mem_slot(), imm(Constraint::ImmRange(0, u8::MAX as i64))]),                    // ShrIM
+        plain("sar.mi", vec![mem_slot(), imm(Constraint::ImmRange(0, u8::MAX as i64))]),                    // SarIM
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -2596,5 +2632,104 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             digit: 1,
             rm_slot: 0,
         }, // RorCl
+        Enc::Sse {
+            prefix: 0x00,
+            opc: 0x57,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // XorPS
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x57,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // XorPD
+        Enc::Rm {
+            opc: 0x01,
+            opc8: 0x00,
+            dir: Dir::ToRm,
+            reg_slot: 1,
+            rm_slot: 0,
+        }, // AddRM
+        Enc::Rm {
+            opc: 0x29,
+            opc8: 0x28,
+            dir: Dir::ToRm,
+            reg_slot: 1,
+            rm_slot: 0,
+        }, // SubRM
+        Enc::Rm {
+            opc: 0x21,
+            opc8: 0x20,
+            dir: Dir::ToRm,
+            reg_slot: 1,
+            rm_slot: 0,
+        }, // AndRM
+        Enc::Rm {
+            opc: 0x09,
+            opc8: 0x08,
+            dir: Dir::ToRm,
+            reg_slot: 1,
+            rm_slot: 0,
+        }, // OrRM
+        Enc::Rm {
+            opc: 0x31,
+            opc8: 0x30,
+            dir: Dir::ToRm,
+            reg_slot: 1,
+            rm_slot: 0,
+        }, // XorRM
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 0,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // AddIM
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 5,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // SubIM
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 4,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // AndIM
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 1,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // OrIM
+        Enc::GrpI {
+            opc: 0x81,
+            opc8: 0x80,
+            digit: 6,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // XorIM
+        Enc::ShiftI {
+            digit: 4,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // ShlIM
+        Enc::ShiftI {
+            digit: 5,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // ShrIM
+        Enc::ShiftI {
+            digit: 7,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // SarIM
     ]
 });

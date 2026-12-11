@@ -934,18 +934,24 @@ fn apply_allocs(inst: &mut MInst, allocs: &[Allocation], resolve: &impl Fn(Alloc
             next += 1;
         }
     };
+    // Allocation order is collect_operands' order: every register
+    // operand in ops order first, then the memory operands' bases
+    // and indices (the generic path appends those after the slot
+    // operands). The two orders coincide for [Reg, Mem] ops but
+    // differ for [Mem, Reg] ones (the store-op RMW forms).
     for op in inst.ops.iter_mut() {
-        match op {
-            Operand::Reg(r) | Operand::FixedReg(r, _) => map(r),
-            Operand::Mem(m) => {
-                if let Some(base) = &mut m.base {
-                    map(base);
-                }
-                if let Some(index) = &mut m.index {
-                    map(index);
-                }
+        if let Operand::Reg(r) | Operand::FixedReg(r, _) = op {
+            map(r);
+        }
+    }
+    for op in inst.ops.iter_mut() {
+        if let Operand::Mem(m) = op {
+            if let Some(base) = &mut m.base {
+                map(base);
             }
-            _ => {}
+            if let Some(index) = &mut m.index {
+                map(index);
+            }
         }
     }
 }

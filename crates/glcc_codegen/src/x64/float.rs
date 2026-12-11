@@ -143,6 +143,32 @@ pub(super) fn fneg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         return true;
     }
     let double = is_f64(mir, src_v);
+    // One packed XOR against the pooled sign mask (which is always
+    // present when the target has a float pool); the GPR bit-twiddle
+    // below is the no-pool fallback.
+    let (op, mask_bits) = if double { (Op::XorPD, 0x8000_0000_0000_0000u64) } else { (Op::XorPS, 0x8000_0000u64) };
+    if let Some(name) = sel.float_pool.get(&(mask_bits, double)) {
+        sel.emit(MInst::new(
+            op_id(op),
+            crate::machine::Width::W32,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Reg(Reg::V(src)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: None,
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: Some(crate::machine::SymOperand {
+                        target: crate::machine::SymTarget::Named(name),
+                        reloc: crate::machine::RelocKind::PcRel32,
+                        addend: 0,
+                    }),
+                }),
+            ],
+        ));
+        return true;
+    }
     let bits: i64 = if double { 0x8000_0000_0000_0000u64 as i64 } else { 0x8000_0000u64 as i64 };
     let gpr = sel.alloc_vreg();
     sel.emit(MInst::new(

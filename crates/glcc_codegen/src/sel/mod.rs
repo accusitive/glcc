@@ -161,15 +161,26 @@ fn float_pool_name(bits: u64, is_f64: bool) -> String {
 
 /// Every float constant the module needs pooled, deduplicated and
 /// sorted: (symbol name, little-endian image bytes). Always
-/// includes the two sign masks `fneg` flips with.
+/// includes the sign/abs masks `fneg`/`fabs` flip and clear with.
 pub fn float_pool_entries(module: &glcc_mir::Module) -> Vec<(String, Vec<u8>)> {
     let mut seen: std::collections::BTreeMap<(bool, u64), Vec<u8>> = std::collections::BTreeMap::new();
     let add = |bits: u64, is_f64: bool, seen: &mut std::collections::BTreeMap<(bool, u64), Vec<u8>>| {
         let (bits, bytes): (u64, Vec<u8>) = if is_f64 { (bits, bits.to_le_bytes().to_vec()) } else { (bits & 0xFFFF_FFFF, (bits as u32).to_le_bytes().to_vec()) };
         seen.entry((is_f64, bits)).or_insert(bytes);
     };
-    add(0x8000_0000, false, &mut seen);
-    add(0x8000_0000_0000_0000, true, &mut seen);
+    // Sign and abs masks are always pooled: `fneg` flips with the
+    // first pair, `fabs` clears with the second. They are padded to
+    // 16 bytes because packed `xorpd`/`andpd` read a full XMM operand
+    // (the zero high half keeps the upper lane untouched).
+    let mut mask16 = |bits: u64, is_f64: bool, seen: &mut std::collections::BTreeMap<(bool, u64), Vec<u8>>| {
+        let mut bytes: Vec<u8> = if is_f64 { bits.to_le_bytes().to_vec() } else { (bits as u32).to_le_bytes().to_vec() };
+        bytes.resize(16, 0);
+        seen.entry((is_f64, bits)).or_insert(bytes);
+    };
+    mask16(0x8000_0000, false, &mut seen);
+    mask16(0x8000_0000_0000_0000, true, &mut seen);
+    mask16(0x7FFF_FFFF, false, &mut seen);
+    mask16(0x7FFF_FFFF_FFFF_FFFF, true, &mut seen);
     for func in module.funcs.iter() {
         for (v, _) in func.values.iter_enumerated() {
             let data = &func.values[v];
@@ -913,6 +924,7 @@ pub fn select_function(isa: &'static dyn TargetIsa, module: &glcc_mir::Module, f
         sel.prepare_float_constants(mir);
     }
     premark_fused_compares(&mut sel, mir);
+    premark_store_ops(&mut sel, mir);
 
     for (b, data) in mir.blocks.iter_enumerated() {
         sel.cur = b.index() as BlockId;
@@ -1101,6 +1113,140 @@ fn premark_fused_compares(sel: &mut FuncSel, mir: &Function) {
                 {
                     sel.mark_fused(src);
                 }
+            }
+        }
+    }
+}
+
+/// The binary op of a fused store-op shape (`*p op= v`):
+/// `store addr, op(load addr, other)`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum StoreOpKind {
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Shl,
+    LShr,
+    AShr,
+}
+
+/// A store whose value is one binary op on a load from the same
+/// address (see [`premark_store_ops`]).
+pub(crate) struct StoreOpShape {
+    pub kind: StoreOpKind,
+    /// The load's result value (its definition is skipped).
+    pub load: Value,
+    /// The binop's result value (its definition is skipped).
+    pub binop: Value,
+    /// The operand that is not the load.
+    pub other: Value,
+}
+
+/// The fused shape behind `store`, if there is one. The load, binop
+/// and store must sit in one block in that order with nothing that
+/// may write memory (or call) in between: the fused form reads and
+/// writes the location exactly once, at the store, so an intervening
+/// write would change which value the binop sees.
+pub(crate) fn store_op_shape(sel: &FuncSel, mir: &Function, store: Inst) -> Option<StoreOpShape> {
+    use glcc_mir::InstKind::*;
+    let Store { addr, val, flags } = mir.insts[store].kind else { return None };
+    if flags.volatile {
+        return None;
+    }
+    match &mir.values[val].ty {
+        glcc_mir::Ty::Int { bits } if *bits <= 64 => {}
+        glcc_mir::Ty::Ptr { .. } => {}
+        _ => return None,
+    }
+    if sel.use_count(val) != 1 {
+        return None;
+    }
+    let Def::Inst(bop) = mir.values[val].def else { return None };
+    let (kind, lhs, rhs) = match mir.insts[bop].kind {
+        Add(a, b) => (StoreOpKind::Add, a, b),
+        Sub(a, b) => (StoreOpKind::Sub, a, b),
+        And(a, b) => (StoreOpKind::And, a, b),
+        Or(a, b) => (StoreOpKind::Or, a, b),
+        Xor(a, b) => (StoreOpKind::Xor, a, b),
+        Shl(a, b) => (StoreOpKind::Shl, a, b),
+        LShr(a, b) => (StoreOpKind::LShr, a, b),
+        AShr(a, b) => (StoreOpKind::AShr, a, b),
+        _ => return None,
+    };
+    let is_load_of_addr = |v: Value| matches!(mir.values[v].def, Def::Inst(li) if matches!(mir.insts[li].kind, Load { addr: la, .. } if la == addr));
+    // The load must be the left operand for the non-commutative ops;
+    // either side for the commutative ones.
+    let commutative = matches!(kind, StoreOpKind::Add | StoreOpKind::And | StoreOpKind::Or | StoreOpKind::Xor);
+    let (load, other) = if is_load_of_addr(lhs) {
+        (lhs, rhs)
+    } else if commutative && is_load_of_addr(rhs) {
+        (rhs, lhs)
+    } else {
+        return None;
+    };
+    if sel.use_count(load) != 1 || scalar_bits_of(mir, load) != scalar_bits_of(mir, val) {
+        return None;
+    }
+    let Def::Inst(li) = mir.values[load].def else { return None };
+    let Load { flags, .. } = mir.insts[li].kind else { return None };
+    if flags.volatile {
+        return None;
+    }
+    // Shifts fuse only in their immediate form.
+    if matches!(kind, StoreOpKind::Shl | StoreOpKind::LShr | StoreOpKind::AShr) && const_int(mir, other).is_none() {
+        return None;
+    }
+    for block in mir.blocks.iter() {
+        let insts = &block.insts;
+        let (Some(lp), Some(bp), Some(sp)) = (
+            insts.iter().position(|&i| i == li),
+            insts.iter().position(|&i| i == bop),
+            insts.iter().position(|&i| i == store),
+        ) else {
+            continue;
+        };
+        if !(lp < bp && bp < sp) {
+            return None;
+        }
+        let may_write = insts[lp + 1..sp].iter().any(|&i| {
+            matches!(
+                mir.insts[i].kind,
+                Store { .. }
+                    | AtomicStore { .. }
+                    | AtomicRmw { .. }
+                    | AtomicCas { .. }
+                    | Call { .. }
+                    | CallExtern { .. }
+                    | CallIndirect { .. }
+                    | InlineAsm { .. }
+                    | Memcpy { .. }
+                    | Memset { .. }
+                    | VaStart { .. }
+                    | VaCopy { .. }
+            )
+        });
+        if may_write {
+            return None;
+        }
+        return Some(StoreOpShape { kind, load, binop: val, other });
+    }
+    None
+}
+
+/// Mark the load and binop behind every fused store-op shape (see
+/// [`store_op_shape`]) so their definitions are skipped; the store
+/// hook re-emits the shape as one read-modify-write instruction.
+fn premark_store_ops(sel: &mut FuncSel, mir: &Function) {
+    if !sel.isa.fuse_store_op() {
+        return;
+    }
+    for block in mir.blocks.iter() {
+        for &inst in &block.insts {
+            if let Some(shape) = store_op_shape(sel, mir, inst) {
+                sel.mark_fused(shape.load);
+                sel.mark_fused(shape.binop);
             }
         }
     }

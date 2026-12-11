@@ -797,6 +797,34 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         }
         InstKind::Store { addr, val, .. } => {
             let ty = mir.values[*val].ty.clone();
+            // `*p op= v` as one read-modify-write on memory (the load
+            // and binop were marked fused by the premark pass).
+            if sel.isa.fuse_store_op()
+                && let Some(shape) = crate::sel::store_op_shape(sel, mir, inst)
+            {
+                use crate::sel::StoreOpKind::*;
+                let width = value_width(&ty);
+                let mem = sel.mem_of(mir, *addr);
+                let imm = crate::sel::const_int(mir, shape.other);
+                let fits_i32 = imm.is_some_and(|v| (i32::MIN as i64..=i32::MAX as i64).contains(&v));
+                let (op, operand) = match shape.kind {
+                    Add if fits_i32 => (Op::AddIM, Operand::Imm(imm.unwrap())),
+                    Sub if fits_i32 => (Op::SubIM, Operand::Imm(imm.unwrap())),
+                    And if fits_i32 => (Op::AndIM, Operand::Imm(imm.unwrap())),
+                    Or if fits_i32 => (Op::OrIM, Operand::Imm(imm.unwrap())),
+                    Xor if fits_i32 => (Op::XorIM, Operand::Imm(imm.unwrap())),
+                    Shl => (Op::ShlIM, Operand::Imm(imm.expect("shift shape has a const count"))),
+                    LShr => (Op::ShrIM, Operand::Imm(imm.expect("shift shape has a const count"))),
+                    AShr => (Op::SarIM, Operand::Imm(imm.expect("shift shape has a const count"))),
+                    Add => (Op::AddRM, Operand::Reg(Reg::V(sel.value_vreg(mir, shape.other)))),
+                    Sub => (Op::SubRM, Operand::Reg(Reg::V(sel.value_vreg(mir, shape.other)))),
+                    And => (Op::AndRM, Operand::Reg(Reg::V(sel.value_vreg(mir, shape.other)))),
+                    Or => (Op::OrRM, Operand::Reg(Reg::V(sel.value_vreg(mir, shape.other)))),
+                    Xor => (Op::XorRM, Operand::Reg(Reg::V(sel.value_vreg(mir, shape.other)))),
+                };
+                sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Mem(mem), operand]));
+                return true;
+            }
             if matches!(ty, glcc_mir::Ty::Float(_)) {
                 store_float(sel, mir, *addr, *val);
                 return true;
@@ -962,8 +990,9 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         && matches!(kind, glcc_mir::FloatKind::F32 | glcc_mir::FloatKind::F64)
         && sel.is_fused(cond)
         && let Def::Inst(fcmp_inst) = mir.values[cond].def
-        && let InstKind::Fcmp { pred, lhs, rhs: _ } = mir.insts[fcmp_inst].kind
+        && let InstKind::Fcmp { pred, lhs, rhs } = mir.insts[fcmp_inst].kind
         && matches!(pred, glcc_mir::FcmpPred::Lt | glcc_mir::FcmpPred::Gt)
+        && ((then_val == lhs && else_val == rhs) || (then_val == rhs && else_val == lhs))
     {
         let is_min = matches!(pred, glcc_mir::FcmpPred::Lt) == (then_val == lhs);
         let op = match (kind, is_min) {

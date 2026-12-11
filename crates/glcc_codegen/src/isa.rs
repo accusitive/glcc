@@ -302,6 +302,14 @@ pub trait TargetIsa: Sync {
         false
     }
 
+    /// Whether `store addr, binop(load addr, other)` may collapse
+    /// into one read-modify-write instruction on memory (the load
+    /// and binop definitions are then skipped, and the store hook
+    /// re-emits the fused shape).
+    fn fuse_store_op(&self) -> bool {
+        false
+    }
+
     /// Whether an `fcmp` feeding a min/max-shaped float `select`
     /// may be fused into the select (its definition is skipped).
     fn fuse_fcmp_minmax(&self) -> bool {
