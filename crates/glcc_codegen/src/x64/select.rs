@@ -249,6 +249,22 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             if fused_icmp_into_dst(sel, mir, single_value(mir, inst), dst) {
                 return true;
             }
+            // Fused load: emit the widened load form directly.
+            let src_val = single_value(mir, inst);
+            if sel.is_fused(src_val)
+                && let Def::Inst(li) = mir.values[src_val].def
+                && let InstKind::Load { addr, .. } = mir.insts[li].kind
+            {
+                let mem = sel.mem_of(mir, addr);
+                let src_bits = scalar_bits_of(mir, src_val);
+                let (op, width) = match src_bits {
+                    b if b <= 8 => (Op::Movzx8, result_width(mir, inst)),
+                    b if b <= 16 => (Op::Movzx16, result_width(mir, inst)),
+                    _ => (Op::Load, Width::W32),
+                };
+                sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+                return true;
+            }
             let src = single_operand(sel, mir, inst);
             let src_bits = scalar_bits_of(mir, single_value(mir, inst));
             let op = match src_bits {
@@ -282,6 +298,21 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 let negated = sel.alloc_vreg();
                 sel.emit(MInst::new(op_id(Op::Neg), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(negated)), Operand::Reg(Reg::V(dst))]));
                 sel.set_reg(mir.insts[inst].result.expect("sext has a result"), negated);
+                return true;
+            }
+            // Fused load: emit the widened load form directly.
+            if sel.is_fused(src_val)
+                && let Def::Inst(li) = mir.values[src_val].def
+                && let InstKind::Load { addr, .. } = mir.insts[li].kind
+            {
+                let mem = sel.mem_of(mir, addr);
+                let src_bits = scalar_bits_of(mir, src_val);
+                let op = match src_bits {
+                    b if b <= 8 => Op::Movsx8,
+                    b if b <= 16 => Op::Movsx16,
+                    _ => Op::Movsxd,
+                };
+                sel.emit(MInst::new(op_id(op), result_width(mir, inst), smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
                 return true;
             }
             let src = single_operand(sel, mir, inst);

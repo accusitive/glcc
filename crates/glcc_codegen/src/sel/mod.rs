@@ -1056,7 +1056,15 @@ fn premark_fused_compares(sel: &mut FuncSel, mir: &Function) {
                 } else {
                     src_bits <= 32 && dst_bits >= src_bits
                 };
-                if ok && matches!(mir.values[src].ty, glcc_mir::Ty::Int { .. }) {
+                // Moving the load to the extension point is only
+                // sound when nothing between them may write memory.
+                let clear_path = mir.blocks.iter().any(|b| {
+                    let (Some(lp), Some(ep)) = (b.insts.iter().position(|&i| i == load), b.insts.iter().position(|&i| i == inst)) else {
+                        return false;
+                    };
+                    lp < ep && no_write_between(mir, &b.insts, lp, ep)
+                });
+                if ok && clear_path && matches!(mir.values[src].ty, glcc_mir::Ty::Int { .. }) {
                     sel.mark_fused(src);
                 }
             }
@@ -1212,32 +1220,37 @@ pub(crate) fn store_op_shape(sel: &FuncSel, mir: &Function, store: Inst) -> Opti
         ) else {
             continue;
         };
-        if !(lp < bp && bp < sp) {
-            return None;
-        }
-        let may_write = insts[lp + 1..sp].iter().any(|&i| {
-            matches!(
-                mir.insts[i].kind,
-                Store { .. }
-                    | AtomicStore { .. }
-                    | AtomicRmw { .. }
-                    | AtomicCas { .. }
-                    | Call { .. }
-                    | CallExtern { .. }
-                    | CallIndirect { .. }
-                    | InlineAsm { .. }
-                    | Memcpy { .. }
-                    | Memset { .. }
-                    | VaStart { .. }
-                    | VaCopy { .. }
-            )
-        });
-        if may_write {
+        if !(lp < bp && bp < sp) || !no_write_between(mir, insts, lp, sp) {
             return None;
         }
         return Some(StoreOpShape { kind, load, binop: val, other });
     }
     None
+}
+
+/// Whether insts `insts[lo+1..hi]` of one block contain nothing that
+/// may write memory (or call): a load at `lo` still sees the same
+/// memory at `hi`. Fusion passes that move a load to a later point
+/// in the same block require this.
+fn no_write_between(mir: &Function, insts: &[Inst], lo: usize, hi: usize) -> bool {
+    use glcc_mir::InstKind::*;
+    !insts[lo + 1..hi].iter().any(|&i| {
+        matches!(
+            mir.insts[i].kind,
+            Store { .. }
+                | AtomicStore { .. }
+                | AtomicRmw { .. }
+                | AtomicCas { .. }
+                | Call { .. }
+                | CallExtern { .. }
+                | CallIndirect { .. }
+                | InlineAsm { .. }
+                | Memcpy { .. }
+                | Memset { .. }
+                | VaStart { .. }
+                | VaCopy { .. }
+        )
+    })
 }
 
 /// Mark the load and binop behind every fused store-op shape (see

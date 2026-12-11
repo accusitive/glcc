@@ -302,6 +302,10 @@ impl TargetIsa for X64 {
         true
     }
 
+    fn fuse_load_into_extend(&self) -> bool {
+        true
+    }
+
     fn fuse_fcmp_minmax(&self) -> bool {
         true
     }
