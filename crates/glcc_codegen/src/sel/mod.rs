@@ -644,7 +644,24 @@ impl<'a> FuncSel<'a> {
     pub fn prepare_aggregate_constants(&mut self, mir: &Function) {
         let saved = self.cur;
         self.cur = mir.entry.index() as BlockId;
+        // Values nothing resident reads (dead arena entries from
+        // scalarizing passes) need no slot and no entry zero-fill.
+        let mut used = vec![false; mir.values.len()];
+        for block in mir.blocks.iter() {
+            for &p in &block.params {
+                used[p.index()] = true;
+            }
+            for &inst in &block.insts {
+                mir.insts[inst].kind.for_each_operand(&mut |o| used[o.index()] = true);
+            }
+            if let Some(term) = &block.term {
+                term.for_each_operand(&mut |o| used[o.index()] = true);
+            }
+        }
         for (v, data) in mir.values.iter_enumerated() {
+            if !used[v.index()] {
+                continue;
+            }
             if is_wide_float(&data.ty) {
                 let Def::Const(c) = &data.def else { continue };
                 let bits = match c {
@@ -890,6 +907,9 @@ pub fn select_function(isa: &'static dyn TargetIsa, module: &glcc_mir::Module, f
                 continue;
             }
             if data.ty.is_aggregate() {
+                if !used[v.index()] {
+                    continue;
+                }
                 // Aggregate values are addresses of backing storage.
                 // Home them now: a use selected before the defining
                 // block must already know where the def will write.

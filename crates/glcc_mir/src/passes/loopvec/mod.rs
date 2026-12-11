@@ -94,16 +94,28 @@ impl LoopVec {
     }
 }
 
-/// One integer reduction carried in a header param: `param += arg`
+/// One reduction carried in a header param: `param += arg`
 /// (or `-=`) every iteration.
 #[derive(Clone, Copy)]
 struct Reduction {
     /// Header param slot of the accumulator.
     index: usize,
-    /// `Add` or `Sub` only: float reductions would reassociate.
+    /// `Add`/`Sub` (integer, exact in modular arithmetic) or
+    /// `FAdd`/`FSub` (float: the lanes reassociate the sum, which
+    /// matches what GCC/Clang do at `-O2`).
     op: ElemOp,
     /// The value folded in each iteration (a load, usually).
     arg: Value,
+    /// A widening conversion between `arg` and the fold: the vector
+    /// body extracts lanes, widens each one scalar-wise, and folds
+    /// into a scalar accumulator of the param's type.
+    widen: Option<Widen>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Widen {
+    Sext,
+    Zext,
 }
 
 /// The counted-loop shape the pass transforms.
@@ -131,6 +143,11 @@ struct Shape {
     cond_continues: bool,
     /// The header icmp's original predicate, for the scalar clone.
     raw_pred: IcmpPred,
+    /// The header's test inst, plus any pure insts beside it (exit-edge
+    /// arithmetic the frontend or rotation cloned into the header).
+    /// The scalar clone re-emits all of them in order.
+    header_insts: Vec<Inst>,
+    cond_inst: Inst,
     /// Integer accumulators folded every iteration, in param order.
     reductions: Vec<Reduction>,
 }
@@ -182,16 +199,50 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     if !body_args.is_empty() {
         return None;
     }
-    // The header computes nothing but the loop test; its params are the
-    // induction variable plus integer reduction accumulators.
+    // The header computes the loop test, possibly beside pure
+    // exit-edge insts; its params are the induction variable plus
+    // reduction accumulators.
+    let header_insts = func.blocks[header].insts.clone();
     let params = &func.blocks[header].params;
-    if func.blocks[header].insts.len() != 1 || params.is_empty() || params.len() != init_args.len() || params.len() != back_args.len() {
+    if header_insts.is_empty() || params.is_empty() || params.len() != init_args.len() || params.len() != back_args.len() {
         return None;
     }
     let cond_inst = match &func.values[cond].def {
-        Def::Inst(inst) if func.insts[*inst].block == header && func.blocks[header].insts[0] == *inst => *inst,
+        Def::Inst(inst) if func.insts[*inst].block == header && header_insts.contains(inst) => *inst,
         _ => return None,
     };
+    // Values beside the test may feed only other header insts and the
+    // exit edge: the vector loop never runs them, and the scalar clone
+    // recomputes them. Anything the latch itself reads is a carried
+    // dependence this shape does not model.
+    for &extra in &header_insts {
+        if extra == cond_inst {
+            continue;
+        }
+        if !func.insts[extra].kind.is_pure() {
+            return None;
+        }
+        let Some(result) = func.insts[extra].result else {
+            return None;
+        };
+        for (bi, block) in func.blocks.iter().enumerate() {
+            for &inst in &block.insts {
+                if bi == header.index() || header_insts.contains(&inst) {
+                    continue;
+                }
+                if func.insts[inst].kind.operands().contains(&result) {
+                    return None;
+                }
+            }
+            if bi != header.index() {
+                if let Some(term) = &block.term {
+                    if term.operands().contains(&result) {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
     let InstKind::Icmp { pred, lhs, rhs } = func.insts[cond_inst].kind else {
         return None;
     };
@@ -250,15 +301,18 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
         bound: rhs,
         cond_continues,
         raw_pred: pred,
+        header_insts,
+        cond_inst,
         reductions,
     })
 }
 
 /// The reduction a header param must implement to be carried: `param
-/// += arg` (either order) or `param -= arg`, integer-only so the
-/// vector epilogue's reassociation is exact in modular arithmetic.
+/// += arg` (either order) or `param -= arg`. Integer lanes reassociate
+/// exactly in modular arithmetic; float lanes reassociate the sum.
 fn reduction_shape(func: &Function, index: usize, param: Value, update: Value) -> Option<Reduction> {
-    if !matches!(func.values[param].ty, Ty::Int { .. }) {
+    let is_float = matches!(func.values[param].ty, Ty::Float(_));
+    if !is_float && !matches!(func.values[param].ty, Ty::Int { .. }) {
         return None;
     }
     let Def::Inst(inst) = func.values[update].def else {
@@ -268,9 +322,32 @@ fn reduction_shape(func: &Function, index: usize, param: Value, update: Value) -
         InstKind::Add(a, b) if *a == param => (ElemOp::Add, *b),
         InstKind::Add(a, b) if *b == param => (ElemOp::Add, *a),
         InstKind::Sub(a, b) if *a == param => (ElemOp::Sub, *b),
+        InstKind::FAdd(a, b) if is_float && *a == param => (ElemOp::FAdd, *b),
+        InstKind::FAdd(a, b) if is_float && *b == param => (ElemOp::FAdd, *a),
+        InstKind::FSub(a, b) if is_float && *a == param => (ElemOp::FSub, *b),
         _ => return None,
     };
-    Some(Reduction { index, op, arg })
+    // `param += (i64)elem_expr`: strip the widening so the vector
+    // body works at the element type.
+    let (arg, widen) = if is_float {
+        (arg, None)
+    } else {
+        match func.values[arg].def {
+            Def::Inst(wi) => {
+                let inner = match &func.insts[wi].kind {
+                    InstKind::Sext(v) => Some((*v, Widen::Sext)),
+                    InstKind::Zext(v) => Some((*v, Widen::Zext)),
+                    _ => None,
+                };
+                match inner {
+                    Some((v, w)) if func.insts[wi].block == func.insts[inst].block => (v, Some(w)),
+                    _ => (arg, None),
+                }
+            }
+            _ => (arg, None),
+        }
+    };
+    Some(Reduction { index, op, arg, widen })
 }
 
 fn negate(pred: IcmpPred) -> Option<IcmpPred> {
@@ -492,6 +569,8 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
             bound: shape.bound,
             cond_continues: shape.cond_continues,
             raw_pred: shape.raw_pred,
+            header_insts: shape.header_insts.clone(),
+            cond_inst: shape.cond_inst,
             reductions: shape.reductions.clone(),
         },
         elem,
@@ -762,6 +841,8 @@ fn apply(func: &mut Function, plan: Plan) {
                 bound,
                 cond_continues,
                 raw_pred,
+                header_insts,
+                cond_inst,
                 reductions,
             },
         elem,
@@ -772,7 +853,6 @@ fn apply(func: &mut Function, plan: Plan) {
         roots,
         alias_pairs,
     } = plan;
-    let original_header = func.blocks[header].clone();
     let original_latch = func.blocks[latch].clone();
     let iv_ty = func.values[iv].ty.clone();
     let log2 = lanes.trailing_zeros();
@@ -912,7 +992,18 @@ fn apply(func: &mut Function, plan: Plan) {
     };
 
     // New control flow: a guarded vector loop feeding the scalar clone.
-    let acc_tys: Vec<Ty> = reductions.iter().map(|_| vty.clone()).collect();
+    // Widening reductions carry a scalar accumulator of the param's
+    // type; the rest carry one vector accumulator per reduction.
+    let acc_tys: Vec<Ty> = reductions
+        .iter()
+        .map(|red| {
+            if red.widen.is_some() {
+                func.values[func.blocks[header].params[red.index]].ty.clone()
+            } else {
+                vty.clone()
+            }
+        })
+        .collect();
     let vec_header = func.push_block([iv_ty.clone()].into_iter().chain(acc_tys.clone()).collect());
     let vec_body = func.push_block(vec![]);
     let vec_exit = func.push_block(vec![]);
@@ -977,7 +1068,23 @@ fn apply(func: &mut Function, plan: Plan) {
             }
             for (i, red) in reductions.iter().enumerate() {
                 let varg = emit_tree(&mut vb, red.arg, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors);
-                raccs[i] = vb.push(red.op.kind(raccs[i], varg), vty.clone());
+                match red.widen {
+                    None => raccs[i] = vb.push(red.op.kind(raccs[i], varg), vty.clone()),
+                    Some(w) => {
+                        let acc_ty = vb.func.values[raccs[i]].ty.clone();
+                        for lane in 0..lanes {
+                            let part = vb.push(InstKind::ExtractLane { vec: varg, lane: lane as u8 }, elem.clone());
+                            let widened = vb.push(
+                                match w {
+                                    Widen::Sext => InstKind::Sext(part),
+                                    Widen::Zext => InstKind::Zext(part),
+                                },
+                                acc_ty.clone(),
+                            );
+                            raccs[i] = vb.push(red.op.kind(raccs[i], widened), acc_ty.clone());
+                        }
+                    }
+                }
             }
         }
         let one = vb.iconst(iv_bits, 1);
@@ -997,18 +1104,29 @@ fn apply(func: &mut Function, plan: Plan) {
         };
         // init + sum of lanes: exact for integer add and subtract in
         // modular arithmetic, since each lane accumulates
-        // `0 (op) arg[i] arg[i+lanes] ...`.
+        // `0 (op) arg[i] arg[i+lanes] ...`. Float lanes sum the same
+        // way, reassociating the original accumulation order.
         let mut exit_args_new = smallvec![start];
         if !reductions.is_empty() {
-            let Ty::Int { bits: elem_bits } = elem else { unreachable!("reductions are integer") };
+            let sum_op = if matches!(elem, Ty::Float(_)) { ElemOp::FAdd } else { ElemOp::Add };
             for (red, acc) in reductions.iter().zip(&acc_vecs) {
+                if red.widen.is_some() {
+                    // Scalar accumulator already holds the folded sum
+                    // (negated for `Sub`, which `Add(init, acc)` undoes
+                    // in modular arithmetic).
+                    let init = init_args[red.index];
+                    let acc_ty = ve.func.values[init].ty.clone();
+                    let final_acc = ve.push(InstKind::Add(init, *acc), acc_ty);
+                    exit_args_new.push(final_acc);
+                    continue;
+                }
                 let mut total = ve.push(InstKind::ExtractLane { vec: *acc, lane: 0 }, elem.clone());
                 for lane in 1..lanes {
                     let part = ve.push(InstKind::ExtractLane { vec: *acc, lane: lane as u8 }, elem.clone());
-                    total = ve.push(InstKind::Add(total, part), elem.clone());
+                    total = ve.push(sum_op.kind(total, part), elem.clone());
                 }
                 let init = init_args[red.index];
-                let final_acc = ve.push(InstKind::Add(init, total), Ty::int(elem_bits));
+                let final_acc = ve.push(sum_op.kind(init, total), elem.clone());
                 exit_args_new.push(final_acc);
             }
         }
@@ -1024,10 +1142,20 @@ fn apply(func: &mut Function, plan: Plan) {
     let mut acc_inits: Vec<Value> = Vec::new();
     if !reductions.is_empty() {
         let mut pre = Emit { func, block: preheader };
-        let Ty::Int { bits: elem_bits } = elem else { unreachable!("reductions are integer") };
-        let zero_elem = pre.iconst(elem_bits, 0);
-        for _ in &reductions {
-            acc_inits.push(pre.push(InstKind::Splat(zero_elem), vty.clone()));
+        let zero_elem = match &elem {
+            Ty::Int { bits } => pre.iconst(*bits, 0),
+            Ty::Float(kind) => pre.func.push_const(crate::ir::Const::Float { kind: *kind, bits: 0 }),
+            _ => unreachable!("reductions are integer or float"),
+        };
+        for red in &reductions {
+            if red.widen.is_some() {
+                let Ty::Int { bits } = pre.func.values[init_args[red.index]].ty.clone() else {
+                    unreachable!("widening reduction param is integer")
+                };
+                acc_inits.push(pre.iconst(bits, 0));
+            } else {
+                acc_inits.push(pre.push(InstKind::Splat(zero_elem), vty.clone()));
+            }
         }
     }
     let entry = func.push_const(crate::ir::Const::Int { bits: iv_bits, value: 0 });
@@ -1083,17 +1211,42 @@ fn apply(func: &mut Function, plan: Plan) {
         args: new_backs,
     });
     {
-        let icmp = func.insts[original_header.insts[0]].result.expect("header test has a result");
+        // Snapshot the header insts before emitting (Emit borrows func).
+        let header_data: Vec<(InstKind, Option<Value>, Option<Ty>)> = header_insts
+            .iter()
+            .map(|&old| {
+                let data = &func.insts[old];
+                let kind = remap_inst(&data.kind, |v| map.get(&v).copied().unwrap_or(v));
+                let ty = data.result.map(|r| func.values[r].ty.clone());
+                (kind, data.result, ty)
+            })
+            .collect();
         let mut sh = Emit { func, block: scalar_header };
-        let cond = sh.push(
-            InstKind::Icmp {
-                pred: raw_pred,
-                lhs: scalar_iv,
-                rhs: bound,
-            },
-            Ty::Bool,
-        );
-        map.insert(icmp, cond);
+        // Re-emit the header insts in order: the test becomes the
+        // clone's, and any pure exit-edge insts beside it recompute
+        // from the mapped params just as the originals did.
+        let mut cond = None;
+        for (&old, (kind, old_result, ty)) in header_insts.iter().zip(header_data) {
+            if old == cond_inst {
+                let new_cond = sh.push(
+                    InstKind::Icmp {
+                        pred: raw_pred,
+                        lhs: scalar_iv,
+                        rhs: bound,
+                    },
+                    Ty::Bool,
+                );
+                if let Some(r) = old_result {
+                    map.insert(r, new_cond);
+                }
+                cond = Some(new_cond);
+                continue;
+            }
+            let Some(r) = old_result else { continue };
+            let new_val = sh.push(kind, ty.expect("header inst has a result"));
+            map.insert(r, new_val);
+        }
+        let cond = cond.expect("header test cloned");
         let mapped: SmallVec<[Value; 4]> = exit_args.iter().map(|v| map.get(v).copied().unwrap_or(*v)).collect();
         let term = if cond_continues {
             Terminator::CondBr {

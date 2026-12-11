@@ -103,6 +103,8 @@ enum Plan {
     SubConst(Value, i128),
     /// `v * constant` with a freshly materialized integer constant.
     MulConst(Value, i128),
+    /// `v * constant` with a freshly materialized float constant.
+    FMulConst(Value, Const),
     /// `!v` for a `Bool`-typed `v`, as `icmp.Eq v, 0`.
     BoolNot(Value),
     /// `fptrunc` of a select over two float constants, rebuilt as the
@@ -263,6 +265,14 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
                 combine_bitwise(func, result_ty, *a, *b, Bitwise::Xor).or_else(|| zext_bitwise(func, result_ty, *a, *b, Bitwise::Xor))
             }
         }
+        // Division by a power of two is exact scaling: `x / 2^k`
+        // rounds identically to `x * 2^-k` for every input (both are
+        // a single correctly-rounded exponent adjustment), and the
+        // multiply is far cheaper than the divide.
+        InstKind::FDiv(a, b) => float_pow2_reciprocal(func, *b).map(|c| match c {
+            Const::Float { kind: FloatKind::F32, bits: 0x3f80_0000 } | Const::Float { kind: FloatKind::F64, bits: 0x3ff0_0000_0000_0000 } => Plan::Value(*a),
+            c => Plan::FMulConst(*a, c),
+        }),
         InstKind::Shl(a, b) => plan_shift(func, result_ty, *a, *b, ShiftMode::Left, use_counts),
         InstKind::LShr(a, b) => plan_shift(func, result_ty, *a, *b, ShiftMode::LogicalRight, use_counts),
         InstKind::AShr(a, b) => plan_shift(func, result_ty, *a, *b, ShiftMode::ArithmeticRight, use_counts),
@@ -575,6 +585,14 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
             let ty = func.values[result].ty.clone();
             Plan::Inst(InstKind::Mul(v, push_int_const(func, &ty, value)))
         }
+        Plan::FMulConst(v, c) => {
+            let ty = func.values[result].ty.clone();
+            let cv = func.values.push(ValueData {
+                ty,
+                def: Def::Const(c),
+            });
+            Plan::Inst(InstKind::FMul(v, cv))
+        }
         Plan::CompareZero { value, equal } => {
             let ty = func.values[value].ty.clone();
             let zero = push_int_const(func, &ty, 0);
@@ -793,6 +811,7 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
         | Plan::AddConst(..)
         | Plan::SubConst(..)
         | Plan::MulConst(..)
+        | Plan::FMulConst(..)
         | Plan::CompareZero { .. }
         | Plan::NarrowCompare { .. } => {
             unreachable!("normalized above")
@@ -827,6 +846,37 @@ fn def_inst(func: &Function, v: Value) -> Option<Inst> {
 /// constants first moves the select to the final width; the backend can
 /// then pick between two immediates with an integer `cmov` instead of
 /// materializing both doubles, selecting them, and converting.
+/// The reciprocal of a float constant that is a power of two, as a
+/// constant of the same kind. Only normal values with a zero mantissa
+/// qualify (subnormals and infinities do not scale exactly this way
+/// through the exponent field alone).
+fn float_pow2_reciprocal(func: &Function, v: Value) -> Option<Const> {
+    let (kind, bits) = match func.const_value(v)? {
+        Const::Float { kind, bits } => (*kind, bits),
+        _ => return None,
+    };
+    let (exp_bits, mantissa_bits, bias): (u32, u32, u128) = match kind {
+        FloatKind::F32 => (8, 23, 127),
+        FloatKind::F64 => (11, 52, 1023),
+        _ => return None,
+    };
+    let sign = bits >> (exp_bits + mantissa_bits);
+    let exp = (bits >> mantissa_bits) & ((1u128 << exp_bits) - 1);
+    let mantissa = bits & ((1u128 << mantissa_bits) - 1);
+    if sign != 0 || mantissa != 0 || exp == 0 || exp == (1u128 << exp_bits) - 1 {
+        return None;
+    }
+    let recip_exp = 2 * bias - exp;
+    let max_exp = (1u128 << exp_bits) - 2;
+    if recip_exp == 0 || recip_exp > max_exp {
+        return None;
+    }
+    Some(Const::Float {
+        kind,
+        bits: recip_exp << mantissa_bits,
+    })
+}
+
 fn plan_fptrunc_select(func: &Function, result_ty: &Ty, sel: Value) -> Option<Plan> {
     if *result_ty != Ty::Float(FloatKind::F32) {
         return None;

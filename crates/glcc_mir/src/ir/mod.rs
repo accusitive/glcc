@@ -2197,12 +2197,23 @@ impl Module {
     }
 
     pub fn push_extern(&mut self, name: &str, sig: crate::ty::Signature) -> Extern {
+        // Well-known libc allocation/search functions get their
+        // standard effects (the assumption GCC/Clang make for these
+        // names); everything else may read and write anything.
+        let effect = match name {
+            "malloc" | "calloc" | "strdup" | "strndup" | "aligned_alloc" | "memalign" | "valloc" | "pvalloc" => {
+                ExternEffect::allocator()
+            }
+            "strlen" | "strcmp" | "strncmp" | "memcmp" | "strchr" | "strrchr" | "strstr" | "memchr" | "strspn"
+            | "strcspn" | "strpbrk" => ExternEffect::read_only(),
+            _ => ExternEffect::clobber(),
+        };
         self.externs.push(ExternData {
             name: name.to_string(),
             sig,
             weak: false,
             hidden: false,
-            effect: ExternEffect::clobber(),
+            effect,
         })
     }
 }

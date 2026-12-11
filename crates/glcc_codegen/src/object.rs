@@ -495,6 +495,7 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
         crate::peephole::drop_redundant_vec_copies(&mut mf, isa);
         crate::peephole::drop_self_tests(&mut mf, isa);
         crate::peephole::drop_dead_moves(&mut mf, isa);
+        crate::peephole::drop_dead_spill_stores(&mut mf);
         crate::sched::schedule(&mut mf, isa);
         crate::peephole::bypass_forwarding_blocks(&mut mf);
         sel::set_fallthrough(&mut mf);

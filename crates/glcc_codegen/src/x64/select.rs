@@ -23,6 +23,15 @@ pub(super) fn is_load_value(mir: &Function, v: Value) -> bool {
     matches!(&mir.values[v].def, Def::Inst(i) if matches!(mir.insts[*i].kind, InstKind::Load { .. }))
 }
 
+/// Whether a MIR value is produced directly by an int-to-float
+/// conversion. Accumulating a long FP chain into a `cvtsi2sd`
+/// destination register serializes on Zen3 (the next iteration's
+/// conversion waits on the chain's last reader), so commutative FP
+/// binops tie their destination to the other operand instead.
+pub(super) fn is_convert_value(mir: &Function, v: Value) -> bool {
+    matches!(&mir.values[v].def, Def::Inst(i) if matches!(mir.insts[*i].kind, InstKind::SItoF(_) | InstKind::UItoF(_)))
+}
+
 /// The displacement `v` contributes if it is an integer constant that
 /// fits a disp32 field at `width`: any 32-bit constant (wrapped) for a
 /// 32-bit add, a sign-extended i32-range constant for a 64-bit one.
@@ -689,8 +698,12 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 _ => unreachable!(),
             };
             // Commutative: prefer a loaded left operand (see
-            // `is_load_value`).
-            let (a, b) = if matches!(kind, InstKind::FAdd(..) | InstKind::FMul(..)) && !is_load_value(mir, a) && is_load_value(mir, b) {
+            // `is_load_value`), and never tie the destination to an
+            // int-to-float conversion result when the other operand
+            // is available (see `is_convert_value`).
+            let (a, b) = if matches!(kind, InstKind::FAdd(..) | InstKind::FMul(..))
+                && ((!is_load_value(mir, a) && is_load_value(mir, b)) || (is_convert_value(mir, a) && !is_convert_value(mir, b)))
+            {
                 (b, a)
             } else {
                 (a, b)

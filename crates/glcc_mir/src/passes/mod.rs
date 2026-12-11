@@ -4,6 +4,7 @@
 //! `common` holds the bits-level folding and value-construction helpers,
 //! `memory` the address/escape analysis, and `dom` the dominator tree.
 
+mod aggscalarize;
 mod common;
 mod constfold;
 mod dce;
@@ -35,6 +36,7 @@ pub mod unroll;
 pub mod vector;
 pub mod wide_int;
 
+pub use aggscalarize::ScalarizeAggregates;
 pub use constfold::ConstFold;
 pub use constmerge::ConstMerge;
 pub use cse::Cse;

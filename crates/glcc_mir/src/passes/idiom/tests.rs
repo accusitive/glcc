@@ -128,6 +128,84 @@ fn copy_loop_becomes_memcpy_call() {
     assert!(!pass.run(&mut module), "second run is a no-op");
 }
 
+/// `for (i = 0; i < n; i++) dst[pos++] = src[i]`: a second header
+/// param steps alongside the iv and addresses the destination.
+#[test]
+fn cursor_copy_loop_becomes_memcpy_call() {
+    let mut module = Module::new();
+    let sig = Signature::new(vec![], Ty::Void);
+    let (mut func, entry) = Function::new("f", sig);
+    let dst = emit(&mut func, entry, InstKind::Alloca { pointee: Ty::int(8), count: 1 }, Ty::ptr(Ty::int(8)));
+    let src = emit(&mut func, entry, InstKind::Alloca { pointee: Ty::int(8), count: 1 }, Ty::ptr(Ty::int(8)));
+    let header = func.push_block(vec![Ty::int(32), Ty::int(32)]);
+    let iv = func.blocks[header].params[0];
+    let pos = func.blocks[header].params[1];
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![iconst(&mut func, 32, 0), iconst(&mut func, 32, 7)],
+    });
+    let body = func.push_block(vec![]);
+    let exit = func.push_block(vec![Ty::int(32)]);
+    let bound = iconst(&mut func, 32, 65536);
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: bound,
+        },
+        Ty::Bool,
+    );
+    func.blocks[header].term = Some(Terminator::CondBr {
+        cond,
+        then_block: body,
+        else_block: exit,
+        then_args: smallvec![],
+        else_args: smallvec![pos],
+    });
+    let addr_of = |func: &mut Function, base: Value, idx: Value| {
+        let base_i = emit(func, body, InstKind::PtrToInt(base), Ty::int(64));
+        let idx64 = emit(func, body, InstKind::Sext(idx), Ty::int(64));
+        let a = emit(func, body, InstKind::Add(base_i, idx64), Ty::int(64));
+        emit(func, body, InstKind::IntToPtr(a), Ty::ptr(Ty::int(8)))
+    };
+    let saddr = addr_of(&mut func, src, iv);
+    let loaded = emit(
+        &mut func,
+        body,
+        InstKind::Load {
+            addr: saddr,
+            flags: MemFlags::plain(),
+        },
+        Ty::int(8),
+    );
+    let daddr = addr_of(&mut func, dst, pos);
+    emit_unit(
+        &mut func,
+        body,
+        InstKind::Store {
+            addr: daddr,
+            val: loaded,
+            flags: MemFlags::plain(),
+        },
+    );
+    let one = iconst(&mut func, 32, 1);
+    let next_iv = emit(&mut func, body, InstKind::Add(iv, one), Ty::int(32));
+    let next_pos = emit(&mut func, body, InstKind::Add(pos, one), Ty::int(32));
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![next_iv, next_pos],
+    });
+    func.blocks[exit].term = Some(Terminator::Return { val: None });
+    let id = module.funcs.push(func);
+    let mut pass = LoopIdiom { enabled: true };
+    assert!(pass.run(&mut module), "expected the cursor copy loop to be recognized");
+    assert!(has_memcpy_call(&module, id), "expected a memcpy call");
+    let errors = verify_func(&module.funcs[id]);
+    assert!(errors.is_empty(), "verifier: {errors:?}");
+}
+
 #[test]
 fn overlapping_copy_stays_a_loop() {
     let (mut module, id) = module_with_copy_loop(true);

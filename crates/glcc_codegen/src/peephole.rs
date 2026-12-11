@@ -229,6 +229,128 @@ pub fn drop_redundant_vec_copies(f: &mut MFunction, isa: &'static dyn TargetIsa)
     }
 }
 
+/// Drop spill stores whose slot is dead at that point.
+///
+/// When every reload of a rematerializable value became a fresh
+/// `mov $imm` (or constant-pool load), the allocator's spill store
+/// feeding that slot is dead -- but it still costs a store (and a
+/// store-to-load-forwarding stall) on every execution of the block
+/// holding it, typically the hottest loop latch. Per-slot backward
+/// liveness over the block graph finds the dead stores even when the
+/// same slot is read on other paths.
+pub fn drop_dead_spill_stores(f: &mut MFunction) {
+    use crate::machine::OpId;
+    if f.blocks.iter().any(|b| b.insts.iter().any(|i| i.asm.is_some())) {
+        return;
+    }
+    // Slot index space: dense positions of the slot ids present.
+    let mut ids: Vec<u32> = Vec::new();
+    let mut index_of = |s: u32, ids: &mut Vec<u32>| -> usize {
+        match ids.iter().position(|&x| x == s) {
+            Some(i) => i,
+            None => {
+                ids.push(s);
+                ids.len() - 1
+            }
+        }
+    };
+    let slot_of = |op: &Operand| match op {
+        Operand::Reg(Reg::Spill(s)) | Operand::FixedReg(Reg::Spill(s), _) => Some(*s),
+        _ => None,
+    };
+    for block in &f.blocks {
+        for inst in &block.insts {
+            for op in &inst.ops {
+                if let Some(s) = slot_of(op) {
+                    index_of(s, &mut ids);
+                }
+            }
+        }
+    }
+    if ids.is_empty() {
+        return;
+    }
+    let nslot = ids.len();
+    let at = |s: u32| ids.iter().position(|&x| x == s).expect("collected");
+    let nb = f.blocks.len();
+    let mut up_use = vec![vec![false; nslot]; nb];
+    let mut all_def = vec![vec![false; nslot]; nb];
+    for (bi, block) in f.blocks.iter().enumerate() {
+        let mut defined = vec![false; nslot];
+        for inst in &block.insts {
+            let start = usize::from(inst.op == OpId::MOVE);
+            for op in inst.ops.iter().skip(start) {
+                if let Some(s) = slot_of(op) {
+                    let i = at(s);
+                    if !defined[i] {
+                        up_use[bi][i] = true;
+                    }
+                }
+            }
+            if inst.op == OpId::MOVE {
+                if let Some(s) = inst.ops.first().and_then(slot_of) {
+                    let i = at(s);
+                    defined[i] = true;
+                    all_def[bi][i] = true;
+                }
+            }
+        }
+    }
+    let mut live_in = vec![vec![false; nslot]; nb];
+    let mut live_out = vec![vec![false; nslot]; nb];
+    loop {
+        let mut changed = false;
+        for bi in (0..nb).rev() {
+            let mut new_out = vec![false; nslot];
+            for &succ in f.blocks[bi].succs.iter().chain(&f.blocks[bi].unwind_succs) {
+                let s = succ as usize;
+                if s < nb {
+                    for i in 0..nslot {
+                        new_out[i] |= live_in[s][i];
+                    }
+                }
+            }
+            let mut new_in = up_use[bi].clone();
+            for i in 0..nslot {
+                if new_out[i] && !all_def[bi][i] {
+                    new_in[i] = true;
+                }
+            }
+            if new_in != live_in[bi] || new_out != live_out[bi] {
+                live_in[bi] = new_in;
+                live_out[bi] = new_out;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (bi, block) in f.blocks.iter_mut().enumerate() {
+        let mut live = live_out[bi].clone();
+        let mut keep = vec![true; block.insts.len()];
+        for (ii, inst) in block.insts.iter().enumerate().rev() {
+            let def_slot = if inst.op == OpId::MOVE { inst.ops.first().and_then(slot_of) } else { None };
+            if let Some(s) = def_slot {
+                if !live[at(s)] {
+                    keep[ii] = false;
+                    continue;
+                }
+                live[at(s)] = false;
+            }
+            let start = usize::from(inst.op == OpId::MOVE);
+            for op in inst.ops.iter().skip(start) {
+                if let Some(s) = slot_of(op) {
+                    live[at(s)] = true;
+                }
+            }
+        }
+        if keep.iter().any(|k| !k) {
+            block.insts = std::mem::take(&mut block.insts).into_iter().zip(keep).filter_map(|inst| inst.1.then_some(inst.0)).collect();
+        }
+    }
+}
+
 /// Drop post-RA instructions whose result is never read.
 ///
 /// Selection materializes every constant into a register even when

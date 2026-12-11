@@ -44,9 +44,9 @@ impl Default for Inline {
 impl Inline {
     pub fn small() -> Self {
         Inline {
-            max_insts: 64,
-            max_hot_insts: 96,
-            max_single_insts: 192,
+            max_insts: 128,
+            max_hot_insts: 192,
+            max_single_insts: 384,
             max_inline_insts: 256,
             single_local_only: false,
         }

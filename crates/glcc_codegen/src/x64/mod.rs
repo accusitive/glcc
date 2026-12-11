@@ -428,6 +428,19 @@ impl TargetIsa for X64 {
     }
 
     fn rematerialize(&self, inst: &MInst) -> Option<MInst> {
+        // A scalar float constant load from the constant pool is a
+        // pure function of the link-time layout, like `mov imm`:
+        // rematerialize it instead of reloading a spill slot.
+        if inst.op == op_id(Op::MovsdL) || inst.op == op_id(Op::MovssL) {
+            let [Operand::Reg(Reg::V(_)), src] = &inst.ops[..] else { return None };
+            let Operand::Mem(m) = src else { return None };
+            if m.base.is_some() || m.index.is_some() || m.sym.is_none() {
+                return None;
+            }
+            let mut out = MInst::new(inst.op, inst.width, smallvec::smallvec![inst.ops[0].clone(), src.clone()]);
+            out.loc = inst.loc;
+            return Some(out);
+        }
         if inst.op != op_id(Op::MovRI) && inst.op != op_id(Op::MovRI64) && inst.op != op_id(Op::Lea) {
             return None;
         }

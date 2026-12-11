@@ -243,10 +243,19 @@ fn function_pipeline(cfg: OptConfig, level: OptLevel) -> PassManager {
     let vectorize = cfg.vectorize && level.vectorizes();
     let mut pm = PassManager::new().add_func_pass(passes::InsertPreheaders);
     if vectorize {
-        // LICM first: hoisting invariant address roots (global
-        // addresses defined in the body) into the preheader is what
-        // lets LoopVec's affine analysis recognize the accesses.
-        pm = pm.add_func_pass(passes::Licm).add_func_pass(passes::LoopVec);
+        // Mem2Reg first: LoopVec recognizes header-param induction
+        // variables and reductions, which only exist once the slot
+        // loads/stores are gone. LICM next: hoisting invariant
+        // address roots (global addresses defined in the body) into
+        // the preheader is what lets LoopVec's affine analysis
+        // recognize the accesses.
+        pm = pm
+            .add_func_pass(passes::Sroa)
+            .add_func_pass(passes::Mem2Reg)
+            .add_func_pass(passes::ConstFold)
+            .add_func_pass(passes::Sccp)
+            .add_func_pass(passes::Licm)
+            .add_func_pass(passes::LoopVec);
     }
     pm = pm
         .add_func_pass(passes::Sroa)
@@ -260,7 +269,9 @@ fn function_pipeline(cfg: OptConfig, level: OptLevel) -> PassManager {
         .add_func_pass(passes::ForwardAggregateCopy)
         .add_func_pass(passes::DeadStoreElim)
         .add_func_pass(passes::LoadStoreForward)
-        .add_func_pass(passes::InstCombine);
+        .add_func_pass(passes::InstCombine)
+        .add_func_pass(passes::ScalarizeAggregates)
+        .add_func_pass(passes::DeadCodeElim);
     if vectorize {
         pm = pm.add_func_pass(passes::Slp);
     }

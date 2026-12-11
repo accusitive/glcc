@@ -30,6 +30,7 @@ use crate::ty::{Signature, Ty};
 
 use super::DomInfo;
 use super::alias::{Object, resolve};
+use super::memory::MemoryObject;
 use super::int_const;
 use super::licm;
 use super::loopvec::affine::{Affine, affine_of_with_inv};
@@ -83,6 +84,13 @@ struct Plan {
     /// Index of the induction variable among the header params.
     /// Other params thread through unchanged (LICM-hoisted bases).
     iv_index: usize,
+    /// Index of a second stepped-by-one param addressing the
+    /// destination (`dst[pos++] = src[i]`), if any.
+    dst_iv_index: Option<usize>,
+    /// The iv/cursor phis are read outside the loop (not only via
+    /// exit args): `apply` remaps those reads to the phis' final
+    /// values (single-entry loops only).
+    remap_outside: bool,
     /// Normalized continue predicate (`iv < bound`): Slt or Ult.
     pred: IcmpPred,
     bound: Value,
@@ -95,6 +103,12 @@ struct Plan {
 }
 
 fn apply_one(module: &mut Module) -> bool {
+    let realloc_externs: HashSet<crate::ir::Extern> = module
+        .externs
+        .iter_enumerated()
+        .filter(|(_, e)| e.name == "realloc")
+        .map(|(id, _)| id)
+        .collect();
     let func_ids: Vec<_> = module.funcs.iter_enumerated().map(|(id, _)| id).collect();
     for func_id in func_ids {
         let plan = {
@@ -108,7 +122,7 @@ fn apply_one(module: &mut Module) -> bool {
             let mut found = None;
             for (header, set) in &loops {
                 if reachable[header.index()]
-                    && let Some(plan) = analyze(func, &dom, *header, set)
+                    && let Some(plan) = analyze(func, &dom, *header, set, &realloc_externs)
                 {
                     found = Some(plan);
                     break;
@@ -133,49 +147,140 @@ fn memcpy_extern(module: &mut Module) -> Extern {
     module.push_extern("memcpy", sig)
 }
 
-/// The object an affine root names, seeing through a header param
-/// to the (unanimous) value every entry edge passes for it.
-fn root_object(func: &Function, header: Block, entries: &[Block], v: Value) -> Option<Object> {
-    let v = match &func.values[v].def {
-        Def::Param(b, idx) if *b == header => {
-            let mut arg: Option<Value> = None;
-            for &pred in entries {
-                let a = edge_arg(func, pred, header, *idx as usize)?;
-                match arg {
-                    None => arg = Some(a),
-                    Some(prev) if prev != a => return None,
-                    _ => {}
-                }
-            }
-            arg?
-        }
-        _ => v,
-    };
-    resolve(func, v).map(|(o, _)| o)
+/// One possible allocation site (or opaque origin) behind a root.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BaseKind {
+    /// A specific stack/global allocation.
+    Known,
+    /// A malloc/realloc result: fresh storage at that call.
+    Heap,
+    /// Anything else (a parameter, a load): may alias anything.
+    Opaque,
 }
 
-fn edge_arg(func: &Function, pred: Block, header: Block, idx: usize) -> Option<Value> {
-    match &func.blocks[pred].term {
-        Some(Terminator::Br { dest, args }) if *dest == header => args.get(idx).copied(),
-        Some(Terminator::CondBr {
-            then_block,
-            else_block,
-            then_args,
-            else_args,
-            ..
-        }) => {
-            let then_arg = (*then_block == header).then(|| then_args.get(idx).copied()).flatten();
-            let else_arg = (*else_block == header).then(|| else_args.get(idx).copied()).flatten();
-            match (then_arg, else_arg) {
-                (Some(a), Some(b)) if a == b => Some(a),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                _ => None,
+/// The set of possible bases behind `v`, expanding block params
+/// (phis) to their incoming values. `None` when an incoming edge
+/// carries no argument to expand through.
+fn root_bases(func: &Function, v: Value, realloc_externs: &HashSet<crate::ir::Extern>) -> Option<Vec<(Value, BaseKind)>> {
+    fn push(out: &mut Vec<(Value, BaseKind)>, item: (Value, BaseKind)) {
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    fn go(func: &Function, v: Value, stack: &mut Vec<Value>, out: &mut Vec<(Value, BaseKind)>, realloc_externs: &HashSet<crate::ir::Extern>) -> Option<()> {
+        // `realloc(p)` storage is `p`'s storage or a fresh block:
+        // both possible bases count for disjointness.
+        let mut call_v = v;
+        loop {
+            match &func.values[call_v].def {
+                Def::Inst(inst) if matches!(func.insts[*inst].kind, InstKind::Bitcast(_) | InstKind::PtrToInt(_) | InstKind::IntToPtr(_)) => {
+                    let mut inner = call_v;
+                    func.insts[*inst].kind.for_each_operand(&mut |o| inner = o);
+                    if inner == call_v {
+                        break;
+                    }
+                    call_v = inner;
+                }
+                _ => break,
             }
         }
-        Some(Terminator::Invoke { normal, normal_args, .. }) if *normal == header => normal_args.get(idx).copied(),
-        _ => None,
+        if let Def::Inst(inst) = func.values[call_v].def
+            && let InstKind::CallExtern { target, args } = &func.insts[inst].kind
+            && realloc_externs.contains(target)
+            && !args.is_empty()
+        {
+            let old = args[0];
+            go(func, old, stack, out, realloc_externs)?;
+            push(out, (call_v, BaseKind::Heap));
+            return Some(());
+        }
+        if let Some((obj, _)) = resolve(func, v) {
+            let (base, kind) = match obj {
+                Object::Known(MemoryObject::Heap(b)) => (b, BaseKind::Heap),
+                Object::Known(_) => (obj.base_value(), BaseKind::Known),
+                Object::Opaque(b) => (b, BaseKind::Opaque),
+            };
+            if kind == BaseKind::Opaque && matches!(func.values[base].def, Def::Param(..)) {
+                return go_param(func, base, stack, out, realloc_externs);
+            }
+            push(out, (base, kind));
+            return Some(());
+        }
+        if matches!(func.values[v].def, Def::Param(..)) {
+            return go_param(func, v, stack, out, realloc_externs);
+        }
+        push(out, (v, BaseKind::Opaque));
+        Some(())
     }
+    fn go_param(func: &Function, p: Value, stack: &mut Vec<Value>, out: &mut Vec<(Value, BaseKind)>, realloc_externs: &HashSet<crate::ir::Extern>) -> Option<()> {
+        let Def::Param(block, idx) = func.values[p].def else {
+            push(out, (p, BaseKind::Opaque));
+            return Some(());
+        };
+        if block == func.entry {
+            push(out, (p, BaseKind::Opaque));
+            return Some(());
+        }
+        if stack.contains(&p) {
+            // Cycle back-edge: the least fixpoint contributes the
+            // allocation sites reachable without it (a realloc phi
+            // re-entering itself still yields {malloc, realloc}).
+            return Some(());
+        }
+        stack.push(p);
+        let mut any = false;
+        for pred in func.blocks.iter() {
+            let Some(term) = &pred.term else { continue };
+            let mut edges: Vec<(Block, Option<&[Value]>)> = Vec::new();
+            match term {
+                Terminator::Br { dest, args } => edges.push((*dest, Some(args))),
+                Terminator::CondBr { then_block, then_args, else_block, else_args, .. } => {
+                    edges.push((*then_block, Some(then_args)));
+                    edges.push((*else_block, Some(else_args)));
+                }
+                Terminator::Invoke { normal, normal_args, .. } => edges.push((*normal, Some(normal_args))),
+                Terminator::Switch { cases, default, .. } => {
+                    for (_, dest) in cases {
+                        edges.push((*dest, None));
+                    }
+                    edges.push((*default, None));
+                }
+                _ => {}
+            }
+            for (dest, args) in edges {
+                if dest != block {
+                    continue;
+                }
+                any = true;
+                let arg = args.and_then(|a| a.get(idx as usize).copied())?;
+                go(func, arg, stack, out, realloc_externs)?;
+            }
+        }
+        stack.pop();
+        if !any {
+            push(out, (p, BaseKind::Opaque));
+        }
+        Some(())
+    }
+    let mut out = Vec::new();
+    go(func, v, &mut Vec::new(), &mut out, realloc_externs)?;
+    if out.is_empty() {
+        push(&mut out, (v, BaseKind::Opaque));
+    }
+    Some(out)
+}
+
+/// Whether two base sets prove disjoint ranges: no shared base, and
+/// either every base on both sides is a specific allocation, or one
+/// side consists solely of fresh heap allocations (which cannot
+/// overlap a pointer that does not derive from them).
+fn bases_disjoint(a: &[(Value, BaseKind)], b: &[(Value, BaseKind)]) -> bool {
+    if a.iter().any(|(v, _)| b.iter().any(|(w, _)| v == w)) {
+        return false;
+    }
+    let all_known = |s: &[(Value, BaseKind)]| s.iter().all(|(_, k)| *k != BaseKind::Opaque);
+    let all_heap = |s: &[(Value, BaseKind)]| s.iter().all(|(_, k)| *k == BaseKind::Heap);
+    (all_known(a) && all_known(b)) || all_heap(a) || all_heap(b)
 }
 
 fn is_global_materialization(func: &Function, v: Value) -> bool {
@@ -197,7 +302,7 @@ fn value_block(func: &Function, v: Value) -> Option<Block> {
     }
 }
 
-fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) -> Option<Plan> {
+fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, realloc_externs: &HashSet<crate::ir::Extern>) -> Option<Plan> {
     if set.len() > 3 || set.len() < 2 || header == func.entry || func.blocks[header].lpad.is_some() || func.blocks[header].params.is_empty() {
         return None;
     }
@@ -247,7 +352,11 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     if dest != header || back_args.len() != func.blocks[header].params.len() {
         return None;
     }
-    let mut iv_index: Option<usize> = None;
+    // Stepped params: the induction variable (identified by the
+    // header compare below) plus at most one more that also steps
+    // by one -- a destination cursor (`dst[pos++] = src[i]`), whose
+    // final value is its init plus the trip count.
+    let mut stepped: Vec<usize> = Vec::new();
     for (i, &p) in func.blocks[header].params.iter().enumerate() {
         let back = back_args[i];
         if back == p {
@@ -258,15 +367,12 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
             InstKind::Add(a, b) => (*a == p && int_const(func, *b).is_some_and(|(_, v)| v == 1)) || (*b == p && int_const(func, *a).is_some_and(|(_, v)| v == 1)),
             _ => false,
         };
-        if !step_ok || iv_index.is_some() {
+        if !step_ok {
             return None;
         }
-        iv_index = Some(i);
+        stepped.push(i);
     }
-    let iv_index = iv_index?;
-    let iv = func.blocks[header].params[iv_index];
-    let Ty::Int { bits: iv_bits } = func.values[iv].ty else { return None };
-    if iv_bits != 32 && iv_bits != 64 {
+    if stepped.len() > 2 {
         return None;
     }
     // Header: pure insts ending in `icmp` of iv against a bound.
@@ -285,6 +391,40 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     };
     let Def::Inst(cond_inst) = func.values[cond].def else { return None };
     let InstKind::Icmp { pred, lhs, rhs } = func.insts[cond_inst].kind else { return None };
+    // The induction variable is the stepped param the compare tests.
+    let iv_index = *stepped.iter().find(|&&i| func.blocks[header].params[i] == lhs || func.blocks[header].params[i] == rhs)?;
+    let iv = func.blocks[header].params[iv_index];
+    let Ty::Int { bits: iv_bits } = func.values[iv].ty else { return None };
+    if iv_bits != 32 && iv_bits != 64 {
+        return None;
+    }
+    let dst_iv_index = stepped.iter().copied().find(|&i| i != iv_index);
+    if let Some(j) = dst_iv_index {
+        match func.values[func.blocks[header].params[j]].ty {
+            Ty::Int { bits } if bits == iv_bits => {}
+            _ => return None,
+        }
+    }
+    // Uses of the iv (and destination cursor) phis outside the loop
+    // must flow through the exit edge's arguments, or -- with a
+    // single entry edge -- be remapped by `apply` to the phi's
+    // final value (bound / init+trip), selected on the guard for
+    // the zero-trip path. Anything else would read the stale
+    // first-iteration phi value after the rewrite.
+    let mut outside_uses = false;
+    for &phi in [Some(iv), dst_iv_index.map(|j| func.blocks[header].params[j])].iter().flatten() {
+        for (bi, block) in func.blocks.iter().enumerate() {
+            if set.contains(&crate::ir::Block::from_usize(bi)) {
+                continue;
+            }
+            for &inst in &block.insts {
+                func.insts[inst].kind.for_each_operand(&mut |o| outside_uses |= o == phi);
+            }
+            if let Some(term) = &block.term {
+                term.for_each_operand(&mut |o| outside_uses |= o == phi);
+            }
+        }
+    }
     // Normalize to the continue condition `iv < bound` (Slt/Ult);
     // either arm may be the continue arm.
     let (pred, bound, exit_then) = match (pred, lhs == iv, rhs == iv, then_block == body, else_block == body) {
@@ -392,7 +532,8 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     // them later); affine analysis must see through them.
     let in_loop = |v: Value| matches!(value_block(func, v), Some(b) if set.contains(&b)) && !is_global_materialization(func, v);
     let src = affine_of_with_inv(func, src_addr, iv, in_loop);
-    let dst = affine_of_with_inv(func, dst_addr, iv, in_loop);
+    let dst_iv = dst_iv_index.map_or(iv, |j| func.blocks[header].params[j]);
+    let dst = affine_of_with_inv(func, dst_addr, dst_iv, in_loop);
     let src = src?;
     let dst = dst?;
     for aff in [&src, &dst] {
@@ -426,16 +567,26 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     // params (LICM-hoisted bases); resolve those through the entry
     // edges, whose arguments must all agree.
     let root_value = |aff: &Affine| aff.root_int.or(aff.root).expect("checked above");
-    let src_obj = root_object(func, header, &entries, root_value(&src))?;
-    let dst_obj = root_object(func, header, &entries, root_value(&dst))?;
-    match (src_obj, dst_obj) {
-        (Object::Known(_), Object::Known(_)) if src_obj.base_value() != dst_obj.base_value() => {}
-        _ => return None,
+    // Disjointness over allocation-site sets (see `root_bases`).
+    let (src_bases, dst_bases) = (root_bases(func, root_value(&src), realloc_externs), root_bases(func, root_value(&dst), realloc_externs));
+    let (Some(src_bases), Some(dst_bases)) = (&src_bases, &dst_bases) else {
+        return None;
+    };
+    let disjoint = bases_disjoint(src_bases, dst_bases);
+    if !disjoint {
+        return None;
+    }
+    // Phi final-value remapping (see `apply`) needs the single
+    // entry's computed final values to dominate every outside use.
+    if outside_uses && entries.len() != 1 {
+        return None;
     }
     Some(Plan {
         header,
         exit,
         iv_index,
+        dst_iv_index,
+        remap_outside: outside_uses,
         pred,
         bound,
         src,
@@ -461,12 +612,15 @@ fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
     // would not execute. No new parameterized blocks: the call
     // block per predecessor is parameterless, so later block
     // merging cannot strand arguments.
-    let map_args = |edge_args: &[Value], iv_replacement: Value| -> smallvec::SmallVec<[Value; 4]> {
+    let dst_iv = plan.dst_iv_index.map(|j| header_params[j]);
+    let map_args = |edge_args: &[Value], iv_replacement: Value, dst_replacement: Option<Value>| -> smallvec::SmallVec<[Value; 4]> {
         plan.exit_args
             .iter()
             .map(|&a| {
                 if a == iv {
                     iv_replacement
+                } else if Some(a) == dst_iv {
+                    dst_replacement.expect("cursor replacement supplied")
                 } else if let Some(j) = header_params.iter().position(|&p| p == a) {
                     edge_args[j]
                 } else {
@@ -494,9 +648,16 @@ fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
         let init64 = extend(func, init);
         let bound64 = extend(func, plan.bound);
         let len = push_inst(func, pred, InstKind::Sub(bound64, init64), Ty::int(64));
+        // Destination cursor: addresses and exits from its own init.
+        let dst_init = plan.dst_iv_index.map_or(init, |j| edge_args[j]);
+        let dst_init64 = extend(func, dst_init);
+        let dst_final = plan.dst_iv_index.map(|_| {
+            let trip = push_inst(func, pred, InstKind::Sub(plan.bound, init), iv_ty.clone());
+            push_inst(func, pred, InstKind::Add(dst_init, trip), iv_ty.clone())
+        });
         let dst_base = base_int_in_entry(func, pred, &header_params, &edge_args, &plan.dst);
         let src_base = base_int_in_entry(func, pred, &header_params, &edge_args, &plan.src);
-        let dst = affine_address(func, pred, dst_base, init64, plan.elem_size);
+        let dst = affine_address(func, pred, dst_base, dst_init64, plan.elem_size);
         let src = affine_address(func, pred, src_base, init64, plan.elem_size);
         let guard = push_inst(
             func,
@@ -508,6 +669,37 @@ fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
             },
             Ty::Bool,
         );
+        if plan.remap_outside {
+            // Phi final values for outside reads: bound/init+trip
+            // when the loop ran, the inits when it did not.
+            let iv_final = push_inst(
+                func,
+                pred,
+                InstKind::Select {
+                    cond: guard,
+                    then_val: plan.bound,
+                    else_val: init,
+                },
+                iv_ty.clone(),
+            );
+            let dst_final_sel = dst_final.map(|df| {
+                push_inst(
+                    func,
+                    pred,
+                    InstKind::Select {
+                        cond: guard,
+                        then_val: df,
+                        else_val: dst_init,
+                    },
+                    iv_ty.clone(),
+                )
+            });
+            let mut map: std::collections::HashMap<Value, Value> = [(iv, iv_final)].into_iter().collect();
+            if let (Some(p), Some(df)) = (dst_iv, dst_final_sel) {
+                map.insert(p, df);
+            }
+            func.remap_operands(&map);
+        }
 
         let do_call = func.push_block(vec![]);
         let ret_ty = Ty::ptr(Ty::int(8));
@@ -526,14 +718,14 @@ fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
         func.blocks[do_call].insts.push(call_inst);
         func.blocks[do_call].term = Some(Terminator::Br {
             dest: plan.exit,
-            args: map_args(&edge_args, plan.bound),
+            args: map_args(&edge_args, plan.bound, dst_final),
         });
         func.blocks[pred].term = Some(Terminator::CondBr {
             cond: guard,
             then_block: do_call,
             else_block: plan.exit,
             then_args: smallvec::smallvec![],
-            else_args: map_args(&edge_args, init),
+            else_args: map_args(&edge_args, init, Some(dst_init)),
         });
     }
 }
