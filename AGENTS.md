@@ -255,6 +255,16 @@ External suites (shell-driven, not cargo):
 - `tools/ctestsuite.bash` — c-testsuite (879 tests in `tests/single-exec/`),
   native x86-64 plus aarch64/riscv64 cross via `tools/zig-cc` + qemu-user.
   Current known failures tracked in `ctestsuite-failures.txt`.
+- `tools/kernel-test.bash [--arch=x86_64|arm64]` — build the tinyconfig
+  kernel with the native backend, boot it under QEMU to the freestanding
+  PID 1 in `tests/kernel/` (raw-syscall checks: write, getpid, uname,
+  open/read, pipe, mmap, brk, clock, fork/wait4, execve), and verify the
+  `KERNEL-TEST-OK` marker. Needs `qemu-system-x86`/`qemu-system-arm`.
+  The aarch64 leg is required in CI; x86_64 is tolerated until the x86
+  kernel exec path (broken on master) is fixed. Known anomaly left
+  unasserted: monotonic `tv_sec` from `ktime_get_ts64` is garbage
+  (its `wall_to_monotonic` copy reloads from the wrong stack slot)
+  while realtime and `tv_nsec` are sane.
 - `tests/cpp/run.sh` — EDG C++ end-to-end (~40 programs, output diffed
   against g++ when available; `xfail.txt`, XPASS detection).
 - `tools/torture.bash` / `tests/run-llvm-cxx.sh` — gcc-c-torture / LLVM
