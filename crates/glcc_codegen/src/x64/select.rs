@@ -902,6 +902,19 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1) as u64);
                 return true;
             }
+            // Constant scalar store as one `mov $imm, mem` (the
+            // imm32 form sign-extends, so 64-bit stores need the
+            // value in i32 range; narrower stores truncate by
+            // construction).
+            if let Some(imm) = crate::sel::const_int(mir, *val) {
+                let width = value_width(&ty);
+                let fits = width != Width::W64 || (i32::MIN as i64..=i32::MAX as i64).contains(&imm);
+                if fits && matches!(ty, glcc_mir::Ty::Int { .. } | glcc_mir::Ty::Ptr { .. } | glcc_mir::Ty::Bool) {
+                    let mem = sel.mem_of(mir, *addr);
+                    sel.emit(MInst::new(op_id(Op::MovIM), width, smallvec::smallvec![Operand::Mem(mem), Operand::Imm(imm)]));
+                    return true;
+                }
+            }
             // Scalar store through any address value.
             let v = sel.value_vreg(mir, *val);
             let mem = sel.mem_of(mir, *addr);

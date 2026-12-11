@@ -316,9 +316,11 @@ pub enum Op {
     /// with the 0x7fff... constant).
     AndPS,
     AndPD,
+    /// Store an immediate to memory: `mov $imm, (%addr)`.
+    MovIM,
 }
 
-pub const OP_COUNT: u32 = Op::AndPD as u32 + 1;
+pub const OP_COUNT: u32 = Op::MovIM as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -848,6 +850,7 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("sar.mi", vec![mem_slot(), imm(Constraint::ImmRange(0, u8::MAX as i64))]),                    // SarIM
         plain("andps", vec![vreg(true, Constraint::Reuse(1)), vreg(false, Constraint::Reg), mem_slot()]), // AndPS
         plain("andpd", vec![vreg(true, Constraint::Reuse(1)), vreg(false, Constraint::Reg), mem_slot()]), // AndPD
+        plain("mov.mi", vec![mem_slot(), imm(Constraint::ImmRange(i32::MIN as i64, i32::MAX as i64))]), // MovIM
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -2751,5 +2754,12 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             reg_slot: 0,
             rm_slot: 2,
         }, // AndPD
+        Enc::GrpI {
+            opc: 0xC7,
+            opc8: 0xC6,
+            digit: 0,
+            rm_slot: 0,
+            imm_slot: 1,
+        }, // MovIM
     ]
 });
