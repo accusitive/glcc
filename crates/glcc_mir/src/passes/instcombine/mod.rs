@@ -112,7 +112,12 @@ enum Plan {
     TruncSelect { cond: Value, then_bits: u128, else_bits: u128 },
     /// `sext`/`zext` of a select, rebuilt as a select of the extended
     /// arms at the wider width (constant arms fold during the rebuild).
-    ExtendSelect { cond: Value, then_val: Value, else_val: Value, signed: bool },
+    /// A select whose arms are both `sext`/`zext` of one narrower
+    /// type (or constants fitting it), rebuilt as the extension of
+    /// a narrow select: one extension instead of two, and the
+    /// narrow form the vectorizer's widening reductions strip.
+    SqueezeSelect { cond: Value, then_val: Value, else_val: Value, signed: bool, inner_ty: Ty },
+    SqueezeConstSelect { cond: Value, then_const: i128, else_const: i128, inner_ty: Ty },
     /// Compare `v` against zero (`Eq` when `equal`, otherwise `Ne`).
     CompareZero { value: Value, equal: bool },
     /// Signed division (or remainder when `remainder`) by a positive
@@ -329,14 +334,14 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
             let inner = def_inst(func, *a)?;
             match &func.insts[inner].kind {
                 InstKind::Zext(x) => Some(Plan::Inst(InstKind::Zext(*x))),
-                _ => extend_select_plan(func, *a, result_ty, false),
+                _ => None,
             }
         }
         InstKind::Sext(a) => {
             let inner = def_inst(func, *a)?;
             match &func.insts[inner].kind {
                 InstKind::Sext(x) => Some(Plan::Inst(InstKind::Sext(*x))),
-                _ => extend_select_plan(func, *a, result_ty, true),
+                _ => None,
             }
         }
         InstKind::Bitcast(a) => {
@@ -410,7 +415,9 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
             match int_const(func, *cond) {
                 Some((_, 0)) => Some(Plan::Value(*else_val)),
                 Some(_) => Some(Plan::Value(*then_val)),
-                None => select_bool_constant(func, result_ty, *cond, *then_val, *else_val).or_else(|| select_boolean_arm(func, *cond, *then_val, *else_val)),
+                None => select_bool_constant(func, result_ty, *cond, *then_val, *else_val)
+                    .or_else(|| select_boolean_arm(func, *cond, *then_val, *else_val))
+                    .or_else(|| squeeze_select_plan(func, result_ty, *cond, *then_val, *else_val)),
             }
         }
         InstKind::GetElementPtr { base, indices } => {
@@ -542,12 +549,17 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
             });
             Plan::Inst(InstKind::Select { cond, then_val, else_val })
         }
-        Plan::ExtendSelect { cond, then_val, else_val, signed } => {
-            let ty = func.values[result].ty.clone();
+        Plan::SqueezeSelect { cond, then_val, else_val, signed, inner_ty } => {
             let loc = func.insts[inst].loc;
-            let then_val = extend_arm(func, block, then_val, &ty, signed, loc, out);
-            let else_val = extend_arm(func, block, else_val, &ty, signed, loc, out);
-            Plan::Inst(InstKind::Select { cond, then_val, else_val })
+            let inner = push_temp(func, block, InstKind::Select { cond, then_val, else_val }, inner_ty, loc, out);
+            Plan::Inst(if signed { InstKind::Sext(inner) } else { InstKind::Zext(inner) })
+        }
+        Plan::SqueezeConstSelect { cond, then_const, else_const, inner_ty } => {
+            let loc = func.insts[inst].loc;
+            let then_val = push_int_const(func, &inner_ty, then_const);
+            let else_val = push_int_const(func, &inner_ty, else_const);
+            let inner = push_temp(func, block, InstKind::Select { cond, then_val, else_val }, inner_ty, loc, out);
+            Plan::Inst(InstKind::Sext(inner))
         }
         Plan::ShlBy(v, amount) => {
             let ty = func.values[result].ty.clone();
@@ -800,7 +812,8 @@ fn apply(func: &mut Function, block: Block, inst: Inst, result: Value, plan: Pla
             }
         }
         Plan::BoolNot(_)
-        | Plan::ExtendSelect { .. }
+        | Plan::SqueezeSelect { .. }
+        | Plan::SqueezeConstSelect { .. }
         | Plan::TruncSelect { .. }
         | Plan::ShlBy(..)
         | Plan::LshrBy(..)
@@ -892,34 +905,39 @@ fn plan_fptrunc_select(func: &Function, result_ty: &Ty, sel: Value) -> Option<Pl
     })
 }
 
-/// `sext`/`zext` of an integer select into a wider integer type:
-/// push the extension onto the arms so the select itself runs at the
-/// destination width (constant arms fold to wider constants).
-fn extend_select_plan(func: &Function, v: Value, result_ty: &Ty, signed: bool) -> Option<Plan> {
-    let inner = def_inst(func, v)?;
-    let InstKind::Select { cond, then_val, else_val } = func.insts[inner].kind else {
-        return None;
+/// A select over two extensions of one narrower integer type, or
+/// over two i64 constants that both fit in i32, rebuilt as the
+/// extension of the narrow select.
+fn squeeze_select_plan(func: &Function, result_ty: &Ty, cond: Value, then_val: Value, else_val: Value) -> Option<Plan> {
+    let result_bits = int_ty_bits(result_ty)?;
+    let extended = |v: Value| -> Option<(Value, bool)> {
+        let inst = def_inst(func, v)?;
+        match &func.insts[inst].kind {
+            InstKind::Sext(x) => Some((*x, true)),
+            InstKind::Zext(x) => Some((*x, false)),
+            _ => None,
+        }
     };
-    let src_bits = int_ty_bits(&func.values[v].ty)?;
-    let dst_bits = int_ty_bits(result_ty)?;
-    if dst_bits <= src_bits {
-        return None;
+    if let (Some((a, sa)), Some((b, sb))) = (extended(then_val), extended(else_val))
+        && sa == sb
+        && func.values[a].ty == func.values[b].ty
+    {
+        let inner_ty = func.values[a].ty.clone();
+        if int_ty_bits(&inner_ty)? < result_bits {
+            return Some(Plan::SqueezeSelect { cond, then_val: a, else_val: b, signed: sa, inner_ty });
+        }
     }
-    Some(Plan::ExtendSelect { cond, then_val, else_val, signed })
-}
-
-/// One arm of an [`Plan::ExtendSelect`] rebuild at the destination
-/// type: unchanged at width, folded when constant, extended otherwise.
-fn extend_arm(func: &mut Function, block: Block, v: Value, ty: &Ty, signed: bool, loc: Option<crate::debug::Location>, out: &mut Vec<Inst>) -> Value {
-    if func.values[v].ty == *ty {
-        return v;
+    // Constants that fit in i32: the narrow select plus one sext
+    // reconstructs the exact i64 arms.
+    if result_ty == &Ty::int(64) {
+        let (_, ta) = int_const(func, then_val)?;
+        let (_, tb) = int_const(func, else_val)?;
+        let fits = |c: i128| c >= i32::MIN as i128 && c <= i32::MAX as i128;
+        if fits(ta) && fits(tb) {
+            return Some(Plan::SqueezeConstSelect { cond, then_const: ta, else_const: tb, inner_ty: Ty::int(32) });
+        }
     }
-    if let Def::Const(Const::Int { bits, value }) = func.values[v].def {
-        let widened: i128 = if signed { wrap(bits, value) } else { ((value as u128) & mask(bits)) as i128 };
-        return push_int_const(func, ty, widened);
-    }
-    let kind = if signed { InstKind::Sext(v) } else { InstKind::Zext(v) };
-    push_temp(func, block, kind, ty.clone(), loc, out)
+    None
 }
 
 /// The `f32` bits an `f64` constant rounds to.
