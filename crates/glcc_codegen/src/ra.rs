@@ -36,6 +36,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         printer.function(f, isa);
         let _ = std::fs::write(&path, printer.finish());
     }
+    let pin_live = live_entry_pins(f, isa);
     let remats = rematerializable_values(f, isa);
     let out = {
         let ra = Adapter::new(f, isa, &remats);
@@ -486,7 +487,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     // argument moves (also plain MOVEs) are inserted, or a call that is
     // the entry block's first instruction would merge both sets.
     if let Some(first) = plans.get_mut(0) {
-        resolve_entry_pins(first, isa);
+        resolve_entry_pins(first, isa, &pin_live);
     }
     // Insert call-argument moves: each call's register arguments go
     // into their ABI registers immediately before the call, as one
@@ -747,12 +748,60 @@ fn resolve_parallel(pending: &mut Vec<(Reg, Reg)>, scratch_of: impl Fn(Reg) -> c
     moves
 }
 
+/// Liveness of each entry-block pin's destination vreg, in pin order:
+/// a pin is live when its vreg is read by some non-defining operand
+/// (or branch argument) anywhere in the function.
+fn live_entry_pins(f: &MFunction, isa: &'static dyn TargetIsa) -> Vec<bool> {
+    let Some(entry) = f.blocks.first() else { return Vec::new() };
+    let mut pins: Vec<VReg> = Vec::new();
+    for inst in &entry.insts {
+        if inst.op != OpId::MOVE {
+            break;
+        }
+        match (&inst.ops[0], &inst.ops[1]) {
+            (Operand::Reg(Reg::V(v)), Operand::Reg(Reg::P(_))) => pins.push(*v),
+            _ => break,
+        }
+    }
+    let mut used: std::collections::HashSet<VReg> = std::collections::HashSet::new();
+    for block in &f.blocks {
+        for inst in &block.insts {
+            let defs = def_operands(isa, inst);
+            for (i, op) in inst.ops.iter().enumerate() {
+                match op {
+                    Operand::Reg(Reg::V(v)) | Operand::FixedReg(Reg::V(v), _) => {
+                        if !defs.get(i).copied().unwrap_or(false) {
+                            used.insert(*v);
+                        }
+                    }
+                    Operand::Mem(m) => {
+                        for r in [m.base, m.index] {
+                            if let Some(Reg::V(v)) = r {
+                                used.insert(v);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(b) = &inst.branch {
+                for args in &b.args {
+                    for v in args {
+                        used.insert(*v);
+                    }
+                }
+            }
+        }
+    }
+    pins.iter().map(|v| used.contains(v)).collect()
+}
+
 /// The entry block's leading register-to-register MOVEs are the ABI
 /// parameter pins: one pin's destination may be another pin's source,
 /// so they must execute as the parallel move they semantically are.
 /// (Call-argument moves are inserted separately, one resolved set per
 /// call.)
-fn resolve_entry_pins(plan: &mut Vec<MInst>, isa: &'static dyn TargetIsa) {
+fn resolve_entry_pins(plan: &mut Vec<MInst>, isa: &'static dyn TargetIsa, pin_live: &[bool]) {
     let reginfo = isa.reginfo();
     let resolve_run = |pending: &mut Vec<(Reg, Reg)>| -> Vec<(Reg, Reg)> {
         resolve_parallel(pending, |src| {
@@ -778,14 +827,46 @@ fn resolve_entry_pins(plan: &mut Vec<MInst>, isa: &'static dyn TargetIsa) {
             _ => break,
         }
     }
-    // A self-move pin (parameter already in its home register) claims
-    // that register for the incoming ABI value. Another pin with the
-    // same destination is a dead parameter's pin (the allocator gave
-    // the dead range the same register): emitting it would clobber
-    // the live incoming value, so drop it. Self-moves themselves emit
-    // nothing.
-    let claimed: Vec<Reg> = raw.iter().filter_map(|(dst, src)| (*dst == *src).then_some(*dst)).collect();
-    let mut pending: Vec<(Reg, Reg)> = raw.iter().copied().filter(|(dst, src)| dst != src && !claimed.contains(dst)).collect();
+    // Several pins may share one destination register when all but
+    // one of their parameters are dead (the allocator gave the dead
+    // ranges the live one's register). Emitting a dead pin would
+    // clobber the live incoming value, so within each contested
+    // destination only the live parameter's pin survives; a live
+    // self-move emits nothing but still claims the register. Without
+    // liveness data, fall back to treating every self-move as the
+    // claim. Self-moves themselves emit nothing.
+    let mut keep = vec![true; raw.len()];
+    if pin_live.len() == raw.len() {
+        let mut groups: Vec<(Reg, Vec<usize>)> = Vec::new();
+        for (i, (dst, _)) in raw.iter().enumerate() {
+            match groups.iter_mut().find(|(d, _)| d == dst) {
+                Some((_, idxs)) => idxs.push(i),
+                None => groups.push((*dst, vec![i])),
+            }
+        }
+        for (_, idxs) in &groups {
+            if idxs.len() > 1 {
+                let live = idxs.iter().copied().find(|&i| pin_live[i]);
+                for &i in idxs {
+                    keep[i] = Some(i) == live;
+                }
+            }
+        }
+    } else {
+        let claimed: Vec<Reg> = raw.iter().filter_map(|(dst, src)| (*dst == *src).then_some(*dst)).collect();
+        for (i, (dst, src)) in raw.iter().enumerate() {
+            if dst != src && claimed.contains(dst) {
+                keep[i] = false;
+            }
+        }
+    }
+    let mut pending: Vec<(Reg, Reg)> = raw
+        .iter()
+        .copied()
+        .zip(keep.iter())
+        .filter(|((dst, src), keep)| **keep && dst != src)
+        .map(|(mv, _)| mv)
+        .collect();
     if pending.len() >= 2 || pending.len() != raw.len() {
         let encoded: Vec<MInst> = resolve_run(&mut pending)
             .into_iter()
@@ -1648,7 +1729,7 @@ mod parallel_move_tests {
         // (self-move), and the third in rdi: the dead pin must not
         // clobber the live rsi value.
         let mut plan = vec![mov(6, 7), mov(6, 6), mov(7, 2)];
-        resolve_entry_pins(&mut plan, &crate::x64::X64_ISA);
+        resolve_entry_pins(&mut plan, &crate::x64::X64_ISA, &[false, true, true]);
         let mut state = [0u8; 16];
         state[7] = 10; // rdi: dead first parameter
         state[6] = 20; // rsi: live second parameter
@@ -1661,6 +1742,28 @@ mod parallel_move_tests {
         }
         assert_eq!(state[6], 20, "live parameter in rsi clobbered: {plan:?}");
         assert_eq!(state[7], 30, "third parameter not pinned into rdi: {plan:?}");
+    }
+
+    #[test]
+    fn entry_pins_dead_self_move_does_not_claim_register() {
+        use crate::machine::{MInst, Operand, Width};
+        let mov = |dst: u8, src: u8| MInst::new(OpId::MOVE, Width::W64, smallvec::smallvec![Operand::Reg(preg(dst)), Operand::Reg(preg(src))]);
+        // The mirror image: the dead first parameter took the live
+        // second parameter's home register as a self-move, and the
+        // live pin moves rsi into rax. Dropping the live pin (the old
+        // self-move-claims rule) returned the dead first parameter.
+        let mut plan = vec![mov(0, 0), mov(0, 6)];
+        resolve_entry_pins(&mut plan, &crate::x64::X64_ISA, &[false, true]);
+        let mut state = [0u8; 16];
+        state[0] = 10; // rax: dead first parameter
+        state[6] = 20; // rsi: live second parameter
+        for inst in &plan {
+            let (Operand::Reg(Reg::P(d)), Operand::Reg(Reg::P(s))) = (&inst.ops[0], &inst.ops[1]) else {
+                continue;
+            };
+            state[d.hw as usize] = state[s.hw as usize];
+        }
+        assert_eq!(state[0], 20, "live parameter not pinned into rax: {plan:?}");
     }
 
     #[test]
