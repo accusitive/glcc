@@ -257,6 +257,16 @@ pub enum RelocKind {
     RvTlsGotHi20,
     /// RISC-V `auipc`+`jalr` call pair (`R_RISCV_CALL_PLT`, 8 bytes).
     RvCallPlt,
+    /// RISC-V `jal` imm21 field (`R_RISCV_JAL`).
+    RvJal,
+    /// RISC-V conditional branch imm13 field (`R_RISCV_BRANCH`).
+    RvBranch,
+    /// RISC-V `lui` hi20 of an absolute address (`R_RISCV_HI20`).
+    RvHi20,
+    /// RISC-V low-12 of an absolute address in an I-type (`R_RISCV_LO12_I`).
+    RvLo12I,
+    /// RISC-V low-12 of an absolute address in an S-type (`R_RISCV_LO12_S`).
+    RvLo12S,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

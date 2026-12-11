@@ -2558,6 +2558,607 @@ pub fn blob_aarch64(
     assemble_aarch64(&text)
 }
 
+// ---------------------------------------------------------------------------
+// RISC-V inline asm
+// ---------------------------------------------------------------------------
+
+/// RISC-V GPR name for a preg (psABI spelling; glasm's parser accepts
+/// both ABI names and x-numbers).
+fn rv64_reg_name(preg: PReg) -> String {
+    const NAMES: [&str; 32] = [
+        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3", "s4",
+        "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6",
+    ];
+    match preg.class {
+        crate::machine::RegClass::Gpr => NAMES[preg.hw as usize].to_string(),
+        crate::machine::RegClass::Vec => format!("f{}", preg.hw),
+        _ => panic!("glcc native backend: asm register operand is not a general-purpose register"),
+    }
+}
+
+fn rv64_freg_by_name(name: &str) -> Option<PReg> {
+    // fa0-fa7 = f10-f17, ft0-ft11 = f0-f7/f28-f31, fs0-fs11 = f8/f9/f18-f27.
+    let digits = |s: &str| -> Option<u8> {
+        if s.is_empty() || !s.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok()
+    };
+    if let Some(rest) = name.strip_prefix("fa") {
+        return digits(rest).filter(|n| *n < 8).map(|n| PReg::vec(10 + n));
+    }
+    if let Some(rest) = name.strip_prefix("ft") {
+        return digits(rest).and_then(|n| match n {
+            0..=7 => Some(PReg::vec(n)),
+            8..=11 => Some(PReg::vec(20 + n)),
+            _ => None,
+        });
+    }
+    if let Some(rest) = name.strip_prefix("fs") {
+        return digits(rest).and_then(|n| match n {
+            0 | 1 => Some(PReg::vec(8 + n)),
+            2..=11 => Some(PReg::vec(16 + n)),
+            _ => None,
+        });
+    }
+    if let Some(rest) = name.strip_prefix('f') {
+        return digits(rest).filter(|n| *n < 32).map(PReg::vec);
+    }
+    None
+}
+
+fn rv64_reg_by_name(name: &str) -> Option<PReg> {
+    glasm::riscv::gpr(name).map(PReg::gpr).or_else(|| rv64_freg_by_name(name))
+}
+
+fn rv64_allocatable(preg: PReg) -> bool {
+    crate::riscv64::tables::REGINFO.info(preg).allocatable
+}
+
+struct RvConstraint {
+    kind: Kind,
+    pin: Option<PReg>,
+    tie: Option<u32>,
+    inout: bool,
+    early: bool,
+    reg_alt: bool,
+    mem_alt: bool,
+    /// Immediate class: 1=`I` (imm12), 2=`J` (zero), 3=`K` (0..31),
+    /// 4=`L` (lui-style multiple of 4096); `None` is a plain `i`.
+    imm_tag: Option<i8>,
+}
+
+fn parse_constraint_rv_checked(constraint: &str) -> Result<RvConstraint, String> {
+    let mut rest = constraint;
+    let mut inout = false;
+    let mut early = false;
+    loop {
+        if let Some(r) = rest.strip_prefix('=') {
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('+') {
+            inout = true;
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('&') {
+            early = true;
+            rest = r;
+        } else {
+            break;
+        }
+    }
+    if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+        return Ok(RvConstraint {
+            kind: Kind::Reg,
+            pin: None,
+            tie: rest.parse().ok(),
+            inout,
+            early,
+            reg_alt: true,
+            mem_alt: false,
+            imm_tag: None,
+        });
+    }
+    if let Some(preg) = rv64_reg_by_name(rest).filter(|preg| preg.class == crate::machine::RegClass::Gpr && preg.hw != 0 && preg.hw != 2) {
+        return Ok(RvConstraint {
+            kind: Kind::Reg,
+            pin: Some(preg),
+            tie: None,
+            inout,
+            early,
+            reg_alt: true,
+            mem_alt: false,
+            imm_tag: None,
+        });
+    }
+    let mut kind: Option<Kind> = None;
+    let mut reg_alt = false;
+    let mut mem_alt = false;
+    let mut imm_tag: Option<i8> = None;
+    for letter in rest.chars() {
+        match letter {
+            'r' => {
+                reg_alt = true;
+                kind = Some(Kind::Reg);
+            }
+            'm' | 'A' | 'o' => {
+                mem_alt = true;
+                kind = Some(Kind::Mem);
+            }
+            'I' => {
+                imm_tag = Some(1);
+                kind = Some(Kind::Imm);
+            }
+            'J' => {
+                imm_tag = Some(2);
+                kind = Some(Kind::Imm);
+            }
+            'K' => {
+                imm_tag = Some(3);
+                kind = Some(Kind::Imm);
+            }
+            'L' => {
+                imm_tag = Some(4);
+                kind = Some(Kind::Imm);
+            }
+            'i' => {
+                kind = Some(Kind::Imm);
+            }
+            'f' | 'D' | 'v' => {
+                return Err(format!("floating-point/vector asm constraints are not supported on riscv64 ({letter})"));
+            }
+            other => return Err(format!("unknown riscv64 asm constraint letter `{other}`")),
+        }
+    }
+    let Some(kind) = kind else {
+        return Err("empty riscv64 asm constraint".into());
+    };
+    Ok(RvConstraint {
+        kind,
+        pin: None,
+        tie: None,
+        inout,
+        early,
+        reg_alt,
+        mem_alt,
+        imm_tag,
+    })
+}
+
+fn parse_constraint_rv(constraint: &str) -> RvConstraint {
+    parse_constraint_rv_checked(constraint).unwrap_or_else(|reason| panic!("glcc native backend: {reason} in constraint {constraint:?}"))
+}
+
+fn rv64_imm_ok(tag: Option<i8>, value: i64) -> bool {
+    match tag {
+        Some(1) => (-2048..=2047).contains(&value),
+        Some(2) => value == 0,
+        Some(3) => (0..=31).contains(&value),
+        Some(4) => value % 4096 == 0 && (-0x8000_0000..=0x7fff_ffff).contains(&value),
+        _ => true,
+    }
+}
+
+fn parse_clobber_rv(clobber: &str) -> Option<PReg> {
+    let name = clobber.strip_prefix('%').unwrap_or(clobber);
+    match name {
+        "memory" | "cc" => None,
+        "sp" => panic!("glcc native backend: clobbering the stack pointer is not supported"),
+        _ => rv64_reg_by_name(name).filter(|preg| rv64_allocatable(*preg)),
+    }
+}
+
+fn mentioned_regs_rv(template: &str) -> Vec<PReg> {
+    let instructions: String = template
+        .lines()
+        .map(|line| if line.trim_start().starts_with('.') { "" } else { line })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut literal = String::with_capacity(instructions.len());
+    let mut chars = instructions.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            literal.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('%') => {
+                chars.next();
+            }
+            Some('[') => {
+                for c in chars.by_ref() {
+                    if c == ']' {
+                        break;
+                    }
+                }
+            }
+            Some('l') => {
+                chars.next();
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c == ']' {
+                            break;
+                        }
+                    }
+                } else {
+                    while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                        chars.next();
+                    }
+                }
+            }
+            _ => {
+                while chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    chars.next();
+                }
+                while chars.peek().is_some_and(|c| c.is_ascii_digit()) {
+                    chars.next();
+                }
+            }
+        }
+        literal.push(' ');
+    }
+    let mut found = Vec::new();
+    for hw in 0..32u8 {
+        let preg = PReg::gpr(hw);
+        if rv64_allocatable(preg) && (mentions_token(&literal, &format!("x{hw}")) || mentions_token(&literal, rv64_reg_name(preg).as_str())) && !found.contains(&preg) {
+            found.push(preg);
+        }
+    }
+    for hw in 0..32u8 {
+        let preg = PReg::vec(hw);
+        if rv64_allocatable(preg) && mentions_token(&literal, &format!("f{hw}")) && !found.contains(&preg) {
+            found.push(preg);
+        }
+    }
+    found
+}
+
+/// Plan one asm block for the RISC-V native backend. Panics loudly
+/// on shapes the backend cannot honor, mirroring the AArch64 planner.
+pub fn plan_riscv64(block: &mir::AsmBlock, func: &mir::Function, module: &mir::Module) -> AsmPlan {
+    let outputs = block.outputs as usize;
+    let mut slots: Vec<AsmSlot> = Vec::with_capacity(block.operands.len());
+
+    for (i, operand) in block.operands.iter().enumerate() {
+        let constraint_text = if operand.constraint.starts_with('[') && operand.constraint.ends_with(']') {
+            let name = &operand.constraint[1..operand.constraint.len() - 1];
+            let target = block
+                .operands
+                .iter()
+                .position(|op| op.name.as_deref() == Some(name))
+                .unwrap_or_else(|| panic!("glcc native backend: asm constraint names unknown operand [{name}]"));
+            target.to_string()
+        } else {
+            operand.constraint.clone()
+        };
+        let constraint = parse_constraint_rv(&constraint_text);
+        let is_output = i < outputs;
+        if is_output && constraint.tie.is_some() {
+            panic!("glcc native backend: asm output cannot be a matching constraint");
+        }
+        if is_output && constraint.kind == Kind::Imm {
+            panic!("glcc native backend: asm output cannot be an immediate");
+        }
+        if !is_output && let Some(tie) = constraint.tie {
+            let target = tie as usize;
+            if target >= outputs {
+                panic!("glcc native backend: asm operand number out of range");
+            }
+            let target_slot = &slots[target];
+            slots.push(AsmSlot {
+                kind: target_slot.kind.clone(),
+                width: target_slot.width,
+                is_use: false,
+                is_def: false,
+                early: false,
+                pin: target_slot.pin,
+                class: target_slot.class,
+                rides: Some(target),
+                name: operand.name.clone(),
+            });
+            continue;
+        }
+        let size = ty_size(&operand.ty);
+        let mut kind = constraint.kind;
+        let mut imm = None;
+        let mut sym_imm = None;
+        match kind {
+            Kind::Imm if is_int_const(func, operand.value) => {
+                let value = const_int(func, operand.value);
+                if rv64_imm_ok(constraint.imm_tag, value) || !constraint.reg_alt {
+                    imm = Some(value);
+                } else {
+                    kind = Kind::Reg;
+                }
+            }
+            Kind::Imm if constraint.reg_alt => kind = Kind::Reg,
+            Kind::Imm if constraint.mem_alt => kind = Kind::Mem,
+            Kind::Imm => match sym_imm_of(module, func, operand.value) {
+                Some((None, v)) => imm = Some(i64::try_from(v).unwrap_or_else(|_| panic!("glcc native backend: asm immediate operand does not fit in 64 bits"))),
+                Some((Some(sym), addend)) => {
+                    let addend = i64::try_from(addend).unwrap_or_else(|_| panic!("glcc native backend: asm symbol offset does not fit in 64 bits"));
+                    sym_imm = Some(AsmSlotKind::SymImm { sym, addend });
+                }
+                None => panic!(
+                    "glcc native backend: asm operand constraint requires an integer constant in {} (operand {i}, constraint {:?}, value {:?})
+TEMPLATE:
+{}",
+                    func.name, operand.constraint, operand.value, block.template
+                ),
+            },
+            _ => {}
+        }
+        if kind == Kind::Reg {
+            if size > 8 || matches!(operand.ty, mir::Ty::Array { .. } | mir::Ty::Struct { .. } | mir::Ty::Vector { .. } | mir::Ty::Float(_)) {
+                panic!("glcc native backend: asm register operand is wider than a register");
+            }
+        }
+        let tied_by_input = is_output && block.operands.iter().skip(outputs).any(|op| op.tie == Some(i as u32));
+        let (is_use, is_def) = match kind {
+            Kind::Mem => (true, false),
+            _ => (!is_output || constraint.inout || tied_by_input, is_output),
+        };
+        let (slot_kind, is_use, is_def) = if is_sp_placeholder_operand(module, func, operand.value) {
+            (AsmSlotKind::Imm(0), false, false)
+        } else {
+            (
+                match kind {
+                    Kind::Reg => AsmSlotKind::Reg,
+                    Kind::Mem => AsmSlotKind::Mem,
+                    Kind::Imm => sym_imm.unwrap_or_else(|| AsmSlotKind::Imm(imm.expect("immediate operand without a value"))),
+                },
+                is_use,
+                is_def,
+            )
+        };
+        slots.push(AsmSlot {
+            kind: slot_kind,
+            width: width_of(size),
+            class: crate::machine::RegClass::Gpr,
+            is_use,
+            is_def,
+            early: is_output && constraint.early,
+            pin: constraint.pin,
+            rides: None,
+            name: operand.name.clone(),
+        });
+    }
+
+    let mut clobbers: Vec<PReg> = Vec::new();
+    for clobber in &block.clobbers {
+        if let Some(preg) = parse_clobber_rv(clobber)
+            && !clobbers.contains(&preg)
+        {
+            clobbers.push(preg);
+        }
+    }
+
+    let explicit_pins: Vec<PReg> = slots.iter().filter_map(|slot| slot.pin).collect();
+    for preg in mentioned_regs_rv(&block.template) {
+        if !clobbers.contains(&preg) && !explicit_pins.contains(&preg) {
+            clobbers.push(preg);
+        }
+    }
+
+    for pin in &explicit_pins {
+        if clobbers.contains(pin) {
+            panic!("glcc native backend: asm constraint names the clobbered register {}", rv64_reg_name(*pin));
+        }
+    }
+
+    if !block.labels.is_empty() {
+        slots.push(AsmSlot {
+            kind: AsmSlotKind::Sel,
+            width: Width::W32,
+            class: crate::machine::RegClass::Gpr,
+            is_use: false,
+            is_def: true,
+            early: false,
+            pin: None,
+            rides: None,
+            name: None,
+        });
+    }
+
+    AsmPlan { slots, clobbers }
+}
+
+/// Render the template for RISC-V: `%%`, `%N` on registers (psABI
+/// names), `%cN`/`%nN`/`%aN` on immediates, `%[name]`, `%l[name]`,
+/// and `%=`. Memory operands render `0(reg)`.
+pub fn render_riscv64(template: &str, cx: &RenderCx) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            Some('%') => {
+                chars.next();
+                out.push('%');
+            }
+            Some('=') => {
+                chars.next();
+                out.push_str(&cx.unique.to_string());
+            }
+            Some('l') => {
+                chars.next();
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    let name = bracket_name(&mut chars);
+                    let Some(index) = cx.labels.iter().position(|label| *label == name) else {
+                        panic!("glcc native backend: asm template references unknown label [{name}]");
+                    };
+                    out.push_str(&format!(".Lasm{}_{index}", cx.unique));
+                } else {
+                    let mut digits = String::new();
+                    while let Some(c) = chars.peek() {
+                        if c.is_ascii_digit() {
+                            digits.push(*c);
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                    let Ok(number) = digits.parse::<usize>() else {
+                        panic!(
+                            "expected label number or '[' after %l in asm template
+TEMPLATE:
+{}",
+                            template
+                        );
+                    };
+                    let operands = cx.slots.len() - usize::from(matches!(cx.slots.last(), Some(AsmSlot { kind: AsmSlotKind::Sel, .. })));
+                    let Some(index) = number.checked_sub(operands).filter(|index| *index < cx.labels.len()) else {
+                        panic!("glcc native backend: asm template references unknown label %l{number}");
+                    };
+                    out.push_str(&format!(".Lasm{}_{index}", cx.unique));
+                }
+            }
+            Some('[') => {
+                chars.next();
+                let name = bracket_name(&mut chars);
+                let index = named_slot(cx, &name);
+                out.push_str(&expand_riscv64(cx, index, None));
+            }
+            _ => {
+                let modifier = match chars.peek() {
+                    Some(c) if c.is_ascii_alphabetic() => {
+                        let c = *c;
+                        chars.next();
+                        Some(c)
+                    }
+                    _ => None,
+                };
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    let name = bracket_name(&mut chars);
+                    let index = named_slot(cx, &name);
+                    out.push_str(&expand_riscv64(cx, index, modifier));
+                    continue;
+                }
+                let mut digits = String::new();
+                while let Some(c) = chars.peek() {
+                    if c.is_ascii_digit() {
+                        digits.push(*c);
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                let Ok(index) = digits.parse::<usize>() else {
+                    panic!(
+                        "bad `%` sequence in asm template: %{}{modifier:?}
+TEMPLATE:
+{}",
+                        digits, template
+                    );
+                };
+                if index >= cx.slots.len() {
+                    panic!("glcc native backend: asm template references operand {index} which does not exist");
+                }
+                out.push_str(&expand_riscv64(cx, index, modifier));
+            }
+        }
+    }
+    out
+}
+
+fn expand_riscv64(cx: &RenderCx, index: usize, modifier: Option<char>) -> String {
+    let slot = &cx.slots[index];
+    match &slot.kind {
+        AsmSlotKind::Imm(value) => match modifier {
+            Some('n') => format!("{}", -value),
+            Some('c' | 'a' | 'w' | 'x' | 'p') | None => format!("{value}"),
+            Some(other) => panic!("unsupported asm modifier %{other} on an immediate"),
+        },
+        AsmSlotKind::SymImm { sym, addend } => {
+            let text = if *addend == 0 { sym.clone() } else { format!("{sym}{addend:+}") };
+            match modifier {
+                Some('a' | 'c' | 'p' | 'w' | 'x') | None => text,
+                Some(other) => panic!("unsupported asm modifier %{other} on a symbol immediate"),
+            }
+        }
+        AsmSlotKind::Mem => {
+            let preg = (cx.preg_of)(index);
+            match modifier {
+                None | Some('x' | 'w') => format!("0({})", rv64_reg_name(preg)),
+                // `%a` prints the address: for a memory operand the
+                // template wants the bare base register.
+                Some('a') => rv64_reg_name(preg),
+                Some(other) => panic!("unsupported asm modifier %{other} on a memory operand"),
+            }
+        }
+        AsmSlotKind::Reg => {
+            let preg = (cx.preg_of)(index);
+            match modifier {
+                None | Some('x' | 'w' | 'a') => rv64_reg_name(preg),
+                Some(other) => panic!("unsupported asm modifier %{other} on a register operand"),
+            }
+        }
+        AsmSlotKind::Sel => panic!("glcc native backend: the asm goto selector is not a numbered operand"),
+    }
+}
+
+/// Assemble RISC-V text into `.text` bytes plus fragment relocs and
+/// side sections (the caller resolves relocation names).
+pub fn assemble_riscv64(text: &str) -> Result<FragmentAssembly, String> {
+    assemble_fragment(text, GArch::Riscv64)
+}
+
+/// The complete assembled blob for one RISC-V block: rendered
+/// template plus, for `asm goto`, the per-label selector stubs
+/// (defined before the template, so execution falls into no stub)
+/// and the fallthrough clear.
+pub fn blob_riscv64(
+    template: &str,
+    slots: &[AsmSlot],
+    labels: &[String],
+    is_basic: bool,
+    is_goto: bool,
+    unique: u32,
+    preg_of: &dyn Fn(usize) -> PReg,
+) -> Result<FragmentAssembly, String> {
+    let cx = RenderCx { slots, preg_of, labels, unique };
+    let selector = if is_goto {
+        let slot = slots
+            .iter()
+            .position(|slot| matches!(slot.kind, AsmSlotKind::Sel))
+            .expect("goto block without a selector slot");
+        Some(rv64_reg_name((cx.preg_of)(slot)))
+    } else {
+        None
+    };
+    let mut text = String::new();
+    if let Some(sel) = &selector {
+        text.push_str(&format!("\tj .Lasm{unique}_entry\n"));
+        for i in 0..labels.len() {
+            text.push_str(&format!(".Lasm{unique}_{i}:\n\tli {sel}, {}\n\tj .Lasm{unique}_merge\n", i + 1));
+        }
+        text.push_str(&format!(".Lasm{unique}_entry:\n"));
+    }
+    if is_basic {
+        text.push_str(template);
+    } else {
+        text.push_str(&render_riscv64(template, &cx));
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    if let Some(sel) = &selector {
+        text.push_str(&format!("\tli {sel}, 0\n.Lasm{unique}_merge:\n"));
+    }
+    if let Some(path) = std::env::var_os("GLCC_ASM_TEXT_DUMP") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "--- asm {unique} ---\n{text}");
+        }
+    }
+    assemble_riscv64(&text)
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;

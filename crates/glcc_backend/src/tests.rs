@@ -233,7 +233,7 @@ mod native_adapter {
         // Both Win64 toolchain flavors share the codegen; only the C++
         // EH personality differs (see `rejects_msvc_cxx_eh`).
         assert!(backend.supports(&Target::WINDOWS_X86_64));
-        assert!(!backend.supports(&Target::RISCV64));
+        assert!(backend.supports(&Target::RISCV64));
     }
 
     #[test]
@@ -286,10 +286,11 @@ mod native_adapter {
     }
 
     #[test]
-    fn rejects_unsupported_targets() {
-        let module = trivial_module();
-        let error = NativeBackend.emit(&module, &EmitOptions::new(Target::RISCV64)).expect_err("RISC-V is unsupported");
-        assert!(error.contains("target"), "{error}");
+    fn emits_elf_object_for_riscv64() {
+        let emitted = NativeBackend.emit(&trivial_module(), &EmitOptions::new(Target::RISCV64)).expect("native riscv64 emit");
+        assert!(elf_object(&emitted), "expected an ELF image");
+        // EF_RISCV_RVC | EF_RISCV_FLOAT_ABI_DOUBLE.
+        assert_eq!(u32::from_le_bytes(emitted.object[48..52].try_into().unwrap()) & 0x7, 0x5);
     }
 
     #[test]

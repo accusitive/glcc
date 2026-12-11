@@ -799,13 +799,40 @@ fn resolve_function_refs(
                 (target_sect, base + *label + req.addend)
             };
             let field_va = (func_start + *field_off) as i64 + pair_adjust(isa, req.sym.reloc);
+            // RISC-V %pcrel_lo against a fragment-local label: name
+            // the paired auipc with a local label symbol (bfd rejects
+            // section-symbol lo relocs with an addend).
+            let (lo_label, addend) = if req.sym.reloc == RelocKind::RvPcrelLo12I {
+                let label = asm.symbols.len();
+                asm.symbols.push(Symbol {
+                    name: format!(".Lpcrel{label}"),
+                    defined: true,
+                    seen: true,
+                    extern_: false,
+                    global: false,
+                    weak: false,
+                    vis: 0,
+                    common: None,
+                    tls: false,
+                    sect: Some(target_sect),
+                    value: field_va - 4,
+                    alias_of: None,
+                });
+                (Some(label), 0)
+            } else {
+                (None, addend)
+            };
+            let target = |label: &Option<usize>| match label {
+                Some(idx) => RelocTarget::Symbol(*idx),
+                None => RelocTarget::Section(target_sect),
+            };
             tb.out_relocs.push(Reloc {
                 section: func_sect,
                 offset: field_va,
                 size,
                 pcrel,
                 addend,
-                target: RelocTarget::Section(target_sect),
+                target: target(&lo_label),
                 r_type,
                 elf_type: 0,
             });
@@ -819,7 +846,7 @@ fn resolve_function_refs(
                     size,
                     pcrel,
                     addend,
-                    target: RelocTarget::Section(target_sect),
+                    target: target(&lo_label),
                     r_type,
                     elf_type: 0,
                 },

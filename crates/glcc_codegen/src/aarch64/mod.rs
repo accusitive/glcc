@@ -217,7 +217,7 @@ impl TargetIsa for A64 {
             K::A64Ldst64Lo12 => (object::elf::R_AARCH64_LDST64_ABS_LO12_NC.0, false, 4),
             K::Abs64 => (object::elf::R_AARCH64_ABS64.0, false, 8),
             K::Abs32 => (object::elf::R_AARCH64_ABS32.0, false, 4),
-            K::PpcAddrHi | K::PpcAddrLo | K::PpcTocHa | K::PpcTocLo | K::PpcTocLoDs | K::PpcToc | K::PpcGotHa | K::PpcGotLo | K::PpcGotLoDs | K::PpcGot | K::PpcGotDs | K::RvPcrelHi20 | K::RvPcrelLo12I | K::RvGotHi20 | K::RvTlsGotHi20 | K::RvCallPlt => {
+            K::PpcAddrHi | K::PpcAddrLo | K::PpcTocHa | K::PpcTocLo | K::PpcTocLoDs | K::PpcToc | K::PpcGotHa | K::PpcGotLo | K::PpcGotLoDs | K::PpcGot | K::PpcGotDs | K::RvPcrelHi20 | K::RvPcrelLo12I | K::RvGotHi20 | K::RvTlsGotHi20 | K::RvCallPlt | K::RvJal | K::RvBranch | K::RvHi20 | K::RvLo12I | K::RvLo12S => {
                 unreachable!("PowerPC relocation on aarch64")
             }
             K::Abs32S | K::Abs32NB => panic!("glcc native backend: aarch64 has no sign-extended or image-relative 32-bit absolute relocation"),
