@@ -467,7 +467,11 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                     return true;
                 }
             };
-            sel.emit(MInst::new(op_id(op), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            // Integer-to-integer moves use the result width (a
+            // 32-bit move zero-extends and is a byte shorter);
+            // the GPR/XMM bit moves are always 64-bit.
+            let width = if op == Op::MovRR { result_width(mir, inst) } else { Width::W64 };
+            sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
             true
         }
         InstKind::Memcpy { dst, src, len } => {

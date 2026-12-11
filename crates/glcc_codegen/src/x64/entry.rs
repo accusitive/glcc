@@ -168,6 +168,9 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             }
             ParamLoc::Reg(preg) => {
                 let vr = sel.value_vreg(mir, p);
+                // Pins stay 64-bit wide: narrower pins would break
+                // copy forwarding into the (64-bit) call-arg uses
+                // and defeat entry coalescing.
                 sel.emit(MInst::new(
                     OpId::MOVE,
                     Width::W64,
