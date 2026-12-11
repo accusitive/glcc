@@ -245,6 +245,18 @@ pub enum RelocKind {
     PpcGot,
     /// PowerPC64 `sym@got` in a DS-form instruction.
     PpcGotDs,
+    /// RISC-V `auipc rd, %pcrel_hi(sym)`: ((S+A)-P) hi20 field.
+    RvPcrelHi20,
+    /// RISC-V `%pcrel_lo` 12-bit field of the addi/ld paired with the
+    /// auipc at `field - 4` (the object layer rewrites the target to
+    /// the text section with that addend so the linker pairs them).
+    RvPcrelLo12I,
+    /// RISC-V GOT entry hi20 (`auipc rd, %got_hi20(sym)`).
+    RvGotHi20,
+    /// RISC-V initial-exec TLS GOT hi20.
+    RvTlsGotHi20,
+    /// RISC-V `auipc`+`jalr` call pair (`R_RISCV_CALL_PLT`, 8 bytes).
+    RvCallPlt,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]

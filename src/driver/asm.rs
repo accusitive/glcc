@@ -39,6 +39,7 @@ pub(crate) fn integrated_as_arch(target: Target) -> Option<glasm::Arch> {
     match target.arch {
         Arch::X86_64 => Some(glasm::Arch::X86_64),
         Arch::Aarch64 => Some(glasm::Arch::Aarch64),
+        Arch::Riscv64 => Some(glasm::Arch::Riscv64),
         Arch::Ppc64 => Some(match target.os {
             Os::Ps3 => glasm::Arch::Ppc64Ps3,
             Os::Xenon => glasm::Arch::Ppc64Xenon,

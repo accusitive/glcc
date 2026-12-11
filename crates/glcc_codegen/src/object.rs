@@ -73,6 +73,7 @@ fn pad_nops(data: &mut Vec<u8>, isa: &'static dyn TargetIsa, align: usize) {
         "x86_64" => &[0x90],
         "aarch64" => &[0x1f, 0x20, 0x03, 0xd5],
         "ppc64" => &[0x60, 0, 0, 0],
+        "riscv64" => &[0x13, 0x00, 0x00, 0x00], // nop (addi zero, zero, 0)
         other => panic!("pad_nops: no NOP pattern for target `{other}`; add one when adding the target"),
     };
     debug_assert_eq!(data.len() % pat.len(), 0, "fixed-width target lengths stay pattern-aligned");
@@ -829,7 +830,7 @@ fn resolve_function_refs(
         // the local-entry code symbol `.<name>` directly (the PS3
         // linker does not retarget through `.opd`), while
         // address-taking fields keep the descriptor symbol.
-        let branch_field = matches!(req.sym.reloc, RelocKind::PcRel32 | RelocKind::Plt32 | RelocKind::Call26);
+        let branch_field = matches!(req.sym.reloc, RelocKind::PcRel32 | RelocKind::Plt32 | RelocKind::Call26 | RelocKind::RvCallPlt);
         let code_ref = branch_field && isa.function_descriptors();
         let sym = match &req.sym.target {
             SymTarget::Named(name) => {
@@ -883,13 +884,36 @@ fn resolve_function_refs(
         };
         let (r_type, pcrel, size) = isa.reloc(req.sym.reloc);
         let field_va = (func_start + *field_off) as i64 + pair_adjust(isa, req.sym.reloc);
+        // RISC-V %pcrel_lo fields name the paired auipc through a
+        // local label at its address (bfd rejects section-symbol
+        // lo relocs with an addend; GNU as uses an internal label).
+        let (target, addend) = if req.sym.reloc == RelocKind::RvPcrelLo12I {
+            let label = asm.symbols.len();
+            asm.symbols.push(Symbol {
+                name: format!(".Lpcrel{label}"),
+                defined: true,
+                seen: true,
+                extern_: false,
+                global: false,
+                weak: false,
+                vis: 0,
+                common: None,
+                tls: false,
+                sect: Some(func_sect),
+                value: field_va - 4,
+                alias_of: None,
+            });
+            (RelocTarget::Symbol(label), 0)
+        } else {
+            (RelocTarget::Symbol(sym), req.addend)
+        };
         tb.out_relocs.push(Reloc {
             section: func_sect,
             offset: field_va,
             size,
             pcrel,
-            addend: req.addend,
-            target: RelocTarget::Symbol(sym),
+            addend,
+            target,
             r_type,
             elf_type: 0,
         });
@@ -902,7 +926,7 @@ fn resolve_function_refs(
                 offset: field_va,
                 size,
                 pcrel,
-                addend: req.addend,
+                addend,
                 target: RelocTarget::Abs,
                 r_type,
                 elf_type: 0,

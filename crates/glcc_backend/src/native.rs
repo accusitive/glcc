@@ -11,8 +11,7 @@ use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target, support};
 /// code, plus Windows x86-64 (Win64 calling convention, COFF objects).
 /// C code works for both Windows flavors; C++ exception handling only
 /// works on mingw, whose Itanium ABI personality the SEH metadata names
-/// (MSVC needs its own `__CxxFrameHandler` tables). RISC-V is not wired
-/// up. `pic` routes external data addresses through the GOT on x86-64
+/// (MSVC needs its own `__CxxFrameHandler` tables). `pic` routes external data addresses through the GOT on x86-64
 /// ELF (other targets ignore it). MIR optimization happens before
 /// the backend runs; `opt_level` reaches only layout choices that
 /// are not MIR's to make (size levels drop alignment padding).
@@ -35,7 +34,7 @@ fn codegen_arch(target: &Target) -> Option<glcc_codegen::Arch> {
         (Arch::X86_64, Os::Windows) => Some(glcc_codegen::Arch::X86_64Win),
         (Arch::X86_64, _) => Some(glcc_codegen::Arch::X86_64),
         (Arch::Aarch64, _) => Some(glcc_codegen::Arch::Aarch64),
-        (Arch::Riscv64, _) => None,
+        (Arch::Riscv64, _) => Some(glcc_codegen::Arch::Riscv64),
         (Arch::Ppc64, Os::Ps3) => Some(glcc_codegen::Arch::Ppc64Ps3),
         (Arch::Ppc64, Os::Xenon) => Some(glcc_codegen::Arch::Ppc64Xenon),
         (Arch::Ppc64, _) => Some(glcc_codegen::Arch::Ppc64),

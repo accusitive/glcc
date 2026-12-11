@@ -22,6 +22,7 @@ pub mod peephole;
 pub mod ppc64;
 pub mod printer;
 pub mod ra;
+pub mod riscv64;
 pub mod sched;
 pub mod sel;
 pub mod x64;
@@ -51,6 +52,8 @@ pub enum Arch {
     /// objects, unified slots 16 bytes above the caller's SP, plain
     /// code-address function pointers, hardware division.
     Ppc64Xenon,
+    /// RISC-V 64 Linux (LP64D psABI, RV64GC).
+    Riscv64,
 }
 
 impl Arch {
@@ -62,6 +65,7 @@ impl Arch {
             Arch::Ppc64 => &ppc64::PPC64_ISA,
             Arch::Ppc64Ps3 => &ppc64::PPC64_PS3_ISA,
             Arch::Ppc64Xenon => &ppc64::PPC64_XENON_ISA,
+            Arch::Riscv64 => &riscv64::RISCV64_ISA,
         }
     }
 }

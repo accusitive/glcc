@@ -520,6 +520,14 @@ impl Backend for RiscvBackend {
         Endianness::Little
     }
 
+    fn e_flags(&self) -> Option<u32> {
+        // EF_RISCV_RVC (0x1) | EF_RISCV_FLOAT_ABI_DOUBLE (0x4): the
+        // glasm RISC-V encoders emit compressed instructions, and
+        // LP64D objects must declare the hard-float ABI or the link
+        // editor rejects them against libc.
+        Some(0x5)
+    }
+
     fn text_fill(&self) -> &'static [u8] {
         &[0]
     }
