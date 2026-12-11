@@ -281,6 +281,14 @@ fn loopvec_reducible(func: &Function, set: &HashSet<Block>, iv: Value, param: Va
             InstKind::Add(a, b) | InstKind::Sub(a, b) | InstKind::Mul(a, b) | InstKind::And(a, b) | InstKind::Or(a, b) | InstKind::Xor(a, b) | InstKind::Shl(a, b) | InstKind::FAdd(a, b) | InstKind::FSub(a, b) | InstKind::FMul(a, b) => {
                 func.values[v].ty == *elem && tree_ok(func, set, iv, *a, elem, depth + 1) && tree_ok(func, set, iv, *b, elem, depth + 1)
             }
+            // LoopVec's DivConst trees: signed div/rem by a
+            // positive i32 constant over a reducible dividend.
+            InstKind::Sdiv(a, b) | InstKind::Srem(a, b) => {
+                *elem == Ty::int(32)
+                    && func.values[v].ty == *elem
+                    && int_const(func, *b).is_some_and(|(_, d)| d > 0 && d <= i32::MAX as i128)
+                    && (*a == iv || tree_ok(func, set, iv, *a, elem, depth + 1))
+            }
             _ => false,
         }
     }

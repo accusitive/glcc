@@ -253,6 +253,20 @@ pub enum Op {
     PSllW,
     PSllD,
     PSllQ,
+    /// Shift each lane right (logical/arithmetic) by an immediate.
+    PSrlWImm,
+    PSrlDImm,
+    PSrlQImm,
+    PSraWImm,
+    PSraDImm,
+    PSraQImm,
+    /// Shift each lane right by the matching lane of another vector.
+    PSrlW,
+    PSrlD,
+    PSrlQ,
+    PSraW,
+    PSraD,
+    PSraQ,
     /// Compare packed integer lanes for equality (`pcmpeqd`), used to
     /// materialize an all-ones mask.
     PCmpEqD,
@@ -818,6 +832,18 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("psllw", f2addr()),                                                                         // PSllW
         plain("pslld", f2addr()),                                                                         // PSllD
         plain("psllq", f2addr()),                                                                         // PSllQ
+        plain("psrlw.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),          // PSrlWImm
+        plain("psrld.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),          // PSrlDImm
+        plain("psrlq.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),          // PSrlQImm
+        plain("psraw.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),          // PSraWImm
+        plain("psrad.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),          // PSraDImm
+        plain("psraq.i", vec![vreg(true, Constraint::Reuse(1)), vslot(), imm(Constraint::Any)]),          // PSraQImm
+        plain("psrlw", f2addr()),                                                                         // PSrlW
+        plain("psrld", f2addr()),                                                                         // PSrlD
+        plain("psrlq", f2addr()),                                                                         // PSrlQ
+        plain("psraw", f2addr()),                                                                         // PSraW
+        plain("psrad", f2addr()),                                                                         // PSraD
+        plain("psraq", f2addr()),                                                                         // PSraQ
         plain("pcmpeqd", f2addr()),                                                                       // PCmpEqD
         plain("pcmpeqb", f2addr()),                                                                       // PCmpEqB
         plain("pcmpeqw", f2addr()),                                                                       // PCmpEqW
@@ -2562,6 +2588,90 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             reg_slot: 0,
             rm_slot: 2,
         }, // PSllQ
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x71,
+            digit: 2,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSrlWImm
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x72,
+            digit: 2,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSrlDImm
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x73,
+            digit: 2,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSrlQImm
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x71,
+            digit: 4,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSraWImm
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x72,
+            digit: 4,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSraDImm
+        Enc::SseGrpI {
+            prefix: 0x66,
+            opc: 0x73,
+            digit: 4,
+            rm_slot: 1,
+            imm_slot: 2,
+        }, // PSraQImm
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xD1,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSrlW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xD2,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSrlD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xD3,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSrlQ
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xE1,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSraW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xE2,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSraD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0xE3,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PSraQ
         Enc::Sse {
             prefix: 0x66,
             opc: 0x76,

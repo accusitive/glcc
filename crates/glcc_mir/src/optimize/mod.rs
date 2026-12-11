@@ -274,6 +274,16 @@ fn function_pipeline(cfg: OptConfig, level: OptLevel) -> PassManager {
         .add_func_pass(passes::Mem2Reg)
         .add_func_pass(passes::ConstFold)
         .add_func_pass(passes::Sccp);
+    if vectorize {
+        // SimplifyCfg merges latch blocks into bodies, leaving
+        // more loops in LoopVec's canonical two-block shape; run
+        // the vectorizer again here, before InstCombine rewrites
+        // div/rem-by-constant into magic sequences and LoopUnroll
+        // claims the loop for partial unrolling (divmod.c).
+        pm = pm
+            .add_func_pass(passes::SimplifyCfg)
+            .add_func_pass(passes::LoopVec::new(fp_reassociate));
+    }
     if let Some((max_trip_count, max_loop_insts)) = level.unroll_limits() {
         pm = pm.add_func_pass(passes::LoopUnroll::with_limits(max_trip_count, max_loop_insts));
     }

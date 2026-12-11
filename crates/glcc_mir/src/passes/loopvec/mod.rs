@@ -554,6 +554,9 @@ enum VNode {
     Select(Value, Value, Value),
     /// Widening convert of a narrower subtree (`Sext`/`Zext`).
     Widen { src: Value, kind: Widen },
+    /// Signed division/remainder by a positive i32 constant,
+    /// emitted as a vector multiply-by-reciprocal sequence.
+    DivConst { src: Value, divisor: i32, remainder: bool },
 }
 
 struct Plan {
@@ -689,7 +692,7 @@ fn plan(func: &Function, shape: &Shape, fp_reassociate: bool) -> Option<Plan> {
                     stack.push(*a);
                     stack.push(*b);
                 }
-                Some(VNode::Sitof(src)) | Some(VNode::Widen { src, .. }) => stack.push(*src),
+                Some(VNode::Sitof(src)) | Some(VNode::Widen { src, .. }) | Some(VNode::DivConst { src, .. }) => stack.push(*src),
                 _ => {}
             }
         }
@@ -811,6 +814,13 @@ fn value_tree(func: &Function, shape: &Shape, value: Value, elem: &Ty, in_loop: 
     if trees.contains_key(&value) || !in_loop(value) {
         return Some(());
     }
+    // The induction variable as an elementwise operand: lanes are
+    // the per-element indices (only when the IV type is the
+    // element type; the int-tree path handles mismatches).
+    if value == shape.iv && func.values[value].ty == *elem {
+        trees.insert(value, VNode::IV);
+        return Some(());
+    }
     let node = build_tree(func, shape, value, elem, in_loop, loads, trees)?;
     trees.insert(value, node);
     Some(())
@@ -917,6 +927,18 @@ fn build_tree(
                 return None;
             }
             Some(VNode::Widen { src: *src, kind: widen })
+        }
+        InstKind::Sdiv(a, b) | InstKind::Srem(a, b) => {
+            let remainder = matches!(func.insts[inst].kind, InstKind::Srem(..));
+            if func.values[value].ty != *elem || *elem != Ty::int(32) {
+                return None;
+            }
+            let (_, d) = int_const(func, *b)?;
+            if d <= 0 || d > i32::MAX as i128 {
+                return None;
+            }
+            value_tree(func, shape, *a, elem, in_loop, loads, trees)?;
+            Some(VNode::DivConst { src: *a, divisor: d as i32, remainder })
         }
         InstKind::SItoF(src) => {
             // Induction-derived integer tree converted per lane.
@@ -1756,6 +1778,92 @@ fn int_vec_ty(elem: Ty, lanes: u32) -> Ty {
 /// Rescale a byte sweep between element sizes (both powers of
 /// two): subtree loads at a narrower element type sweep fewer
 /// bytes per iteration.
+/// Unsigned magic for division by `d >= 2` of values below 2^31
+/// (the absolute value of an i32): the smallest shift `s` with
+/// `M = ceil(2^(32+s)/d) < 2^32` and error term
+/// `e = M*d - 2^(32+s) < 2^(s+1)`, which makes
+/// `(u * M) >> (32+s) == u / d` exact on that range. Verified
+/// exhaustively over the range for representative divisors.
+fn unsigned_magic_abs(d: u32) -> (u32, u32) {
+    debug_assert!(d >= 2);
+    for s in 0..64u32 {
+        let num: u128 = 1u128 << (32 + s);
+        let m = (num + d as u128 - 1) / d as u128;
+        if m >= (1u128 << 32) {
+            continue;
+        }
+        let e = m * d as u128 - num;
+        if e < (1u128 << (s + 1)) {
+            return (m as u32, s);
+        }
+    }
+    unreachable!("unsigned magic exists for every d >= 2")
+}
+
+/// Signed i32 division/remainder by a positive constant in
+/// `<4 x i32>`: `|x|` by unsigned multiply-by-reciprocal
+/// (pmuludq on the even/odd dword halves, shifted, packed back),
+/// then the sign correction `(q ^ mask) - mask` with
+/// `mask = x >> 31`. Remainder: `x - q*d`. Exact for every i32
+/// input (the unsigned magic is proven on `u <= 2^31`).
+fn emit_div_const(vb: &mut Emit, varg: Value, divisor: i32, remainder: bool, vty: Ty) -> Value {
+    use crate::ir::PackedIntOp;
+    let splat32 = |vb: &mut Emit, c: i128| {
+        let cst = vb.iconst(32, c);
+        vb.push(InstKind::Splat(cst), vty.clone())
+    };
+    if divisor == 1 {
+        return if remainder { splat32(vb, 0) } else { varg };
+    }
+    let (magic, shift) = unsigned_magic_abs(divisor as u32);
+    let sh31 = splat32(vb, 31);
+    let mask = vb.push(InstKind::AShr(varg, sh31), vty.clone());
+    let ax = {
+        let x = vb.push(InstKind::Xor(varg, mask), vty.clone());
+        vb.push(InstKind::Sub(x, mask), vty.clone())
+    };
+    let magic_splat = splat32(vb, magic as i128);
+    let swapped = vb.push(
+        InstKind::PackedInt { op: PackedIntOp::Shuf { mode: crate::ir::PackedShufMode::D }, lhs: ax, rhs: None, imm: 0xB1 },
+        vty.clone(),
+    );
+    let wide_ty = Ty::vector(Ty::int(64), 2);
+    let prod_even = vb.push(
+        InstKind::PackedInt { op: PackedIntOp::MulLoDq, lhs: ax, rhs: Some(magic_splat), imm: 0 },
+        wide_ty.clone(),
+    );
+    let prod_odd = vb.push(
+        InstKind::PackedInt { op: PackedIntOp::MulLoDq, lhs: swapped, rhs: Some(magic_splat), imm: 0 },
+        wide_ty.clone(),
+    );
+    let sh_splat = {
+        let cst = vb.iconst(64, (32 + shift) as i128);
+        vb.push(InstKind::Splat(cst), wide_ty.clone())
+    };
+    let q_even = vb.push(InstKind::LShr(prod_even, sh_splat), wide_ty.clone());
+    let q_odd = vb.push(InstKind::LShr(prod_odd, sh_splat), wide_ty.clone());
+    // Quotient lanes are < 2^31, so each i64 lane's high dword is
+    // zero: viewing both halves as <4 x i32> and interleaving the
+    // low dwords packs [q0, q1, q2, q3].
+    let ev = vb.push(InstKind::Bitcast(q_even), vty.clone());
+    let od = vb.push(InstKind::Bitcast(q_odd), vty.clone());
+    let qu = vb.push(
+        InstKind::ShuffleVector { lhs: ev, rhs: od, lanes: smallvec![0, 4, 2, 6] },
+        vty.clone(),
+    );
+    let q = {
+        let x = vb.push(InstKind::Xor(qu, mask), vty.clone());
+        vb.push(InstKind::Sub(x, mask), vty.clone())
+    };
+    if remainder {
+        let dsplat = splat32(vb, divisor as i128);
+        let dq = vb.push(InstKind::Mul(q, dsplat), vty.clone());
+        vb.push(InstKind::Sub(varg, dq), vty)
+    } else {
+        q
+    }
+}
+
 fn scale_swept(vb: &mut Emit, swept: Value, from_size: u64, to_size: u64) -> Value {
     if from_size == to_size {
         return swept;
@@ -1869,6 +1977,11 @@ fn emit_tree(
                 vty.clone(),
             )
         }
+        Some(VNode::DivConst { src, divisor, remainder }) => {
+            let varg = emit_tree(vb, *src, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors, iv_ctx, copy, int_vectors);
+            emit_div_const(vb, varg, *divisor, *remainder, vty.clone())
+        }
+        Some(VNode::IV) => emit_tree_int(vb, value, trees, vty.clone(), iv_ctx, copy, int_vectors),
         Some(VNode::Sitof(src)) => {
             // `SItoF(iv + inv)` as `SItoF(iv) + SItoF(inv)`: one
             // vector convert instead of two, and the invariant
@@ -1991,11 +2104,13 @@ fn lane_offsets(vb: &mut Emit, int_vty: &Ty, lanes: u32) -> Value {
             let s1 = splat(vb, 1);
             let s2 = splat(vb, 2);
             let s3 = splat(vb, 3);
+            // Indices past lane 3 read the second operand: pair
+            // each splat's lane 0 into the low positions.
             let lo = vb.push(
                 InstKind::ShuffleVector {
                     lhs: s0,
                     rhs: s1,
-                    lanes: smallvec![0, 2, 0, 2],
+                    lanes: smallvec![0, 4, 0, 4],
                 },
                 int_vty.clone(),
             );
@@ -2003,7 +2118,7 @@ fn lane_offsets(vb: &mut Emit, int_vty: &Ty, lanes: u32) -> Value {
                 InstKind::ShuffleVector {
                     lhs: s2,
                     rhs: s3,
-                    lanes: smallvec![0, 2, 0, 2],
+                    lanes: smallvec![0, 4, 0, 4],
                 },
                 int_vty.clone(),
             );

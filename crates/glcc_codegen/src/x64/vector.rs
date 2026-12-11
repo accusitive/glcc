@@ -243,7 +243,7 @@ pub(super) fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             emit2(sel, Op::PAnd, t2, t, mask);
             emit2(sel, Op::PXor, dst, bv, t2);
         }
-        InstKind::Shl(a, b) => shift(sel, mir, inst, *a, *b),
+        InstKind::Shl(a, b) | InstKind::LShr(a, b) | InstKind::AShr(a, b) => shift(sel, mir, inst, *a, *b),
         InstKind::Mul(a, b) => multiply(sel, mir, inst, *a, *b),
         InstKind::Icmp { pred, lhs, rhs } => int_icmp(sel, mir, inst, *pred, *lhs, *rhs),
         InstKind::Fcmp { pred, lhs, rhs } => float_cmp(sel, mir, inst, *pred, *lhs, *rhs),
@@ -943,10 +943,16 @@ fn shift(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Value) {
         scalar_shift(sel, mir, inst, a, b);
         return;
     }
-    let (imm_op, var_op) = match bits {
-        16 => (Op::PSllWImm, Op::PSllW),
-        32 => (Op::PSllDImm, Op::PSllD),
-        _ => (Op::PSllQImm, Op::PSllQ),
+    let (imm_op, var_op) = match (&mir.insts[inst].kind, bits) {
+        (InstKind::Shl(..), 16) => (Op::PSllWImm, Op::PSllW),
+        (InstKind::Shl(..), 32) => (Op::PSllDImm, Op::PSllD),
+        (InstKind::Shl(..), _) => (Op::PSllQImm, Op::PSllQ),
+        (InstKind::LShr(..), 16) => (Op::PSrlWImm, Op::PSrlW),
+        (InstKind::LShr(..), 32) => (Op::PSrlDImm, Op::PSrlD),
+        (InstKind::LShr(..), _) => (Op::PSrlQImm, Op::PSrlQ),
+        (InstKind::AShr(..), 16) => (Op::PSraWImm, Op::PSraW),
+        (InstKind::AShr(..), 32) => (Op::PSraDImm, Op::PSraD),
+        (_, _) => (Op::PSraQImm, Op::PSraQ),
     };
     if let Some(count) = splat_const(mir, b) {
         emit_imm_op(sel, imm_op, dst, av, count);
@@ -989,8 +995,13 @@ fn scalar_shift(sel: &mut FuncSel, mir: &Function, inst: Inst, a: Value, b: Valu
             load_lane(sel, elem, slot, off)
         });
         let shifted = sel.alloc_vreg();
+        let cl_op = match &mir.insts[inst].kind {
+            InstKind::LShr(..) => Op::ShrCl,
+            InstKind::AShr(..) => Op::SarCl,
+            _ => Op::ShlCl,
+        };
         sel.emit(MInst::new(
-            op_id(Op::ShlCl),
+            op_id(cl_op),
             width,
             smallvec::smallvec![Operand::Reg(Reg::V(shifted)), Operand::Reg(Reg::V(src)), Operand::Reg(Reg::V(count)),],
         ));
@@ -1239,6 +1250,28 @@ fn shuffle(sel: &mut FuncSel, mir: &Function, inst: Inst, lhs: Value, rhs: Value
         return;
     }
     let rhs_lanes = vector_ty(&mir.values[rhs].ty).expect("shufflevector rhs").1;
+    // Two-source i32 swizzle with even result lanes from the left
+    // operand and odd lanes from the right: two pshufd plus a
+    // punpckldq interleave.
+    if matches!(elem, Ty::Int { bits: 32 })
+        && lhs_lanes == 4
+        && rhs_lanes == 4
+        && lanes.len() == 4
+        && lanes[0] < 4
+        && lanes[2] < 4
+        && lanes[1] >= 4
+        && lanes[3] >= 4
+    {
+        let dst = result_vreg(sel, mir, inst);
+        let lv = vec_reg(sel, mir, lhs);
+        let rv = vec_reg(sel, mir, rhs);
+        let ev = alloc_vec(sel);
+        emit_imm_op(sel, Op::PShufD, ev, lv, lanes[0] as i64 | (lanes[2] as i64) << 2);
+        let od = alloc_vec(sel);
+        emit_imm_op(sel, Op::PShufD, od, rv, (lanes[1] - 4) as i64 | ((lanes[3] - 4) as i64) << 2);
+        emit2(sel, Op::PUnpckLDQ, dst, ev, od);
+        return;
+    }
     let dst = result_vreg(sel, mir, inst);
     let lhs_v = vec_reg(sel, mir, lhs);
     let rhs_v = vec_reg(sel, mir, rhs);
