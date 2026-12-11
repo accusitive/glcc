@@ -72,6 +72,37 @@ __attribute__((naked)) static long sys6(long n, long a, long b, long c, long d, 
                  "svc #0\n\t"
                  "ret\n");
 }
+#elif defined(__riscv) && __riscv_xlen == 64
+#define NR_read 63
+#define NR_write 64
+#define NR_openat 56
+#define NR_close 57
+#define NR_nanosleep 101
+#define NR_getpid 172
+#define NR_fork 220
+#define NR_execve 221
+#define NR_exit 93
+#define NR_wait4 260
+#define NR_munmap 215
+#define NR_mmap 222
+#define NR_brk 214
+#define NR_uname 160
+#define NR_exit_group 94
+#define NR_clock_gettime 113
+#define NR_reboot 142
+#define NR_pipe2 59
+__attribute__((naked)) static long sys6(long n, long a, long b, long c, long d, long e, long f)
+{
+    asm volatile("mv a7, a0\n\t"
+                 "mv a0, a1\n\t"
+                 "mv a1, a2\n\t"
+                 "mv a2, a3\n\t"
+                 "mv a3, a4\n\t"
+                 "mv a4, a5\n\t"
+                 "mv a5, a6\n\t"
+                 "ecall\n\t"
+                 "ret\n");
+}
 #else
 #error "unsupported arch for kernel boot tests"
 #endif

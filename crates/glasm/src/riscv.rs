@@ -888,9 +888,17 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
                     }
                     "srli" | "srai" => {
                         if let (Some(_), Some(rp)) = (rvc_reg(rd), rvc_reg(rs1)) {
+                            // CB format: funct3=100, bit12 = imm[5],
+                            // bits[11:10] = 00 (srli) / 01 (srai),
+                            // [9:7] = rs1', [6:2] = imm[4:0].
                             let funct3 = 4u32;
-                            let bit12 = (mn == "srai") as u32;
-                            let c = (funct3 << 13) | (bit12 << 12) | ((rp as u32) << 7) | (((shamt as u32) & 0x1f) << 2) | OPC_C1;
+                            let funct2 = if mn == "srai" { 1u32 } else { 0u32 };
+                            let c = (funct3 << 13)
+                                | (((shamt as u32) >> 5 & 1) << 12)
+                                | (funct2 << 10)
+                                | ((rp as u32) << 7)
+                                | (((shamt as u32) & 0x1f) << 2)
+                                | OPC_C1;
                             replace_with_compressed(enc, c);
                         }
                     }
@@ -1743,10 +1751,16 @@ fn emit_addi(enc: &mut Enc, rd: u8, rs1: u8, imm: Imm, _ctx: &EvalCtx) -> Result
             return Ok(());
         }
         if rd == rs1 && rd == 2 && *c != 0 && *c % 16 == 0 && *c >= -512 && *c <= 496 {
-            // c.addi16sp
+            // c.addi16sp: nzimm[9] at bit 12, nzimm[8:4] scattered
+            // over bits [4],[3],[5],[2],[6] (verified vs llvm-mc).
             let imm = *c as u32;
-            let field = (((imm >> 9) & 1) << 12) | (((imm >> 4) & 1) << 11) | (((imm >> 6) & 1) << 10) | (((imm >> 7) & 3) << 8) | (((imm >> 5) & 1) << 7);
-            enc.push_c(enc_ci2(3, 2, field));
+            let field = (((imm >> 9) & 1) << 12)
+                | (((imm >> 4) & 1) << 6)
+                | (((imm >> 5) & 1) << 2)
+                | (((imm >> 6) & 1) << 5)
+                | (((imm >> 7) & 1) << 3)
+                | (((imm >> 8) & 1) << 4);
+            enc.push_c((3 << 13) | ((2 as u32) << 7) | (field & 0x1fff) | OPC_C1);
             return Ok(());
         }
         if rs1 == 2

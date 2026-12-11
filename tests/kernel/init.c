@@ -136,9 +136,9 @@ static void test_clock(void)
  * return its exit status. */
 static int fork_wait(void (*fn)(void))
 {
-    /* aarch64 NR_fork is clone(2): flags low byte is the exit signal,
-     * which must be SIGCHLD for wait4 to reap the child. */
-#if defined(__aarch64__)
+    /* aarch64/riscv NR_fork is clone(2): flags low byte is the exit
+     * signal, which must be SIGCHLD for wait4 to reap the child. */
+#if defined(__aarch64__) || defined(__riscv)
     long pid = sys1(NR_fork, 17);
 #else
     long pid = sys0(NR_fork);
