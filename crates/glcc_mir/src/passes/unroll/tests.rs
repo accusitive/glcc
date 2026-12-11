@@ -130,3 +130,34 @@ fn a_large_counted_loop_stays_rolled() {
     assert!(!pass.run(&mut module.funcs[func]));
     assert!(crate::verify::verify_module(&module).is_empty());
 }
+
+#[test]
+fn a_large_counted_loop_partially_unrolls_when_enabled() {
+    // Trip 100 exceeds the full-unroll budget, but the partial
+    // (runtime) unroller rewrites it into a guarded main loop plus
+    // the original loop as remainder. The accumulator folds `i`
+    // itself (not a load tree), so LoopVec would decline it too.
+    let (mut module, func) = counted_loop(0, 100);
+    // Rebuild next_sum as sum += i + 1 by hand: the shared fixture's
+    // sum += 1 is a LoopVec reduction and stays rolled here.
+    {
+        let f = &mut module.funcs[func];
+        let header = f.blocks.iter().position(|b| b.params.len() == 2).map(Block::from_usize).expect("header");
+        let body = f.blocks[header].term.as_ref().expect("header term").successors()[0];
+        let sum = f.blocks[header].params[0];
+        let i = f.blocks[header].params[1];
+        let one = f.push_const(Const::Int { bits: 32, value: 1 });
+        let ip1 = emit(f, body, InstKind::Add(i, one), Ty::int(32));
+        let next_sum = emit(f, body, InstKind::Add(sum, ip1), Ty::int(32));
+        match &mut f.blocks[body].term {
+            Some(Terminator::Br { args, .. }) => args[0] = next_sum,
+            other => panic!("expected body branch, got {other:?}"),
+        }
+    }
+    let mut pass = LoopUnroll::with_limits(8, 64);
+    assert!(pass.run(&mut module.funcs[func]));
+    assert!(crate::verify::verify_module(&module).is_empty());
+    // A second run must not unroll the remainder again.
+    assert!(!pass.run(&mut module.funcs[func]));
+    assert!(crate::verify::verify_module(&module).is_empty());
+}

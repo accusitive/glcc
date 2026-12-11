@@ -37,6 +37,11 @@ const MAX_LOOP_INSTS: usize = 64;
 pub struct LoopUnroll {
     pub max_trip_count: usize,
     pub max_loop_insts: usize,
+    /// Runtime-trip partial unroll factor (0 = off, else a power of
+    /// two): counted loops whose trip count is not a known constant
+    /// get a guarded unrolled main loop plus the original loop as
+    /// the scalar remainder.
+    pub partial_factor: usize,
 }
 
 impl Default for LoopUnroll {
@@ -44,13 +49,14 @@ impl Default for LoopUnroll {
         LoopUnroll {
             max_trip_count: MAX_TRIP_COUNT,
             max_loop_insts: MAX_LOOP_INSTS,
+            partial_factor: 0,
         }
     }
 }
 
 impl LoopUnroll {
     pub fn with_limits(max_trip_count: usize, max_loop_insts: usize) -> Self {
-        LoopUnroll { max_trip_count, max_loop_insts }
+        LoopUnroll { max_trip_count, max_loop_insts, partial_factor: 2 }
     }
 }
 
@@ -71,11 +77,16 @@ impl FunctionPass for LoopUnroll {
         // outer one would expand the same body once per outer iteration.
         loops.sort_by_key(|(header, blocks)| (blocks.len(), header.index()));
         for (header, blocks) in loops {
-            let Some(counted) = analyze(func, &dom, header, &blocks, self.max_trip_count, self.max_loop_insts) else {
-                continue;
-            };
-            unroll(func, &counted);
-            return true;
+            if let Some(counted) = analyze(func, &dom, header, &blocks, self.max_trip_count, self.max_loop_insts) {
+                unroll(func, &counted);
+                return true;
+            }
+            if self.partial_factor >= 2
+                && let Some(runtime) = analyze_runtime(func, &dom, header, &blocks, self.max_loop_insts, self.partial_factor)
+            {
+                unroll_runtime(func, &runtime, self.partial_factor);
+                return true;
+            }
         }
         false
     }
@@ -94,7 +105,48 @@ struct CountedLoop {
     trip_count: usize,
 }
 
+/// The shape both unrollers share: a single-exit counted loop.
+struct LoopShape {
+    header: Block,
+    loop_blocks: Vec<Block>,
+    preheader: Block,
+    exit: Block,
+    body: Block,
+    body_args: SmallVec<[Value; 4]>,
+    exit_args: SmallVec<[Value; 4]>,
+    init_args: SmallVec<[Value; 4]>,
+    back_args: SmallVec<[Value; 4]>,
+    back_block: Block,
+    order: Vec<Block>,
+    pred: IcmpPred,
+    lhs: Value,
+    rhs: Value,
+    cond_continues: bool,
+}
+
 fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, max_trip_count: usize, max_loop_insts: usize) -> Option<CountedLoop> {
+    let shape = analyze_shape(func, dom, header, set, max_loop_insts)?;
+    let header_params = &func.blocks[header].params;
+    let trip_count = header_params
+        .iter()
+        .enumerate()
+        .find_map(|(index, param)| trip_count(func, *param, shape.pred, shape.lhs, shape.rhs, shape.init_args[index], shape.back_args[index], shape.cond_continues, max_trip_count))
+        .filter(|count| *count <= max_trip_count)?;
+    Some(CountedLoop {
+        header: shape.header,
+        loop_blocks: shape.loop_blocks,
+        preheader: shape.preheader,
+        exit: shape.exit,
+        body: shape.body,
+        body_args: shape.body_args,
+        exit_args: shape.exit_args,
+        init_args: shape.init_args,
+        order: shape.order,
+        trip_count,
+    })
+}
+
+fn analyze_shape(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, max_loop_insts: usize) -> Option<LoopShape> {
     if set.len() < 2 || func.returns_twice {
         return None;
     }
@@ -143,7 +195,7 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, 
     if backedges.len() != 1 {
         return None;
     }
-    let (_, back_args) = backedges.pop()?;
+    let (back_block, back_args) = backedges.pop()?;
 
     let header_params = &func.blocks[header].params;
     if init_args.len() != header_params.len() || back_args.len() != header_params.len() {
@@ -157,17 +209,12 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, 
         return None;
     };
     let (pred, lhs, rhs) = icmp_of_cond(func, header, *cond)?;
-    let trip_count = header_params
-        .iter()
-        .enumerate()
-        .find_map(|(index, param)| trip_count(func, *param, pred, lhs, rhs, init_args[index], back_args[index], cond_continues, max_trip_count))
-        .filter(|count| *count <= max_trip_count)?;
 
     let order = loop_order(func, header, set)?;
     let mut loop_blocks: Vec<Block> = set.iter().copied().collect();
     loop_blocks.sort_by_key(|block| block.index());
 
-    Some(CountedLoop {
+    Some(LoopShape {
         header,
         loop_blocks,
         preheader,
@@ -176,9 +223,361 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, 
         body_args,
         exit_args,
         init_args,
+        back_args,
+        back_block,
         order,
-        trip_count,
+        pred,
+        lhs,
+        rhs,
+        cond_continues,
     })
+}
+
+/// Whether `param += arg` (or `-=`) over a load-only elementwise
+/// tree is a reduction LoopVec would vectorize: the arg tree has
+/// one element type (the param's, or a narrower int type under a
+/// single widening root), built from loads of that type, pure
+/// elementwise ops LoopVec packs, constants, and invariants.
+fn loopvec_reducible(func: &Function, set: &HashSet<Block>, param: Value, arg: Value) -> bool {
+    fn tree_ok(func: &Function, set: &HashSet<Block>, v: Value, elem: &Ty, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        // Invariants and constants need no entry.
+        let in_loop = match &func.values[v].def {
+            Def::Const(_) => false,
+            Def::Param(b, _) => set.contains(b),
+            Def::Inst(inst) => set.contains(&func.insts[*inst].block),
+        };
+        if !in_loop {
+            return true;
+        }
+        let Def::Inst(inst) = func.values[v].def else {
+            return false;
+        };
+        match &func.insts[inst].kind {
+            InstKind::Load { .. } => func.values[v].ty == *elem,
+            InstKind::Add(a, b) | InstKind::Sub(a, b) | InstKind::Mul(a, b) | InstKind::And(a, b) | InstKind::Or(a, b) | InstKind::Xor(a, b) | InstKind::Shl(a, b) | InstKind::FAdd(a, b) | InstKind::FSub(a, b) | InstKind::FMul(a, b) => {
+                func.values[v].ty == *elem && tree_ok(func, set, *a, elem, depth + 1) && tree_ok(func, set, *b, elem, depth + 1)
+            }
+            _ => false,
+        }
+    }
+    let param_ty = &func.values[param].ty;
+    // Widening root: `param += (wide)elem_expr`.
+    if let Def::Inst(inst) = func.values[arg].def
+        && let InstKind::Sext(inner) | InstKind::Zext(inner) = &func.insts[inst].kind
+        && matches!((param_ty, &func.values[*inner].ty), (Ty::Int { bits: pb }, Ty::Int { bits: ib }) if ib < pb)
+    {
+        return tree_ok(func, set, *inner, &func.values[*inner].ty.clone(), 0);
+    }
+    func.values[arg].ty == *param_ty && tree_ok(func, set, arg, param_ty, 0)
+}
+
+/// A counted loop for partial unrolling: the shared shape plus the
+/// induction variable (stepped by one, tested `iv <s/u bound`).
+struct RuntimeLoop {
+    shape: LoopShape,
+    iv_index: usize,
+    pred: IcmpPred,
+    bound: Value,
+}
+
+fn negate_pred(pred: IcmpPred) -> Option<IcmpPred> {
+    Some(match pred {
+        IcmpPred::Ult => IcmpPred::Uge,
+        IcmpPred::Uge => IcmpPred::Ult,
+        IcmpPred::Slt => IcmpPred::Sge,
+        IcmpPred::Sge => IcmpPred::Slt,
+        _ => return None,
+    })
+}
+
+fn analyze_runtime(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, max_loop_insts: usize, factor: usize) -> Option<RuntimeLoop> {
+    if !factor.is_power_of_two() || func.blocks[header].loopvec_remainder {
+        return None;
+    }
+    let shape = analyze_shape(func, dom, header, set, max_loop_insts)?;
+    let total_insts: usize = shape.loop_blocks.iter().map(|b| func.blocks[*b].insts.len()).sum();
+    if total_insts * factor > 256 {
+        return None;
+    }
+    // Vector loops are already unrolled by LoopVec; copying them
+    // only adds register pressure.
+    let has_vector = shape.loop_blocks.iter().flat_map(|b| func.blocks[*b].insts.iter()).filter_map(|&i| func.insts[i].result).any(|r| matches!(func.values[r].ty, Ty::Vector { .. }));
+    if has_vector {
+        return None;
+    }
+    // Unrolling a loop containing a nested loop would duplicate the
+    // inner loop body per copy; the inner loop is the better target.
+    for &b in &shape.loop_blocks {
+        if b == header {
+            continue;
+        }
+        let Some(term) = &func.blocks[b].term else { continue };
+        for succ in term.successors() {
+            if succ != header && set.contains(&succ) && dom.dominates(succ, b, func.entry) {
+                return None;
+            }
+        }
+    }
+    let continue_pred = if shape.cond_continues { shape.pred } else { negate_pred(shape.pred)? };
+    if !matches!(continue_pred, IcmpPred::Slt | IcmpPred::Ult) {
+        return None;
+    }
+    let header_params = &func.blocks[header].params;
+    let iv_index = header_params.iter().position(|&p| p == shape.lhs)?;
+    let iv = header_params[iv_index];
+    if update_step(func, iv, shape.back_args[iv_index]) != Some(1) {
+        return None;
+    }
+    let Ty::Int { bits } = func.values[iv].ty else {
+        return None;
+    };
+    if bits != 32 && bits != 64 {
+        return None;
+    }
+    // Loops LoopVec can vectorize (a reduction over a load-only
+    // elementwise tree, optionally widened at the root) must be
+    // left for it: this pass runs in the same fixpoint rounds and
+    // would otherwise claim them before the vectorizer's shape
+    // settles (the sieve byte-count loop is the motivating case).
+    for (pi, &param) in header_params.iter().enumerate() {
+        if pi == iv_index {
+            continue;
+        }
+        let back = shape.back_args[pi];
+        let arg = match &func.values[back].def {
+            Def::Inst(inst) => match &func.insts[*inst].kind {
+                InstKind::Add(a, b) if *a == param => Some(*b),
+                InstKind::Add(a, b) if *b == param => Some(*a),
+                InstKind::Sub(a, b) if *a == param => Some(*b),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(arg) = arg
+            && loopvec_reducible(func, set, param, arg)
+        {
+            return None;
+        }
+    }
+    // The bound must be defined outside the loop, and constant:
+    // runtime-bound loops (library kernels over caller sizes) lose
+    // from the extra copies' register pressure more often than they
+    // gain, while constant-trip loops are the proven wins.
+    match &func.values[shape.rhs].def {
+        _ => {}
+    }
+    if int_const(func, shape.rhs).is_none() {
+        return None;
+    }
+    let bound = shape.rhs;
+    Some(RuntimeLoop {
+        shape,
+        iv_index,
+        pred: continue_pred,
+        bound,
+    })
+}
+
+/// Appends one instruction to `block` and returns its result.
+fn push_inst(func: &mut Function, block: Block, kind: InstKind, ty: Ty) -> Value {
+    let result = func.values.push(ValueData {
+        ty,
+        def: Def::Inst(crate::ir::Inst::from_usize(func.insts.len())),
+    });
+    let inst = func.insts.push(InstData {
+        block,
+        kind,
+        result: Some(result),
+        loc: None,
+    });
+    func.values[result].def = Def::Inst(inst);
+    func.blocks[block].insts.push(inst);
+    result
+}
+
+use crate::ty::Ty;
+
+fn unroll_runtime(func: &mut Function, rt: &RuntimeLoop, factor: usize) {
+    let shape = &rt.shape;
+    let uf = factor;
+    let log2 = uf.trailing_zeros();
+    let original: HashMap<Block, BlockData> = shape.loop_blocks.iter().map(|b| (*b, func.blocks[*b].clone())).collect();
+    let header = shape.header;
+    let header_params = original[&header].params.clone();
+    let nparams = header_params.len();
+    let header_tys: Vec<Ty> = header_params.iter().map(|p| func.values[*p].ty.clone()).collect();
+    let iv = header_params[rt.iv_index];
+    let iv_ty = func.values[iv].ty.clone();
+    let Ty::Int { bits: iv_bits } = iv_ty else { unreachable!("analyze checked") };
+    let init = shape.init_args[rt.iv_index];
+    let preheader = shape.preheader;
+
+    // Trip arithmetic in the preheader: clamped iteration count,
+    // then how many full unrolled groups fit.
+    let main_trip = {
+        let zero = func.push_const(crate::ir::Const::Int { bits: iv_bits, value: 0 });
+        let start_is_zero = int_const(func, init).is_some_and(|(_, v)| v == 0);
+        let nn = if start_is_zero {
+            match rt.pred {
+                IcmpPred::Slt => {
+                    let pos = push_inst(
+                        func,
+                        preheader,
+                        InstKind::Icmp {
+                            pred: IcmpPred::Sgt,
+                            lhs: rt.bound,
+                            rhs: zero,
+                        },
+                        Ty::Bool,
+                    );
+                    push_inst(
+                        func,
+                        preheader,
+                        InstKind::Select {
+                            cond: pos,
+                            then_val: rt.bound,
+                            else_val: zero,
+                        },
+                        iv_ty.clone(),
+                    )
+                }
+                _ => rt.bound,
+            }
+        } else {
+            let guard_pred = if rt.pred == IcmpPred::Slt { IcmpPred::Sgt } else { IcmpPred::Ugt };
+            let pos = push_inst(
+                func,
+                preheader,
+                InstKind::Icmp {
+                    pred: guard_pred,
+                    lhs: rt.bound,
+                    rhs: init,
+                },
+                Ty::Bool,
+            );
+            let diff = push_inst(func, preheader, InstKind::Sub(rt.bound, init), iv_ty.clone());
+            push_inst(
+                func,
+                preheader,
+                InstKind::Select {
+                    cond: pos,
+                    then_val: diff,
+                    else_val: zero,
+                },
+                iv_ty.clone(),
+            )
+        };
+        let shift = func.push_const(crate::ir::Const::Int {
+            bits: iv_bits,
+            value: log2 as i128,
+        });
+        push_inst(func, preheader, InstKind::LShr(nn, shift), iv_ty.clone())
+    };
+
+    // Main header (with the group counter as a trailing param) plus
+    // plain header clones for the remaining copies.
+    let mut mh_tys = header_tys.clone();
+    mh_tys.push(iv_ty.clone());
+    let main_header = func.push_block(mh_tys);
+    let mut header_clones: Vec<Block> = vec![main_header];
+    for _ in 1..uf {
+        header_clones.push(func.push_block(header_tys.clone()));
+    }
+    let ctr_param = func.blocks[main_header].params[nparams];
+
+    let mut block_maps: Vec<HashMap<Block, Block>> = Vec::with_capacity(uf);
+    let mut value_maps: Vec<HashMap<Value, Value>> = Vec::with_capacity(uf);
+    for iteration in 0..uf {
+        let mut blocks = HashMap::new();
+        blocks.insert(header, header_clones[iteration]);
+        let mut values = HashMap::new();
+        let new_params = func.blocks[header_clones[iteration]].params.clone();
+        values.extend(header_params.iter().copied().zip(new_params));
+        for &block in &shape.order {
+            if block == header {
+                continue;
+            }
+            let tys: Vec<Ty> = original[&block].params.iter().map(|p| func.values[*p].ty.clone()).collect();
+            let clone = func.push_block(tys);
+            blocks.insert(block, clone);
+            let clone_params = func.blocks[clone].params.clone();
+            values.extend(original[&block].params.iter().copied().zip(clone_params));
+        }
+        block_maps.push(blocks);
+        value_maps.push(values);
+    }
+
+    for iteration in 0..uf {
+        clone_insts(func, &original, &shape.order, &block_maps[iteration], &mut value_maps[iteration]);
+    }
+
+    // Group counter bump, appended to the last copy's back block.
+    let ctr_next = {
+        let one = func.push_const(crate::ir::Const::Int { bits: iv_bits, value: 1 });
+        let latch_clone = block_maps[uf - 1][&shape.back_block];
+        push_inst(func, latch_clone, InstKind::Add(ctr_param, one), iv_ty.clone())
+    };
+
+    // Main-loop test: unsigned counter against the group trip count.
+    let test = push_inst(
+        func,
+        main_header,
+        InstKind::Icmp {
+            pred: IcmpPred::Ult,
+            lhs: ctr_param,
+            rhs: main_trip,
+        },
+        Ty::Bool,
+    );
+
+    for iteration in 0..uf {
+        let blocks = &block_maps[iteration];
+        let values = &value_maps[iteration];
+        let next_header = if iteration + 1 < uf { header_clones[iteration + 1] } else { main_header };
+        for &block in &shape.order {
+            if block == header {
+                continue;
+            }
+            let term = original[&block].term.as_ref().expect("loop block terminated");
+            let mut term = clone_term(term, blocks, values, header, next_header);
+            if iteration + 1 == uf
+                && let Terminator::Br { dest, args } = &mut term
+                && *dest == main_header
+            {
+                args.push(ctr_next);
+            }
+            func.blocks[blocks[&block]].term = Some(term);
+        }
+        let args = map_values(&shape.body_args, values);
+        if iteration == 0 {
+            func.blocks[header_clones[0]].term = Some(Terminator::CondBr {
+                cond: test,
+                then_block: blocks[&shape.body],
+                else_block: header,
+                then_args: args,
+                else_args: func.blocks[main_header].params[..nparams].iter().copied().collect(),
+            });
+        } else {
+            func.blocks[header_clones[iteration]].term = Some(Terminator::Br {
+                dest: blocks[&shape.body],
+                args,
+            });
+        }
+    }
+
+    let zero = func.push_const(crate::ir::Const::Int { bits: iv_bits, value: 0 });
+    let mut entry_args = shape.init_args.clone();
+    entry_args.push(zero);
+    func.blocks[preheader].term = Some(Terminator::Br {
+        dest: main_header,
+        args: entry_args,
+    });
+    // The original loop is now the remainder: keep later fixpoint
+    // rounds (and pipeline reruns) from unrolling it again.
+    func.blocks[header].loopvec_remainder = true;
 }
 
 fn preheader_of(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) -> Option<Block> {
