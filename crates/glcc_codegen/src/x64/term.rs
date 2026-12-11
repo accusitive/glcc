@@ -293,7 +293,9 @@ fn switch_tree(sel: &mut FuncSel, scrut: crate::machine::VReg, width: Width, cas
         &[&[], &[]],
     );
     sel.set_cur(probe);
-    cmp_case(sel, scrut, width, bits);
+    // No second compare: the probe block is entered only by
+    // fallthrough from the equality branch above, and `je` leaves
+    // the flags from `cmp_case` untouched for the Ult branch below.
     let lower = sel.new_block();
     let upper = sel.new_block();
     sel.emit_branch(
