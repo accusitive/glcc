@@ -180,6 +180,10 @@ pub(crate) enum AddrRoot<'a> {
     Decl(fe::sema::DeclId),
     Str(&'a [fe::lexer::StringLiteral]),
     Compound(&'a fe::parse::Ty, &'a fe::parse::Initializer<'a>),
+    /// An integer constant used as a pointer base, as in the
+    /// offset-of idiom `&((struct S *)0)->field[i]`: the address is
+    /// the constant plus the displacement, with no relocation.
+    Absolute(i128),
 }
 
 /// Assembler text for `__attribute__((naked))` definitions: their

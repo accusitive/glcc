@@ -2235,6 +2235,22 @@ fn address_constants_into_string_literals() {
 }
 
 #[test]
+fn offset_of_idiom_in_global_initializer() {
+    // `&((struct S *)0)->data[i]` (the kernel's NEIGH_PARMS_DATA_OFFSET
+    // shape) is a plain integer constant, not a relocation: the
+    // address is the member offset plus the subscript displacement.
+    assert_eq!(
+        run_main(
+            "struct S { char a; int data[4]; };\
+             static int *p = &((struct S *)0)->data[2];\
+             static char *q = (char *)&((struct S *)0)->data[1];\
+             int main(){ return (unsigned long)p == 12 && (unsigned long)q == 8 ? 0 : 1; }"
+        ),
+        0
+    );
+}
+
+#[test]
 fn ptr32_global_addresses_become_narrow_relocs() {
     let module = lower_module_ms(
         "int x;\

@@ -563,14 +563,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 // Addresses, pointer arithmetic, and (through
                 // conversions) string literals for pointer targets.
                 if matches!(fe_ty.unqualified(), fe::parse::Ty::Pointer { .. }) {
-                    self.reloc_global_addr(module, funcs, externs, globals, relocs, base, e, pointer_reloc_bits(mir_ty));
+                    self.reloc_global_addr(module, image, funcs, externs, globals, relocs, base, e, pointer_reloc_bits(mir_ty));
                     return;
                 }
                 // An address constant held in an integer (`(long)&obj`,
                 // at pointer width): a link-time value like the pointer
                 // path. Only at pointer width, which never truncates.
                 if matches!(mir_ty, mir::Ty::Int { bits: 64 }) && self.is_global_address(e) {
-                    self.reloc_global_addr(module, funcs, externs, globals, relocs, base, e, 64);
+                    self.reloc_global_addr(module, image, funcs, externs, globals, relocs, base, e, 64);
                     return;
                 }
                 panic!("non-constant global initializer");
@@ -716,6 +716,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     pub(crate) fn reloc_global_addr(
         &self,
         module: &mut mir::ModuleBuilder,
+        image: &mut [u8],
         funcs: &HashMap<fe::sema::DeclId, mir::Func>,
         externs: &HashMap<fe::sema::DeclId, mir::Extern>,
         globals: &HashMap<fe::sema::DeclId, mir::Global>,
@@ -729,7 +730,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         }
         match &e.kind {
             fe::check::CheckedExprKind::Cast { expr, .. } | fe::check::CheckedExprKind::Convert { expr, .. } => {
-                self.reloc_global_addr(module, funcs, externs, globals, relocs, off, expr, bits);
+                self.reloc_global_addr(module, image, funcs, externs, globals, relocs, off, expr, bits);
             }
             fe::check::CheckedExprKind::Str(parts) => {
                 let (target, ..) = self.materialize_string_global(module, parts);
@@ -737,7 +738,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             }
             fe::check::CheckedExprKind::Unary(op, inner) => {
                 assert!(matches!(op, fe::parse::UnaryOp::AddrOf), "only address constants reach relocs");
-                self.reloc_global_pointed(module, funcs, externs, globals, relocs, off, inner, 0, bits);
+                self.reloc_global_pointed(module, image, funcs, externs, globals, relocs, off, inner, 0, bits);
             }
             fe::check::CheckedExprKind::Ident(id) => {
                 let binding = &self.sema.decls[id.0 as usize];
@@ -764,11 +765,11 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 let Some(arm) = self.ternary_arm(cond, then, els) else {
                     panic!("non-constant global initializer");
                 };
-                self.reloc_global_addr(module, funcs, externs, globals, relocs, off, arm, bits);
+                self.reloc_global_addr(module, image, funcs, externs, globals, relocs, off, arm, bits);
             }
             // A member or subscript of array type is its own address.
             fe::check::CheckedExprKind::Member { .. } | fe::check::CheckedExprKind::Subscript { .. } => {
-                self.reloc_global_pointed(module, funcs, externs, globals, relocs, off, e, 0, bits);
+                self.reloc_global_pointed(module, image, funcs, externs, globals, relocs, off, e, 0, bits);
             }
             fe::check::CheckedExprKind::Binary(op, lhs, rhs) => {
                 // `&x + c` / `&x - c` (and decayed equivalents): one
@@ -791,7 +792,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 // The address side roots at a declared object, a string
                 // literal, or a compound literal; casts and conversions
                 // are looked through there.
-                self.reloc_global_pointed(module, funcs, externs, globals, relocs, off, addr_side, addend as i64, bits);
+                self.reloc_global_pointed(module, image, funcs, externs, globals, relocs, off, addr_side, addend as i64, bits);
             }
             _ => {
                 let text = format!("{:?}", e.kind);
@@ -827,6 +828,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// functions, `p ± k`, `p->m`, `p[i]`). A scalar variable's value
     /// is not an address constant and panics like the other shapes.
     pub(crate) fn global_ptr_root<'a>(&self, expr: &'a fe::check::CheckedExpr) -> (AddrRoot<'a>, i64) {
+        if let Some(fe::eval::Value::Int(n)) = fe::eval::eval_const(expr, self.sema, self.interner) {
+            return (AddrRoot::Absolute(n), 0);
+        }
         match &expr.kind {
             fe::check::CheckedExprKind::Ident(id) => {
                 let binding = &self.sema.decls[id.0 as usize];
@@ -911,6 +915,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     pub(crate) fn reloc_global_pointed(
         &self,
         module: &mut mir::ModuleBuilder,
+        image: &mut [u8],
         funcs: &HashMap<fe::sema::DeclId, mir::Func>,
         externs: &HashMap<fe::sema::DeclId, mir::Extern>,
         globals: &HashMap<fe::sema::DeclId, mir::Global>,
@@ -922,6 +927,11 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     ) {
         let (root, disp) = self.global_pointed_root(pointed, extra);
         match root {
+            AddrRoot::Absolute(base) => {
+                let value = (base + disp as i128) as u128;
+                let len = (bits.div_ceil(8) as usize).min(16);
+                image[off as usize..off as usize + len].copy_from_slice(&value.to_le_bytes()[..len]);
+            }
             AddrRoot::Str(parts) => {
                 let (target, ..) = self.materialize_string_global(module, parts);
                 relocs.push((off, mir::DataReloc::Global { target, addend: disp }, bits));
@@ -956,6 +966,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// by their level's element size, conversions look through.
     /// Anything else is not an address constant.
     pub(crate) fn global_pointed_root<'a>(&self, pointed: &'a fe::check::CheckedExpr, extra: i64) -> (AddrRoot<'a>, i64) {
+        if let Some(fe::eval::Value::Int(n)) = fe::eval::eval_const(pointed, self.sema, self.interner) {
+            return (AddrRoot::Absolute(n), extra);
+        }
         match &pointed.kind {
             fe::check::CheckedExprKind::Ident(id) => (AddrRoot::Decl(*id), extra),
             fe::check::CheckedExprKind::Str(parts) => (AddrRoot::Str(parts), extra),
@@ -1297,6 +1310,7 @@ fn same_root(a: &AddrRoot<'_>, b: &AddrRoot<'_>) -> bool {
         (AddrRoot::Decl(x), AddrRoot::Decl(y)) => x == y,
         (AddrRoot::Str(x), AddrRoot::Str(y)) => std::ptr::eq(*x, *y),
         (AddrRoot::Compound(ax, ai), AddrRoot::Compound(bx, bi)) => std::ptr::eq(*ax, *bx) && std::ptr::eq(*ai, *bi),
+        (AddrRoot::Absolute(x), AddrRoot::Absolute(y)) => x == y,
         _ => false,
     }
 }
