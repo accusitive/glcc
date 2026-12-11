@@ -415,9 +415,28 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 None => {
                     let ty = lower_ty(&output.expr.ty, self.sema, self.interner);
                     conversion.push((output.expr.ty.clone(), None));
+                    // A `register ... asm("reg")` output lvalue pins its
+                    // register just like an input does: the kernel's
+                    // get_user wrapper returns its value in `%rdx` from
+                    // a `register ... asm("%rdx")` variable declared
+                    // with a generic `"=r"` constraint, and without the
+                    // pin the allocator settles the output in a spare
+                    // register the callee never writes.
+                    let constraint = match self.asm_register_pin(&output.expr) {
+                        Some(pin) => {
+                            let prefix_len = output.constraint.bytes().take_while(|b| matches!(b, b'=' | b'+' | b'&')).count();
+                            let (pre, rest) = output.constraint.split_at(prefix_len);
+                            if rest == "r" {
+                                format!("{pre}{pin}")
+                            } else {
+                                output.constraint.clone()
+                            }
+                        }
+                        None => output.constraint.clone(),
+                    };
                     operands.push(mir::AsmOperand {
                         value: addr,
-                        constraint: output.constraint.clone(),
+                        constraint,
                         ty,
                         tie: None,
                         name,
@@ -443,10 +462,26 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 }
                 Some(n) => {
                     let (member_ty, unit_ty) = &conversion[n];
-                    let value = self.convert(func, frame, values[i], &input.expr.ty, member_ty);
-                    match unit_ty {
-                        Some(unit_ty) => self.convert(func, frame, value, member_ty, unit_ty),
-                        None => value,
+                    // A tied operand shares the output's register with
+                    // no conversion of its own: the template reads the
+                    // input at the input's width and writes the output
+                    // at the output's. Converting here truncates when
+                    // the widths differ — the kernel's put_user ties a
+                    // 64-bit pointer input (`"0"`) to an `int` error
+                    // output (`"=c"`), and truncating the pointer to
+                    // `int` made every put_user fault. Same-size
+                    // conversions (signedness, bitfield units) keep
+                    // the old conversion.
+                    let in_size = self.sema.type_size(&input.expr.ty, self.interner);
+                    let out_size = self.sema.type_size(member_ty, self.interner);
+                    if unit_ty.is_none() && in_size != out_size {
+                        values[i]
+                    } else {
+                        let value = self.convert(func, frame, values[i], &input.expr.ty, member_ty);
+                        match unit_ty {
+                            Some(unit_ty) => self.convert(func, frame, value, member_ty, unit_ty),
+                            None => value,
+                        }
                     }
                 }
                 None => values[i],

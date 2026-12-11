@@ -355,6 +355,24 @@ fn is_int_const(func: &mir::Function, value: mir::Value) -> bool {
     matches!(&func.values[value].def, mir::Def::Const(mir::Const::Int { .. } | mir::Const::Null | mir::Const::Undef))
 }
 
+/// Whether `value` addresses the per-TU placeholder object for a GCC
+/// global register variable naming the stack pointer
+/// (`current_stack_pointer asm("rsp")`): the register itself is not
+/// modeled, so the object is inert storage and asm operands on it —
+/// the kernel headers' ASM_CALL_CONSTRAINT `"+r"(current_stack_pointer)`
+/// — carry no template-visible value. Materializing them as a
+/// load/store round-trip through the placeholder is actively wrong
+/// when the template is a literal call that clobbers the address
+/// register chosen for the round-trip.
+fn is_sp_placeholder_operand(module: &mir::Module, func: &mir::Function, value: mir::Value) -> bool {
+    let Some(v) = func.values.get(value) else { return false };
+    let mir::Def::Inst(inst) = v.def else { return false };
+    let Some(i) = func.insts.get(inst) else { return false };
+    let mir::InstKind::GlobalAddr { global } = &i.kind else { return false };
+    let Some(g) = module.globals.get(*global) else { return false };
+    g.local && matches!(g.name.as_str(), "rsp" | "sp" | "wsp")
+}
+
 /// Canonical pregs a clobber string names; `None` for `memory`/`cc` and
 /// other non-register names. Stack/frame pointer clobbers panic.
 fn parse_clobber(clobber: &str) -> Option<PReg> {
@@ -671,12 +689,21 @@ TEMPLATE:
         if constraint.abcd && kind == Kind::Reg {
             abcd_ops.push(i);
         }
+        let (slot_kind, is_use, is_def) = if is_sp_placeholder_operand(module, func, operand.value) {
+            (AsmSlotKind::Imm(0), false, false)
+        } else {
+            (
+                match kind {
+                    Kind::Reg => AsmSlotKind::Reg,
+                    Kind::Mem => AsmSlotKind::Mem,
+                    Kind::Imm => sym_imm.unwrap_or_else(|| AsmSlotKind::Imm(imm.expect("immediate operand without a value"))),
+                },
+                is_use,
+                is_def,
+            )
+        };
         slots.push(AsmSlot {
-            kind: match kind {
-                Kind::Reg => AsmSlotKind::Reg,
-                Kind::Mem => AsmSlotKind::Mem,
-                Kind::Imm => sym_imm.unwrap_or_else(|| AsmSlotKind::Imm(imm.expect("immediate operand without a value"))),
-            },
+            kind: slot_kind,
             width: width_of(size),
             class: crate::machine::RegClass::Gpr,
             is_use,
@@ -2264,12 +2291,21 @@ TEMPLATE:
             Kind::Mem => (true, false),
             _ => (!is_output || constraint.inout || tied_by_input, is_output),
         };
+        let (slot_kind, is_use, is_def) = if is_sp_placeholder_operand(module, func, operand.value) {
+            (AsmSlotKind::Imm(0), false, false)
+        } else {
+            (
+                match kind {
+                    Kind::Reg => AsmSlotKind::Reg,
+                    Kind::Mem => AsmSlotKind::Mem,
+                    Kind::Imm => sym_imm.unwrap_or_else(|| AsmSlotKind::Imm(imm.expect("immediate operand without a value"))),
+                },
+                is_use,
+                is_def,
+            )
+        };
         slots.push(AsmSlot {
-            kind: match kind {
-                Kind::Reg => AsmSlotKind::Reg,
-                Kind::Mem => AsmSlotKind::Mem,
-                Kind::Imm => sym_imm.unwrap_or_else(|| AsmSlotKind::Imm(imm.expect("immediate operand without a value"))),
-            },
+            kind: slot_kind,
             width: width_of(size),
             class: crate::machine::RegClass::Gpr,
             is_use,

@@ -4106,10 +4106,45 @@ fn asm_empty_templates() {
     assert_eq!(asm.operands[0].constraint, "=r");
     assert_eq!(asm.operands[1].constraint, "0");
     assert_eq!(asm.operands[1].tie, Some(0));
+    // A tied input wider than its output passes through unconverted:
+    // the kernel's put_user ties a 64-bit pointer (`"0"`) to an int
+    // error output (`"=c"`), and converting the pointer to int
+    // truncated it before the asm ever saw it.
+    let (module, _) = lower_with_asm("int main(){int *p=0; int e; __asm__(\"\" : \"=c\"(e) : \"0\"(p), \"r\"(1)); return e;}");
+    let main = module.funcs.iter().find(|f| f.name == "main").expect("main");
+    let asm = main
+        .insts
+        .iter()
+        .find_map(|inst| match &inst.kind {
+            mir::InstKind::InlineAsm { block } => Some(block.clone()),
+            _ => None,
+        })
+        .expect("inline asm instruction");
+    assert_eq!(asm.operands[1].ty, mir::Ty::Ptr { bits: 64, pointee: Box::new(mir::Ty::Int { bits: 32 }) });
+    assert_eq!(main.values[asm.operands[1].value].ty, mir::Ty::Ptr { bits: 64, pointee: Box::new(mir::Ty::Int { bits: 32 }) });
     // Inputs evaluate in order before the block: `x=3` still runs.
     let (module, _) = lower_with_asm("int main(){int x=0; asm(\"\" : : \"r\"(x=3)); return x;}");
     let main = module.funcs.iter().find(|f| f.name == "main").expect("main");
     assert!(main.insts.iter().any(|inst| matches!(inst.kind, mir::InstKind::InlineAsm { .. })));
+}
+
+#[test]
+fn asm_register_variable_output_is_pinned() {
+    // A `register ... asm("reg")` output lvalue pins its register,
+    // like an input: the kernel's get_user wrapper returns its value
+    // in %rdx from a generic "=r" output declared `asm("%rdx")`, and
+    // an unpinned output lands in a register the callee never writes.
+    let (module, _) = lower_with_asm("int main(){register long v asm(\"%rdx\"); int e; asm(\"\" : \"=r\"(e), \"=r\"(v) : \"0\"(0)); return e;}");
+    let main = module.funcs.iter().find(|f| f.name == "main").expect("main");
+    let block = main
+        .insts
+        .iter()
+        .find_map(|inst| match &inst.kind {
+            mir::InstKind::InlineAsm { block } => Some(block.clone()),
+            _ => None,
+        })
+        .expect("inline asm instruction");
+    assert_eq!(block.operands[1].constraint, "=d");
 }
 
 #[test]

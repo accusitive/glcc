@@ -235,7 +235,22 @@ TEMPLATE:
                         .skip(outputs)
                         .find(|op| op.tie == Some(i as u32))
                         .expect("read-modify-write output without `+` or a tied input");
-                    sel.value_vreg(mir, tied.value)
+                    let src = sel.value_vreg(mir, tied.value);
+                    // See x64/asm.rs: a tied input whose width differs
+                    // from its output gets a short-lived full-width
+                    // copy so the pinned register actually receives it.
+                    let scalar = |ty: &glcc_mir::Ty| matches!(ty, glcc_mir::Ty::Int { .. } | glcc_mir::Ty::Ptr { .. } | glcc_mir::Ty::Bool);
+                    if scalar(&tied.ty) && scalar(&block.operands[i].ty) && value_width(&tied.ty) != value_width(&block.operands[i].ty) {
+                        let w = sel.alloc_vreg_class(crate::machine::RegClass::Gpr);
+                        sel.emit(MInst::new(
+                            OpId::MOVE,
+                            value_width(&tied.ty),
+                            smallvec::smallvec![Operand::Reg(Reg::V(w)), Operand::Reg(Reg::V(src))],
+                        ));
+                        w
+                    } else {
+                        src
+                    }
                 };
                 let d = if matches!(
                     block.operands[i].ty,

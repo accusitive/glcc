@@ -184,7 +184,27 @@ TEMPLATE:
                         .skip(outputs)
                         .find(|op| op.tie == Some(i as u32))
                         .expect("read-modify-write output without `+` or a tied input");
-                    sel.value_vreg(mir, tied.value)
+                    let src = sel.value_vreg(mir, tied.value);
+                    // A tied input narrower/wider than its output (the
+                    // kernel's put_user: pointer `"0"` tied to an int
+                    // `"=c"` output) must not ride the canonical value:
+                    // its register is pinned for the template while the
+                    // canonical value stays live across the block, and
+                    // the allocator then settles the pair in a spare
+                    // register the template never reads. A short-lived
+                    // full-width copy pins cleanly.
+                    let scalar = |ty: &glcc_mir::Ty| matches!(ty, glcc_mir::Ty::Int { .. } | glcc_mir::Ty::Ptr { .. } | glcc_mir::Ty::Bool);
+                    if scalar(&tied.ty) && scalar(&block.operands[i].ty) && value_width(&tied.ty) != value_width(&block.operands[i].ty) {
+                        let w = sel.alloc_vreg();
+                        sel.emit(MInst::new(
+                            OpId::MOVE,
+                            value_width(&tied.ty),
+                            smallvec::smallvec![Operand::Reg(Reg::V(w)), Operand::Reg(Reg::V(src))],
+                        ));
+                        w
+                    } else {
+                        src
+                    }
                 };
                 let d = sel.alloc_vreg();
                 ops.push(match slot.pin {
