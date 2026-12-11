@@ -160,6 +160,13 @@ jobs:
         if: matrix.name == 'linux-x86_64'
         continue-on-error: true
         run: ./tools/kernel-test.bash --arch=x86_64
+      # Upstream kselftest binaries (static, cross-gcc) run inside the
+      # glcc-built aarch64 kernel — see tools/kselftest.bash for the
+      # curated subset, its --kselftest kernel config, and the XFAIL
+      # list of tests exposing known glcc kernel bugs.
+      - name: Kernel selftests (aarch64)
+        if: matrix.name == 'linux-aarch64'
+        run: ./tools/kselftest.bash --arch=arm64
       # Building Tcl 8.6 from source with MSVC is the Windows job's
       # long pole (~half its runtime). The built tree is reused when
       # tclsh86t.exe is present, so cache it keyed by the pinned Tcl

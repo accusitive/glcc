@@ -10,7 +10,7 @@
  obj-y += bcd.o sort.o parser.o debug_locks.o random32.o \
 --- /dev/null
 +++ b/lib/glcc_stubs.c
-@@ -0,0 +1,16 @@
+@@ -0,0 +1,26 @@
 +#include <linux/types.h>
 +
 +/* Config-gated helpers whose call sites remain after inlining a
@@ -30,6 +30,13 @@
 + * edges, so provide inert definitions. */
 +__weak unsigned long cma_get_base(void *cma) { (void)cma; return 0; }
 +__weak unsigned long cma_get_size(void *cma) { (void)cma; return 0; }
++
++/* MEMCG is disabled: net/core/sock.c's skmem charge helpers are
++ * declared unconditionally but only reachable when socket accounting
++ * to a memcg is live, which the constant-false predicates inlined
++ * from memcontrol.h rule out under GCC. */
++__weak int mem_cgroup_charge_skmem(void *memcg, unsigned int nr_pages, unsigned int gfp_mask) { (void)memcg; (void)nr_pages; (void)gfp_mask; return 0; }
++__weak void mem_cgroup_uncharge_skmem(void *memcg, unsigned int nr_pages) { (void)memcg; (void)nr_pages; }
 --- a/scripts/link-vmlinux.sh
 +++ b/scripts/link-vmlinux.sh
 @@ -173,7 +173,9 @@

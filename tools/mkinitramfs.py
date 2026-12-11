@@ -27,8 +27,19 @@ def main():
     out_path = sys.argv[1]
     out = b""
     ino = 1
+    made_dirs = set()
     for spec in sys.argv[2:]:
         src, dest, mode = spec.rsplit(":", 2)
+        # Emit parent directory entries: the kernel initramfs unpacker
+        # does not reliably create intermediate directories for nested
+        # DESTs like kselftest/core/close_range_test.
+        parts = dest.strip("/").split("/")[:-1]
+        for i in range(len(parts)):
+            parent = "/".join(parts[: i + 1])
+            if parent not in made_dirs:
+                out += entry(parent, b"", 0o040755, ino)
+                ino += 1
+                made_dirs.add(parent)
         with open(src, "rb") as f:
             data = f.read()
         out += entry(dest, data, 0o100000 | int(mode, 8), ino)

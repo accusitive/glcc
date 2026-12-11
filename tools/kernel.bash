@@ -7,9 +7,16 @@
 #
 # Usage:
 #   ./tools/kernel.bash download [--arch=x86_64|arm64] [--version=X.Y.Z] [--dir=DIR]
-#   ./tools/kernel.bash config   [--arch=...] [--dir=DIR]
+#   ./tools/kernel.bash config   [--arch=...] [--dir=DIR] [--kselftest]
 #   ./tools/kernel.bash build    [--arch=...] [-j N] [--dir=DIR] [--v=1]
 #   ./tools/kernel.bash all      (download + config + build)
+#
+# --kselftest (config/all) additionally enables the features the
+# kselftest subset in tools/kselftest.bash needs and tinyconfig omits
+# (procfs/sysfs/tmpfs, futex, epoll/eventfd/timerfd/signalfd, inotify,
+# membarrier/rseq, SysV IPC, kcmp via CHECKPOINT_RESTORE, namespaces,
+# memfd). It produces a different .config than the plain boot-test
+# kernel, so tools/kselftest.bash reconfigures before building.
 #
 # --arch=arm64 builds an aarch64 kernel (ARCH=arm64, aarch64 cross
 # toolchain for the -S delegation and CC-driven links); the x86_64
@@ -37,6 +44,7 @@ jobs=$(( $(nproc) > 8 ? 8 : $(nproc) ))
 v=
 arch=
 dir_given=
+kselftest=
 
 glcc=${GLCC:-$repo/target/release/glcc}
 glcc=$(readlink -f "$glcc")
@@ -51,6 +59,7 @@ while [[ $# -gt 0 ]]; do
 	--dir=*) dir=${1#*=}; dir_given=1 ;;
 	-j*) jobs=${1#-j} ;;
 	--v=*) v=${1#--v=} ;;
+	--kselftest) kselftest=1 ;;
 	*) echo "unknown arg: $1" >&2; exit 2 ;;
 	esac
 	shift
@@ -190,6 +199,7 @@ configure() {
 			make ARCH=$arch tinyconfig &&
 			./scripts/config -e 64BIT &&
 			{ [[ $arch != arm64 ]] || ./scripts/config -e PRINTK -e BLK_DEV_INITRD -e BINFMT_ELF -e TTY -e SERIAL_AMBA_PL011 -e SERIAL_AMBA_PL011_CONSOLE -e SERIAL_EARLYCON -e DEVTMPFS; } &&
+			{ [[ -z $kselftest ]] || ./scripts/config -e MULTIUSER -e PROC_FS -e SYSFS -e SHMEM -e TMPFS -e DEVPTS_FS -e BINFMT_SCRIPT -e POSIX_TIMERS -e HIGH_RES_TIMERS -e MEMBARRIER -e RSEQ -e CHECKPOINT_RESTORE -e KCMP -e SYSVIPC -e FUTEX -e FUTEX_PI -e EPOLL -e EVENTFD -e TIMERFD -e SIGNALFD -e INOTIFY_USER -e NET -e UNIX -e NAMESPACES -e UTS_NS -e IPC_NS -e PID_NS -e NET_NS -e USER_NS -e MEMFD_CREATE; } &&
 			make ARCH=$arch olddefconfig
 	) || {
 		echo "kernel configuration failed" >&2
@@ -237,5 +247,5 @@ all)
 	configure
 	build
 	;;
-*) echo "usage: $0 download|config|build|all [--arch=x86_64|arm64] [--version=V] [--dir=DIR] [-j N] [--v=1]" >&2; exit 2 ;;
+*) echo "usage: $0 download|config|build|all [--arch=x86_64|arm64] [--version=V] [--dir=DIR] [-j N] [--v=1] [--kselftest]" >&2; exit 2 ;;
 esac

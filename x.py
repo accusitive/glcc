@@ -151,6 +151,7 @@ SUITES = {
     "abi": "ABI conformance matrix (cargo run -p abi_probe)",
     "kernel": "Linux kernel bring-up build (tools/kernel.bash)",
     "kernel-boot": "kernel build + QEMU boot test (tools/kernel-test.bash)",
+    "kselftest": "upstream kernel selftests vs glcc kernel (tools/kselftest.bash)",
     "all": "cargo + c-testsuite + cpp",
 }
 
@@ -402,7 +403,7 @@ def build_for_suites(
     args: argparse.Namespace, driver: Driver, suites: list[str]
 ) -> None:
     packages = ["glcc"]
-    if any(name in {"gnumake", "kernel", "kernel-boot"} for name in suites):
+    if any(name in {"gnumake", "kernel", "kernel-boot", "kselftest"} for name in suites):
         packages.append("glcc_make")
     features = build_features(args)
     for backend in parse_backends(args):
@@ -497,6 +498,10 @@ def run_suite(args: argparse.Namespace, driver: Driver, name: str) -> None:
 
     elif name == "kernel-boot":
         call = bash_tool("tools/kernel-test.bash") + extras
+        driver.run(call, env=backend_env(None, glcc))
+
+    elif name == "kselftest":
+        call = bash_tool("tools/kselftest.bash") + extras
         driver.run(call, env=backend_env(None, glcc))
 
     else:

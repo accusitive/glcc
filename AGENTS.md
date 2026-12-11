@@ -265,6 +265,22 @@ External suites (shell-driven, not cargo):
   unasserted: monotonic `tv_sec` from `ktime_get_ts64` is garbage
   (its `wall_to_monotonic` copy reloads from the wrong stack slot)
   while realtime and `tv_nsec` are sane.
+- `tools/kselftest.bash [--arch=arm64] [--targets="core pidfd ..."]` —
+  upstream kselftest (`tools/testing/selftests` in the kernel tree):
+  builds a curated binaries-only subset (core, membarrier, pidfd,
+  sigaltstack, kcmp, ipc, mincore, size, timers subset, vDSO) as
+  static cross-gcc binaries against a `--kselftest`-config glcc
+  kernel (procfs/sysfs/tmpfs, futex/posix-timers, namespaces, SysVIPC,
+  NET/UNIX, ...), packs them into an initramfs whose PID 1
+  (`tests/kselftest/runner.c`) mounts the filesystems and execs each
+  test runner.sh-style (exit 0 pass / 4 SKIP / other fail), and checks
+  the `KSFT-RESULT` lines. Three tests are XFAIL — they expose live
+  glcc kernel bugs (posix-timer signal delivery, pidfd poll on exec,
+  mincore page-table-walk Oops) — and an XFAIL turning into a pass
+  fails the suite so the list stays current. `vdso_test_correctness`
+  is excluded outright: under the `ktime_get_ts64` bug it flips
+  pass/fail between boots.
+  `./x.py test kselftest` drives it; the aarch64 CI leg is required.
 - `tests/cpp/run.sh` — EDG C++ end-to-end (~40 programs, output diffed
   against g++ when available; `xfail.txt`, XPASS detection).
 - `tools/torture.bash` / `tests/run-llvm-cxx.sh` — gcc-c-torture / LLVM
