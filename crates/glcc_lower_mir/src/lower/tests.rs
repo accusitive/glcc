@@ -3094,6 +3094,7 @@ fn ia32_integer_builtins() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn ia32_sse3_lane_builtins() {
     // The SSE3 horizontal and add/sub pairs and the dup loads: pure
     // lane compositions. Every lane value is exact in binary, so the
@@ -3134,6 +3135,7 @@ fn ia32_sse3_lane_builtins() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn ia32_ssse3_builtins() {
     // The SSSE3 pairs in 128-bit and MMX forms: horizontal add/sub
     // (plain and saturating), the unsigned-by-signed multiply-add,
@@ -3247,6 +3249,7 @@ fn ia32_ssse3_builtins() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn ia32_sse41_builtins() {
     // SSE4.1 packed operations and the SSE4.2 string compares:
     // packed tests, rounding, blends, dot products, insertps,
@@ -3363,6 +3366,7 @@ fn ia32_sse41_builtins() {
 }
 
 #[test]
+#[cfg(target_arch = "x86_64")]
 fn ia32_sse2_packed_int_builtins() {
     // The SSE2 packed-integer intrinsics with dedicated MIR ops:
     // saturating arithmetic, min/max, averages, packs, high/widening
