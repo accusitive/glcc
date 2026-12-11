@@ -1393,6 +1393,9 @@ fn opt_flags() {
     assert_eq!(parse(&["-O2", "-O0", "a.c"]).opt_level, OptLevel::None);
     assert_eq!(parse(&["-O0", "-O2", "a.c"]).opt_level, OptLevel::Speed);
     assert_eq!(parse(&["-O2", "-Os", "a.c"]).opt_level, OptLevel::Size);
+    assert!(!parse(&["a.c"]).fast_math);
+    assert!(parse(&["-ffast-math", "a.c"]).fast_math);
+    assert!(!parse(&["-ffast-math", "-fno-fast-math", "a.c"]).fast_math);
 }
 
 #[test]
