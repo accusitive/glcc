@@ -2513,13 +2513,13 @@ fn cond_cmp(enc: &mut Enc, mn: &str, ops: &[Operand], ctx: &EvalCtx) -> Result<(
         _ => 0x3a400000,
     };
     enc.push(match &ops[1] {
-        Operand::Reg(rm) => base | (rm.field() as u32) << 16 | cond << 12 | nzcv as u32,
+        Operand::Reg(rm) => base | (rm.field() as u32) << 16 | cond << 12 | (rn.field() as u32) << 5 | nzcv as u32,
         Operand::Imm { expr, lsl: None } => {
             let imm5 = imm_const_val(expr, None, ctx, mn)?;
             if !(0..=31).contains(&imm5) {
                 return Err(format!("{mn}: immediate {imm5} out of range"));
             }
-            base | (imm5 as u32) << 16 | cond << 12 | 1 << 11 | nzcv as u32
+            base | (imm5 as u32) << 16 | cond << 12 | 1 << 11 | (rn.field() as u32) << 5 | nzcv as u32
         }
         _ => return Err(err_op(mn)),
     });

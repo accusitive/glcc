@@ -554,8 +554,11 @@ loc:    .word 1
         ldtrsb x0, [x1, #-8]
         sttrb w0, [x1, #255]
         sbc x0, x1, x2
-        ccmp x0, x1, #0, eq
+        ccmp x5, x6, #0, eq
+        ccmp w2, wzr, #4, ne
         ccmp x0, #12, #2, lo
+        ccmn w3, #7, #1, lt
+        ccmn x9, x10, #15, ge
         prfm pstl1strm, [x0]
         ldaxr w0, [x1]
         stlxr w2, x0, [x1]
