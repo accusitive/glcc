@@ -1132,6 +1132,45 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         select_via_bitcasts(sel, mir, inst, then_val, else_val, cond);
         return;
     }
+    // `x<0 ? -x : x` (abs): the neg's own flags carry the condition
+    // -- SF is set iff -x is negative iff x > 0 (x == 0 keeps -x ==
+    // x either way; x == INT_MIN negates to itself) -- so a single
+    // cmov on S takes x exactly when wanted, with no compare at all.
+    // Requires the neg to be
+    // the immediately preceding instruction (its flags must reach
+    // the cmov untouched; moves inserted by allocation write no
+    // flags, and the scheduler never crosses flag barriers).
+    if let Def::Inst(ci) = mir.values[cond].def
+        && let InstKind::Icmp { pred, lhs: x, rhs } = mir.insts[ci].kind
+        && matches!(pred, glcc_mir::IcmpPred::Slt | glcc_mir::IcmpPred::Sge)
+        && crate::sel::const_int(mir, rhs) == Some(0)
+        && matches!(mir.values[x].ty, glcc_mir::Ty::Int { .. })
+    {
+        let neg_of = |v: Value| -> bool {
+            matches!(mir.values[v].def, Def::Inst(i) if matches!(mir.insts[i].kind, InstKind::Neg(o) if o == x))
+        };
+        let neg_val = match pred {
+            glcc_mir::IcmpPred::Slt if neg_of(then_val) && else_val == x => Some(then_val),
+            glcc_mir::IcmpPred::Sge if neg_of(else_val) && then_val == x => Some(else_val),
+            _ => None,
+        };
+        if let Some(neg_val) = neg_val
+            && !sel.is_fused(neg_val)
+            && sel.use_count(neg_val) == 1
+            && let Def::Inst(ni) = mir.values[neg_val].def
+            && mir.blocks.iter().any(|b| b.insts.windows(2).any(|w| w[0] == ni && w[1] == inst))
+        {
+            let dst = result_vreg(sel, mir, inst);
+            let negv = sel.value_vreg(mir, neg_val);
+            let xv = sel.value_vreg(mir, x);
+            sel.emit(MInst::new(
+                op_id(Op::Cmov),
+                result_width(mir, inst),
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(negv)), Operand::Reg(Reg::V(xv)), Operand::Imm(0x8)],
+            ));
+            return;
+        }
+    }
     let dst = result_vreg(sel, mir, inst);
     let then_vr = sel.value_vreg(mir, then_val);
     let else_vr = sel.value_vreg(mir, else_val);
