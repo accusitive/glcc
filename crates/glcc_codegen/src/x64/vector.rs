@@ -1120,25 +1120,30 @@ fn int_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::IcmpP
             _ => (Op::PCmpEqD, Op::PCmpGtD),
         };
         let dst = result_vreg(sel, mir, inst);
+        // Ge/Le are gt-or-eq (2 insns) and Ne is gt either way
+        // (3 insns), all cheaper than complementing a mask with a
+        // materialized all-ones vector.
         match pred {
             IcmpPred::Eq => emit2(sel, eq_op, dst, av, bv),
             IcmpPred::Ne => {
                 let t = alloc_vec(sel);
-                emit2(sel, eq_op, t, av, bv);
-                let ones = all_ones(sel, av);
-                emit2(sel, Op::PXor, dst, t, ones);
+                emit2(sel, gt_op, t, av, bv);
+                let u = alloc_vec(sel);
+                emit2(sel, gt_op, u, bv, av);
+                emit2(sel, Op::POr, dst, t, u);
             }
             IcmpPred::Sgt => emit2(sel, gt_op, dst, av, bv),
             IcmpPred::Slt => emit2(sel, gt_op, dst, bv, av),
             IcmpPred::Sge | IcmpPred::Sle => {
                 let t = alloc_vec(sel);
                 if pred == IcmpPred::Sge {
-                    emit2(sel, gt_op, t, bv, av);
-                } else {
                     emit2(sel, gt_op, t, av, bv);
+                } else {
+                    emit2(sel, gt_op, t, bv, av);
                 }
-                let ones = all_ones(sel, av);
-                emit2(sel, Op::PXor, dst, t, ones);
+                let e = alloc_vec(sel);
+                emit2(sel, eq_op, e, av, bv);
+                emit2(sel, Op::POr, dst, t, e);
             }
             _ => {}
         }
