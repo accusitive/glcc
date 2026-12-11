@@ -260,8 +260,7 @@ External suites (shell-driven, not cargo):
   PID 1 in `tests/kernel/` (raw-syscall checks: write, getpid, uname,
   open/read, pipe, mmap, brk, clock, fork/wait4, execve), and verify the
   `KERNEL-TEST-OK` marker. Needs `qemu-system-x86`/`qemu-system-arm`.
-  The aarch64 leg is required in CI; x86_64 is tolerated until the x86
-  kernel exec path (broken on master) is fixed. Known anomaly left
+  Both arches are required in CI. Known anomaly left
   unasserted: monotonic `tv_sec` from `ktime_get_ts64` is garbage
   (its `wall_to_monotonic` copy reloads from the wrong stack slot)
   while realtime and `tv_nsec` are sane.
@@ -280,7 +279,9 @@ External suites (shell-driven, not cargo):
   fails the suite so the list stays current. `vdso_test_correctness`
   is excluded outright: under the `ktime_get_ts64` bug it flips
   pass/fail between boots.
-  `./x.py test kselftest` drives it; the aarch64 CI leg is required.
+  `./x.py test kselftest` drives it (arm64 default; `--arch=x86_64`
+  runs the same suite on the x86_64 kernel, 21 pass / 0 skip with the
+  same XFAILs); both CI legs are required.
 - `tests/cpp/run.sh` — EDG C++ end-to-end (~40 programs, output diffed
   against g++ when available; `xfail.txt`, XPASS detection).
 - `tools/torture.bash` / `tests/run-llvm-cxx.sh` — gcc-c-torture / LLVM

@@ -147,9 +147,7 @@ jobs:
       # Kernel boot tests: build the tinyconfig kernel with the native
       # backend (tools/kernel.bash) and boot it under QEMU to a
       # freestanding PID 1 (tests/kernel) that runs raw-syscall checks
-      # and prints KERNEL-TEST-OK. The aarch64 leg is required; the
-      # x86_64 kernel currently fails execve of /init on master, so
-      # that leg is tolerated until the x86 boot path is fixed.
+      # and prints KERNEL-TEST-OK. Both arches are required.
       - name: Install QEMU (kernel boot test)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-system-x86
@@ -158,15 +156,17 @@ jobs:
         run: ./tools/kernel-test.bash --arch=arm64
       - name: Kernel boot test (x86_64)
         if: matrix.name == 'linux-x86_64'
-        continue-on-error: true
         run: ./tools/kernel-test.bash --arch=x86_64
       # Upstream kselftest binaries (static, cross-gcc) run inside the
-      # glcc-built aarch64 kernel — see tools/kselftest.bash for the
-      # curated subset, its --kselftest kernel config, and the XFAIL
-      # list of tests exposing known glcc kernel bugs.
+      # glcc-built kernel — see tools/kselftest.bash for the curated
+      # subset, its --kselftest kernel config, and the XFAIL list of
+      # tests exposing known glcc kernel bugs.
       - name: Kernel selftests (aarch64)
         if: matrix.name == 'linux-aarch64'
         run: ./tools/kselftest.bash --arch=arm64
+      - name: Kernel selftests (x86_64)
+        if: matrix.name == 'linux-x86_64'
+        run: ./tools/kselftest.bash --arch=x86_64
       # Building Tcl 8.6 from source with MSVC is the Windows job's
       # long pole (~half its runtime). The built tree is reused when
       # tclsh86t.exe is present, so cache it keyed by the pinned Tcl

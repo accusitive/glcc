@@ -192,13 +192,16 @@ configure() {
 	# derive it from the host; glcc cross-compiles, so the host arch
 	# is irrelevant). 64BIT is implied by x86_64; olddefconfig answers
 	# any new symbols non-interactively.
-	# The arm64 boot proof additionally needs printk, an initrd, ELF
-	# exec, and the QEMU virt PL011 console (tinyconfig omits all).
+	# The boot proofs additionally need printk, an initrd, ELF exec,
+	# and a serial console (tinyconfig omits all of them on every
+	# arch): PL011 on the arm64 QEMU virt board, 8250 on x86_64.
 	(
 		cd "$tree" &&
 			make ARCH=$arch tinyconfig &&
 			./scripts/config -e 64BIT &&
-			{ [[ $arch != arm64 ]] || ./scripts/config -e PRINTK -e BLK_DEV_INITRD -e BINFMT_ELF -e TTY -e SERIAL_AMBA_PL011 -e SERIAL_AMBA_PL011_CONSOLE -e SERIAL_EARLYCON -e DEVTMPFS; } &&
+			./scripts/config -e PRINTK -e BLK_DEV_INITRD -e BINFMT_ELF -e TTY -e SERIAL_EARLYCON -e DEVTMPFS &&
+			{ [[ $arch != arm64 ]] || ./scripts/config -e SERIAL_AMBA_PL011 -e SERIAL_AMBA_PL011_CONSOLE; } &&
+			{ [[ $arch == arm64 ]] || ./scripts/config -e SERIAL_8250 -e SERIAL_8250_CONSOLE; } &&
 			{ [[ -z $kselftest ]] || ./scripts/config -e MULTIUSER -e PROC_FS -e SYSFS -e SHMEM -e TMPFS -e DEVPTS_FS -e BINFMT_SCRIPT -e POSIX_TIMERS -e HIGH_RES_TIMERS -e MEMBARRIER -e RSEQ -e CHECKPOINT_RESTORE -e KCMP -e SYSVIPC -e FUTEX -e FUTEX_PI -e EPOLL -e EVENTFD -e TIMERFD -e SIGNALFD -e INOTIFY_USER -e NET -e UNIX -e NAMESPACES -e UTS_NS -e IPC_NS -e PID_NS -e NET_NS -e USER_NS -e MEMFD_CREATE; } &&
 			make ARCH=$arch olddefconfig
 	) || {
