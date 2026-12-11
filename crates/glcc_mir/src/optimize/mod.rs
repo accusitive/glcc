@@ -278,11 +278,13 @@ fn function_pipeline(cfg: OptConfig, level: OptLevel) -> PassManager {
     if vectorize {
         pm = pm.add_func_pass(passes::Slp);
     }
-    pm.add_func_pass(passes::ConstMerge)
+    pm = pm
+        .add_func_pass(passes::ConstMerge)
         .add_func_pass(passes::Cse)
         .add_func_pass(passes::Licm)
         .add_func_pass(passes::SimplifyCfg)
-        .add_func_pass(passes::DeadCodeElim)
+        .add_func_pass(passes::DeadCodeElim);
+    pm
 }
 
 #[cfg(test)]

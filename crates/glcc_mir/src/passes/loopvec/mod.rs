@@ -94,22 +94,38 @@ impl LoopVec {
     }
 }
 
-/// One reduction carried in a header param: `param += arg`
-/// (or `-=`) every iteration.
-#[derive(Clone, Copy)]
+/// One reduction carried in a header param: a chain of folds
+/// `param = param (op1) arg1 (op2) arg2 ...` every iteration
+/// (the frontend emits one fold per accumulation statement).
+#[derive(Clone)]
 struct Reduction {
     /// Header param slot of the accumulator.
     index: usize,
+    folds: Vec<Fold>,
+}
+
+#[derive(Clone, Copy)]
+struct Fold {
     /// `Add`/`Sub` (integer, exact in modular arithmetic) or
     /// `FAdd`/`FSub` (float: the lanes reassociate the sum, which
     /// matches what GCC/Clang do at `-O2`).
     op: ElemOp,
-    /// The value folded in each iteration (a load, usually).
+    /// The value folded in (a load, usually).
     arg: Value,
     /// A widening conversion between `arg` and the fold: the vector
     /// body extracts lanes, widens each one scalar-wise, and folds
-    /// into a scalar accumulator of the param's type.
+    /// into a scalar accumulator of the param's type. Only set on
+    /// single-fold reductions.
     widen: Option<Widen>,
+}
+
+impl Reduction {
+    fn widen(&self) -> Option<Widen> {
+        match self.folds.as_slice() {
+            [f] => f.widen,
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -126,12 +142,15 @@ struct Shape {
     exit: Block,
     exit_args: SmallVec<[Value; 4]>,
     init_args: SmallVec<[Value; 4]>,
-    /// Header param holding the induction variable, and its width.
+    /// Header param holding the induction variable, its index, and
+    /// its width. The IV is not necessarily the first parameter:
+    /// threaded outer-loop accumulators can precede it.
     iv: Value,
+    iv_index: usize,
     iv_bits: u32,
     /// The induction variable's initial value on the entry edge (the
-    /// header's first parameter; the vector loop counts iterations
-    /// from zero and offsets addresses by this).
+    /// vector loop counts iterations from zero and offsets addresses
+    /// by this).
     start: Value,
     /// Continue predicate, normalized so the loop runs while it holds:
     /// `Ult` (`i <u n`) or `Slt` (`i <s n`), induction variable first.
@@ -254,16 +273,14 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
     // normalize to the continue predicate.
     let continue_pred = if cond_continues { pred } else { negate(pred)? };
 
-    let mut iv = None;
+    let mut iv: Option<(Value, u32, usize)> = None;
     let mut reductions = Vec::new();
     // Header params that merely thread through unchanged, or copy
     // an earlier param each iteration (`idx = i`): recorded for the
     // exit-edge reconstruction in `apply`.
     let mut copies: Vec<(usize, usize, Option<Widen>)> = Vec::new();
     for (index, param) in params.iter().enumerate() {
-        // The induction variable must be the first parameter: `apply`
-        // builds the scalar clone's exit arguments in that order.
-        let is_iv = index == 0 && steps_by_one(func, *param, back_args[index]) && lhs == *param && rhs != *param && matches!(continue_pred, IcmpPred::Ult | IcmpPred::Slt);
+        let is_iv = steps_by_one(func, *param, back_args[index]) && lhs == *param && rhs != *param && matches!(continue_pred, IcmpPred::Ult | IcmpPred::Slt);
         if is_iv {
             if iv.is_some() {
                 return None;
@@ -288,15 +305,12 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
             let Ty::Int { bits } = func.values[*param].ty else {
                 return None;
             };
-            iv = Some((*param, bits));
+            iv = Some((*param, bits, index));
         } else if back_args[index] == *param {
             copies.push((index, index, None));
         } else if let Some(src_index) = params.iter().position(|&p| p == back_args[index]) {
             // Copies may only track the induction variable: its
             // last-iteration value is reconstructible at the exit.
-            if src_index != 0 {
-                return None;
-            }
             copies.push((index, src_index, None));
         } else if let Def::Inst(inst) = func.values[back_args[index]].def
             && let Some((src_index, widen)) = (match &func.insts[inst].kind {
@@ -305,16 +319,18 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
                 _ => None,
             })
         {
-            if src_index != 0 {
-                return None;
-            }
             copies.push((index, src_index, Some(widen)));
         } else {
             reductions.push(reduction_shape(func, index, *param, back_args[index])?);
         }
     }
-    let (iv, iv_bits) = iv?;
-    let start = init_args[0];
+    let (iv, iv_bits, iv_index) = iv?;
+    for &(idx, src, _) in &copies {
+        if src != idx && src != iv_index {
+            return None;
+        }
+    }
+    let start = init_args[iv_index];
     Some(Shape {
         header,
         latch,
@@ -323,6 +339,7 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
         exit_args,
         init_args,
         iv,
+        iv_index,
         iv_bits,
         start,
         pred: continue_pred,
@@ -344,39 +361,64 @@ fn reduction_shape(func: &Function, index: usize, param: Value, update: Value) -
     if !is_float && !matches!(func.values[param].ty, Ty::Int { .. }) {
         return None;
     }
-    let Def::Inst(inst) = func.values[update].def else {
-        return None;
-    };
-    let (op, arg) = match &func.insts[inst].kind {
-        InstKind::Add(a, b) if *a == param => (ElemOp::Add, *b),
-        InstKind::Add(a, b) if *b == param => (ElemOp::Add, *a),
-        InstKind::Sub(a, b) if *a == param => (ElemOp::Sub, *b),
-        InstKind::FAdd(a, b) if is_float && *a == param => (ElemOp::FAdd, *b),
-        InstKind::FAdd(a, b) if is_float && *b == param => (ElemOp::FAdd, *a),
-        InstKind::FSub(a, b) if is_float && *a == param => (ElemOp::FSub, *b),
-        _ => return None,
-    };
-    // `param += (i64)elem_expr`: strip the widening so the vector
-    // body works at the element type.
-    let (arg, widen) = if is_float {
-        (arg, None)
-    } else {
-        match func.values[arg].def {
-            Def::Inst(wi) => {
-                let inner = match &func.insts[wi].kind {
-                    InstKind::Sext(v) => Some((*v, Widen::Sext)),
-                    InstKind::Zext(v) => Some((*v, Widen::Zext)),
-                    _ => None,
-                };
-                match inner {
-                    Some((v, w)) if func.insts[wi].block == func.insts[inst].block => (v, Some(w)),
-                    _ => (arg, None),
-                }
+    // Walk the fold chain from the update back to the param,
+    // collecting (op, arg) outermost-first.
+    let mut rev: Vec<(ElemOp, Value)> = Vec::new();
+    let mut cur = update;
+    loop {
+        let Def::Inst(inst) = func.values[cur].def else {
+            return None;
+        };
+        let (op, arg, next) = match &func.insts[inst].kind {
+            InstKind::Add(a, b) if *a == param => (ElemOp::Add, *b, *a),
+            InstKind::Add(a, b) if *b == param => (ElemOp::Add, *a, *b),
+            InstKind::Sub(a, b) if *a == param => (ElemOp::Sub, *b, *a),
+            InstKind::FAdd(a, b) if is_float && *a == param => (ElemOp::FAdd, *b, *a),
+            InstKind::FAdd(a, b) if is_float && *b == param => (ElemOp::FAdd, *a, *b),
+            InstKind::FSub(a, b) if is_float && *a == param => (ElemOp::FSub, *b, *a),
+            InstKind::Add(a, b) => {
+                let (op, arg, next) = (ElemOp::Add, *b, *a);
+                (op, arg, next)
             }
-            _ => (arg, None),
+            InstKind::FAdd(a, b) if is_float => (ElemOp::FAdd, *b, *a),
+            _ => return None,
+        };
+        rev.push((op, arg));
+        if next == param {
+            break;
         }
-    };
-    Some(Reduction { index, op, arg, widen })
+        cur = next;
+        if rev.len() > 8 {
+            return None;
+        }
+        // Intermediate links must themselves be the running value
+        // of an Add/FAdd whose other operand is the next fold arg:
+        // verified by the next loop iteration's patterns, plus a
+        // definitional check that `cur` is an inst result.
+        if !matches!(func.values[cur].def, Def::Inst(_)) {
+            return None;
+        }
+    }
+    rev.reverse();
+    let mut folds: Vec<Fold> = rev.into_iter().map(|(op, arg)| Fold { op, arg, widen: None }).collect();
+    // `param += (i64)elem_expr`: strip a widening root on a
+    // single-fold reduction so the vector body works at the
+    // element type.
+    if folds.len() == 1 && !is_float {
+        let arg = folds[0].arg;
+        if let Def::Inst(wi) = func.values[arg].def {
+            let inner = match &func.insts[wi].kind {
+                InstKind::Sext(v) => Some((*v, Widen::Sext)),
+                InstKind::Zext(v) => Some((*v, Widen::Zext)),
+                _ => None,
+            };
+            if let Some((v, w)) = inner {
+                folds[0].arg = v;
+                folds[0].widen = Some(w);
+            }
+        }
+    }
+    Some(Reduction { index, folds })
 }
 
 fn negate(pred: IcmpPred) -> Option<IcmpPred> {
@@ -465,6 +507,12 @@ enum VNode {
     IOp(ElemOp, Value, Value),
     /// Signed int-to-float convert of an induction-derived tree.
     Sitof(Value),
+    /// Vector compare producing a per-lane mask.
+    Cmp(IcmpPred, Value, Value),
+    /// Vector select on a compare mask.
+    Select(Value, Value, Value),
+    /// Widening convert of a narrower subtree (`Sext`/`Zext`).
+    Widen { src: Value, kind: Widen },
 }
 
 struct Plan {
@@ -536,16 +584,22 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
         Some(e) => e,
         None => {
             let red = shape.reductions.first()?;
-            let ty = func.values[red.arg].ty.clone();
+            let fold = red.folds.first()?;
+            let ty = func.values[fold.arg].ty.clone();
             vector_lanes(&ty)?;
             ty
         }
     };
     for red in &shape.reductions {
-        if func.values[red.arg].ty != elem {
-            return None;
+        for fold in &red.folds {
+            // Widening folds carry the element type after stripping.
+            if func.values[fold.arg].ty != elem {
+                return None;
+            }
+            value_tree(func, shape, fold.arg, &elem, &in_loop, &mut loads, &mut trees)?;
         }
-        value_tree(func, shape, red.arg, &elem, &in_loop, &mut loads, &mut trees)?;
+        // Multi-fold chains only when no widening is involved
+        // (already guaranteed: widen is only set on single folds).
     }
     let lanes = vector_lanes(&elem)?;
 
@@ -599,6 +653,7 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
             exit_args: shape.exit_args.clone(),
             init_args: shape.init_args.clone(),
             iv: shape.iv,
+            iv_index: shape.iv_index,
             iv_bits: shape.iv_bits,
             start: shape.start,
             pred: shape.pred,
@@ -718,6 +773,54 @@ fn build_tree(
             } else {
                 None
             }
+        }
+        InstKind::Icmp { pred, lhs, rhs } => {
+            // Compare operands must match the loop element type:
+            // narrower compares build scaled subtrees whose lane
+            // shuffles and spills cost more than the scalar loop
+            // (measured on cond.c: 0.166s vectorized vs 0.127s
+            // scalar, against 0.095s for GCC).
+            let lhs_ty = func.values[*lhs].ty.clone();
+            let rhs_ty = func.values[*rhs].ty.clone();
+            if lhs_ty != rhs_ty || lhs_ty != *elem {
+                return None;
+            }
+            value_tree(func, shape, *lhs, &lhs_ty, in_loop, loads, trees)?;
+            value_tree(func, shape, *rhs, &rhs_ty, in_loop, loads, trees)?;
+            Some(VNode::Cmp(*pred, *lhs, *rhs))
+        }
+        InstKind::Select { cond, then_val, else_val } => {
+            if func.values[value].ty != *elem {
+                return None;
+            }
+            value_tree(func, shape, *cond, elem, in_loop, loads, trees)?;
+            value_tree(func, shape, *then_val, elem, in_loop, loads, trees)?;
+            value_tree(func, shape, *else_val, elem, in_loop, loads, trees)?;
+            Some(VNode::Select(*cond, *then_val, *else_val))
+        }
+        InstKind::Sext(src) | InstKind::Zext(src) => {
+            if func.values[value].ty != *elem {
+                return None;
+            }
+            let widen = if matches!(&func.insts[inst].kind, InstKind::Sext(_)) { Widen::Sext } else { Widen::Zext };
+            let inner_ty = func.values[*src].ty.clone();
+            let (ib, db) = match (&inner_ty, elem) {
+                (Ty::Int { bits: ib }, Ty::Int { bits: db }) => (*ib, *db),
+                _ => return None,
+            };
+            if ib >= db {
+                return None;
+            }
+            // A widening whose subtree loads at the narrower type
+            // sweeps scaled addresses and shuffles lanes; measured
+            // slower than the scalar loop on cond.c. Invariant
+            // subtrees (no new loads) stay allowed.
+            let loads_before = loads.len();
+            value_tree(func, shape, *src, &inner_ty, in_loop, loads, trees)?;
+            if loads.len() != loads_before {
+                return None;
+            }
+            Some(VNode::Widen { src: *src, kind: widen })
         }
         InstKind::SItoF(src) => {
             // Induction-derived integer tree converted per lane.
@@ -932,6 +1035,7 @@ fn apply(func: &mut Function, plan: Plan) {
                 exit_args,
                 init_args,
                 iv,
+                iv_index,
                 iv_bits,
                 start,
                 pred,
@@ -1095,7 +1199,7 @@ fn apply(func: &mut Function, plan: Plan) {
     let acc_tys: Vec<Ty> = reductions
         .iter()
         .map(|red| {
-            if red.widen.is_some() {
+            if red.widen().is_some() {
                 func.values[func.blocks[header].params[red.index]].ty.clone()
             } else {
                 vty.clone()
@@ -1111,7 +1215,7 @@ fn apply(func: &mut Function, plan: Plan) {
     let vec_i = func.blocks[vec_header].params[0];
     let acc_vecs: Vec<Value> = func.blocks[vec_header].params[1..].to_vec();
     let scalar_params = func.blocks[scalar_header].params.clone();
-    let scalar_iv = scalar_params[0];
+    let scalar_iv = scalar_params[iv_index];
 
     {
         let mut vh = Emit { func, block: vec_header };
@@ -1183,10 +1287,10 @@ fn apply(func: &mut Function, plan: Plan) {
                 });
             }
             for (i, red) in reductions.iter().enumerate() {
-                let varg = emit_tree(&mut vb, red.arg, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors, &iv_ctx, copy, &mut int_vectors);
-                match red.widen {
-                    None => raccs[i] = vb.push(red.op.kind(raccs[i], varg), vty.clone()),
+                match red.widen() {
                     Some(w) => {
+                        let fold = red.folds[0];
+                        let varg = emit_tree(&mut vb, fold.arg, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors, &iv_ctx, copy, &mut int_vectors);
                         let acc_ty = vb.func.values[raccs[i]].ty.clone();
                         for lane in 0..lanes {
                             let part = vb.push(InstKind::ExtractLane { vec: varg, lane: lane as u8 }, elem.clone());
@@ -1197,7 +1301,13 @@ fn apply(func: &mut Function, plan: Plan) {
                                 },
                                 acc_ty.clone(),
                             );
-                            raccs[i] = vb.push(red.op.kind(raccs[i], widened), acc_ty.clone());
+                            raccs[i] = vb.push(fold.op.kind(raccs[i], widened), acc_ty.clone());
+                        }
+                    }
+                    None => {
+                        for fold in &red.folds {
+                            let varg = emit_tree(&mut vb, fold.arg, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors, &iv_ctx, copy, &mut int_vectors);
+                            raccs[i] = vb.push(fold.op.kind(raccs[i], varg), vty.clone());
                         }
                     }
                 }
@@ -1230,7 +1340,7 @@ fn apply(func: &mut Function, plan: Plan) {
         if !reductions.is_empty() {
             let sum_op = if matches!(elem, Ty::Float(_)) { ElemOp::FAdd } else { ElemOp::Add };
             for (red, acc) in reductions.iter().zip(&acc_vecs) {
-                if red.widen.is_some() {
+                if red.widen().is_some() {
                     // Scalar accumulator already holds the folded sum
                     // (negated for `Sub`, which `Add(init, acc)` undoes
                     // in modular arithmetic).
@@ -1312,7 +1422,7 @@ fn apply(func: &mut Function, plan: Plan) {
             _ => unreachable!("reductions are integer or float"),
         };
         for red in &reductions {
-            if red.widen.is_some() {
+            if red.widen().is_some() {
                 let Ty::Int { bits } = pre.func.values[init_args[red.index]].ty.clone() else {
                     unreachable!("widening reduction param is integer")
                 };
@@ -1493,6 +1603,25 @@ fn int_vec_ty(elem: Ty, lanes: u32) -> Ty {
     }
 }
 
+/// Rescale a byte sweep between element sizes (both powers of
+/// two): subtree loads at a narrower element type sweep fewer
+/// bytes per iteration.
+fn scale_swept(vb: &mut Emit, swept: Value, from_size: u64, to_size: u64) -> Value {
+    if from_size == to_size {
+        return swept;
+    }
+    let (shift, left) = if from_size > to_size {
+        ((from_size / to_size).trailing_zeros(), false)
+    } else {
+        ((to_size / from_size).trailing_zeros(), true)
+    };
+    let c = vb.iconst(64, shift as i128);
+    vb.push(
+        if left { InstKind::Shl(swept, c) } else { InstKind::LShr(swept, c) },
+        Ty::int(64),
+    )
+}
+
 /// Scalar context for building induction-variable vectors: the
 /// vector loop counter, the element index's starting value, and
 /// the loop's lane/copy geometry.
@@ -1522,7 +1651,9 @@ fn emit_tree(
     int_vectors: &mut HashMap<Value, Value>,
 ) -> Value {
     if let Some(built) = vectors.get(&value) {
-        return *built;
+        if vb.func.values[*built].ty == vty {
+            return *built;
+        }
     }
     let vector = match trees.get(&value) {
         Some(VNode::VLoad(index)) => {
@@ -1540,6 +1671,51 @@ fn emit_tree(
             let va = emit_tree(vb, *a, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors, iv_ctx, copy, int_vectors);
             let vbb = emit_tree(vb, *b, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors, iv_ctx, copy, int_vectors);
             vb.push(op.kind(va, vbb), vty.clone())
+        }
+        Some(VNode::Cmp(pred, a, b)) => {
+            let a_ty = vb.func.values[*a].ty.clone();
+            let sub_swept = scale_swept(vb, swept, elem.size_bytes(), a_ty.size_bytes());
+            let sub_vty = int_vec_ty(a_ty.clone(), iv_ctx.lanes);
+            let va = emit_tree(vb, *a, trees, loads, a_ty.clone(), sub_vty.clone(), root_ints, sub_swept, vectors, iv_ctx, copy, int_vectors);
+            let vb2 = emit_tree(vb, *b, trees, loads, a_ty, sub_vty, root_ints, sub_swept, vectors, iv_ctx, copy, int_vectors);
+            let bool_vty = Ty::Vector {
+                elem: Box::new(Ty::Bool),
+                lanes: iv_ctx.lanes,
+            };
+            vb.push(
+                InstKind::Icmp {
+                    pred: *pred,
+                    lhs: va,
+                    rhs: vb2,
+                },
+                bool_vty,
+            )
+        }
+        Some(VNode::Select(cond, a, b)) => {
+            let vc = emit_tree(vb, *cond, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors, iv_ctx, copy, int_vectors);
+            let va = emit_tree(vb, *a, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors, iv_ctx, copy, int_vectors);
+            let vb2 = emit_tree(vb, *b, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors, iv_ctx, copy, int_vectors);
+            vb.push(
+                InstKind::Select {
+                    cond: vc,
+                    then_val: va,
+                    else_val: vb2,
+                },
+                vty.clone(),
+            )
+        }
+        Some(VNode::Widen { src, kind }) => {
+            let inner_ty = vb.func.values[*src].ty.clone();
+            let sub_swept = scale_swept(vb, swept, elem.size_bytes(), inner_ty.size_bytes());
+            let inner_vty = int_vec_ty(inner_ty.clone(), iv_ctx.lanes);
+            let inner = emit_tree(vb, *src, trees, loads, inner_ty, inner_vty, root_ints, sub_swept, vectors, iv_ctx, copy, int_vectors);
+            vb.push(
+                match kind {
+                    Widen::Sext => InstKind::Sext(inner),
+                    Widen::Zext => InstKind::Zext(inner),
+                },
+                vty.clone(),
+            )
         }
         Some(VNode::Sitof(src)) => {
             // `SItoF(iv + inv)` as `SItoF(iv) + SItoF(inv)`: one

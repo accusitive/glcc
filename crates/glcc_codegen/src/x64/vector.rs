@@ -228,6 +228,21 @@ pub(super) fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             integer_binop(sel, mir, inst, op, *a, *b);
         }
         InstKind::SItoF(src) => sitof_vec(sel, mir, inst, *src),
+        InstKind::Sext(src) => widen_vec(sel, mir, inst, *src, true),
+        InstKind::Zext(src) => widen_vec(sel, mir, inst, *src, false),
+        InstKind::Select { cond, then_val, else_val } => {
+            // Blend: (a & mask) | (b & ~mask) as b ^ ((a ^ b) & mask),
+            // with the compare's full-width per-lane mask.
+            let dst = result_vreg(sel, mir, inst);
+            let mask = vec_reg(sel, mir, *cond);
+            let av = vec_reg(sel, mir, *then_val);
+            let bv = vec_reg(sel, mir, *else_val);
+            let t = alloc_vec(sel);
+            emit2(sel, Op::PXor, t, av, bv);
+            let t2 = alloc_vec(sel);
+            emit2(sel, Op::PAnd, t2, t, mask);
+            emit2(sel, Op::PXor, dst, bv, t2);
+        }
         InstKind::Shl(a, b) => shift(sel, mir, inst, *a, *b),
         InstKind::Mul(a, b) => multiply(sel, mir, inst, *a, *b),
         InstKind::Icmp { pred, lhs, rhs } => int_icmp(sel, mir, inst, *pred, *lhs, *rhs),
@@ -813,6 +828,77 @@ fn sitof_vec(sel: &mut FuncSel, mir: &Function, inst: Inst, src: Value) {
     }
 }
 
+/// Vector `Sext`/`Zext`: extend each lane scalar-wise and pack.
+/// Loads already zero-extend narrow lanes, so only signed
+/// extension needs an explicit movsx.
+fn widen_vec(sel: &mut FuncSel, mir: &Function, inst: Inst, src: Value, signed: bool) {
+    let (selem, slanes) = vector_ty(&mir.values[src].ty).expect("widen vector operand");
+    let result = mir.insts[inst].result.expect("widen result");
+    let (delem, _) = vector_ty(&mir.values[result].ty).expect("widen result type");
+    let dst = result_vreg(sel, mir, inst);
+    let sv = vec_reg(sel, mir, src);
+    // Packed widening when the source lanes exactly fill the
+    // pmovsx/zx input: one instruction instead of a scalar unpack.
+    let pmov = match (signed, int_bits(selem).expect("widen source lanes are integers"), int_bits(delem).expect("widen dest lanes are integers"), slanes) {
+        (true, 8, 16, 8) => Some(Op::PmovSXBW),
+        (true, 8, 32, 4) => Some(Op::PmovSXBD),
+        (true, 8, 64, 2) => Some(Op::PmovSXBQ),
+        (true, 16, 32, 4) => Some(Op::PmovSXWD),
+        (true, 16, 64, 2) => Some(Op::PmovSXWQ),
+        (true, 32, 64, 2) => Some(Op::PmovSXDQ),
+        (false, 8, 16, 8) => Some(Op::PmovZXBW),
+        (false, 8, 32, 4) => Some(Op::PmovZXBD),
+        (false, 8, 64, 2) => Some(Op::PmovZXBQ),
+        (false, 16, 32, 4) => Some(Op::PmovZXWD),
+        (false, 16, 64, 2) => Some(Op::PmovZXWQ),
+        (false, 32, 64, 2) => Some(Op::PmovZXDQ),
+        _ => None,
+    };
+    if let Some(mop) = pmov {
+        sel.emit(MInst::new(op_id(mop), VW, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(sv))]));
+        return;
+    }
+    let slot = spill_vec(sel, sv);
+    let sbits = int_bits(selem).expect("widen source lanes are integers");
+    let dbits = int_bits(delem).expect("widen dest lanes are integers");
+    let mut lane_vals: Vec<VReg> = Vec::new();
+    for lane in 0..slanes {
+        let g = load_lane(sel, selem, slot, lane as i64 * lane_bytes(selem));
+        let g = if signed && sbits < 64 {
+            let gx = sel.alloc_vreg();
+            let op = match sbits {
+                0..=8 => Op::Movsx8,
+                9..=16 => Op::Movsx16,
+                _ => Op::Movsxd,
+            };
+            let w = if dbits <= 32 { Width::W32 } else { Width::W64 };
+            sel.emit(MInst::new(op_id(op), w, smallvec::smallvec![Operand::Reg(Reg::V(gx)), Operand::Reg(Reg::V(g))]));
+            gx
+        } else {
+            g
+        };
+        let f = alloc_vec(sel);
+        sel.emit(MInst::new(
+            op_id(Op::MovqG2X),
+            if dbits <= 32 { Width::W32 } else { Width::W64 },
+            smallvec::smallvec![Operand::Reg(Reg::V(f)), Operand::Reg(Reg::V(g))],
+        ));
+        lane_vals.push(f);
+    }
+    match slanes {
+        1 => move_vec(sel, dst, lane_vals[0]),
+        2 => emit2(sel, Op::PUnpckLQDQ, dst, lane_vals[0], lane_vals[1]),
+        4 => {
+            let t01 = alloc_vec(sel);
+            emit2(sel, Op::PUnpckLDQ, t01, lane_vals[0], lane_vals[1]);
+            let t23 = alloc_vec(sel);
+            emit2(sel, Op::PUnpckLDQ, t23, lane_vals[2], lane_vals[3]);
+            emit2(sel, Op::PUnpckLQDQ, dst, t01, t23);
+        }
+        _ => panic!("glcc native backend: vector widen with {slanes} lanes in function {}", mir.name),
+    }
+}
+
 fn extract_lane(sel: &mut FuncSel, mir: &Function, inst: Inst, vec: Value, lane: u8) {
     let (elem, _) = vector_ty(&mir.values[vec].ty).expect("extractlane vector operand");
     let src = vec_reg(sel, mir, vec);
@@ -1014,6 +1100,41 @@ fn int_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::IcmpP
     let cc = super::cond::icc(pred) as i64;
     let av = vec_reg(sel, mir, lhs);
     let bv = vec_reg(sel, mir, rhs);
+    // Packed compares for sub-64-bit lanes: one instruction per
+    // compare (unsigned orderings keep the scalar path below).
+    if bits < 64 {
+        let (eq_op, gt_op) = match bits {
+            8 => (Op::PCmpEqB, Op::PCmpGtB),
+            16 => (Op::PCmpEqW, Op::PCmpGtW),
+            _ => (Op::PCmpEqD, Op::PCmpGtD),
+        };
+        let dst = result_vreg(sel, mir, inst);
+        match pred {
+            IcmpPred::Eq => emit2(sel, eq_op, dst, av, bv),
+            IcmpPred::Ne => {
+                let t = alloc_vec(sel);
+                emit2(sel, eq_op, t, av, bv);
+                let ones = all_ones(sel, av);
+                emit2(sel, Op::PXor, dst, t, ones);
+            }
+            IcmpPred::Sgt => emit2(sel, gt_op, dst, av, bv),
+            IcmpPred::Slt => emit2(sel, gt_op, dst, bv, av),
+            IcmpPred::Sge | IcmpPred::Sle => {
+                let t = alloc_vec(sel);
+                if pred == IcmpPred::Sge {
+                    emit2(sel, gt_op, t, bv, av);
+                } else {
+                    emit2(sel, gt_op, t, av, bv);
+                }
+                let ones = all_ones(sel, av);
+                emit2(sel, Op::PXor, dst, t, ones);
+            }
+            _ => {}
+        }
+        if matches!(pred, IcmpPred::Eq | IcmpPred::Ne | IcmpPred::Sgt | IcmpPred::Slt | IcmpPred::Sge | IcmpPred::Sle) {
+            return;
+        }
+    }
     let a_slot = spill_vec(sel, av);
     let b_slot = spill_vec(sel, bv);
     let out = sel.slot(16, 16);

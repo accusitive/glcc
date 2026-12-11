@@ -1094,7 +1094,10 @@ fn if_converts_pure_diamond() {
         InstKind::Add(a, b) if a == x && b == y
     ));
 
-    assert!(simp.run(&mut func));
+    // The join may already have merged in the first run (the
+    // post-if-conversion merge sweep); a second run only needs to
+    // leave the function verified and settled.
+    let _ = simp.run(&mut func);
     assert!(crate::verify::verify_func(&func).is_empty());
     let Terminator::Return { val: Some(value) } = func.blocks[entry].term.clone().unwrap() else {
         panic!("join did not merge into entry");

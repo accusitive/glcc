@@ -48,6 +48,11 @@ impl FunctionPass for SimplifyCfg {
         // The converted arm now shares its destination with the other
         // arm; fold the fork into selects in the same run.
         changed |= fold_redundant_successors(func);
+        // If-conversion can leave a body block ending in a branch to
+        // a single-predecessor latch (the loop increment block);
+        // merge it now so the loop is in canonical two-block shape
+        // for LoopVec in this same pipeline turn.
+        changed |= merge_single_pred_blocks(func, &keep);
         changed |= sink_pure_instructions(func);
         // Loop rotation is a separate late pass (see RotateLoops):
         // running it here would reshape counted loops before the

@@ -256,6 +256,14 @@ pub enum Op {
     /// Compare packed integer lanes for equality (`pcmpeqd`), used to
     /// materialize an all-ones mask.
     PCmpEqD,
+    /// Packed integer compares (`pcmpeqb/w`, `pcmpgtb/w/d/q`):
+    /// per-lane 0/-1 masks for the vector selector's compares.
+    PCmpEqB,
+    PCmpEqW,
+    PCmpGtB,
+    PCmpGtW,
+    PCmpGtD,
+    PCmpGtQ,
     /// Packed float comparison with a predicate immediate (`cmpps` /
     /// `cmppd`), producing a 0/-1 lane mask.
     CmpPS,
@@ -811,6 +819,12 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("pslld", f2addr()),                                                                         // PSllD
         plain("psllq", f2addr()),                                                                         // PSllQ
         plain("pcmpeqd", f2addr()),                                                                       // PCmpEqD
+        plain("pcmpeqb", f2addr()),                                                                       // PCmpEqB
+        plain("pcmpeqw", f2addr()),                                                                       // PCmpEqW
+        plain("pcmpgtb", f2addr()),                                                                       // PCmpGtB
+        plain("pcmpgtw", f2addr()),                                                                       // PCmpGtW
+        plain("pcmpgtd", f2addr()),                                                                       // PCmpGtD
+        plain("pcmpgtq", f2addr()),                                                                       // PCmpGtQ
         plain("cmpps", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]),   // CmpPS
         plain("cmppd", vec![vreg(true, Constraint::Reuse(1)), vslot(), vslot(), imm(Constraint::Any)]),   // CmpPD
         plain("xor.self", vec![reg(true, Constraint::Reg)]),                                              // XorSelf
@@ -2555,6 +2569,48 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             reg_slot: 0,
             rm_slot: 2,
         }, // PCmpEqD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x74,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PCmpEqB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x75,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PCmpEqW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x64,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PCmpGtB
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x65,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PCmpGtW
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x66,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PCmpGtD
+        Enc::Sse {
+            prefix: 0x66,
+            opc: 0x37,
+            dir: Dir::ToRm,
+            reg_slot: 0,
+            rm_slot: 2,
+        }, // PCmpGtQ
         Enc::SseImm {
             prefix: 0x00,
             opc: 0xC2,

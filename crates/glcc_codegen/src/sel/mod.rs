@@ -1027,6 +1027,11 @@ fn premark_fused_compares(sel: &mut FuncSel, mir: &Function) {
         if uses != sel.use_count(value) {
             continue;
         }
+        // Vector compares are emitted by the vector selector, which
+        // has no fused materialization: never mark them fused.
+        if matches!(mir.values[value].ty, glcc_mir::Ty::Vector { .. }) {
+            continue;
+        }
         let Def::Inst(inst) = mir.values[value].def else { continue };
         if matches!(mir.insts[inst].kind, InstKind::Icmp { .. }) {
             sel.mark_fused(value);
@@ -1140,6 +1145,7 @@ fn premark_fused_compares(sel: &mut FuncSel, mir: &Function) {
         for block in mir.blocks.iter() {
             for &inst in &block.insts {
                 if let InstKind::Zext(src) | InstKind::Sext(src) = mir.insts[inst].kind
+                    && !matches!(mir.values[src].ty, glcc_mir::Ty::Vector { .. })
                     && sel.use_count(src) == 1
                     && let Def::Inst(cmp) = mir.values[src].def
                     && matches!(mir.insts[cmp].kind, InstKind::Icmp { .. })
