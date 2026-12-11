@@ -292,7 +292,9 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
         } else if back_args[index] == *param {
             copies.push((index, index, None));
         } else if let Some(src_index) = params.iter().position(|&p| p == back_args[index]) {
-            if src_index >= index {
+            // Copies may only track the induction variable: its
+            // last-iteration value is reconstructible at the exit.
+            if src_index != 0 {
                 return None;
             }
             copies.push((index, src_index, None));
@@ -303,7 +305,7 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
                 _ => None,
             })
         {
-            if src_index >= index {
+            if src_index != 0 {
                 return None;
             }
             copies.push((index, src_index, Some(widen)));
@@ -724,7 +726,9 @@ fn build_tree(
             let src_ty = &func.values[*src].ty;
             let shape_ok = matches!(
                 (elem, src_ty),
-                (Ty::Float(FloatKind::F64), Ty::Int { bits: 64 }) | (Ty::Float(FloatKind::F32), Ty::Int { bits: 32 })
+                (Ty::Float(FloatKind::F64), Ty::Int { bits: 64 })
+                    | (Ty::Float(FloatKind::F64), Ty::Int { bits: 32 })
+                    | (Ty::Float(FloatKind::F32), Ty::Int { bits: 32 })
             );
             if !shape_ok || func.values[value].ty != *elem {
                 return None;
@@ -1137,7 +1141,7 @@ fn apply(func: &mut Function, plan: Plan) {
         // Lane offsets are loop-invariant: build them once in the
         // preheader when any tree reads the induction variable.
         let iv_offsets = if trees.values().any(|n| matches!(n, VNode::IV)) {
-            let iv_int_vty = Ty::vector(iv_ty.clone(), lanes);
+            let iv_int_vty = int_vec_ty(iv_ty.clone(), lanes);
             let mut pre = Emit { func, block: preheader };
             Some(lane_offsets(&mut pre, &iv_int_vty, lanes))
         } else {
@@ -1248,19 +1252,43 @@ fn apply(func: &mut Function, plan: Plan) {
             finals[*idx] = if *src == *idx {
                 init_args[*idx]
             } else {
-                match widen {
-                    None => finals[*src],
+                // Copy of the induction variable: at the exit it
+                // holds the source's value in the last executed
+                // iteration (final_iv - 1), or the init value when
+                // the vector loop ran zero iterations (the scalar
+                // remainder then maintains it correctly itself).
+                let one = ve.iconst(iv_bits, 1);
+                let last_iv = ve.push(InstKind::Sub(finals[*src], one), iv_ty.clone());
+                let widened = match widen {
+                    None => last_iv,
                     Some(w) => {
                         let ty = ve.func.values[header_params[*idx]].ty.clone();
                         ve.push(
                             match w {
-                                Widen::Sext => InstKind::Sext(finals[*src]),
-                                Widen::Zext => InstKind::Zext(finals[*src]),
+                                Widen::Sext => InstKind::Sext(last_iv),
+                                Widen::Zext => InstKind::Zext(last_iv),
                             },
                             ty,
                         )
                     }
-                }
+                };
+                let zero = ve.iconst(iv_bits, 0);
+                let ran = ve.push(
+                    InstKind::Icmp {
+                        pred: IcmpPred::Ugt,
+                        lhs: vec_trip,
+                        rhs: zero,
+                    },
+                    Ty::Bool,
+                );
+                ve.push(
+                    InstKind::Select {
+                        cond: ran,
+                        then_val: widened,
+                        else_val: init_args[*idx],
+                    },
+                    ve.func.values[header_params[*idx]].ty.clone(),
+                )
             };
         }
         // The scalar clone takes every header param, so the vector
@@ -1449,6 +1477,22 @@ fn plus(pre: &mut Emit, base: Value, delta: Value) -> Value {
 }
 
 /// Emission of one scalar value's vector form, memoized in `vectors`.
+/// The int vector type for `lanes` lanes of `elem`: the canonical
+/// 128-bit shape when it fills a register, else the prism shape
+/// (`<2 x i32>` for an i32 induction variable under f64 lanes --
+/// its values only feed `SItoF`, never memory).
+fn int_vec_ty(elem: Ty, lanes: u32) -> Ty {
+    let bits = match &elem {
+        Ty::Int { bits } => *bits,
+        _ => unreachable!("int vector element"),
+    };
+    if bits * lanes == 128 {
+        Ty::vector(elem, lanes)
+    } else {
+        Ty::vector_shape(elem, lanes)
+    }
+}
+
 /// Scalar context for building induction-variable vectors: the
 /// vector loop counter, the element index's starting value, and
 /// the loop's lane/copy geometry.
@@ -1524,7 +1568,7 @@ fn emit_tree(
                         (b, a, true)
                     };
                     let int_elem = vb.func.values[iv_side].ty.clone();
-                    let int_vty = Ty::vector(int_elem, iv_ctx.lanes);
+                    let int_vty = int_vec_ty(int_elem, iv_ctx.lanes);
                     let iv_vec = emit_tree_int(vb, iv_side, trees, int_vty, iv_ctx, copy, int_vectors);
                     let f_iv = vb.push(InstKind::SItoF(iv_vec), vty.clone());
                     let inv_scalar = vb.push(InstKind::SItoF(inv_side), elem.clone());
@@ -1537,7 +1581,7 @@ fn emit_tree(
                 }
                 None => {
                     let int_elem = vb.func.values[*src].ty.clone();
-                    let int_vty = Ty::vector(int_elem, iv_ctx.lanes);
+                    let int_vty = int_vec_ty(int_elem, iv_ctx.lanes);
                     let iv_vec = emit_tree_int(vb, *src, trees, int_vty, iv_ctx, copy, int_vectors);
                     vb.push(InstKind::SItoF(iv_vec), vty.clone())
                 }
@@ -1568,7 +1612,7 @@ fn emit_tree_int(vb: &mut Emit, value: Value, trees: &HashMap<Value, VNode>, int
             }
             let splat = vb.push(InstKind::Splat(base), int_vty.clone());
             let offs = match iv_ctx.offsets {
-                Some(o) if int_vty == Ty::vector(Ty::int(iv_ctx.iv_bits), iv_ctx.lanes) => o,
+                Some(o) if int_vty == int_vec_ty(Ty::int(iv_ctx.iv_bits), iv_ctx.lanes) => o,
                 _ => lane_offsets(vb, &int_vty, iv_ctx.lanes),
             };
             vb.push(InstKind::Add(splat, offs), int_vty.clone())
