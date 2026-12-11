@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet};
 use smallvec::SmallVec;
 use smallvec::smallvec;
 
-use crate::ir::{Block, Def, Function, IcmpPred, Inst, InstData, InstKind, MemFlags, Terminator, Value, ValueData, remap_inst};
+use crate::ir::{Block, Def, Function, IcmpPred, Inst, InstData, InstKind, MemFlags, PackedIntOp, Sse41Op, Terminator, Value, ValueData, remap_inst};
 use crate::pass::FunctionPass;
 use crate::ty::{FloatKind, Ty};
 
@@ -670,8 +670,7 @@ fn plan(func: &Function, shape: &Shape, fp_reassociate: bool) -> Option<Plan> {
         // The i32 -> i64 widening reduction accumulates in
         // `<2 x i64>` (two pmovsx halves), so its scalar tail is
         // only the exit reduction: compares/selects stay cheap.
-        let vec_widen_shape = elem == Ty::int(32)
-            && lanes == 4
+        let vec_widen_shape = (elem == Ty::int(32) && lanes == 4 || elem == Ty::int(8) && lanes == 16)
             && func.values[func.blocks[shape.header].params[red.index]].ty == Ty::int(64);
         if vec_widen_shape {
             continue;
@@ -1323,8 +1322,7 @@ fn apply(func: &mut Function, plan: Plan) {
         .iter()
         .map(|red| {
             red.widen().is_some()
-                && elem == Ty::int(32)
-                && lanes == 4
+                && (elem == Ty::int(32) && lanes == 4 || elem == Ty::int(8) && lanes == 16)
                 && func.values[func.blocks[header].params[red.index]].ty == Ty::int(64)
         })
         .collect();
@@ -1428,23 +1426,60 @@ fn apply(func: &mut Function, plan: Plan) {
                         let lo_ty = Ty::vector_shape(Ty::int(32), 2);
                         for fold in &red.folds {
                             let varg = emit_tree(&mut vb, fold.arg, &trees, &loads, elem.clone(), vty.clone(), &root_ints, swept_copy, &mut vectors, &iv_ctx, copy, &mut int_vectors);
-                            let lo = vb.push(
-                                InstKind::ShuffleVector { lhs: varg, rhs: varg, lanes: smallvec![0, 1] },
-                                lo_ty.clone(),
-                            );
-                            let hi = vb.push(
-                                InstKind::ShuffleVector { lhs: varg, rhs: varg, lanes: smallvec![2, 3] },
-                                lo_ty.clone(),
-                            );
-                            for half in [lo, hi] {
-                                let wide = vb.push(
-                                    match w {
-                                        Widen::Sext => InstKind::Sext(half),
-                                        Widen::Zext => InstKind::Zext(half),
-                                    },
-                                    widen64_ty.clone(),
+                            // The fold's `<4 x i32>` groups: for i8
+                            // elements, two widening stages
+                            // (bytes -> words -> dwords) via pmovzx
+                            // and byte shifts; for i32 elements the
+                            // argument already is that group.
+                            let groups: Vec<Value> = if elem == Ty::int(8) {
+                                let signed = w == Widen::Sext;
+                                let w8_ty = Ty::vector(Ty::int(16), 8);
+                                let w4_ty = Ty::vector(Ty::int(32), 4);
+                                let pmov = |vb: &mut Emit, src: Value, sb: u8, db: u8, ty: Ty| {
+                                    vb.push(
+                                        InstKind::Sse41 { op: Sse41Op::PmovExt { signed, src_bits: sb, dst_bits: db }, lhs: src, rhs: None, aux: None, imm: 0 },
+                                        ty,
+                                    )
+                                };
+                                let bshift = |vb: &mut Emit, src: Value, ty: Ty| {
+                                    vb.push(
+                                        InstKind::PackedInt { op: PackedIntOp::ByteShift { left: false }, lhs: src, rhs: None, imm: 8 },
+                                        ty,
+                                    )
+                                };
+                                let wlo = pmov(&mut vb, varg, 8, 16, w8_ty.clone());
+                                let vhi = bshift(&mut vb, varg, vty.clone());
+                                let whi = pmov(&mut vb, vhi, 8, 16, w8_ty.clone());
+                                let wlo_hi = bshift(&mut vb, wlo, w8_ty.clone());
+                                let whi_hi = bshift(&mut vb, whi, w8_ty.clone());
+                                vec![
+                                    pmov(&mut vb, wlo, 16, 32, w4_ty.clone()),
+                                    pmov(&mut vb, wlo_hi, 16, 32, w4_ty.clone()),
+                                    pmov(&mut vb, whi, 16, 32, w4_ty.clone()),
+                                    pmov(&mut vb, whi_hi, 16, 32, w4_ty),
+                                ]
+                            } else {
+                                vec![varg]
+                            };
+                            for group in groups {
+                                let lo = vb.push(
+                                    InstKind::ShuffleVector { lhs: group, rhs: group, lanes: smallvec![0, 1] },
+                                    lo_ty.clone(),
                                 );
-                                raccs[i] = vb.push(fold.op.kind(raccs[i], wide), widen64_ty.clone());
+                                let hi = vb.push(
+                                    InstKind::ShuffleVector { lhs: group, rhs: group, lanes: smallvec![2, 3] },
+                                    lo_ty.clone(),
+                                );
+                                for half in [lo, hi] {
+                                    let wide = vb.push(
+                                        match w {
+                                            Widen::Sext => InstKind::Sext(half),
+                                            Widen::Zext => InstKind::Zext(half),
+                                        },
+                                        widen64_ty.clone(),
+                                    );
+                                    raccs[i] = vb.push(fold.op.kind(raccs[i], wide), widen64_ty.clone());
+                                }
                             }
                         }
                     }
