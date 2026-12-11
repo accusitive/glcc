@@ -460,7 +460,7 @@ pub fn drop_dead_moves(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         let mut live = live_out[bi].clone();
         let mut keep = vec![true; block.insts.len()];
         for (ii, inst) in block.insts.iter().enumerate().rev() {
-            let candidate = (inst.op == OpId::MOVE || inst.op == OpId::RELOAD || isa.is_pure_materialize_op(inst.op))
+            let candidate = (inst.op == OpId::MOVE || inst.op == OpId::RELOAD || isa.is_pure_materialize_op(inst.op) || isa.is_dead_load_op(inst.op))
                 && inst.branch.is_none()
                 && inst.call_args.is_none()
                 && inst.eh_unwind.is_none()

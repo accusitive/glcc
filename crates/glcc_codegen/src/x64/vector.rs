@@ -336,7 +336,6 @@ fn integer_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Val
     let (elem, _) = vector_ty(&mir.values[a].ty).expect("integer vector operand");
     let dst = result_vreg(sel, mir, inst);
     let av = vec_reg(sel, mir, a);
-    let bv = vec_reg(sel, mir, b);
     let op = match op {
         Elem::Add if is_float(elem) => return float_binop(sel, mir, inst, Elem::FAdd, a, b),
         Elem::Sub if is_float(elem) => return float_binop(sel, mir, inst, Elem::FSub, a, b),
@@ -355,6 +354,7 @@ fn integer_binop(sel: &mut FuncSel, mir: &Function, inst: Inst, op: Elem, a: Val
             _ => unreachable!("not an integer vector op"),
         },
     };
+    let bv = vec_reg(sel, mir, b);
     emit2(sel, op, dst, av, bv);
 }
 

@@ -292,6 +292,10 @@ impl TargetIsa for X64 {
         !op.is_pseudo() && matches!(op_of(op), Op::MovRI | Op::MovRI64 | Op::Lea)
     }
 
+    fn is_dead_load_op(&self, op: OpId) -> bool {
+        !op.is_pseudo() && matches!(op_of(op), Op::Load | Op::MovupsL | Op::MovssL | Op::MovsdL)
+    }
+
     fn fuse_icmp_into_extend(&self) -> bool {
         true
     }

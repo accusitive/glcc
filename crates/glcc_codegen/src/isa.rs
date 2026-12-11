@@ -286,6 +286,14 @@ pub trait TargetIsa: Sync {
         false
     }
 
+    /// Whether `op` is a plain load (no side effects beyond the
+    /// destination register): the post-RA dead-move pass may drop
+    /// it when its destination is dead, e.g. a load folded into a
+    /// consumer's memory operand at selection time.
+    fn is_dead_load_op(&self, _op: OpId) -> bool {
+        false
+    }
+
     /// Whether an `icmp` whose only use extends its boolean result
     /// (`zext`/`sext`) may be fused into that extension, skipping the
     /// standalone `setcc` definition. Targets whose extension hook
