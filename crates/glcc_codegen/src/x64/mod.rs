@@ -261,6 +261,12 @@ impl TargetIsa for X64 {
             Op::CmpRR => Some(1),
             // TEST is commutative: `test r/m, r` reads memory first.
             Op::TestRR => Some(0),
+            // Register-destination bit ops read their source from the
+            // r/m field (`popcnt (%rax), %ecx`, `bsf (%rax), %ecx`).
+            // (BSWAP is register-only and stays unfolded.)
+            Op::Bsf | Op::Bsr | Op::Popcnt => Some(1),
+            // `imul r, r/m, imm` reads its multiplicand from r/m.
+            Op::ImulI => Some(1),
             _ => None,
         }
     }

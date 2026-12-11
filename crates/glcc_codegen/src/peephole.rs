@@ -665,14 +665,38 @@ pub fn bypass_forwarding_blocks(f: &mut MFunction) {
     f.blocks = blocks.into_iter().enumerate().filter(|(i, _)| redirect[*i].is_none()).map(|(_, b)| b).collect();
 }
 
+/// Whether `inst` may sit between a load and its folded consumer:
+/// a pure register write that neither redefines the load's result
+/// nor touches memory (or calls, or branches), so moving the access
+/// to the consumer point changes nothing observable.
+fn fold_window_transparent(inst: &MInst, result: VReg, isa: &'static dyn TargetIsa) -> bool {
+    if inst.branch.is_some() || inst.asm.is_some() {
+        return false;
+    }
+    let spec = isa.opcodes().spec(inst.op);
+    if spec.flags.call {
+        return false;
+    }
+    for (idx, op) in inst.ops.iter().enumerate() {
+        match op {
+            Operand::Mem(_) => return false,
+            Operand::Reg(Reg::V(v)) | Operand::FixedReg(Reg::V(v), _) if *v == result && spec.slots.get(idx).is_some_and(|s| s.def) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Fold a load into its only consumer's memory operand.
 ///
 /// Lowering and selection keep `%v = load %addr; %r = add %s, %v` as
 /// two instructions, but x86 can read the source straight from memory
 /// (`add (%addr), dst`). A load folded this way disappears entirely,
-/// which is one fewer instruction and one fewer live register. Only a
-/// load immediately followed by its single use is folded, so the access
-/// stays exactly where it was.
+/// which is one fewer instruction and one fewer live register. The
+/// consumer may sit a few instructions later (const materialization
+/// for a fused compare often intervenes) as long as everything in
+/// between is transparent to the fold (see
+/// `fold_window_transparent`).
 pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     if isa.load_op().is_none() {
         return;
@@ -722,32 +746,50 @@ pub fn fold_loads(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                 i += 1;
                 continue;
             }
-            let consumer = &mut block.insts[i + 1];
-            let slot = isa.memory_source_slot(consumer);
-            let source_width = isa.memory_source_width(consumer);
-            let mut foldable = slot.is_some_and(|slot| source_width == width && matches!(consumer.ops.get(slot), Some(Operand::Reg(Reg::V(v))) if *v == result));
-            // A load feeding the tied left operand of a commutative
-            // two-address op (`*p + v`) folds after swapping operands:
-            // the destination then ties to the right operand and the
-            // load becomes the memory source (`add (%rdi), %rsi`).
-            if !foldable && isa.name() == "x86_64" && source_width == width && slot == Some(2) {
-                use crate::x64::tables::{Op, op_id};
-                let commutative = matches!(
-                    consumer.op,
-                    x if [op_id(Op::AddRR), op_id(Op::AndRR), op_id(Op::OrRR), op_id(Op::XorRR), op_id(Op::ImulRR), op_id(Op::AddSS), op_id(Op::AddSD), op_id(Op::MulSS), op_id(Op::MulSD)].contains(&x)
-                );
-                if commutative && matches!(consumer.ops.get(1), Some(Operand::Reg(Reg::V(v))) if *v == result) && matches!(consumer.ops.get(2), Some(Operand::Reg(_))) {
-                    consumer.ops.swap(1, 2);
-                    foldable = true;
+            // Find the consumer within a small window. A load feeding
+            // the tied left operand of a commutative two-address op
+            // (`*p + v`) folds after swapping operands: the
+            // destination then ties to the right operand and the load
+            // becomes the memory source (`add (%rdi), %rsi`).
+            let mut found: Option<(usize, usize, bool)> = None;
+            for j in i + 1..=(i + 4).min(block.insts.len() - 1) {
+                if !(i + 1..j).all(|k| fold_window_transparent(&block.insts[k], result, isa)) {
+                    break;
+                }
+                let cand = &block.insts[j];
+                let Some(slot) = isa.memory_source_slot(cand) else { continue };
+                if isa.memory_source_width(cand) != width {
+                    continue;
+                }
+                if matches!(cand.ops.get(slot), Some(Operand::Reg(Reg::V(v))) if *v == result) {
+                    found = Some((j, slot, false));
+                    break;
+                }
+                if isa.name() == "x86_64" && slot == 2 {
+                    use crate::x64::tables::{Op, op_id};
+                    let commutative = matches!(
+                        cand.op,
+                        x if [op_id(Op::AddRR), op_id(Op::AndRR), op_id(Op::OrRR), op_id(Op::XorRR), op_id(Op::ImulRR), op_id(Op::AddSS), op_id(Op::AddSD), op_id(Op::MulSS), op_id(Op::MulSD)].contains(&x)
+                    );
+                    if commutative && matches!(cand.ops.get(1), Some(Operand::Reg(Reg::V(v))) if *v == result) && matches!(cand.ops.get(2), Some(Operand::Reg(_))) {
+                        found = Some((j, slot, true));
+                        break;
+                    }
                 }
             }
-            if !foldable {
+            let Some((j, slot, swap)) = found else {
                 i += 1;
                 continue;
+            };
+            if swap {
+                block.insts[j].ops.swap(1, 2);
             }
-            consumer.ops[slot.expect("checked")] = Operand::Mem(mem);
+            block.insts[j].ops[slot] = Operand::Mem(mem);
             block.insts.remove(i);
-            i += 1;
+            // The consumer shifted to j-1; insts before it were
+            // already examined (and hold no loads: they are
+            // memory-free by the transparency check).
+            i = j;
         }
     }
 }
