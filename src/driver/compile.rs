@@ -846,7 +846,7 @@ pub(crate) fn do_compile(ctx: &Ctx, job: &Job, scratch: Option<&TempDir>) -> Out
                         } else {
                             (PathBuf::from(&input.path), None)
                         };
-                        assemble_in_process(asm_path.as_os_str(), &out, job.target)
+                        assemble_in_process(asm_path.as_os_str(), &out, job.target, job.riscv_soft_float)
                             .inspect_err(|_| {
                                 if std::env::var_os("GLCC_DUMP_FAILED_ASM").is_some() {
                                     let _ = std::fs::copy(&asm_path, "/tmp/glcc-failed.s");

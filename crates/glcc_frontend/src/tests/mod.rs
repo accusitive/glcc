@@ -6653,18 +6653,22 @@ fn builtin_clzg_checks_inline() {
 }
 
 #[test]
-fn builtin_unreachable_rewrites_to_abort() {
+fn builtin_unreachable_rewrites_to_trap() {
     // Abnormal termination if ever reached: the builtin name never
-    // reaches checking, `abort` declares implicitly instead.
+    // reaches checking as `__builtin_unreachable`; `__builtin_trap`
+    // declares implicitly instead (trap-only, no `abort` reference,
+    // so freestanding links need no abort definition).
     let mut sema = Sema::leak_for_tests();
     let mut interner = Interner::new();
     let mut parser = test_parser("int f(int x) { if (x) return 1; __builtin_unreachable(); return 0; }", &mut sema, &mut interner);
     let tu = parser.parse_translation_unit();
     assert_eq!(tu.external_declarations.len(), 1);
-    let abort = parser.intern.get_or_intern("abort");
-    assert!(parser.sema.lookup_symbol(abort).is_some());
+    let trap = parser.intern.get_or_intern("__builtin_trap");
+    assert!(parser.sema.lookup_symbol(trap).is_some());
     let builtin = parser.intern.get_or_intern("__builtin_unreachable");
     assert!(parser.sema.lookup_symbol(builtin).is_none());
+    let abort = parser.intern.get_or_intern("abort");
+    assert!(parser.sema.lookup_symbol(abort).is_none());
 }
 
 #[test]

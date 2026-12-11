@@ -1400,6 +1400,12 @@ fn opt_flags() {
     assert!(!parse(&["a.c"]).fast_math);
     assert!(parse(&["-ffast-math", "a.c"]).fast_math);
     assert!(!parse(&["-ffast-math", "-fno-fast-math", "a.c"]).fast_math);
+    assert!(!parse(&["a.c"]).short_wchar);
+    assert!(parse(&["-fshort-wchar", "a.c"]).short_wchar);
+    assert!(!parse(&["-fshort-wchar", "-fno-short-wchar", "a.c"]).short_wchar);
+    assert!(!parse(&["a.c"]).riscv_soft_float);
+    assert!(parse(&["-mabi=lp64", "a.c"]).riscv_soft_float);
+    assert!(!parse(&["-mabi=lp64", "-mabi=lp64d", "a.c"]).riscv_soft_float);
 }
 
 #[test]
@@ -2406,7 +2412,7 @@ fn integrated_as_ppc64_assembles_s() {
     let s = dir.join("ia.s");
     std::fs::write(&s, ".text\n.globl f\nf:\taddi 3,4,5\n\tblr\n").unwrap();
     let obj = dir.join("ia.o");
-    let out = assemble_in_process(s.as_os_str(), &obj, Target::PPC64);
+    let out = assemble_in_process(s.as_os_str(), &obj, Target::PPC64, false);
     assert!(out.is_ok(), "{out:?}");
     let bytes = std::fs::read(&obj).unwrap();
     assert_eq!(&bytes[..4], &[0x7f, b'E', b'L', b'F']);
@@ -2415,7 +2421,7 @@ fn integrated_as_ppc64_assembles_s() {
     // The PS3 target assembles through the same encoder with its
     // own ELF identity.
     let obj3 = dir.join("ia3.o");
-    let out3 = assemble_in_process(s.as_os_str(), &obj3, Target::PS3);
+    let out3 = assemble_in_process(s.as_os_str(), &obj3, Target::PS3, false);
     assert!(out3.is_ok(), "{out3:?}");
     let bytes3 = std::fs::read(&obj3).unwrap();
     assert_eq!(bytes3[7], 0x66, "EI_OSABI for CellOS Lv-2");
@@ -2434,7 +2440,7 @@ fn integrated_as_assembles_s_and_generated_text() {
     )
     .unwrap();
     let obj = dir.join("ia.o");
-    let out = assemble_in_process(s.as_os_str(), &obj, Target::X86_64);
+    let out = assemble_in_process(s.as_os_str(), &obj, Target::X86_64, false);
     assert!(out.is_ok(), "{out:?}");
     let bytes = std::fs::read(&obj).unwrap();
     assert_eq!(&bytes[..4], &[0x7f, b'E', b'L', b'F',]);

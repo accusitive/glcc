@@ -7552,15 +7552,16 @@ impl<'a, 'b> Parser<'a, 'b> {
                         continue;
                     }
                     // `__builtin_unreachable()` is abnormal termination
-                    // if ever reached: `abort()`. A trap would do as
-                    // well, but a call needs no block-terminator
-                    // surgery and the implicit-declaration path (or the
-                    // real header) applies unchanged.
+                    // if ever reached: `__builtin_trap()`, like GCC's
+                    // trap-only lowering (an `abort()` call would
+                    // leave freestanding links — the kernel's
+                    // prefixed libstub/pi object sets — with an
+                    // undefined symbol).
                     let mut rewritten = false;
                     if matches!(&expr, Expr::Ident { name, .. } if self.intern.resolve(*name) == Some("__builtin_unreachable")) {
                         let span = expr.span();
-                        let abort = self.intern.get_or_intern("abort");
-                        expr = Expr::Ident { name: abort, span };
+                        let trap = self.intern.get_or_intern("__builtin_trap");
+                        expr = Expr::Ident { name: trap, span };
                         rewritten = true;
                     }
                     // `__builtin_X()` for X a known C library function

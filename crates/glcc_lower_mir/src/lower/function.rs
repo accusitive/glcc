@@ -221,6 +221,32 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         }
     }
 
+/// Whether `name` spells a RISC-V register (ABI or x/f number) the
+/// RISC-V inline-asm planner accepts as a pin.
+fn riscv_reg_name_valid(name: &str) -> bool {
+    const ABI: &[&str] = &[
+        "zero", "ra", "sp", "gp", "tp", "t0", "t1", "t2", "s0", "s1", "a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7", "s2", "s3",
+        "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "t3", "t4", "t5", "t6", "fp",
+    ];
+    if ABI.contains(&name) {
+        return true;
+    }
+    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()) && s.parse::<u32>().is_ok_and(|n| n < 32);
+    if let Some(rest) = name.strip_prefix('x') {
+        return digits(rest);
+    }
+    if let Some(rest) = name.strip_prefix("fa") {
+        return digits(rest) && rest.parse::<u32>().is_ok_and(|n| n < 8);
+    }
+    if let Some(rest) = name.strip_prefix("ft") {
+        return digits(rest) && rest.parse::<u32>().is_ok_and(|n| n < 12);
+    }
+    if let Some(rest) = name.strip_prefix("fs") {
+        return digits(rest) && rest.parse::<u32>().is_ok_and(|n| n < 12);
+    }
+    name.strip_prefix('f').is_some_and(digits)
+}
+
     /// The pinned-register constraint spelling for a local register
     /// variable used by an inline-asm operand (an x86 letter, or a
     /// PowerPC64 register name the PPC64 planner parses as a pin).
@@ -258,6 +284,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                     if canon.is_some() {
                         return canon;
                     }
+                }
+                if self.sema.target.arch == fe::target::Arch::Riscv64 && Self::riscv_reg_name_valid(name) {
+                    return Some(name.to_string());
                 }
                 if self.sema.target.arch == fe::target::Arch::Ppc64 {
                     let valid = matches!(name.as_bytes().first(), Some(b'r' | b'f' | b'v'))
@@ -1282,9 +1311,6 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     }
 
     pub(crate) fn place_of_var(&self, func: &mut mir::Function, frame: &mut Frame, globals: &HashMap<fe::sema::DeclId, mir::Global>, id: fe::sema::DeclId) -> mir::Value {
-        if let Some(reg) = self.register_var_name(id) {
-            panic!("register variable `{reg}` has no address (cannot take its address or use it as an lvalue place)");
-        }
         if let Some(slot) = frame.slots.get(&id) {
             // A VLA object's home is the slot holding its heap pointer:
             // the address of the object is the loaded value.
@@ -1292,6 +1318,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 return self.load(func, frame, *slot, mir::Ty::ptr(mir::Ty::Void), false);
             }
             return *slot;
+        }
+        if let Some(reg) = self.register_var_name(id) {
+            panic!("register variable `{reg}` has no address (cannot take its address or use it as an lvalue place)");
         }
         let Some(global) = globals.get(&id) else {
             panic!("variable has no address in this frame");

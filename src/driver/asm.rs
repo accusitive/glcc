@@ -14,8 +14,8 @@ use super::process::{Ctx, Outcome, fail, run_cmd};
 /// (`-fintegrated-as`) into the object format `target` uses: ELF on
 /// Linux, COFF on Windows. Anything else returns an error so the caller
 /// can fall back to the external assembler.
-pub(crate) fn assemble_in_process(input: &OsStr, output: &Path, target: Target) -> Result<(), String> {
-    let arch = integrated_as_arch(target).ok_or_else(|| format!("glasm has no assembler for {}", target.triple()))?;
+pub(crate) fn assemble_in_process(input: &OsStr, output: &Path, target: Target, riscv_soft_float: bool) -> Result<(), String> {
+    let arch = integrated_as_arch(target, riscv_soft_float).ok_or_else(|| format!("glasm has no assembler for {}", target.triple()))?;
     let src = std::fs::read_to_string(input).map_err(|e| format!("cannot read '{}': {e}", Path::new(input).display()))?;
     #[cfg(feature = "inline-asm")]
     let assembled = if target.os == Os::Windows || target.os == Os::Xenon {
@@ -35,10 +35,11 @@ pub(crate) fn assemble_in_process(input: &OsStr, output: &Path, target: Target) 
 /// The glasm architecture for a target, if the integrated assembler
 /// supports it. glasm is host-portable (the `object` crate carries
 /// per-arch endianness), so this works for cross targets too.
-pub(crate) fn integrated_as_arch(target: Target) -> Option<glasm::Arch> {
+pub(crate) fn integrated_as_arch(target: Target, riscv_soft_float: bool) -> Option<glasm::Arch> {
     match target.arch {
         Arch::X86_64 => Some(glasm::Arch::X86_64),
         Arch::Aarch64 => Some(glasm::Arch::Aarch64),
+        Arch::Riscv64 if riscv_soft_float => Some(glasm::Arch::Riscv64Soft),
         Arch::Riscv64 => Some(glasm::Arch::Riscv64),
         Arch::Ppc64 => Some(match target.os {
             Os::Ps3 => glasm::Arch::Ppc64Ps3,
@@ -57,7 +58,7 @@ pub(crate) fn integrated_as_ok(job: &Job) -> bool {
         Os::Xenon => job.target.arch == Arch::Ppc64,
         Os::Windows => job.target.arch == Arch::X86_64,
     };
-    job.integrated_as && cfg!(feature = "inline-asm") && format_ok && integrated_as_arch(job.target).is_some()
+    job.integrated_as && cfg!(feature = "inline-asm") && format_ok && integrated_as_arch(job.target, job.riscv_soft_float).is_some()
 }
 
 /// Dedicated assembler for raw `.s` input and glcc's generated asm
@@ -127,7 +128,7 @@ pub(crate) fn assemble_asm_text(ctx: &Ctx, job: &Job, text: &str, stem: &str, di
     }
     std::fs::write(&s_path, text).map_err(|e| fail(format!("cannot write '{}': {e}", s_path.display())))?;
     if integrated_as_ok(job) {
-        assemble_in_process(s_path.as_os_str(), &o_path, job.target).map_err(|e| fail(format!("assembling '{}' failed:\n{e}", s_path.display())))?;
+        assemble_in_process(s_path.as_os_str(), &o_path, job.target, job.riscv_soft_float).map_err(|e| fail(format!("assembling '{}' failed:\n{e}", s_path.display())))?;
         if let Some(dir) = std::env::var_os("GLCC_ASMOBJ_DUMP") {
             let _ = std::fs::copy(&o_path, std::path::Path::new(&dir).join(format!("{stem}.o")));
         }

@@ -521,7 +521,6 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                             "lp64d" | "ilp32d" | "lp64f" | "ilp32f" => job.riscv_soft_float = false,
                             _ => {}
                         }
-                        continue;
                     }
                     // `-m64`, `-march=`, `-mtune=`: the target is
                     // fixed native 64-bit.
