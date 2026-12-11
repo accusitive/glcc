@@ -150,6 +150,10 @@ struct Shape {
     cond_inst: Inst,
     /// Integer accumulators folded every iteration, in param order.
     reductions: Vec<Reduction>,
+    /// `(param index, source param index)` for params that thread
+    /// through unchanged (source == own index) or copy an earlier
+    /// param each iteration.
+    copies: Vec<(usize, usize, Option<Widen>)>,
 }
 
 fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) -> Option<Shape> {
@@ -252,6 +256,10 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
 
     let mut iv = None;
     let mut reductions = Vec::new();
+    // Header params that merely thread through unchanged, or copy
+    // an earlier param each iteration (`idx = i`): recorded for the
+    // exit-edge reconstruction in `apply`.
+    let mut copies: Vec<(usize, usize, Option<Widen>)> = Vec::new();
     for (index, param) in params.iter().enumerate() {
         // The induction variable must be the first parameter: `apply`
         // builds the scalar clone's exit arguments in that order.
@@ -281,6 +289,24 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
                 return None;
             };
             iv = Some((*param, bits));
+        } else if back_args[index] == *param {
+            copies.push((index, index, None));
+        } else if let Some(src_index) = params.iter().position(|&p| p == back_args[index]) {
+            if src_index >= index {
+                return None;
+            }
+            copies.push((index, src_index, None));
+        } else if let Def::Inst(inst) = func.values[back_args[index]].def
+            && let Some((src_index, widen)) = (match &func.insts[inst].kind {
+                InstKind::Sext(inner) => params.iter().position(|&p| p == *inner).map(|i| (i, Widen::Sext)),
+                InstKind::Zext(inner) => params.iter().position(|&p| p == *inner).map(|i| (i, Widen::Zext)),
+                _ => None,
+            })
+        {
+            if src_index >= index {
+                return None;
+            }
+            copies.push((index, src_index, Some(widen)));
         } else {
             reductions.push(reduction_shape(func, index, *param, back_args[index])?);
         }
@@ -304,6 +330,7 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>) 
         header_insts,
         cond_inst,
         reductions,
+        copies,
     })
 }
 
@@ -579,6 +606,7 @@ fn plan(func: &Function, shape: &Shape) -> Option<Plan> {
             header_insts: shape.header_insts.clone(),
             cond_inst: shape.cond_inst,
             reductions: shape.reductions.clone(),
+            copies: shape.copies.clone(),
         },
         elem,
         lanes,
@@ -909,6 +937,7 @@ fn apply(func: &mut Function, plan: Plan) {
                 header_insts,
                 cond_inst,
                 reductions,
+                copies: param_copies,
             },
         elem,
         lanes,
@@ -1189,7 +1218,11 @@ fn apply(func: &mut Function, plan: Plan) {
         // modular arithmetic, since each lane accumulates
         // `0 (op) arg[i] arg[i+lanes] ...`. Float lanes sum the same
         // way, reassociating the original accumulation order.
-        let mut exit_args_new = smallvec![start];
+        // Finals are built per header param (iv, reductions,
+        // threaded/copied params), then mapped through the exit
+        // edge's original arguments.
+        let header_params: Vec<Value> = ve.func.blocks[header].params.clone();
+        let mut finals: Vec<Value> = vec![start; header_params.len()];
         if !reductions.is_empty() {
             let sum_op = if matches!(elem, Ty::Float(_)) { ElemOp::FAdd } else { ElemOp::Add };
             for (red, acc) in reductions.iter().zip(&acc_vecs) {
@@ -1199,8 +1232,7 @@ fn apply(func: &mut Function, plan: Plan) {
                     // in modular arithmetic).
                     let init = init_args[red.index];
                     let acc_ty = ve.func.values[init].ty.clone();
-                    let final_acc = ve.push(InstKind::Add(init, *acc), acc_ty);
-                    exit_args_new.push(final_acc);
+                    finals[red.index] = ve.push(InstKind::Add(init, *acc), acc_ty);
                     continue;
                 }
                 let mut total = ve.push(InstKind::ExtractLane { vec: *acc, lane: 0 }, elem.clone());
@@ -1209,10 +1241,31 @@ fn apply(func: &mut Function, plan: Plan) {
                     total = ve.push(sum_op.kind(total, part), elem.clone());
                 }
                 let init = init_args[red.index];
-                let final_acc = ve.push(sum_op.kind(init, total), elem.clone());
-                exit_args_new.push(final_acc);
+                finals[red.index] = ve.push(sum_op.kind(init, total), elem.clone());
             }
         }
+        for (idx, src, widen) in &param_copies {
+            finals[*idx] = if *src == *idx {
+                init_args[*idx]
+            } else {
+                match widen {
+                    None => finals[*src],
+                    Some(w) => {
+                        let ty = ve.func.values[header_params[*idx]].ty.clone();
+                        ve.push(
+                            match w {
+                                Widen::Sext => InstKind::Sext(finals[*src]),
+                                Widen::Zext => InstKind::Zext(finals[*src]),
+                            },
+                            ty,
+                        )
+                    }
+                }
+            };
+        }
+        // The scalar clone takes every header param, so the vector
+        // exit supplies each param's final value in param order.
+        let exit_args_new: SmallVec<[Value; 4]> = finals.iter().copied().collect();
         ve.func.blocks[vec_exit].term = Some(Terminator::Br {
             dest: scalar_header,
             args: exit_args_new,
