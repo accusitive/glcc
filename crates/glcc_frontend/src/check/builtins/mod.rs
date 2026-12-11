@@ -584,7 +584,10 @@ pub static BUILTINS: &[BuiltinSpec] = &[
     // ---- prism (`-fprism`) shader builtins ----
     row("min", &[], BuiltinClass::Scalar(ScalarKind::Min), Guard::PrismArity(2)),
     row("max", &[], BuiltinClass::Scalar(ScalarKind::Max), Guard::PrismArity(2)),
-    row("sqrt", &["sqrtf", "__builtin_sqrtf"], BuiltinClass::Scalar(ScalarKind::Sqrt), Guard::PrismArity(1)),
+    row("sqrt", &["sqrtf", "sqrtl"], BuiltinClass::Scalar(ScalarKind::Sqrt), Guard::PrismArity(1)),
+    proto("__builtin_sqrt", &[], BuiltinClass::Scalar(ScalarKind::Sqrt), Guard::Arity(1), TySpec::Double, &[TySpec::Double], false),
+    proto("__builtin_sqrtf", &[], BuiltinClass::Scalar(ScalarKind::Sqrt), Guard::Arity(1), TySpec::Float, &[TySpec::Float], false),
+    proto("__builtin_sqrtl", &[], BuiltinClass::Scalar(ScalarKind::Sqrt), Guard::Arity(1), TySpec::LongDouble, &[TySpec::LongDouble], false),
     row("splat2", &["splat3", "splat4"], BuiltinClass::Prism(PrismKind::Splat), Guard::Always),
     row("min2", &["min3", "min4"], BuiltinClass::Prism(PrismKind::Min), Guard::Always),
     row("max2", &["max3", "max4"], BuiltinClass::Prism(PrismKind::Max), Guard::Always),
