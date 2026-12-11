@@ -320,6 +320,53 @@ pub(super) fn mem_intrinsic(sel: &mut FuncSel, mir: &Function, inst: Inst, name:
     sel.emit(call);
 }
 
+/// Fill `len` bytes at `dst` with `byte`, inline. The byte pattern is
+/// materialized once in a register; stores are 8-byte chunks (the
+/// last one overlapping at `len - 8` when the length is not a
+/// multiple), or shrinking front-to-back chunks below 8 bytes. Every
+/// store stays within `[0, len)`, and unaligned MOV stores are
+/// architectural on x86-64, so no alignment is assumed.
+pub(super) fn memset_inline(sel: &mut FuncSel, dst: &crate::machine::MemOperand, byte: u8, len: u64) {
+    let pattern = (byte as u64) * 0x0101_0101_0101_0101;
+    let pv = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        sel.isa.const_move_op(pattern as i64),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Imm(pattern as i64)],
+    ));
+    let store_at = |sel: &mut FuncSel, off: i64, width: Width| {
+        sel.emit(MInst::new(
+            op_id(Op::Store),
+            width,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(pv)),
+                Operand::Mem(crate::machine::MemOperand {
+                    disp: dst.disp + off,
+                    ..dst.clone()
+                })
+            ],
+        ));
+    };
+    if len < 8 {
+        let mut off = 0i64;
+        while (off as u64) < len {
+            let remaining = len - off as u64;
+            let (unit, width) = if remaining >= 4 { (4, Width::W32) } else if remaining >= 2 { (2, Width::W16) } else { (1, Width::W8) };
+            store_at(sel, off, width);
+            off += unit;
+        }
+        return;
+    }
+    let mut off = 0i64;
+    while (off as u64) + 8 <= len {
+        store_at(sel, off, Width::W64);
+        off += 8;
+    }
+    if off - 8 != len as i64 - 8 {
+        store_at(sel, len as i64 - 8, Width::W64);
+    }
+}
+
 /// Copy `len` bytes between two memory operands, chunked to the
 /// narrower of the two sides' natural alignment (packed aggregates
 /// force byte chunks).

@@ -9,7 +9,7 @@ use super::asm::select_asm;
 use super::call::call;
 use super::cond::{emit_icmp, icc, select_cc};
 use super::float::{fcmp, fneg, load_float, store_float, uf_to_i, wide_float_binop, wide_float_conv, wide_float_fcmp, wide_float_unop, widen_sse};
-use super::mem::{addr, copy_bytes, gep, mem_intrinsic};
+use super::mem::{addr, copy_bytes, gep, mem_intrinsic, memset_inline};
 use super::regs;
 use super::tables::{Op, op_id};
 use super::vaarg::{va_arg, va_start};
@@ -433,13 +433,38 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::Memcpy { dst, src, len } => {
-            mem_intrinsic(sel, mir, inst, "memcpy", &[*dst, *src], Some((*len as i64, 0)));
+            if *len <= 32 {
+                // Small fixed copy: chunked loads/stores beat a PLT
+                // call (and the frame a call forces in a leaf).
+                // Unaligned chunk accesses stay within the object,
+                // which is architectural on x86-64.
+                let dmem = sel.mem_of(mir, *dst);
+                let smem = sel.mem_of(mir, *src);
+                copy_bytes(sel, &dmem, &smem, *len, 8);
+                if mir.insts[inst].result.is_some() {
+                    let rv = result_vreg(sel, mir, inst);
+                    let dv = sel.value_vreg(mir, *dst);
+                    sel.emit(MInst::new(crate::machine::OpId::MOVE, Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(rv)), Operand::Reg(Reg::V(dv))]));
+                }
+            } else {
+                mem_intrinsic(sel, mir, inst, "memcpy", &[*dst, *src], Some((*len as i64, 0)));
+            }
             true
         }
         InstKind::Memset { dst, byte, len } => {
-            // The byte is a constant, not a MIR value; it rides in
-            // `extra` and mem_intrinsic materializes it into slot 1.
-            mem_intrinsic(sel, mir, inst, "memset", &[*dst], Some((*len as i64, *byte as i64)));
+            if *len <= 32 {
+                let dmem = sel.mem_of(mir, *dst);
+                memset_inline(sel, &dmem, *byte, *len);
+                if mir.insts[inst].result.is_some() {
+                    let rv = result_vreg(sel, mir, inst);
+                    let dv = sel.value_vreg(mir, *dst);
+                    sel.emit(MInst::new(crate::machine::OpId::MOVE, Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(rv)), Operand::Reg(Reg::V(dv))]));
+                }
+            } else {
+                // The byte is a constant, not a MIR value; it rides in
+                // `extra` and mem_intrinsic materializes it into slot 1.
+                mem_intrinsic(sel, mir, inst, "memset", &[*dst], Some((*len as i64, *byte as i64)));
+            }
             true
         }
         // Relaxed/seqcst scalar load and store are plain moves on
