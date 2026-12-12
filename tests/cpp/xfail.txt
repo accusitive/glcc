@@ -23,8 +23,10 @@
 #   EH bookkeeping / __dso_handle data symbols emitted local.
 #
 # Known, unrelated to EH (2026-12-02):
-# - fp_classify: `std::signbit` of the NaN that 0.0/0.0 produces (x86
-#   makes it negative), and `isinf`/`isnormal`/`isnan`/`signbit` over
-#   long double (F80), are wrong. The double/float classifications are
-#   correct.
+# - fp_classify: the long-double classifications are fixed (scalar
+#   stack-address params now load in the Cranelift backend; F80
+#   magnitude bitcasts legalize in the native backend). What remains
+#   is `std::signbit` of the NaN that 0.0/0.0 produces: EDG folds the
+#   division with SoftFloat to a positive canonical NaN where GCC at
+#   -O0 emits a runtime divsd yielding the negative indefinite QNaN.
 fp_classify
