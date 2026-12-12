@@ -375,22 +375,12 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                         {
                                             picked = Some((s, None));
                                         }
-                                        // Saved/restored allocatable spares next: fixed
-                                        // scratches are only a last resort (and never the
-                                        // hardwired zero, link, global-pointer, or thread
-                                        // registers, whose clobbering corrupts live state).
-                                        if picked.is_none() {
-                                            for info in reginfo.pregs.iter().filter(|p| p.preg.class == class && p.allocatable) {
-                                                if free(&info.preg, &scratches) {
-                                                    if spare >= spare_count {
-                                                        break;
-                                                    }
-                                                    picked = Some((info.preg, Some(spare_spill_base + spare)));
-                                                    spare += 1;
-                                                    break;
-                                                }
-                                            }
-                                        }
+                                        // Fixed encoder scratches next (safe here: the
+                                        // reload lands immediately before the asm template,
+                                        // which the encoder does not expand), excluding the
+                                        // hardwired zero, link, global-pointer, and thread
+                                        // registers. Saved/restored allocatable spares are
+                                        // the last resort (handled below).
                                         if picked.is_none() {
                                             for info in reginfo.pregs.iter().filter(|p| {
                                                 p.preg.class == crate::machine::RegClass::Gpr && !p.allocatable && p.preg != reginfo.stack_ptr && p.preg != reginfo.frame_ptr && p.preg.hw != 0 && p.preg.hw != 1 && p.preg.hw != 3 && p.preg.hw != 4
