@@ -192,6 +192,10 @@ pub struct Job {
     /// `-ffast-math` / `-fno-fast-math` (last wins): permit
     /// floating-point reassociation in the MIR pipeline.
     pub fast_math: bool,
+    /// `-fno-builtin` / `-fno-builtin-<name>` (and the `-fbuiltin`
+    /// re-enable forms): plain spellings whose builtin treatment
+    /// is disabled; `"*"` means every plain name.
+    pub no_builtin: Vec<String>,
     /// `-fshort-wchar` / `-fno-short-wchar` (last wins): make
     /// `wchar_t` 2 bytes (the kernel builds with this).
     pub short_wchar: bool,
@@ -267,6 +271,7 @@ pub fn language(job: &Job) -> LangOpts {
     lang.strict = job.pedantic_errors;
     lang.fast_math = job.fast_math;
     lang.prism = job.prism;
+    lang.no_builtin = job.no_builtin.clone();
     lang
 }
 
@@ -319,6 +324,7 @@ impl Default for Job {
             ext_clang: None,
             pedantic_errors: false,
             fast_math: false,
+            no_builtin: Vec::new(),
             short_wchar: false,
             riscv_soft_float: false,
             pp_native: None,

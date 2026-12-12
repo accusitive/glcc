@@ -7,9 +7,11 @@
 #
 # Layout in tests/llvm-test-suite/SingleSource/Regression/C/gcc-c-torture/execute:
 #   *.c            single-file tests:  glcc -w foo.c -o foo && ./foo
-#   ieee/*.c       same, single-file (FP edge cases; .x TCL flags ignored)
+#   ieee/*.c       same, single-file (FP edge cases)
 #   builtins/*.c  two/three-file: foo.c + foo-lib.c + lib/main.c (main_test
-#                  harness; the .c file alone has no main). .x TCL ignored.
+#                  harness; the .c file alone has no main).
+# A sibling foo.x contributes its `additional_flags` (the flags
+# DejaGNU passes for that test); target-guard TCL is not evaluated.
 #
 # Usage:
 #   ./tools/torture.bash [-j N] [--compile-timeout S] [--timeout S] [--no-build]
@@ -124,8 +126,23 @@ run_one() {
     [[ -f "$lib" ]] || { echo "COMPILE_FAIL $suite/$base (no $lib)" > "$res"; echo "COMPILE_FAIL $suite/$base (missing $lib)" ; return; }
   fi
 
+  # `additional_flags` from the sibling `.x` TCL file (the flags
+  # DejaGNU would pass for this test), when present.
+  local xflags=() xfile="${src%.c}.x"
+  if [[ -f "$xfile" ]]; then
+    local line rest word
+    while IFS= read -r line; do
+      [[ "$line" == *additional_flags* ]] || continue
+      rest="${line##*additional_flags}"
+      rest="${rest//\"/}"
+      for word in $rest; do
+        [[ "$word" == -* ]] && xflags+=("$word")
+      done
+    done < "$xfile"
+  fi
+
   # shellcheck disable=SC2086
-  timeout "$CTIMEOUT" "$GLCC" -w $CFLAGS_EXTRA "$src" "${extra[@]}" -o "$bin" >"$log" 2>&1
+  timeout "$CTIMEOUT" "$GLCC" -w $CFLAGS_EXTRA "${xflags[@]}" "$src" "${extra[@]}" -o "$bin" >"$log" 2>&1
   cc_status=$?
   if ((cc_status == 124)); then
     echo "COMPILE_TIMEOUT $suite/$base" > "$res"

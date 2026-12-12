@@ -78,13 +78,13 @@ fn declarator_diagnostics(src: &str) -> Vec<CompileError> {
 
 /// The diagnostics from parsing `src` as a whole translation unit.
 fn tu_diagnostics(src: &str) -> Vec<CompileError> {
-    tu_diagnostics_with_lang(src, LangOpts::default())
+    tu_diagnostics_with_lang(src, &LangOpts::default())
 }
 
 /// Translation-unit diagnostics under a specific dialect.
-fn tu_diagnostics_with_lang(src: &str, lang: LangOpts) -> Vec<CompileError> {
+fn tu_diagnostics_with_lang(src: &str, lang: &LangOpts) -> Vec<CompileError> {
     let mut sema = Sema::leak_for_tests();
-    sema.lang = lang;
+    sema.lang = lang.clone();
     let mut interner = Interner::new();
     let mut parser = test_parser(src, &mut sema, &mut interner);
     parser.parse_translation_unit();
@@ -615,6 +615,7 @@ fn c23_u8_literals_are_unsigned_char() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let c17 = LangOpts {
         std: Std::C17,
@@ -624,17 +625,18 @@ fn c23_u8_literals_are_unsigned_char() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     assert!(
         tu_diagnostics_with_lang(
             "_Static_assert(_Generic(u8\"x\"[0], unsigned char: 1, default: 0), \"string\");\n\
          _Static_assert(_Generic(u8'x', unsigned char: 1, default: 0), \"char\");\n\
          _Static_assert(sizeof(u8\"x\") == 2, \"size\");",
-            c23
+            &c23
         )
         .is_empty()
     );
-    let diags = tu_diagnostics_with_lang("int x = u8'a';", c17);
+    let diags = tu_diagnostics_with_lang("int x = u8'a';", &c17);
     assert!(diags.iter().any(|d| d.is_error() && d.message.contains("u8 character constants need C23")), "{diags:#?}");
 }
 
@@ -1750,9 +1752,10 @@ fn c23_typeof_unqual_strips_top_level_qualifiers() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let decl_ty = |src: &str| {
-        let mut sema = gated_sema(c23);
+        let mut sema = gated_sema(c23.clone());
         let mut interner = Interner::new();
         let mut parser = test_parser(src, &mut sema, &mut interner);
         let id = parse_decl(&mut parser);
@@ -2160,6 +2163,7 @@ fn pedantic_errors_reject_implicit_int_and_functions() {
         strict: true,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let c99 = LangOpts {
         std: Std::C99,
@@ -2169,6 +2173,7 @@ fn pedantic_errors_reject_implicit_int_and_functions() {
         strict: true,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let c23 = LangOpts {
         std: Std::C23,
@@ -2178,13 +2183,14 @@ fn pedantic_errors_reject_implicit_int_and_functions() {
         strict: true,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    assert!(!tu_diagnostics_with_lang("main(){ return 0; }", c89).iter().any(|d| d.is_error()));
-    assert!(!tu_diagnostics_with_lang("int f(void){ return foo(); }", c89).iter().any(|d| d.is_error()));
+    assert!(!tu_diagnostics_with_lang("main(){ return 0; }", &c89).iter().any(|d| d.is_error()));
+    assert!(!tu_diagnostics_with_lang("int f(void){ return foo(); }", &c89).iter().any(|d| d.is_error()));
     for lang in [c99, c23] {
-        let diags = tu_diagnostics_with_lang("main(){ return 0; }", lang);
+        let diags = tu_diagnostics_with_lang("main(){ return 0; }", &lang);
         assert!(diags.iter().any(|d| d.is_error() && d.message.contains("implicit `int`")), "{diags:#?}");
-        let diags = tu_diagnostics_with_lang("int f(void){ return foo(); }", lang);
+        let diags = tu_diagnostics_with_lang("int f(void){ return foo(); }", &lang);
         assert!(
             diags.iter().any(|d| d.is_error() && d.message.contains("implicit declaration of function 'foo'")),
             "{diags:#?}"
@@ -2375,6 +2381,7 @@ fn enum_fixed_underlying_type_sizes_and_types() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let src = "enum A : unsigned char { A0 = 1, A1 = 255 };\n\
                enum B : long long { B0 = -1, B1 = 0x100000000LL };\n\
@@ -2385,10 +2392,10 @@ fn enum_fixed_underlying_type_sizes_and_types() {
                _Static_assert(_Generic((enum A)0, unsigned char: 1, default: 0), \"A generic\");\n\
                _Static_assert(_Generic((enum B)0, long long: 1, default: 0), \"B generic\");\n\
                _Static_assert(_Generic(A0, unsigned char: 1, default: 0), \"enumerator generic\");";
-    let diagnostics = tu_diagnostics_with_lang(src, c23);
+    let diagnostics = tu_diagnostics_with_lang(src, &c23);
     assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:#?}");
 
-    let mut sema = gated_sema(c23);
+    let mut sema = gated_sema(c23.clone());
     let mut interner = Interner::new();
     let mut parser = test_parser(src, &mut sema, &mut interner);
     parser.parse_translation_unit();
@@ -2411,9 +2418,10 @@ fn enum_fixed_underlying_type_rejects_bad_values_and_types() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     for src in ["enum A : unsigned char { A0 = 256 };", "enum A : _Bool { A0 = 2 };", "enum A : float { A0 };"] {
-        let diagnostics = tu_diagnostics_with_lang(src, c23);
+        let diagnostics = tu_diagnostics_with_lang(src, &c23);
         assert!(diagnostics.iter().any(|d| d.is_error()), "{src}: {diagnostics:#?}");
     }
 }
@@ -2428,9 +2436,10 @@ fn enum_fixed_underlying_type_redeclaration_checks() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     for src in ["enum E : int; enum E { A };", "enum E : int; enum E : long { A };", "enum E { A }; enum E : int;"] {
-        let diagnostics = tu_diagnostics_with_lang(src, c23);
+        let diagnostics = tu_diagnostics_with_lang(src, &c23);
         assert!(diagnostics.iter().any(|d| d.is_error()), "{src}: {diagnostics:#?}");
     }
 }
@@ -3407,18 +3416,19 @@ fn c2y_static_assert_expressions() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    assert!(tu_diagnostics_with_lang("int f(void) { return (static_assert(1), 5); }", c2y).is_empty());
-    assert!(tu_diagnostics_with_lang("void f(void) { static_assert(1); static_assert(1), 0; }", c2y).is_empty());
-    assert!(tu_diagnostics_with_lang("void f(void) { if (1) static_assert(1); }", c2y).is_empty());
-    let diags = tu_diagnostics_with_lang("int f(void) { return (static_assert(0), 5); }", c2y);
+    assert!(tu_diagnostics_with_lang("int f(void) { return (static_assert(1), 5); }", &c2y).is_empty());
+    assert!(tu_diagnostics_with_lang("void f(void) { static_assert(1); static_assert(1), 0; }", &c2y).is_empty());
+    assert!(tu_diagnostics_with_lang("void f(void) { if (1) static_assert(1); }", &c2y).is_empty());
+    let diags = tu_diagnostics_with_lang("int f(void) { return (static_assert(0), 5); }", &c2y);
     assert!(diags.iter().any(|d| d.is_error() && d.message.contains("static assertion failed")), "{diags:#?}");
-    let diags = tu_diagnostics_with_lang("int f(int n) { return (static_assert(n), 5); }", c2y);
+    let diags = tu_diagnostics_with_lang("int f(int n) { return (static_assert(n), 5); }", &c2y);
     assert!(
         diags.iter().any(|d| d.is_error() && d.message.contains("needs an integer constant expression")),
         "{diags:#?}"
     );
-    assert!(!tu_diagnostics_with_lang("int f(void) { return sizeof(static_assert(1)); }", c2y).is_empty());
+    assert!(!tu_diagnostics_with_lang("int f(void) { return sizeof(static_assert(1)); }", &c2y).is_empty());
     let c23 = LangOpts {
         std: Std::C23,
         gnu: false,
@@ -3427,8 +3437,9 @@ fn c2y_static_assert_expressions() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    assert!(!tu_diagnostics_with_lang("int f(void) { return (static_assert(1), 5); }", c23).is_empty());
+    assert!(!tu_diagnostics_with_lang("int f(void) { return (static_assert(1), 5); }", &c23).is_empty());
     // `_Static_assert` remains a declaration in pre-C2y permissive modes.
     assert!(tu_diagnostics("void f(void) { _Static_assert(1); }").is_empty());
 }
@@ -3444,6 +3455,7 @@ fn c2y_implicit_constexpr_const_integers() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let src = "static const int n = 3;\n\
                int a[n];\n\
@@ -3462,24 +3474,24 @@ fn c2y_implicit_constexpr_const_integers() {
                    return (int)(sizeof b + sizeof c + sizeof(int[t]));\n\
                }\n\
                int h(void) { const int q = 6; static const int r = q; int d[r]; return (int)sizeof d; }\n";
-    let diags = tu_diagnostics_with_lang(src, c2y);
+    let diags = tu_diagnostics_with_lang(src, &c2y);
     assert!(diags.iter().all(|d| !d.is_error()), "{diags:#?}");
 
     // External-linkage `const` is not a named constant; const-volatile
     // and atomic objects are excluded too.
-    let diags = tu_diagnostics_with_lang("const int ext = 3; int a[ext];\n", c2y);
+    let diags = tu_diagnostics_with_lang("const int ext = 3; int a[ext];\n", &c2y);
     assert!(
         diags.iter().any(|d| d.is_error() && d.message.contains("variably modified type at file scope")),
         "{diags:#?}"
     );
-    let diags = tu_diagnostics_with_lang("const volatile int cv = 3; enum { E = cv };\n", c2y);
+    let diags = tu_diagnostics_with_lang("const volatile int cv = 3; enum { E = cv };\n", &c2y);
     assert!(
         diags
             .iter()
             .any(|d| d.is_error() && d.message.contains("enumerator value is not an integer constant expression")),
         "{diags:#?}"
     );
-    let diags = tu_diagnostics_with_lang("_Atomic const int at = 3; enum { E = at };\n", c2y);
+    let diags = tu_diagnostics_with_lang("_Atomic const int at = 3; enum { E = at };\n", &c2y);
     assert!(
         diags
             .iter()
@@ -3496,8 +3508,9 @@ fn c2y_implicit_constexpr_const_integers() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    let diags = tu_diagnostics_with_lang("static const int n = 3; int a[n];\n", c23);
+    let diags = tu_diagnostics_with_lang("static const int n = 3; int a[n];\n", &c23);
     assert!(
         diags.iter().any(|d| d.is_error() && d.message.contains("variably modified type at file scope")),
         "{diags:#?}"
@@ -3515,11 +3528,12 @@ fn c2y_selection_declaration_attributes() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let src = "int f(void) { if ([[maybe_unused]] int x = 1; x) return x; return 0; }\n\
                int g(void) { if (int x [[maybe_unused]] = 1; x) return x; return 0; }\n\
                int h(void) { switch ([[maybe_unused]] int x = 2; x) { default: return x; } }\n";
-    let diags = tu_diagnostics_with_lang(src, c2y);
+    let diags = tu_diagnostics_with_lang(src, &c2y);
     assert!(diags.iter().all(|d| !d.is_error()), "{diags:#?}");
 
     // GNU attribute spellings reach the same positions in permissive
@@ -3527,7 +3541,7 @@ fn c2y_selection_declaration_attributes() {
     let gnu = LangOpts { gnu: true, ..c2y };
     let src = "int f(void) { if (__attribute__((unused)) int x = 1; x) return x; return 0; }\n\
                int g(void) { if (int x __attribute__((unused)) = 1; x) return x; return 0; }\n";
-    let diags = tu_diagnostics_with_lang(src, gnu);
+    let diags = tu_diagnostics_with_lang(src, &gnu);
     assert!(diags.iter().all(|d| !d.is_error()), "{diags:#?}");
 }
 
@@ -3542,6 +3556,7 @@ fn c2y_stdc_rotate_builtins() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let src = "struct S { unsigned s : 5; };\n\
                _Static_assert(_Generic(__builtin_stdc_rotate_left((unsigned char)1, 1), unsigned char: 1, default: 0), \"uchar\");\n\
@@ -3550,7 +3565,7 @@ fn c2y_stdc_rotate_builtins() {
                unsigned f(struct S s) { return __builtin_stdc_rotate_left(s.s, 3); }\n\
                _Static_assert(__builtin_stdc_rotate_left(1u, 1) == 2, \"fold\");\n\
                _Static_assert(__builtin_stdc_rotate_right(2u, 1) == 1, \"fold\");\n";
-    let diags = tu_diagnostics_with_lang(src, c2y);
+    let diags = tu_diagnostics_with_lang(src, &c2y);
     assert!(diags.iter().all(|d| !d.is_error()), "{diags:#?}");
 
     for (name, src) in [
@@ -3568,7 +3583,7 @@ fn c2y_stdc_rotate_builtins() {
             "struct S { _Bool s : 1; }; int f(struct S s) { return __builtin_stdc_rotate_left(s.s, 1); }\n",
         ),
     ] {
-        let diags = tu_diagnostics_with_lang(src, c2y);
+        let diags = tu_diagnostics_with_lang(src, &c2y);
         assert!(diags.iter().any(|d| d.is_error()), "{name} should be rejected: {diags:#?}");
     }
 }
@@ -3584,22 +3599,23 @@ fn c2y_bit_precise_enum_underlying_types() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     assert!(
         tu_diagnostics_with_lang(
             "enum E : _BitInt(5) { E_MIN = -16, E_MAX = 15 };
          enum U : unsigned _BitInt(5) { U_MAX = 31 };
          int f(void) { enum E e = E_MAX; return sizeof(e) + _Generic((enum E)0, enum E: 1, default: 0); }",
-            c2y
+            &c2y
         )
         .is_empty()
     );
-    let diags = tu_diagnostics_with_lang("enum A : _BitInt(5) { A0 = 16 };", c2y);
+    let diags = tu_diagnostics_with_lang("enum A : _BitInt(5) { A0 = 16 };", &c2y);
     assert!(
         diags.iter().any(|d| d.is_error() && d.message.contains("does not fit the fixed underlying type")),
         "{diags:#?}"
     );
-    let diags = tu_diagnostics_with_lang("enum B : unsigned _BitInt(5) { B0 = 32 };", c2y);
+    let diags = tu_diagnostics_with_lang("enum B : unsigned _BitInt(5) { B0 = 32 };", &c2y);
     assert!(
         diags.iter().any(|d| d.is_error() && d.message.contains("does not fit the fixed underlying type")),
         "{diags:#?}"
@@ -3612,8 +3628,9 @@ fn c2y_bit_precise_enum_underlying_types() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    let diags = tu_diagnostics_with_lang("enum E : _BitInt(8) { A = 1 };", c23);
+    let diags = tu_diagnostics_with_lang("enum E : _BitInt(8) { A = 1 };", &c23);
     assert!(diags.iter().any(|d| d.is_error() && d.message.contains("require C2y")), "{diags:#?}");
 }
 
@@ -3671,26 +3688,27 @@ fn named_loops_resolve_enclosing_targets() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     assert!(
         tu_diagnostics_with_lang(
             "int f(void) { int r = 0; outer: for (int i = 0; i < 3; i++) { \
          for (int j = 0; j < 3; j++) { if (j == 1) continue outer; r++; } } return r; }",
-            c2y
+            &c2y
         )
         .is_empty()
     );
-    assert!(tu_diagnostics_with_lang("int f(int x) { int r = 0; a: switch (x) { case 1: break a; } return r; }", c2y).is_empty());
-    assert!(tu_diagnostics_with_lang("int f(void) { int r = 0; a: b: do { if (r++) continue b; break a; } while (1); return r; }", c2y).is_empty());
+    assert!(tu_diagnostics_with_lang("int f(int x) { int r = 0; a: switch (x) { case 1: break a; } return r; }", &c2y).is_empty());
+    assert!(tu_diagnostics_with_lang("int f(void) { int r = 0; a: b: do { if (r++) continue b; break a; } while (1); return r; }", &c2y).is_empty());
     // A label names only the loop or switch it immediately prefixes.
-    let diags = tu_diagnostics_with_lang("int f(int x) { a: if (x) { break a; } return 0; }", c2y);
+    let diags = tu_diagnostics_with_lang("int f(int x) { a: if (x) { break a; } return 0; }", &c2y);
     assert!(diags.iter().any(|d| d.message.contains("does not name an enclosing loop")), "{diags:#?}");
-    let diags = tu_diagnostics_with_lang("int f(int x) { a: switch (x) { case 0: continue a; } return 0; }", c2y);
+    let diags = tu_diagnostics_with_lang("int f(int x) { a: switch (x) { case 0: continue a; } return 0; }", &c2y);
     assert!(diags.iter().any(|d| d.message.contains("switch statement")), "{diags:#?}");
-    let diags = tu_diagnostics_with_lang("int f(int x) { a: { while (x) break a; } return 0; }", c2y);
+    let diags = tu_diagnostics_with_lang("int f(int x) { a: { while (x) break a; } return 0; }", &c2y);
     assert!(diags.iter().any(|d| d.message.contains("does not name an enclosing loop")), "{diags:#?}");
     // Break in a loop header's statement expression is outside the loop.
-    let diags = tu_diagnostics_with_lang("int f(void) { a: while (({ break a; })) { } return 0; }", c2y);
+    let diags = tu_diagnostics_with_lang("int f(void) { a: while (({ break a; })) { } return 0; }", &c2y);
     assert!(diags.iter().any(|d| d.message.contains("does not name an enclosing loop")), "{diags:#?}");
     // Strict C17 has no labelled jumps; permissive GNU mode does.
     let c17 = LangOpts {
@@ -3701,8 +3719,9 @@ fn named_loops_resolve_enclosing_targets() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    assert!(!tu_diagnostics_with_lang("int f(void) { a: while (0) { break a; } return 0; }", c17).is_empty());
+    assert!(!tu_diagnostics_with_lang("int f(void) { a: while (0) { break a; } return 0; }", &c17).is_empty());
     assert!(tu_diagnostics("int f(void) { a: while (0) { break a; } return 0; }").is_empty());
 }
 
@@ -3717,14 +3736,15 @@ fn selection_declarations_scope_over_branches() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    assert!(tu_diagnostics_with_lang("int f(void) { if (int x = 0) return x; else return x + 1; }", c2y).is_empty());
-    assert!(tu_diagnostics_with_lang("int f(void) { if (int x = 3; x > 2) return x; return 0; }", c2y).is_empty());
-    assert!(tu_diagnostics_with_lang("int f(int y) { switch (int x = y) { case 1: return x; } return 0; }", c2y).is_empty());
+    assert!(tu_diagnostics_with_lang("int f(void) { if (int x = 0) return x; else return x + 1; }", &c2y).is_empty());
+    assert!(tu_diagnostics_with_lang("int f(void) { if (int x = 3; x > 2) return x; return 0; }", &c2y).is_empty());
+    assert!(tu_diagnostics_with_lang("int f(int y) { switch (int x = y) { case 1: return x; } return 0; }", &c2y).is_empty());
     // The declaration's scope covers the else branch too, but not the
     // statement after the selection.
-    assert!(tu_diagnostics_with_lang("int f(void) { int y = 0; if (int x = 0) y = x; else y = x; return y; }", c2y).is_empty());
-    assert!(!tu_diagnostics_with_lang("int f(void) { if (int x = 0) y = x; return x; }", c2y).is_empty());
+    assert!(tu_diagnostics_with_lang("int f(void) { int y = 0; if (int x = 0) y = x; else y = x; return y; }", &c2y).is_empty());
+    assert!(!tu_diagnostics_with_lang("int f(void) { if (int x = 0) y = x; return x; }", &c2y).is_empty());
 
     let c17 = LangOpts {
         std: Std::C17,
@@ -3734,18 +3754,19 @@ fn selection_declarations_scope_over_branches() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    assert!(!tu_diagnostics_with_lang("int f(void) { if (int x = 1) return x; return 0; }", c17).is_empty());
+    assert!(!tu_diagnostics_with_lang("int f(void) { if (int x = 1) return x; return 0; }", &c17).is_empty());
     assert!(tu_diagnostics("int f(void) { if (int x = 1) return x; return 0; }").is_empty());
     // `__extension__` can still prefix an ordinary condition expression.
     assert!(tu_diagnostics("int f(void) { if (__extension__ 1) return 0; return 1; }").is_empty());
     assert!(tu_diagnostics("int f(void) { if (__extension__ int x = 1) return x; return 0; }").is_empty());
 
-    let diags = tu_diagnostics_with_lang("int f(void) { if (int x) return 0; return 1; }", c2y);
+    let diags = tu_diagnostics_with_lang("int f(void) { if (int x) return 0; return 1; }", &c2y);
     assert!(diags.iter().any(|d| d.message.contains("requires an initializer")), "{diags:#?}");
-    let diags = tu_diagnostics_with_lang("int f(void) { if (int x = 1, y = 2) return 0; return 1; }", c2y);
+    let diags = tu_diagnostics_with_lang("int f(void) { if (int x = 1, y = 2) return 0; return 1; }", &c2y);
     assert!(diags.iter().any(|d| d.message.contains("single object")), "{diags:#?}");
-    assert!(tu_diagnostics_with_lang("int f(void) { if (int x = 1, y = 2; y) return y; return 0; }", c2y).is_empty());
+    assert!(tu_diagnostics_with_lang("int f(void) { if (int x = 1, y = 2; y) return y; return 0; }", &c2y).is_empty());
 }
 
 #[test]
@@ -3873,16 +3894,17 @@ fn c23_compound_literal_storage_classes() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let ok = "int *f(void) { return &(static int){ 7 }; }\n\
               int *g(void) { return &(static thread_local int){ 7 }; }\n\
               int *h(void) { return &(thread_local int){ 7 }; }\n\
               int main(void) { return *f() + *g() + *h(); }";
-    let diagnostics = tu_diagnostics_with_lang(ok, c23);
+    let diagnostics = tu_diagnostics_with_lang(ok, &c23);
     assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:#?}");
 
     let nonconstant = "int main(void) { int x = 5; int *p = &(static int){ x }; return *p; }";
-    let diagnostics = tu_diagnostics_with_lang(nonconstant, c23);
+    let diagnostics = tu_diagnostics_with_lang(nonconstant, &c23);
     assert_diag_contains(&diagnostics, "initializer element is not constant");
 
     // The storage prefix is a C23 spelling; earlier dialects parse the
@@ -3895,8 +3917,9 @@ fn c23_compound_literal_storage_classes() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    let diagnostics = tu_diagnostics_with_lang("int main(void) { int *p = &(static int){ 1 }; return *p; }", c17);
+    let diagnostics = tu_diagnostics_with_lang("int main(void) { int *p = &(static int){ 1 }; return *p; }", &c17);
     assert!(diagnostics.iter().any(|d| d.is_error()), "{diagnostics:#?}");
 }
 
@@ -3936,11 +3959,11 @@ fn checked_init(src: &str) -> Initializer<'_> {
 
 /// The folded value of the enumerator `name` in `src`.
 fn enum_value_of(src: &str, name: &str) -> i128 {
-    enum_value_of_with_lang(src, name, LangOpts::default())
+    enum_value_of_with_lang(src, name, &LangOpts::default())
 }
 
-fn enum_value_of_with_lang(src: &str, name: &str, lang: LangOpts) -> i128 {
-    let mut sema = gated_sema(lang);
+fn enum_value_of_with_lang(src: &str, name: &str, lang: &LangOpts) -> i128 {
+    let mut sema = gated_sema(lang.clone());
     let mut interner = Interner::new();
     let mut parser = test_parser(src, &mut sema, &mut interner);
     parser.parse_translation_unit();
@@ -4206,10 +4229,11 @@ fn c23_bare_static_assert() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    assert!(tu_diagnostics_with_lang("static_assert(1);", c23).is_empty());
-    assert!(tu_diagnostics_with_lang("void f(void) { static_assert(1, \"ok\"); }", c23).is_empty());
-    let diags = tu_diagnostics_with_lang("static_assert(0, \"boom\");", c23);
+    assert!(tu_diagnostics_with_lang("static_assert(1);", &c23).is_empty());
+    assert!(tu_diagnostics_with_lang("void f(void) { static_assert(1, \"ok\"); }", &c23).is_empty());
+    let diags = tu_diagnostics_with_lang("static_assert(0, \"boom\");", &c23);
     assert!(
         diags.iter().any(|d| d.is_error() && d.message.contains("static assertion failed: \"boom\"")),
         "missing failure: {diags:#?}"
@@ -5882,6 +5906,7 @@ fn c23_labels_before_declarations_and_at_block_end() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let c17 = LangOpts {
         std: Std::C17,
@@ -5891,11 +5916,12 @@ fn c23_labels_before_declarations_and_at_block_end() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    assert!(tu_diagnostics_with_lang("int main(void) { goto L; L: int x = 1; return x; }", c23).is_empty());
-    assert!(tu_diagnostics_with_lang("int main(void) { switch (0) { case 1: int x = 1; break; } return 0; }", c23).is_empty());
-    assert!(tu_diagnostics_with_lang("int main(void) { L: }", c23).is_empty());
-    assert!(!tu_diagnostics_with_lang("int main(void) { L: int x = 1; return x; }", c17).is_empty());
+    assert!(tu_diagnostics_with_lang("int main(void) { goto L; L: int x = 1; return x; }", &c23).is_empty());
+    assert!(tu_diagnostics_with_lang("int main(void) { switch (0) { case 1: int x = 1; break; } return 0; }", &c23).is_empty());
+    assert!(tu_diagnostics_with_lang("int main(void) { L: }", &c23).is_empty());
+    assert!(!tu_diagnostics_with_lang("int main(void) { L: int x = 1; return x; }", &c17).is_empty());
 }
 
 #[test]
@@ -5908,6 +5934,7 @@ fn c23_bool_true_false() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     assert!(
         tu_diagnostics_with_lang(
@@ -5915,7 +5942,7 @@ fn c23_bool_true_false() {
          _Static_assert(sizeof(true) == 1, \"true\");\n\
          _Static_assert(_Generic(true, bool: 1, default: 0), \"type\");\n\
          bool b = true; int main(void) { return false; }",
-            c23
+            &c23
         )
         .is_empty()
     );
@@ -5932,6 +5959,7 @@ fn c23_nullptr() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     assert!(
         tu_diagnostics_with_lang(
@@ -5947,14 +5975,14 @@ fn c23_nullptr() {
              return (q == nullptr) + (p == nullptr) + (nullptr == 0)\n\
                  + !nullptr + (nullptr ? 0 : 1);\n\
          }",
-            c23
+            &c23
         )
         .is_empty()
     );
     assert!(tu_diagnostics("int nullptr = 0;").is_empty());
     for src in ["(long long)nullptr;", "(nullptr_t)1;", "(nullptr_t)(int *)0;", "nullptr + 1;", "nullptr < nullptr;"] {
         assert!(
-            tu_diagnostics_with_lang(&format!("typedef typeof(nullptr) nullptr_t; int x = {src} 0;"), c23)
+            tu_diagnostics_with_lang(&format!("typedef typeof(nullptr) nullptr_t; int x = {src} 0;"), &c23)
                 .iter()
                 .any(|d| d.is_error()),
             "expected an error for {src}"
@@ -5972,6 +6000,7 @@ fn c23_nullptr_t_type_keyword() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     assert!(
         tu_diagnostics_with_lang(
@@ -5986,7 +6015,7 @@ fn c23_nullptr_t_type_keyword() {
                  q = (nullptr_t)0;\n\
                  return (v == nullptr) + (q == nullptr) + (a[1] == nullptr);\n\
              }",
-            c23
+            &c23
         )
         .is_empty()
     );
@@ -6005,6 +6034,7 @@ fn c23_char8_t_type_keyword() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     assert!(
         tu_diagnostics_with_lang(
@@ -6017,7 +6047,7 @@ fn c23_char8_t_type_keyword() {
                  char8_t d = c + 1;\n\
                  return (int)d + (int)s[0];\n\
              }",
-            c23
+            &c23
         )
         .is_empty()
     );
@@ -6036,6 +6066,7 @@ fn c23_auto_deduces_from_initializer() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let src = "int main(void) {\n\
                    auto x = 2.5;\n\
@@ -6052,7 +6083,7 @@ fn c23_auto_deduces_from_initializer() {
                    _Static_assert(_Generic(&z, const int *: 1, default: 0), \"z\");\n\
                    return z + st;\n\
                }";
-    let diagnostics = tu_diagnostics_with_lang(src, c23);
+    let diagnostics = tu_diagnostics_with_lang(src, &c23);
     assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:#?}");
 }
 
@@ -6066,6 +6097,7 @@ fn c23_constexpr_values_fold_in_constant_contexts() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let src = "constexpr int n = 3;\n\
                int a[n];\n\
@@ -6080,7 +6112,7 @@ fn c23_constexpr_values_fold_in_constant_contexts() {
                    _Static_assert(m == 4, \"m\");\n\
                    return (sizeof a / sizeof a[0]) + (sizeof c / sizeof c[0]) + E;\n\
                }";
-    let diagnostics = tu_diagnostics_with_lang(src, c23);
+    let diagnostics = tu_diagnostics_with_lang(src, &c23);
     assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:#?}");
 }
 
@@ -6094,6 +6126,7 @@ fn c23_constexpr_rejects_nonconstant_initializers_and_writes() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     for (src, expected) in [
         ("constexpr int x;", "requires an initializer"),
@@ -6102,11 +6135,11 @@ fn c23_constexpr_rejects_nonconstant_initializers_and_writes() {
         ("int main(void) { constexpr int n = 3; n = 4; return n; }", "read-only"),
         ("int main(void) { constexpr int n = 3; return ++n; }", "read-only"),
     ] {
-        let diagnostics = tu_diagnostics_with_lang(src, c23);
+        let diagnostics = tu_diagnostics_with_lang(src, &c23);
         assert_diag_contains(&diagnostics, expected);
     }
     // Before C23 the spelling is an ordinary identifier.
-    assert!(tu_diagnostics_with_lang("int constexpr = 1;", LangOpts::default()).is_empty());
+    assert!(tu_diagnostics_with_lang("int constexpr = 1;", &LangOpts::default()).is_empty());
 }
 
 #[test]
@@ -6119,6 +6152,7 @@ fn c23_attributes_parse_and_drive_warnings() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     let src = "[[nodiscard]] int f(void);\n\
                [[deprecated]] int old(void);\n\
@@ -6126,7 +6160,7 @@ fn c23_attributes_parse_and_drive_warnings() {
                [[maybe_unused, deprecated]] int object;\n\
                int g(int x) { switch (x) { case 1: x++; [[fallthrough]]; default: return x; } }\n\
                int main(void) { [[maybe_unused]] int local = old(); f(); return local + g(1); }";
-    let diagnostics = tu_diagnostics_with_lang(src, c23);
+    let diagnostics = tu_diagnostics_with_lang(src, &c23);
     assert!(diagnostics.iter().all(|d| !d.is_error()), "{diagnostics:#?}");
     assert!(
         diagnostics
@@ -6140,7 +6174,7 @@ fn c23_attributes_parse_and_drive_warnings() {
     );
 
     // Taking the nodiscard result silences its diagnostic.
-    let diagnostics = tu_diagnostics_with_lang("[[nodiscard]] int f(void); int main(void) { return f(); }", c23);
+    let diagnostics = tu_diagnostics_with_lang("[[nodiscard]] int f(void); int main(void) { return f(); }", &c23);
     assert!(diagnostics.iter().all(|d| d.severity != Severity::Warning), "{diagnostics:#?}");
 
     // The spelling is a C23 declaration form only.
@@ -6152,8 +6186,9 @@ fn c23_attributes_parse_and_drive_warnings() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    let diagnostics = tu_diagnostics_with_lang("[[deprecated]] int x;", c17);
+    let diagnostics = tu_diagnostics_with_lang("[[deprecated]] int x;", &c17);
     assert!(diagnostics.iter().any(|d| d.is_error()), "{diagnostics:#?}");
 }
 
@@ -6167,6 +6202,7 @@ fn c23_auto_rejects_bad_declarations() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     for (src, expected) in [
         ("int main(void) { auto x; return 0; }", "requires an initializer"),
@@ -6176,7 +6212,7 @@ fn c23_auto_rejects_bad_declarations() {
         ("int main(void) { auto int z = 3; return 0; }", "cannot be combined"),
         ("int main(void) { auto q = {1}; return 0; }", "must be an expression"),
     ] {
-        let diagnostics = tu_diagnostics_with_lang(src, c23);
+        let diagnostics = tu_diagnostics_with_lang(src, &c23);
         assert_diag_contains(&diagnostics, expected);
     }
 }
@@ -6191,6 +6227,7 @@ fn c23_bitint_types_and_suffixes() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     assert!(
         tu_diagnostics_with_lang(
@@ -6206,13 +6243,13 @@ fn c23_bitint_types_and_suffixes() {
              unsigned _BitInt(9) b = 511;\n\
              return (int)(a + b);\n\
          }",
-            c23
+            &c23
         )
         .is_empty()
     );
-    assert!(tu_diagnostics_with_lang("_BitInt(0) x;", c23).iter().any(|d| d.is_error()));
-    assert!(tu_diagnostics_with_lang("_BitInt(8388609) x;", c23).iter().any(|d| d.is_error()));
-    assert!(tu_diagnostics_with_lang("signed _BitInt(1) x;", c23).iter().any(|d| d.is_error()));
+    assert!(tu_diagnostics_with_lang("_BitInt(0) x;", &c23).iter().any(|d| d.is_error()));
+    assert!(tu_diagnostics_with_lang("_BitInt(8388609) x;", &c23).iter().any(|d| d.is_error()));
+    assert!(tu_diagnostics_with_lang("signed _BitInt(1) x;", &c23).iter().any(|d| d.is_error()));
     assert!(!tu_diagnostics("_BitInt(8) x;").is_empty());
     assert!(
         tu_diagnostics_with_lang(
@@ -6227,7 +6264,7 @@ fn c23_bitint_types_and_suffixes() {
              unsigned _BitInt(4096) b = 2;\n\
              return (int)(a + b) + takes_bitint(0) + takes_bool(0);\n\
          }",
-            c23
+            &c23
         )
         .is_empty()
     );
@@ -6264,9 +6301,10 @@ fn c23_bare_alignof() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
-    assert_eq!(enum_value_of_with_lang("enum { N = alignof(long long) };", "N", c23), 8);
-    assert_eq!(enum_value_of_with_lang("int x; enum { N = alignof x };", "N", c23), 4);
+    assert_eq!(enum_value_of_with_lang("enum { N = alignof(long long) };", "N", &c23), 8);
+    assert_eq!(enum_value_of_with_lang("int x; enum { N = alignof x };", "N", &c23), 4);
 }
 
 #[test]
@@ -6294,11 +6332,12 @@ fn alignas_opens_a_declaration_at_file_and_block_scope() {
         strict: false,
         fast_math: false,
         prism: false,
+        no_builtin: Default::default(),
     };
     assert!(tu_diagnostics("_Alignas(16) int x;").is_empty());
     assert!(tu_diagnostics("void f(void) { _Alignas(16) int y; (void)y; }").is_empty());
-    assert!(tu_diagnostics_with_lang("alignas(16) int x;", c23).is_empty());
-    assert!(tu_diagnostics_with_lang("void f(void) { alignas(16) int y; (void)y; }", c23).is_empty());
+    assert!(tu_diagnostics_with_lang("alignas(16) int x;", &c23).is_empty());
+    assert!(tu_diagnostics_with_lang("void f(void) { alignas(16) int y; (void)y; }", &c23).is_empty());
 }
 
 #[test]

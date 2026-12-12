@@ -35,7 +35,7 @@ pub enum Fam {
 }
 
 impl Fam {
-    pub fn allowed(self, lang: LangOpts) -> bool {
+    pub fn allowed(self, lang: &LangOpts) -> bool {
         match self {
             Fam::Gnu => lang.gnu,
             Fam::Ms => lang.ms,

@@ -42,7 +42,8 @@ impl<'a> Sema<'a> {
             // and the generated overflow/elementwise/interlocked
             // families. Classes lowered later fall through to the
             // ordinary call path below.
-            if let Some(class) = builtin_class(text)
+            if !self.lang.builtin_disabled(text)
+                && let Some(class) = builtin_class(text)
                 && let Some(result) = self.check_catalog_builtin(class, text, args, interner, span)
             {
                 return result;

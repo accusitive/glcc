@@ -299,8 +299,21 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                 handle_valued(&mut job, &mut lang, &flag, val)?;
             }
             _ => {
-                // `-save-temps[=cwd|=obj]`: keep intermediates (last wins).
-                if s == "-save-temps" || s == "-save-temps=cwd" {
+                // `-f[no-]builtin[<name>]`: disable (or re-enable)
+                // builtin treatment of plain spellings, last wins.
+                if s == "-fno-builtin" {
+                    if !job.no_builtin.iter().any(|n| n == "*") {
+                        job.no_builtin.push("*".to_string());
+                    }
+                } else if let Some(name) = s.strip_prefix("-fno-builtin-") {
+                    if !job.no_builtin.iter().any(|n| n == name) {
+                        job.no_builtin.push(name.to_string());
+                    }
+                } else if s == "-fbuiltin" {
+                    job.no_builtin.clear();
+                } else if let Some(name) = s.strip_prefix("-fbuiltin-") {
+                    job.no_builtin.retain(|n| n != name);
+                } else if s == "-save-temps" || s == "-save-temps=cwd" {
                     job.save_temps = SaveTemps::Cwd;
                 } else if s == "-save-temps=obj" {
                     job.save_temps = SaveTemps::Obj;

@@ -103,7 +103,7 @@ impl Std {
 }
 
 /// Parser-visible language options.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LangOpts {
     pub std: Std,
     /// GNU-family spellings: `__asm__`, `__attribute__`, `__int128`,
@@ -130,6 +130,11 @@ pub struct LangOpts {
     /// the checker rejects the constructs shaders cannot express
     /// (pointers, recursion, ...). See `check/prism.rs`.
     pub prism: bool,
+    /// `-fno-builtin` / `-fno-builtin-<name>`: plain spellings whose
+    /// builtin treatment is disabled. `"*"` disables every plain
+    /// name. `__builtin_`-prefixed spellings always keep their
+    /// builtin treatment (GCC semantics).
+    pub no_builtin: alloc::vec::Vec<alloc::string::String>,
 }
 
 impl Default for LangOpts {
@@ -144,6 +149,7 @@ impl Default for LangOpts {
             strict: false,
             fast_math: false,
             prism: false,
+            no_builtin: alloc::vec::Vec::new(),
         }
     }
 }
@@ -151,15 +157,22 @@ impl Default for LangOpts {
 impl LangOpts {
     /// Whether the selected standard includes the construct: the
     /// selected level reaches `min`.
-    pub fn standard_includes(self, min: Std) -> bool {
+    pub fn standard_includes(&self, min: Std) -> bool {
         self.std.level() >= min.level()
     }
 
     /// Whether C99's removal of implicit `int` and implicit function
     /// declarations is enforced. C89 still permits both, even in
     /// pedantic mode.
-    pub fn rejects_implicit(self) -> bool {
+    pub fn rejects_implicit(&self) -> bool {
         self.strict && self.standard_includes(Std::C99)
+    }
+
+    /// Whether builtin treatment of the plain spelling `name` is
+    /// disabled (`-fno-builtin` / `-fno-builtin-<name>`).
+    /// `__builtin_`-prefixed names are never disabled.
+    pub fn builtin_disabled(&self, name: &str) -> bool {
+        !name.starts_with("__builtin_") && self.no_builtin.iter().any(|n| n == "*" || n == name)
     }
 }
 

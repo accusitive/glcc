@@ -32,6 +32,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             return None;
         }
         let name = binding.name.and_then(|n| self.interner.resolve(n))?;
+        if self.sema.lang.builtin_disabled(name) {
+            return None;
+        }
         match fe::check::builtin_class(name)? {
             fe::check::BuiltinClass::Va(kind) => Some(kind),
             _ => None,
@@ -48,6 +51,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             return None;
         }
         let name = binding.name.and_then(|n| self.interner.resolve(n))?;
+        if self.sema.lang.builtin_disabled(name) {
+            return None;
+        }
         let spec = fe::check::builtin_spec(name)?;
         let arity = match binding.ty.unqualified() {
             fe::parse::Ty::Func { params, .. } => Some(params.len()),
@@ -422,6 +428,9 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             return None;
         }
         let name = binding.name.and_then(|n| self.interner.resolve(n))?;
+        if self.sema.lang.builtin_disabled(name) {
+            return None;
+        }
         let fe::check::BuiltinClass::Complex(kind) = fe::check::builtin_spec(name)?.class else {
             return None;
         };

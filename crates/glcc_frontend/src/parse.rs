@@ -3397,7 +3397,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// interns, so probing leaves the interner alone.
     fn peek_ext(&self, word: &str) -> bool {
         match self.tokens.peek_val() {
-            Some(Token::Identifier(sym)) => self.intern.resolve(*sym) == Some(word) && crate::ext::spelling_family(word).allowed(self.sema.lang),
+            Some(Token::Identifier(sym)) => self.intern.resolve(*sym) == Some(word) && crate::ext::spelling_family(word).allowed(&self.sema.lang),
             _ => false,
         }
     }
@@ -3454,7 +3454,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// Symbol-based so lookahead positions (parameter-list vs grouped
     /// declarator, casts) can probe tokens that are not at the cursor.
     fn is_ms_unaligned_sym(&self, sym: SymbolU32) -> bool {
-        self.intern.resolve(sym).is_some_and(crate::ext::is_ms_unaligned_spelling) && crate::ext::Fam::Ms.allowed(self.sema.lang)
+        self.intern.resolve(sym).is_some_and(crate::ext::is_ms_unaligned_spelling) && crate::ext::Fam::Ms.allowed(&self.sema.lang)
     }
     fn peek_named_as(&self) -> bool {
         matches!(self.tokens.peek_val(), Some(Token::Identifier(sym)) if self.is_named_as_sym(*sym))
@@ -3465,7 +3465,7 @@ impl<'a, 'b> Parser<'a, 'b> {
     /// so only the spelling is consumed. Symbol-based, matching the
     /// `__unaligned` handling.
     fn is_named_as_sym(&self, sym: SymbolU32) -> bool {
-        self.intern.resolve(sym).is_some_and(crate::ext::is_named_as_spelling) && crate::ext::Fam::Gnu.allowed(self.sema.lang)
+        self.intern.resolve(sym).is_some_and(crate::ext::is_named_as_spelling) && crate::ext::Fam::Gnu.allowed(&self.sema.lang)
     }
     /// GNU builtin type keywords behave as specifiers, never as
     /// old-style identifier-list entries (`f(__float128)` prototypes).
@@ -3504,7 +3504,7 @@ impl<'a, 'b> Parser<'a, 'b> {
             }
             _ => return false,
         };
-        crate::ext::spelling_family(word).allowed(self.sema.lang)
+        crate::ext::spelling_family(word).allowed(&self.sema.lang)
     }
     /// GNU `typeof ( expression )` / `typeof ( type-name )`: the type of
     /// the operand exactly as written (arrays and functions do not
@@ -7320,7 +7320,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     || self.is_future_specifier(*sym)
                     // AltiVec `__vector`/`__pixel` prefixes open a type
                     // (`__vector signed int f(...)` parameters included).
-                    || self.intern.resolve(*sym).is_some_and(|w| (w == "__vector" || w == "__pixel") && crate::ext::spelling_family(w).allowed(self.sema.lang))
+                    || self.intern.resolve(*sym).is_some_and(|w| (w == "__vector" || w == "__pixel") && crate::ext::spelling_family(w).allowed(&self.sema.lang))
                 // `(__unaligned Big *)&b`: the cast type-name opens
                 // with the qualifier.
                 || self.is_ms_unaligned_sym(*sym)

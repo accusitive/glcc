@@ -1963,12 +1963,12 @@ fn native_divide_sign_extends_narrow_operands() {
     )
     .expect("lower");
     let out = glcc_codegen::emit_module(&mir, glcc_codegen::Arch::X86_64).expect("emit");
-    // The divide always runs at 64 bits, so a narrow dividend must
-    // be canonicalized first: without the movsxd, cqo consumes the
-    // zero-extended upper half and negative dividends come out huge
-    // and positive. Sub-32 dividends need the full 64-bit movsx too
-    // (a 32-bit sign-extend leaves the upper half zero).
-    assert!(out.asm.contains("movsxd"), "{}", out.asm);
+    // A 32-bit dividend divides at 32 bits (`cdq` sign-extends EAX
+    // into EDX, so no movsxd is needed); a sub-32 dividend widened
+    // to a 64-bit divide is canonicalized with a full-width movsx
+    // first (a 32-bit sign-extend would leave the upper half zero
+    // and cqo would consume it).
+    assert!(out.asm.contains("cdq"), "{}", out.asm);
     assert!(out.asm.contains("movsx16"), "{}", out.asm);
     assert!(out.asm.contains("div.s"), "{}", out.asm);
 }

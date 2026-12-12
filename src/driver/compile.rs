@@ -46,6 +46,7 @@ fn parse_source<'a>(
 ) -> std::result::Result<(Sema<'a>, Interner, glcc_frontend::parse::TranslationUnit), ()> {
     let mut interner = Interner::new();
     let mut sema = Sema::with_target(target, arena);
+    let prism = lang.prism;
     sema.lang = lang;
     sema.async_enabled = async_enabled;
     // C++ `inline` has vague linkage: EDG lowers every C++ inline
@@ -58,7 +59,7 @@ fn parse_source<'a>(
     // `json` consumers render `Parser::diagnostics_json` themselves.
     parser.emit_human = error_format == ErrorFormat::Human;
     let tu = parser.parse_translation_unit();
-    if lang.prism {
+    if prism {
         parser.prism_validate(&tu);
     }
     let has_errors = parser.has_errors();
@@ -86,6 +87,7 @@ pub(crate) fn lower_source_to_mir(
     no_sse: bool,
 ) -> std::result::Result<(glcc_mir::Module, String), ()> {
     let arena = glcc_frontend::bumpalo::Bump::new();
+    let fast_math = lang.fast_math;
     let (sema, interner, tu) = parse_source(src, &arena, flavor, target, async_enabled, lang, error_format)?;
     // The native x86-64 backend encodes inline asm in place, so a naked
     // body becomes an ordinary MIR function there. Cranelift (and the
@@ -128,7 +130,7 @@ pub(crate) fn lower_source_to_mir(
         _ => glcc_mir::OptConfig::default(),
     };
     config.memcpy_idiom = memcpy_idiom;
-    config.fp_reassociate = lang.fast_math;
+    config.fp_reassociate = fast_math;
     // SSE is unavailable where -mno-sse* says so (early-boot code runs
     // before CR4.OSFXSR exists): the vectorizers must not mint
     // `Ty::Vector` values the x86-64 selection would emit as xmm ops.
