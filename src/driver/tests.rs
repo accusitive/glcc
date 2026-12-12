@@ -2139,6 +2139,9 @@ fn link_command_places_runtime_first() {
         expect.push("-lm".into());
     }
     expect.extend(["a.o", "-lfoo"].map(String::from));
+    if !quad_runtime_needs_libm(job.target.arch) && job.target.os == glcc_frontend::target::Os::Linux {
+        expect.push("-lm".into());
+    }
     let (_, with) = link_command(&job, &|_| OsString::from("a.o"), OsStr::new("a.out"), false, Some(OsStr::new("/r/glccrt.o")), &[]);
     let s: Vec<String> = with.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     assert_eq!(s, expect);
@@ -2161,8 +2164,8 @@ fn link_command_places_runtime_archive_after_objects() {
 }
 
 /// AArch64 and RISC-V quad trampolines branch to libm's `sqrtl`
-/// and get a `-lm` right after the runtime; x86-64's combined
-/// runtime is self-contained and its link line carries none.
+/// and get a `-lm` right after the runtime; other Linux targets
+/// get one at the end of the link line.
 #[test]
 fn link_command_adds_libm_for_quad_runtime() {
     for target in ["aarch64-unknown-linux-gnu", "riscv64gc-unknown-linux-gnu"] {
@@ -2176,7 +2179,7 @@ fn link_command_adds_libm_for_quad_runtime() {
     let job = parse(&["--target", "x86_64-unknown-linux-gnu", "a.c"]);
     let (_, args) = link_command(&job, &|_| OsString::from("a.o"), OsStr::new("a.out"), false, Some(OsStr::new("/r/glccrt.o")), &[]);
     let s: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
-    assert!(!s.contains(&"-lm".to_string()), "x86-64 link line: {s:?}");
+    assert_eq!(s.last().map(String::as_str), Some("-lm"), "x86-64 link line: {s:?}");
 }
 
 /// The mingw link runs through the triple-named cross gcc driver,

@@ -59,6 +59,33 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             let x = self.expr_value(module, func, frame, funcs, externs, globals, lhs);
             let y = self.expr_value(module, func, frame, funcs, externs, globals, rhs);
             let (signed, float) = (is_signed(&lhs.ty, self.sema), matches!(lhs_ty, mir::Ty::Float(_)));
+            // Ordering against an infinity is decidable without
+            // evaluating the other side: nothing exceeds +inf and
+            // nothing is below -inf (NaN compares false too), the
+            // fold GCC makes for `x > __builtin_inf()` even at -O0.
+            if float {
+                let inf_sign = |e: &fe::check::CheckedExpr<'_>| match fe::eval::eval_const(e, self.sema, self.interner) {
+                    Some(fe::eval::Value::Float(f)) if f.is_infinite() => Some(f.is_negative()),
+                    _ => None,
+                };
+                let always_false = matches!(
+                    (op, inf_sign(rhs), inf_sign(lhs)),
+                    (Gt, Some(false), _) | (Lt, Some(true), _) | (Lt, _, Some(false)) | (Gt, _, Some(true))
+                );
+                if always_false {
+                    let test = self.emit(
+                        func,
+                        frame,
+                        mir::InstKind::Fcmp {
+                            pred: mir::FcmpPred::Lt,
+                            lhs: x,
+                            rhs: x,
+                        },
+                        mir::Ty::Bool,
+                    );
+                    return self.convert_bool(func, frame, test, &mir_ty);
+                }
+            }
             let kind = match (op, float, signed) {
                 (Lt, true, _) => mir::InstKind::Fcmp {
                     pred: mir::FcmpPred::Lt,

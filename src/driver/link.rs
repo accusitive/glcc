@@ -243,10 +243,12 @@ pub(crate) fn link_command(
     // command-line order instead, so it has to follow the objects that
     // reference it.
     let is_archive = |rt: &OsStr| Path::new(rt).extension().and_then(|e| e.to_str()) == Some("a");
+    let mut libm_added = false;
     if let Some(rt) = runtime.filter(|rt| !is_archive(rt)) {
         args.push(rt.to_os_string());
         if quad_runtime_needs_libm(job.target.arch) {
             args.push(OsString::from("-lm"));
+            libm_added = true;
         }
     }
     for item in &job.order {
@@ -263,6 +265,12 @@ pub(crate) fn link_command(
     }
     for l in &job.link_libs {
         args.push(l.clone());
+    }
+    // Linux links carry libm by default (glibc splits the math
+    // functions out of libc; user code and the staged runtime
+    // reference them without an explicit `-lm`).
+    if !libm_added && runtime.is_some() && job.target.os == Os::Linux {
+        args.push(OsString::from("-lm"));
     }
     (link_driver(&job.target), args)
 }

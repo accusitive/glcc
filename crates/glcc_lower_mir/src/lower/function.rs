@@ -720,6 +720,28 @@ fn riscv_reg_name_valid(name: &str) -> bool {
             fe::parse::Stmt::Compound(inner) => self.lower_compound(module, func, frame, funcs, externs, globals, inner),
             fe::parse::Stmt::If { cond, then, els, .. } => {
                 let test = self.bool_of(module, func, frame, funcs, externs, globals, cond);
+                // A condition that already folded to a constant (or
+                // to `x < x`, the always-false form comparisons
+                // against infinity fold to) drops the dead arm
+                // entirely, like GCC's gimplifier: references in it
+                // (a `link_error` call) never reach the object.
+                let const_cond = match &func.values[test].def {
+                    mir::Def::Const(mir::Const::Int { value, .. }) => Some(*value != 0),
+                    mir::Def::Inst(inst) => match &func.insts[*inst].kind {
+                        mir::InstKind::Fcmp { pred: mir::FcmpPred::Lt, lhs, rhs } if lhs == rhs => Some(false),
+                        mir::InstKind::Icmp { pred: mir::IcmpPred::Slt, lhs, rhs } if lhs == rhs => Some(false),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(taken) = const_cond {
+                    if taken {
+                        self.lower_stmt(module, func, frame, funcs, externs, globals, then);
+                    } else if let Some(els) = els {
+                        self.lower_stmt(module, func, frame, funcs, externs, globals, els);
+                    }
+                    return;
+                }
                 let then_block = func.push_block(vec![]);
                 let else_block = func.push_block(vec![]);
                 let merge = func.push_block(vec![]);
