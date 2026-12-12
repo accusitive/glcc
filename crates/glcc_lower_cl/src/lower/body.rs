@@ -326,7 +326,18 @@ impl<'m> Body<'m> {
             let Some(mir_param) = mir_func.blocks[mir_func.entry].params.get(*owner).copied() else {
                 continue;
             };
-            self.values.insert(mir_param, *addr);
+            let mir_ty = param_mir_ty(mir_func, *owner);
+            if mir_ty.is_aggregate() {
+                self.values.insert(mir_param, *addr);
+            } else {
+                // Scalar behind a stack address (x86-64 `long double`
+                // params classify Stack): load the bits, as in the
+                // RefAddr arm above; binding the address itself
+                // would pass pointer bits downstream as the value.
+                let ty = clif_ty(&mir_ty).expect("scalar stack param needs a Clif type");
+                let v = builder.ins().load(ty, memflags::notrap(), *addr, Offset32::new(0));
+                self.values.insert(mir_param, v);
+            }
         }
         // Zero-sized aggregate parameters cross as nothing and so have no
         // slot: bind them to a dummy address of their own, since MIR uses
