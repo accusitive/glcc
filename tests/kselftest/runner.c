@@ -33,7 +33,10 @@
 #endif
 
 #define KSFT_SKIP_RC 4
-#define TEST_TIMEOUT_SEC 60
+/* Upstream's default per-test cap is 60s; pidfd_test exceeds it
+ * under QEMU/TCG on the arm64 CI runner (it forks/execs sleep and
+ * polls with real-time waits), so allow 180s. */
+#define TEST_TIMEOUT_SEC 180
 #define MAX_TESTS 128
 #define MAX_NAME 128
 
@@ -82,7 +85,7 @@ static void setup_mounts(void)
  * CLOCK_MONOTONIC: ktime_get_ts64's monotonic tv_sec is garbage in
  * the current kernel build (see tests/kernel/init.c), which would
  * expire every deadline instantly. Each iteration sleeps 50ms, so
- * TEST_TIMEOUT_SEC below is 1200 iterations. */
+ * TEST_TIMEOUT_SEC below counts in 50ms iterations. */
 
 /* Fork+exec one binary and wait for it. Returns the exit code, or
  * -1 on timeout (child killed and reaped), -2 on fork/wait error. */
