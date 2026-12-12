@@ -189,13 +189,13 @@ impl TargetIsa for Riscv64 {
         } else if w & 0x7f == 0x63 {
             // B-type: scatter off[12:1].
             let imm = off as u32;
-            let mut nw = w & 0x01ff_80ff;
+            let mut nw = w & 0x01ff_f07f;
             nw |= (((imm >> 12) & 1) << 31) | (((imm >> 5) & 0x3f) << 25) | (((imm >> 1) & 0xf) << 8) | (((imm >> 11) & 1) << 7);
             text[at..at + 4].copy_from_slice(&nw.to_le_bytes());
         } else if w & 0x7f == 0x6f {
             // J-type: scatter off[20:1].
             let imm = off as u32;
-            let mut nw = w & 0x000f_ffff;
+            let mut nw = w & 0x0000_0fff;
             nw |= (((imm >> 20) & 1) << 31) | (((imm >> 1) & 0x3ff) << 21) | (((imm >> 11) & 1) << 20) | (((imm >> 12) & 0xff) << 12);
             text[at..at + 4].copy_from_slice(&nw.to_le_bytes());
         } else {

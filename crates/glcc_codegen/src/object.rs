@@ -69,11 +69,20 @@ struct TextBuilder {
 /// targets keep their instruction alignment (their lengths are
 /// multiples of the pattern size by construction).
 fn pad_nops(data: &mut Vec<u8>, isa: &'static dyn TargetIsa, align: usize) {
+    if isa.name() == "riscv64" {
+        // Compressed instructions keep lengths even but not
+        // necessarily multiple of the 4-byte nop pattern; pad with
+        // 2-byte c.nop units so the padding decodes as nops.
+        debug_assert!(align % 2 == 0 && data.len() % 2 == 0);
+        while !data.len().is_multiple_of(align) {
+            data.extend_from_slice(&[0x01, 0x00]);
+        }
+        return;
+    }
     let pat: &[u8] = match isa.name() {
         "x86_64" => &[0x90],
         "aarch64" => &[0x1f, 0x20, 0x03, 0xd5],
         "ppc64" => &[0x60, 0, 0, 0],
-        "riscv64" => &[0x13, 0x00, 0x00, 0x00], // nop (addi zero, zero, 0)
         other => panic!("pad_nops: no NOP pattern for target `{other}`; add one when adding the target"),
     };
     debug_assert_eq!(data.len() % pat.len(), 0, "fixed-width target lengths stay pattern-aligned");
