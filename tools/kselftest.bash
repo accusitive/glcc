@@ -72,7 +72,6 @@ declare -A SUITE=(
 # Expected failures: "<target>/<binary>" -> glcc kernel bug it exposes.
 declare -A XFAIL=(
     [timers/posix_timers]="check_sig_ign SIGEV_SIGNAL, check_rearm and check_delete fail (POSIX-timer signal delivery)"
-    [pidfd/pidfd_test]="pidfd poll does not report the child thread's exec (epoll_wait returns 0 or hangs)"
     [mincore/mincore_selftest]="kernel Oops in the mincore page-table walk (check_anonymous_locked_pages)"
 )
 
