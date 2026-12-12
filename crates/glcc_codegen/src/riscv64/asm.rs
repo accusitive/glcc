@@ -361,7 +361,7 @@ pub(super) fn encode_asm(inst: &MInst, out: &mut crate::isa::EncOut) {
             size: rel.size,
             pcrel: rel.pcrel,
             addend: rel.addend,
-            local: resolved.local.clone(),
+            local: crate::asm::reloc_local(rel).or_else(|| resolved.local.clone()),
             sym: symop,
         });
     }
@@ -392,7 +392,7 @@ pub(super) fn encode_asm(inst: &MInst, out: &mut crate::isa::EncOut) {
                                 size: rel.size,
                                 pcrel: rel.pcrel,
                                 addend: rel.addend,
-                                local: resolved.local.clone(),
+                                local: crate::asm::reloc_local(&rel).or_else(|| resolved.local.clone()),
                                 sym: resolved.sym.clone(),
                             },
                             symop,

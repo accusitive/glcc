@@ -86,7 +86,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                         size: rel.size,
                         pcrel: rel.pcrel,
                         addend: rel.addend,
-                        local: resolved.local.clone(),
+                        local: crate::asm::reloc_local(rel).or_else(|| resolved.local.clone()),
                         sym: symop.clone(),
                     });
                 }
@@ -113,7 +113,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                                             size: rel.size,
                                             pcrel: rel.pcrel,
                                             addend: rel.addend,
-                                            local: resolved.local.clone(),
+                                            local: crate::asm::reloc_local(&rel).or_else(|| resolved.local.clone()),
                                             sym: resolved.sym.clone(),
                                         },
                                         symop.clone(),

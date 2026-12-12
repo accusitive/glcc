@@ -1017,6 +1017,17 @@ pub struct FragmentSymbol {
 
 /// An assembled fragment: `.text` bytes, its relocations, any side
 /// sections it created, and the symbols defined in `.text`.
+/// The fragment-local (section, offset) a fragment relocation
+/// targets, normalized from either glasm's local pair or its
+/// `<section X>` marker. Encode-time fragments are authoritative:
+/// the selection-time probe renders with stand-in registers whose
+/// encodings can differ in length (RISC-V compression, x86 register
+/// widths), shifting every later local label, so probe label
+/// offsets must never be paired with encode-time addends.
+pub fn reloc_local(rel: &FragmentReloc) -> Option<(String, i64)> {
+    rel.local.clone().or_else(|| rel.sym.strip_prefix("<section ").and_then(|s| s.strip_suffix('>')).map(|s| (s.to_string(), 0)))
+}
+
 pub type FragmentAssembly = (Vec<u8>, Vec<FragmentReloc>, Vec<FragmentSection>, Vec<FragmentSymbol>);
 
 /// Assemble AT&T x86-64 text into `.text` bytes, its symbol
