@@ -1118,8 +1118,10 @@ pub fn fold_rotates(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                 // Constant counts summing to the operand width.
                 if let (Operand::Imm(ks), Operand::Imm(kr)) = (shl_count, shr_count) {
                     if ks + kr == bits && (1..bits).contains(ks) {
-                        let op = if l_left { Op::RolI } else { Op::RorI };
-                        rewritten = Some((oi, make(op, Operand::Imm(*ks)), vec![shl_idx, shr_idx]));
+                        // RolI takes the left count, RorI the right
+                        // one; passing ks to RorI computes rol(kr).
+                        let (op, count) = if l_left { (Op::RolI, *ks) } else { (Op::RorI, *kr) };
+                        rewritten = Some((oi, make(op, Operand::Imm(count)), vec![shl_idx, shr_idx]));
                         break 'scan;
                     }
                     continue;
