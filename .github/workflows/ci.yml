@@ -150,13 +150,9 @@ jobs:
       # and prints KERNEL-TEST-OK. Both arches are required.
       - name: Install QEMU (kernel boot test)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-system-x86 qemu-system-misc gcc-riscv64-linux-gnu libelf-dev gcc-14-aarch64-linux-gnu
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-system-x86 qemu-system-misc gcc-riscv64-linux-gnu libelf-dev
       - name: Kernel boot test (aarch64)
         if: matrix.name == 'linux-aarch64'
-        env:
-          # The 6.12 arm64 vDSO passes -fmin-function-alignment=4,
-          # which GCC 13 (the runner default) rejects; use GCC 14.
-          CROSS_COMPILE: aarch64-linux-gnu-14-
         run: ./tools/kernel-test.bash --arch=arm64
       - name: Kernel boot test (x86_64)
         if: matrix.name == 'linux-x86_64'
@@ -172,8 +168,6 @@ jobs:
       # tests exposing known glcc kernel bugs.
       - name: Kernel selftests (aarch64)
         if: matrix.name == 'linux-aarch64'
-        env:
-          CROSS_COMPILE: aarch64-linux-gnu-14-
         run: ./tools/kselftest.bash --arch=arm64
       - name: Kernel selftests (x86_64)
         if: matrix.name == 'linux-x86_64'

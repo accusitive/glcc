@@ -128,7 +128,6 @@ i386/x86-64-f16c.s
 i386/x86-64-fma4.s
 i386/x86-64-fma-scalar.s
 i386/x86-64-fsgs.s
-i386/x86-64-gotpcrel-2.s
 i386/x86-64-hle.s
 i386/x86-64-intel64.s
 i386/x86-64-jump.s
@@ -162,3 +161,6 @@ i386/x86-64-segovr.s
 i386/x86-64-size-5.s
 i386/x86-64-sse2avx.s
 i386/xmmhi32.s
+# GNU as itself exceeds the 30s timeout assembling this file
+# (.rept emits ~55MB); a reference-side timeout, not a glasm gap.
+i386/rept.s
