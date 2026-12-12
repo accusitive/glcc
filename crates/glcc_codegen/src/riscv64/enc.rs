@@ -572,8 +572,8 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 (true, false) => 2,
                 (true, true) => 3,
             };
-            // Float-to-int conversions truncate toward zero (rm=3).
-            word(out, enc_r(0x60 | fmt, int_ty, s, 3, d, OPC_FP_OP));
+            // Float-to-int conversions truncate toward zero (rm=1).
+            word(out, enc_r(0x60 | fmt, int_ty, s, 1, d, OPC_FP_OP));
         }
         Op::GprToVec => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
