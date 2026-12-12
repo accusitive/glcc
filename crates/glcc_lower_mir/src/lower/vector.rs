@@ -79,12 +79,12 @@ impl<'s, 'i> Lowerer<'s, 'i> {
     /// Extract lane `i` of a bit-punned integer vector, sign- or
     /// zero-extended to 64 bits for lane-width arithmetic. A single
     /// 64-bit lane is the value itself.
-    fn vec_split_int(&self, func: &mut mir::Function, frame: &mut Frame, v: mir::Value, bits: u32, signed: bool) -> Vec<mir::Value> {
+    fn vec_split_int(&self, func: &mut mir::Function, frame: &mut Frame, v: mir::Value, bits: u32, signed: bool, count: u32) -> Vec<mir::Value> {
         if bits == 64 {
             return vec![v];
         }
         let mut lanes = Vec::new();
-        for i in 0..(64 / bits as usize) {
+        for i in 0..count as usize {
             let shifted = if i == 0 {
                 v
             } else {
@@ -431,8 +431,8 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             let image_x = self.vec_image(func, frame, x, shape);
             let image_y = self.vec_image(func, frame, y, shape);
             (
-                self.vec_split_int(func, frame, image_x, bits, signed),
-                self.vec_split_int(func, frame, image_y, bits, signed),
+                self.vec_split_int(func, frame, image_x, bits, signed, shape.lanes),
+                self.vec_split_int(func, frame, image_y, bits, signed, shape.lanes),
             )
         };
         let lanes: Vec<mir::Value> = a_lanes
@@ -529,7 +529,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             let bits = lane_bits(shape);
             let signed = is_signed(&shape.elem_fe, self.sema);
             let image = self.vec_image(func, frame, value, shape);
-            let lanes = self.vec_split_int(func, frame, image, bits, signed);
+            let lanes = self.vec_split_int(func, frame, image, bits, signed, shape.lanes);
             let zero = self.iconst(func, bits, 0);
             let negated: Vec<mir::Value> = lanes
                 .iter()

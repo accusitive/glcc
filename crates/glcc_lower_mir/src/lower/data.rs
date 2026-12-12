@@ -596,6 +596,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                         self.fold_global_bytes(module, image, off, &elem_fe, &elem_mir, item.init, bf, funcs, externs, globals, relocs);
                     }
                 }
+                (fe::parse::Ty::Vector { .. }, _) => {
+                    let mut cursor = 0u64;
+                    for item in *items {
+                        let (off, elem_fe, elem_mir, next, bf) = self.global_designated(base, fe_ty, mir_ty, item.designators, cursor);
+                        cursor = next;
+                        self.fold_global_bytes(module, image, off, &elem_fe, &elem_mir, item.init, bf, funcs, externs, globals, relocs);
+                    }
+                }
                 (fe::parse::Ty::Struct(_), mir::Ty::Struct { .. }) => {
                     let mut cursor = 0u64;
                     for item in *items {
@@ -1208,6 +1216,14 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                         cursor + 1,
                         None,
                     )
+                }
+                (fe::parse::Ty::Vector { elem, .. }, mir_ty) => {
+                    let elem_size = self.sema.type_size(elem, self.interner).expect("sized vector element");
+                    let elem_mir = match mir_ty {
+                        mir::Ty::Vector { elem: me, .. } => me.as_ref().clone(),
+                        _ => lower_ty(elem, self.sema, self.interner),
+                    };
+                    (base + cursor * elem_size, elem.as_ref().clone(), elem_mir, cursor + 1, None)
                 }
                 // Union members overlay at the base: position selects
                 // the type, the offset never advances.
