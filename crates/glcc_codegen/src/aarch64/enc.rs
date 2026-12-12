@@ -1395,13 +1395,13 @@ mod tests {
         // instruction (delta = 0x100 - 0 - 4).
         let mut text = vec![0u8; 4];
         text[..4].copy_from_slice(&0x9400_0000u32.to_le_bytes());
-        A64.patch_branch_field(&mut text, 0, 0x100 - 4);
+        super::A64_ISA.patch_branch_field(&mut text, 0, 0x100 - 4);
         let w = u32::from_le_bytes(text[..4].try_into().unwrap());
         assert_eq!(w, 0x9400_0040); // imm26 = 0x100/4 = 0x40
         // Backward branch: target 8 bytes before the instruction start.
         let mut text = vec![0u8; 4];
         text[..4].copy_from_slice(&0x1400_0000u32.to_le_bytes());
-        A64.patch_branch_field(&mut text, 0, -8 - 4);
+        super::A64_ISA.patch_branch_field(&mut text, 0, -8 - 4);
         let w = u32::from_le_bytes(text[..4].try_into().unwrap());
         assert_eq!(w, 0x17FF_FFFE); // imm26 = -2
     }
