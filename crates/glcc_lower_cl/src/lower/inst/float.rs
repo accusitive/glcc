@@ -305,6 +305,47 @@ impl<'m> Body<'m> {
                 let (lo, hi) = crate::quad::quad_from_int(builder, wide, unsigned);
                 crate::quad::quad_store_carrier(builder, lo, hi)
             }
+        } else if mir_int_bits(&self.func.values[a].ty) == 128 {
+            // No fcvt_from_sint.i128 ISLE lowering: split into
+            // halves and combine in f64 (then narrow to F32 when
+            // asked; the double rounding is exact for values whose
+            // precision fits, and a 1-ulp difference otherwise).
+            let dst = result_clif(result_ty);
+            let x = self.operand(builder, a);
+            let (lo, hi) = builder.ins().isplit(x);
+            let (mag_lo, mag_hi, neg) = if unsigned {
+                let z = builder.ins().iconst(types::I64, 0);
+                (lo, hi, z)
+            } else {
+                let z = builder.ins().iconst(types::I64, 0);
+                let negated = {
+                    let zero128 = builder.ins().iconcat(z, z);
+                    builder.ins().isub(zero128, x)
+                };
+                let (nlo, nhi) = builder.ins().isplit(negated);
+                let is_neg = builder.ins().icmp(cranelift_codegen::ir::condcodes::IntCC::SignedLessThan, hi, z);
+                let neg64 = builder.ins().uextend(types::I64, is_neg);
+                let mlo = builder.ins().select(is_neg, nlo, lo);
+                let mhi = builder.ins().select(is_neg, nhi, hi);
+                (mlo, mhi, neg64)
+            };
+            let hi_f = builder.ins().fcvt_from_uint(types::F64, mag_hi);
+            let lo_f = builder.ins().fcvt_from_uint(types::F64, mag_lo);
+            let two64 = builder.ins().f64const(18446744073709551616.0);
+            let hi_scaled = builder.ins().fmul(hi_f, two64);
+            let mag = builder.ins().fadd(hi_scaled, lo_f);
+            let signed_mag = if unsigned {
+                mag
+            } else {
+                let neg_i8 = builder.ins().ireduce(types::I8, neg);
+                let negated_f = builder.ins().fneg(mag);
+                builder.ins().select(neg_i8, negated_f, mag)
+            };
+            if dst == types::F64 {
+                signed_mag
+            } else {
+                builder.ins().fdemote(dst, signed_mag)
+            }
         } else {
             let dst = result_clif(result_ty);
             let lowered = self.operand(builder, a);
@@ -381,6 +422,43 @@ impl<'m> Body<'m> {
                 let dst = result_clif(result_ty);
                 let from = if dst_bits <= 32 { types::I32 } else { types::I64 };
                 resize_int(builder, r, from, dst)
+            }
+        } else if result_clif(result_ty).bits() == 128 {
+            // No fcvt_to_sint.i128 ISLE lowering: decompose in f64.
+            // hi = trunc(mag / 2^64), rem = mag - hi * 2^64 (exact:
+            // the product is within a factor of two of mag, so the
+            // subtraction is exact), lo = trunc(rem). Out-of-range
+            // inputs wrap/trap in the i64 converts, as in the
+            // hardware sequence for narrower widths.
+            let lowered = self.operand(builder, a);
+            let x64 = if builder.func.dfg.value_type(lowered) == types::F32 {
+                builder.ins().fpromote(types::F64, lowered)
+            } else {
+                lowered
+            };
+            let mag = if unsigned { x64 } else { builder.ins().fabs(x64) };
+            let inv64 = builder.ins().f64const(5.421010862427522e-20);
+            let scaled = builder.ins().fmul(mag, inv64);
+            let hi = builder.ins().fcvt_to_uint(types::I64, scaled);
+            let hi_f = builder.ins().fcvt_from_uint(types::F64, hi);
+            let two64 = builder.ins().f64const(18446744073709551616.0);
+            let hi_scaled = builder.ins().fmul(hi_f, two64);
+            let rem = builder.ins().fsub(mag, hi_scaled);
+            let lo = builder.ins().fcvt_to_uint(types::I64, rem);
+            let wide = builder.ins().iconcat(lo, hi);
+            if unsigned {
+                wide
+            } else {
+                let zero128 = {
+                    let z = builder.ins().iconst(types::I64, 0);
+                    builder.ins().iconcat(z, z)
+                };
+                let negated = builder.ins().isub(zero128, wide);
+                let fzero = builder.ins().f64const(0.0);
+                let is_neg64 = builder.ins().fcmp(FloatCC::LessThan, x64, fzero);
+                let neg_wide = builder.ins().uextend(types::I64, is_neg64);
+                let neg_i8 = builder.ins().ireduce(types::I8, neg_wide);
+                builder.ins().select(neg_i8, negated, wide)
             }
         } else {
             let dst = result_clif(result_ty);

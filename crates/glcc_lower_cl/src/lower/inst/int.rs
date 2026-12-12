@@ -46,6 +46,25 @@ impl<'m> Body<'m> {
     pub(super) fn emit_int_binop(&mut self, builder: &mut FunctionBuilder, op: IntBinOp, a: mir::Value, b: mir::Value) -> ClifValue {
         let x = self.operand(builder, a);
         let y = self.operand(builder, b);
+        // Cranelift has no I128 division ISLE lowering: route
+        // 128-bit div/rem through the compiler-rt helpers.
+        if builder.func.dfg.value_type(x).bits() == 128 {
+            let idx = match op {
+                IntBinOp::Udiv => Some(0),
+                IntBinOp::Sdiv => Some(1),
+                IntBinOp::Urem => Some(2),
+                IntBinOp::Srem => Some(3),
+                _ => None,
+            };
+            if let Some(idx) = idx {
+                let callee = self.ti3[idx].expect("ti3 helper declared for this function");
+                let (xlo, xhi) = builder.ins().isplit(x);
+                let (ylo, yhi) = builder.ins().isplit(y);
+                let inst = builder.ins().call(callee, &[xlo, xhi, ylo, yhi]);
+                let res = builder.inst_results(inst).to_vec();
+                return builder.ins().iconcat(res[0], res[1]);
+            }
+        }
         match op {
             IntBinOp::Add => builder.ins().iadd(x, y),
             IntBinOp::Sub => builder.ins().isub(x, y),

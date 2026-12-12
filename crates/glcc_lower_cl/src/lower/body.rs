@@ -32,6 +32,10 @@ pub(crate) struct Body<'m> {
     /// The libc `memcpy` import, present when this function contains a
     /// copy large enough to call it.
     pub(crate) memcpy: Option<FuncRef>,
+    /// compiler-rt `__{u,}divti3` / `__{u,}modti3` imports for 128-bit
+    /// division (Cranelift has no I128 div ISLE lowering), indexed
+    /// [udiv, sdiv, urem, srem]; present only when used.
+    pub(crate) ti3: [Option<FuncRef>; 4],
     /// Variadic prelude state, present exactly in variadic definitions.
     pub(crate) va: Option<VaCtx>,
     /// Where the Clif builder is positioned, to avoid redundant
@@ -68,6 +72,40 @@ pub(crate) fn lower_function<M: Module>(
     let mut ctx = clif.make_context();
     ctx.func.signature = abi::clif_signature(&layout, target.call_conv());
     let memcpy = memcpy_id.map(|id| clif.declare_func_in_func(id, &mut ctx.func));
+    // 128-bit division helpers (see `Body::ti3`): declared lazily
+    // per function that divides at I128.
+    const TI3_NAMES: [&str; 4] = ["__udivti3", "__divti3", "__umodti3", "__modti3"];
+    let ti3_needed: [bool; 4] = {
+        let mut need = [false; 4];
+        for inst in mir_func.insts.iter() {
+            let idx = match &inst.kind {
+                glcc_mir::InstKind::Udiv(_, _) => Some(0),
+                glcc_mir::InstKind::Sdiv(_, _) => Some(1),
+                glcc_mir::InstKind::Urem(_, _) => Some(2),
+                glcc_mir::InstKind::Srem(_, _) => Some(3),
+                _ => None,
+            };
+            if let Some(idx) = idx
+                && inst.result.is_some_and(|r| matches!(mir_func.values[r].ty, glcc_mir::Ty::Int { bits: 128 }))
+            {
+                need[idx] = true;
+            }
+        }
+        need
+    };
+    let mut ti3: [Option<FuncRef>; 4] = [None; 4];
+    for (idx, needed) in ti3_needed.iter().enumerate() {
+        if *needed {
+            // Split (lo, hi) signatures: raw I128 AbiParams need the
+            // LLVM ABI extensions Cranelift only enables on Windows,
+            // and the SysV register pairs are the same either way.
+            let i64t = cranelift_codegen::ir::types::I64;
+            let sig = crate::lower::rt_sig(target, vec![i64t, i64t, i64t, i64t], vec![i64t, i64t]);
+            if let Ok(id) = clif.declare_function(TI3_NAMES[idx], cranelift_module::Linkage::Import, &sig) {
+                ti3[idx] = Some(clif.declare_func_in_func(id, &mut ctx.func));
+            }
+        }
+    }
     let mut func_ctx = FunctionBuilderContext::new();
     let mut builder = FunctionBuilder::new(&mut ctx.func, &mut func_ctx);
 
@@ -80,6 +118,7 @@ pub(crate) fn lower_function<M: Module>(
         blocks: HashMap::new(),
         sret: None,
         memcpy,
+        ti3,
         va: None,
         current: None,
         slots: HashMap::new(),
