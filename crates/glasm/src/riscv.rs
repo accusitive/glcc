@@ -1355,17 +1355,22 @@ fn compress_rtype(enc: &mut Enc, mn: &str, rd: u8, rs1: u8, rs2: u8) {
         return;
     }
     let fields = ((rd as u32) << 7) | ((rs2 as u32) << 2);
-    let rdp = ((rd as u32) & 7) << 7;
-    let rs2p = ((rs2 as u32) & 7) << 2;
+    // The c.sub/xor/or/and/subw/addw forms use 3-bit compressed
+    // register fields: both registers must be in x8-x15 (masking
+    // wider registers would silently change the register).
+    let p_form = |base: u32| -> Option<u32> {
+        let (rdp, rs2p) = (rvc_reg(rd)?, rvc_reg(rs2)?);
+        Some(base | ((rdp as u32) << 7) | ((rs2p as u32) << 2))
+    };
     let word = match mn {
         "add" if rs1 == 0 && rs2 != 0 => Some(0x8002 | fields), // c.mv
         "add" if rs1 == rd => Some(0x9002 | fields),            // c.add
-        "sub" if rs1 == rd && is_rvc_wide(rs2) && rs2 != 0 => Some(0x8c01 | rdp | rs2p),
-        "xor" if rs1 == rd && is_rvc_wide(rs2) && rs2 != 0 => Some(0x8c21 | rdp | rs2p),
-        "or" if rs1 == rd && is_rvc_wide(rs2) && rs2 != 0 => Some(0x8c41 | rdp | rs2p),
-        "and" if rs1 == rd && is_rvc_wide(rs2) && rs2 != 0 => Some(0x8c61 | rdp | rs2p),
-        "subw" if rs1 == rd && is_rvc_wide(rs2) && rs2 != 0 => Some(0x9c01 | rdp | rs2p),
-        "addw" if rs1 == rd && is_rvc_wide(rs2) && rs2 != 0 => Some(0x9c21 | rdp | rs2p),
+        "sub" if rs1 == rd => p_form(0x8c01),
+        "xor" if rs1 == rd => p_form(0x8c21),
+        "or" if rs1 == rd => p_form(0x8c41),
+        "and" if rs1 == rd => p_form(0x8c61),
+        "subw" if rs1 == rd => p_form(0x9c01),
+        "addw" if rs1 == rd => p_form(0x9c21),
         _ => None,
     };
     if let Some(w) = word {
