@@ -191,8 +191,10 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                         ));
                     }
                     match preg.class {
-                        crate::machine::RegClass::Gpr => gp = preg.hw as usize + 1,
-                        crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp = preg.hw as usize + 1,
+                        crate::machine::RegClass::Gpr => gp = regs::ARG_REGS.iter().position(|r| r.hw == preg.hw).map(|i| i + 1).unwrap_or(gp + 1),
+                        crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => {
+                            fp = regs::VEC_ARG_REGS.iter().position(|r| r.hw == preg.hw).map(|i| i + 1).unwrap_or(fp + 1)
+                        }
                     }
                     ops.push(Operand::FixedReg(Reg::V(tmp), *preg));
                 }
