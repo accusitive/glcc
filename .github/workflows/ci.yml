@@ -150,13 +150,18 @@ jobs:
       # and prints KERNEL-TEST-OK. Both arches are required.
       - name: Install QEMU (kernel boot test)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-system-x86
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-system-arm qemu-system-x86 qemu-system-misc gcc-riscv64-linux-gnu
       - name: Kernel boot test (aarch64)
         if: matrix.name == 'linux-aarch64'
         run: ./tools/kernel-test.bash --arch=arm64
       - name: Kernel boot test (x86_64)
         if: matrix.name == 'linux-x86_64'
         run: ./tools/kernel-test.bash --arch=x86_64
+      # riscv64 has no native GitHub runner; the x86_64 host cross-builds
+      # it with glcc and boots it under qemu-system-riscv64.
+      - name: Kernel boot test (riscv64)
+        if: matrix.name == 'linux-x86_64'
+        run: ./tools/kernel-test.bash --arch=riscv64
       # Upstream kselftest binaries (static, cross-gcc) run inside the
       # glcc-built kernel — see tools/kselftest.bash for the curated
       # subset, its --kselftest kernel config, and the XFAIL list of
