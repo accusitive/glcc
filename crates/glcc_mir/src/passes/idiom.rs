@@ -647,7 +647,14 @@ fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
         };
         let init64 = extend(func, init);
         let bound64 = extend(func, plan.bound);
-        let len = push_inst(func, pred, InstKind::Sub(bound64, init64), Ty::int(64));
+        // The induction variable counts elements; memcpy wants bytes.
+        let len_elems = push_inst(func, pred, InstKind::Sub(bound64, init64), Ty::int(64));
+        let len = if plan.elem_size == 1 {
+            len_elems
+        } else {
+            let esz = push_const(func, 64, plan.elem_size as i128);
+            push_inst(func, pred, InstKind::Mul(len_elems, esz), Ty::int(64))
+        };
         // Destination cursor: addresses and exits from its own init.
         let dst_init = plan.dst_iv_index.map_or(init, |j| edge_args[j]);
         let dst_init64 = extend(func, dst_init);
