@@ -513,22 +513,24 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
         }
         Op::FAddRR | Op::FSubRR | Op::FMulRR | Op::FDivRR => {
             let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
-            let f3 = match op_of(inst.op) {
-                Op::FAddRR => 0,
-                Op::FSubRR => 1,
-                Op::FMulRR => 2,
-                _ => 3,
+            // The operation lives in funct7[6:2]; funct3 is the
+            // rounding mode (0 = RNE here).
+            let f7op = match op_of(inst.op) {
+                Op::FAddRR => 0x00,
+                Op::FSubRR => 0x04,
+                Op::FMulRR => 0x08,
+                _ => 0x0c,
             };
-            word(out, enc_r(fp_fmt(inst.width), b, a, f3, d, OPC_FP_OP));
+            word(out, enc_r(f7op | fp_fmt(inst.width), b, a, 0, d, OPC_FP_OP));
         }
         Op::FNeg => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
-            word(out, enc_r(0x10 | fp_fmt(inst.width), s, s, 0, d, OPC_FP_OP)); // will be patched: fsgnjn uses rs2=s
-            // fsgnjn.s f1,f2,f2 == 0x202110d3: funct7=0x10|fmt, rs2=s, rs1=s, f3=0. enc_r above with rs2=s,rs1=s is exactly that.
+            // fsgnjn: funct7=0x10|fmt, funct3=1, rs2=rs1=s.
+            word(out, enc_r(0x10 | fp_fmt(inst.width), s, s, 1, d, OPC_FP_OP));
         }
         Op::FSqrt => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
-            word(out, enc_r(0x2c | fp_fmt(inst.width), 0, s, 1, d, OPC_FP_OP));
+            word(out, enc_r(0x2c | fp_fmt(inst.width), 0, s, 0, d, OPC_FP_OP));
         }
         Op::FCmpGpr => {
             let (d, a, b) = (ops_reg(inst, 0), ops_reg(inst, 1), ops_reg(inst, 2));
@@ -570,7 +572,8 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
                 (true, false) => 2,
                 (true, true) => 3,
             };
-            word(out, enc_r(0x60 | fmt, int_ty, s, 0, d, OPC_FP_OP));
+            // Float-to-int conversions truncate toward zero (rm=3).
+            word(out, enc_r(0x60 | fmt, int_ty, s, 3, d, OPC_FP_OP));
         }
         Op::GprToVec => {
             let (d, s) = (ops_reg(inst, 0), ops_reg(inst, 1));
