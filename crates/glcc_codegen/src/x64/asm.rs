@@ -206,7 +206,14 @@ TEMPLATE:
                         src
                     }
                 };
-                let d = sel.alloc_vreg();
+                // For `+`, the load above wrote into a fresh vreg
+                // nothing else reads: reuse it as the def too, so
+                // the pair is one vreg the allocator must keep in
+                // the pinned register (a separate def vreg with a
+                // Reuse tie can be allocated elsewhere, and the
+                // template's write to the pinned register is then
+                // never read back — __sbi_ecall's "+r"(a1)).
+                let d = if block.operands[i].constraint.starts_with('+') { read_side } else { sel.alloc_vreg() };
                 ops.push(match slot.pin {
                     Some(pin) => Operand::FixedReg(Reg::V(read_side), pin),
                     None => Operand::Reg(Reg::V(read_side)),
