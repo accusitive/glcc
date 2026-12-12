@@ -191,13 +191,6 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
         .add_module_pass(passes::LegalizeFloat16)
         .add_module_pass(passes::LegalizeWideInts::with_max_scalar_bits(cfg.max_scalar_int_bits))
         .add_module_pass(passes::InstrumentFunctions { enabled: cfg.instrument_functions })
-        // Constant folding and CFG cleanup run at every level, as
-        // in GCC's gimplifier: a branch on a folded constant drops
-        // its dead arm (and the symbols only it referenced) even
-        // at -O0, while switch cases inside the dead arm stay
-        // reachable through the dispatch.
-        .add_func_pass(passes::ConstFold)
-        .add_func_pass(passes::SimplifyCfg)
         .run(module);
     if !level.optimize() {
         return report;
