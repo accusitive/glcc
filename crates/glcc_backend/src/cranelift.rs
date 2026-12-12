@@ -84,6 +84,14 @@ impl MirBackend for CraneliftBackend {
         // trampoline) has no lowering unless a model is selected;
         // `elf_gd` lowers on all supported ISAs.
         flag_builder.set("tls_model", "elf_gd").expect("tls model");
+        // GCC aligns functions to 16 bytes by default; cranelift's
+        // default is 1. The Itanium member-pointer representation
+        // relies on direct function addresses having bit 0 clear
+        // (odd means virtual-index), so an odd-aligned function
+        // entry misclassifies as a virtual member function.
+        flag_builder
+            .set("log2_min_function_alignment", "4")
+            .expect("function alignment");
         // MSVC has no 128-bit float and no i128: Win64 passes `F128`
         // (indirectly) and splits `I128` the way LLVM does. Our own
         // runtime is compiled with the same setting, so internal

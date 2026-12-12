@@ -8,11 +8,7 @@
 # block after the extern dedup + libc-builtin mapping +
 # __builtin_clzg modeling, ...) were un-xfail'd as fixed.
 
-# Codegen run bugs (-O0-independent, not optimizer miscompiles):
+# Codegen run bugs:
 # stepanov_abstraction: hangs (timeout) at -O0; benchmark::quicksort
 #   recurses without terminating. Passes at -O2.
-# pointer_method: segfault. Member-pointer constant copy is stored to one
-#   stack slot but read back 16 bytes off (vmovdqu (%rsp) store vs
-#   0x10(%rsp) load), so (b.*Fn)() calls through a garbage function pointer.
 stepanov_abstraction
-pointer_method
