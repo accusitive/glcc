@@ -102,7 +102,7 @@ fn backend_names_and_the_wasm_flag_map_to_backends() {
 
 #[test]
 fn native_backend_emits_an_object() {
-    for target in [FrontendTarget::X86_64, FrontendTarget::AARCH64, FrontendTarget::PPC64] {
+    for target in [FrontendTarget::X86_64, FrontendTarget::AARCH64, FrontendTarget::PPC64, FrontendTarget::RISCV64] {
         let opts = Options {
             backend: Backend::Native,
             target: Some(target),
@@ -116,9 +116,15 @@ fn native_backend_emits_an_object() {
 
 #[test]
 fn native_backend_reports_an_unsupported_target() {
+    // Every Linux frontend target is native-supported now (riscv64
+    // included); Windows codegen exists for x86-64 only.
+    let target = FrontendTarget {
+        os: glcc_frontend::target::Os::Windows,
+        ..FrontendTarget::AARCH64
+    };
     let opts = Options {
         backend: Backend::Native,
-        target: Some(FrontendTarget::RISCV64),
+        target: Some(target),
         ..opts()
     };
     let out = compile("int add(int a, int b) { return a + b; }", &opts);
