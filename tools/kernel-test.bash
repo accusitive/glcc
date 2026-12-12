@@ -61,7 +61,7 @@ riscv64)
     cache=$HOME/.cache/glcc-kernel-riscv64
     image=arch/riscv/boot/Image
     qemu=qemu-system-riscv64
-    qemu_args=(-M virt -cpu rv64 -m 512 -append "console=ttySIF0 earlycon=sbi")
+    qemu_args=(-M virt -cpu rv64 -m 512 -append "console=ttyS0 earlycon=sbi")
     ;;
 *) echo "unknown arch: $arch (want x86_64, arm64 or riscv64)" >&2; exit 2 ;;
 esac
