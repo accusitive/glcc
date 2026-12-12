@@ -66,12 +66,7 @@ declare -A SUITE=(
     [mincore]="mincore_selftest"
     [size]="get_size"
     [timers]="posix_timers nanosleep"
-    # vdso_test_correctness is excluded (not XFAILed): it compares
-    # vDSO vs syscall clocks, and under the ktime_get_ts64 monotonic
-    # bug both sides read garbage slot contents that vary per boot,
-    # so the test flips pass/fail run to run. Re-add it when the
-    # timekeeping miscompile is fixed.
-    [vDSO]="vdso_test_gettimeofday vdso_test_getcpu vdso_test_abi vdso_test_clock_getres vdso_test_getrandom vdso_test_chacha"
+    [vDSO]="vdso_test_gettimeofday vdso_test_getcpu vdso_test_abi vdso_test_clock_getres vdso_test_getrandom vdso_test_chacha vdso_test_correctness"
 )
 
 # Expected failures: "<target>/<binary>" -> glcc kernel bug it exposes.
