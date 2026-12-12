@@ -130,6 +130,9 @@ pub struct LangOpts {
     /// the checker rejects the constructs shaders cannot express
     /// (pointers, recursion, ...). See `check/prism.rs`.
     pub prism: bool,
+    /// `-finstrument-functions`: call `__cyg_profile_func_enter` /
+    /// `..._exit` at every (non-excluded) function entry/exit.
+    pub instrument_functions: bool,
     /// `-fno-builtin` / `-fno-builtin-<name>`: plain spellings whose
     /// builtin treatment is disabled. `"*"` disables every plain
     /// name. `__builtin_`-prefixed spellings always keep their
@@ -149,6 +152,7 @@ impl Default for LangOpts {
             strict: false,
             fast_math: false,
             prism: false,
+            instrument_functions: false,
             no_builtin: alloc::vec::Vec::new(),
         }
     }

@@ -290,6 +290,8 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
             "-pedantic-errors" => job.pedantic_errors = true,
             "-ffast-math" => job.fast_math = true,
             "-fno-fast-math" => job.fast_math = false,
+            "-finstrument-functions" => job.instrument_functions = true,
+            "-fno-instrument-functions" => job.instrument_functions = false,
             "-fshort-wchar" => job.short_wchar = true,
             "-fno-short-wchar" => job.short_wchar = false,
             "-o" | "-x" | "-e" | "-u" | "-z" | "-T" | "-Xlinker" | "-Xpreprocessor" | "-MF" | "-MT" | "-MQ" | "-include" | "-imacros" | "-isystem" | "-idirafter" | "-iquote"

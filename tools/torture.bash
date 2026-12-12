@@ -141,6 +141,17 @@ run_one() {
     done < "$xfile"
   fi
 
+  # A plain (unconditional) `{ dg-options "..." }` in the source
+  # header contributes its flags the same way.
+  local dgflags
+  dgflags=$(grep -aoE '\{ dg-options "[^"]*" \}' "$src" | head -1 | sed 's/.*"\([^"]*\)".*/\1/')
+  if [[ -n "$dgflags" ]]; then
+    local dgw
+    for dgw in $dgflags; do
+      [[ "$dgw" == -* ]] && xflags+=("$dgw")
+    done
+  fi
+
   # shellcheck disable=SC2086
   timeout "$CTIMEOUT" "$GLCC" -w $CFLAGS_EXTRA "${xflags[@]}" "$src" "${extra[@]}" -o "$bin" >"$log" 2>&1
   cc_status=$?

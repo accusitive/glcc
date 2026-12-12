@@ -88,6 +88,7 @@ pub(crate) fn lower_source_to_mir(
 ) -> std::result::Result<(glcc_mir::Module, String), ()> {
     let arena = glcc_frontend::bumpalo::Bump::new();
     let fast_math = lang.fast_math;
+    let lang_for_config_instrument = lang.instrument_functions;
     let (sema, interner, tu) = parse_source(src, &arena, flavor, target, async_enabled, lang, error_format)?;
     // The native x86-64 backend encodes inline asm in place, so a naked
     // body becomes an ordinary MIR function there. Cranelift (and the
@@ -131,6 +132,7 @@ pub(crate) fn lower_source_to_mir(
     };
     config.memcpy_idiom = memcpy_idiom;
     config.fp_reassociate = fast_math;
+    config.instrument_functions = lang_for_config_instrument;
     // SSE is unavailable where -mno-sse* says so (early-boot code runs
     // before CR4.OSFXSR exists): the vectorizers must not mint
     // `Ty::Vector` values the x86-64 selection would emit as xmm ops.

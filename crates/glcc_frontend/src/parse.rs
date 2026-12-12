@@ -1367,6 +1367,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 inline: specifiers.is_inline(),
                 forceinline: specifiers.force_inline || attrs.is_always_inline() || specifiers.attrs.is_always_inline(),
                 noinline: attrs.is_noinline() || specifiers.attrs.is_noinline(),
+                no_instrument_function: attrs.is_no_instrument_function() || specifiers.attrs.is_no_instrument_function(),
                 gnu_inline: attrs.is_gnu_inline() || specifiers.attrs.is_gnu_inline(),
                 align: attrs.aligned.or(specifiers.attrs.aligned),
                 section,
@@ -1430,6 +1431,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                         cleanup: None,
                         naked: false,
                         noinline: false,
+                        no_instrument_function: false,
                         gnu_inline: false,
                         is_async: false,
                         section: None,
@@ -1685,6 +1687,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     cleanup: None,
                     naked: false,
                     noinline: false,
+                    no_instrument_function: false,
                     gnu_inline: false,
                     is_async: false,
                     section: None,
@@ -3573,6 +3576,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 cleanup: None,
                 naked: false,
                 noinline: false,
+                no_instrument_function: false,
                 gnu_inline: false,
                 is_async: false,
                 section: None,
@@ -3674,6 +3678,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 cleanup: None,
                 naked: false,
                 noinline: false,
+                no_instrument_function: false,
                 gnu_inline: false,
                 is_async: false,
                 section: None,
@@ -4385,6 +4390,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                 inline: kind == BindingKind::Func && specifiers.is_inline(),
                 forceinline: kind == BindingKind::Func && (specifiers.force_inline || suffix.is_always_inline() || specifiers.attrs.is_always_inline()),
                 noinline: kind == BindingKind::Func && (suffix.is_noinline() || specifiers.attrs.is_noinline()),
+                no_instrument_function: kind == BindingKind::Func && (suffix.is_no_instrument_function() || specifiers.attrs.is_no_instrument_function()),
                 gnu_inline: kind == BindingKind::Func && (suffix.is_gnu_inline() || specifiers.attrs.is_gnu_inline()),
                 align: suffix.aligned.or(specifiers.attrs.aligned),
                 section,
@@ -5066,6 +5072,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                         cleanup: None,
                         naked: false,
                         noinline: false,
+                        no_instrument_function: false,
                         gnu_inline: false,
                         is_async: false,
                         section: None,
@@ -6238,6 +6245,9 @@ impl<'a, 'b> Parser<'a, 'b> {
                 } else if normalized == "noinline" {
                     self.skip_balanced_parens();
                     out.flags.insert(GnuAttrFlags::NOINLINE);
+                } else if normalized == "no_instrument_function" {
+                    self.skip_balanced_parens();
+                    out.flags.insert(GnuAttrFlags::NO_INSTRUMENT_FUNCTION);
                 } else if normalized == "always_inline" {
                     self.skip_balanced_parens();
                     out.flags.insert(GnuAttrFlags::ALWAYS_INLINE);
@@ -6370,6 +6380,8 @@ impl<'a, 'b> Parser<'a, 'b> {
                 out.flags.insert(GnuAttrFlags::NAKED);
             } else if normalized == "noinline" {
                 out.flags.insert(GnuAttrFlags::NOINLINE);
+            } else if normalized == "no_instrument_function" {
+                out.flags.insert(GnuAttrFlags::NO_INSTRUMENT_FUNCTION);
             } else if normalized == "always_inline" {
                 out.flags.insert(GnuAttrFlags::ALWAYS_INLINE);
             } else if normalized == "gnu_inline" {
@@ -6713,6 +6725,7 @@ impl<'a, 'b> Parser<'a, 'b> {
                     cleanup: None,
                     naked: false,
                     noinline: false,
+                    no_instrument_function: false,
                     gnu_inline: false,
                     is_async: false,
                     section: None,
@@ -8335,7 +8348,7 @@ bitflags::bitflags! {
     /// the frontend models. The options (`aligned`, `alias`, ...) stay
     /// separate because they carry payloads.
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-    pub(crate) struct GnuAttrFlags: u8 {
+    pub(crate) struct GnuAttrFlags: u16 {
         const PACKED = 1 << 0;
         const NOINLINE = 1 << 1;
         const WEAK = 1 << 2;
@@ -8344,6 +8357,7 @@ bitflags::bitflags! {
         const GNU_INLINE = 1 << 5;
         const ALWAYS_INLINE = 1 << 6;
         const TRANSPARENT_UNION = 1 << 7;
+        const NO_INSTRUMENT_FUNCTION = 1 << 8;
     }
 }
 
@@ -8395,6 +8409,9 @@ impl GnuAttributes {
     }
     pub fn is_noinline(&self) -> bool {
         self.flags.contains(GnuAttrFlags::NOINLINE)
+    }
+    pub fn is_no_instrument_function(&self) -> bool {
+        self.flags.contains(GnuAttrFlags::NO_INSTRUMENT_FUNCTION)
     }
     pub fn is_gnu_inline(&self) -> bool {
         self.flags.contains(GnuAttrFlags::GNU_INLINE)

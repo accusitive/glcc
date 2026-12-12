@@ -15,6 +15,7 @@ fn lang(std: Std) -> LangOpts {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     }
 }

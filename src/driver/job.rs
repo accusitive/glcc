@@ -192,6 +192,9 @@ pub struct Job {
     /// `-ffast-math` / `-fno-fast-math` (last wins): permit
     /// floating-point reassociation in the MIR pipeline.
     pub fast_math: bool,
+    /// `-f[no-]instrument-functions`: `__cyg_profile_func_*` hooks
+    /// at every non-excluded function entry/exit.
+    pub instrument_functions: bool,
     /// `-fno-builtin` / `-fno-builtin-<name>` (and the `-fbuiltin`
     /// re-enable forms): plain spellings whose builtin treatment
     /// is disabled; `"*"` means every plain name.
@@ -273,6 +276,7 @@ pub fn language(job: &Job) -> LangOpts {
     }
     lang.strict = job.pedantic_errors;
     lang.fast_math = job.fast_math;
+    lang.instrument_functions = job.instrument_functions;
     lang.prism = job.prism;
     lang.no_builtin = job.no_builtin.clone();
     lang
@@ -327,6 +331,7 @@ impl Default for Job {
             ext_clang: None,
             pedantic_errors: false,
             fast_math: false,
+            instrument_functions: false,
             no_builtin: Vec::new(),
             short_wchar: false,
             riscv_soft_float: false,

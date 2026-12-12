@@ -1509,6 +1509,9 @@ pub struct Function {
     /// `__attribute__((noinline))`: the inline pass never inlines this
     /// function at its call sites.
     pub noinline: bool,
+    /// `__attribute__((no_instrument_function))`: excluded from
+    /// `-finstrument-functions` entry/exit hooks.
+    pub no_instrument_function: bool,
     /// `__attribute__((section("name")))`: emit this function into
     /// that section instead of `.text` (the kernel's `.init.text`).
     /// Backends without per-function sections (Cranelift) reject it.
@@ -1571,6 +1574,7 @@ impl Function {
             inline: false,
             force_inline: false,
             noinline: false,
+            no_instrument_function: false,
             section: None,
             alias_of: None,
             naked: false,

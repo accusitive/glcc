@@ -248,6 +248,9 @@ pub struct Binding {
     /// may carry it for a definition that omits the attribute; the MIR
     /// lowering copies it to `Function::noinline`.
     pub noinline: bool,
+    /// `__attribute__((no_instrument_function))`: excluded from
+    /// `-finstrument-functions` hooks. Merged like `noinline`.
+    pub no_instrument_function: bool,
     /// `__attribute__((gnu_inline))`: GNU C89 `inline` semantics —
     /// under it an `extern inline` definition provides no external
     /// symbol, only an inline-if-used body. GCC's x86 headers spell
@@ -856,6 +859,7 @@ impl<'a> Sema<'a> {
             stored.naked |= binding.naked;
             // `noinline` merges the same way.
             stored.noinline |= binding.noinline;
+            stored.no_instrument_function |= binding.no_instrument_function;
             // `gnu_inline` merges the same way.
             stored.gnu_inline |= binding.gnu_inline;
             // `async` merges the same way: any declaration marks it.

@@ -615,6 +615,7 @@ fn c23_u8_literals_are_unsigned_char() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let c17 = LangOpts {
@@ -625,6 +626,7 @@ fn c23_u8_literals_are_unsigned_char() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(
@@ -1752,6 +1754,7 @@ fn c23_typeof_unqual_strips_top_level_qualifiers() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let decl_ty = |src: &str| {
@@ -2163,6 +2166,7 @@ fn pedantic_errors_reject_implicit_int_and_functions() {
         strict: true,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let c99 = LangOpts {
@@ -2173,6 +2177,7 @@ fn pedantic_errors_reject_implicit_int_and_functions() {
         strict: true,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let c23 = LangOpts {
@@ -2183,6 +2188,7 @@ fn pedantic_errors_reject_implicit_int_and_functions() {
         strict: true,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(!tu_diagnostics_with_lang("main(){ return 0; }", &c89).iter().any(|d| d.is_error()));
@@ -2381,6 +2387,7 @@ fn enum_fixed_underlying_type_sizes_and_types() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let src = "enum A : unsigned char { A0 = 1, A1 = 255 };\n\
@@ -2418,6 +2425,7 @@ fn enum_fixed_underlying_type_rejects_bad_values_and_types() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     for src in ["enum A : unsigned char { A0 = 256 };", "enum A : _Bool { A0 = 2 };", "enum A : float { A0 };"] {
@@ -2436,6 +2444,7 @@ fn enum_fixed_underlying_type_redeclaration_checks() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     for src in ["enum E : int; enum E { A };", "enum E : int; enum E : long { A };", "enum E { A }; enum E : int;"] {
@@ -3416,6 +3425,7 @@ fn c2y_static_assert_expressions() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(tu_diagnostics_with_lang("int f(void) { return (static_assert(1), 5); }", &c2y).is_empty());
@@ -3437,6 +3447,7 @@ fn c2y_static_assert_expressions() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(!tu_diagnostics_with_lang("int f(void) { return (static_assert(1), 5); }", &c23).is_empty());
@@ -3455,6 +3466,7 @@ fn c2y_implicit_constexpr_const_integers() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let src = "static const int n = 3;\n\
@@ -3508,6 +3520,7 @@ fn c2y_implicit_constexpr_const_integers() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let diags = tu_diagnostics_with_lang("static const int n = 3; int a[n];\n", &c23);
@@ -3528,6 +3541,7 @@ fn c2y_selection_declaration_attributes() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let src = "int f(void) { if ([[maybe_unused]] int x = 1; x) return x; return 0; }\n\
@@ -3556,6 +3570,7 @@ fn c2y_stdc_rotate_builtins() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let src = "struct S { unsigned s : 5; };\n\
@@ -3599,6 +3614,7 @@ fn c2y_bit_precise_enum_underlying_types() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(
@@ -3628,6 +3644,7 @@ fn c2y_bit_precise_enum_underlying_types() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let diags = tu_diagnostics_with_lang("enum E : _BitInt(8) { A = 1 };", &c23);
@@ -3688,6 +3705,7 @@ fn named_loops_resolve_enclosing_targets() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(
@@ -3719,6 +3737,7 @@ fn named_loops_resolve_enclosing_targets() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(!tu_diagnostics_with_lang("int f(void) { a: while (0) { break a; } return 0; }", &c17).is_empty());
@@ -3736,6 +3755,7 @@ fn selection_declarations_scope_over_branches() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(tu_diagnostics_with_lang("int f(void) { if (int x = 0) return x; else return x + 1; }", &c2y).is_empty());
@@ -3754,6 +3774,7 @@ fn selection_declarations_scope_over_branches() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(!tu_diagnostics_with_lang("int f(void) { if (int x = 1) return x; return 0; }", &c17).is_empty());
@@ -3894,6 +3915,7 @@ fn c23_compound_literal_storage_classes() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let ok = "int *f(void) { return &(static int){ 7 }; }\n\
@@ -3917,6 +3939,7 @@ fn c23_compound_literal_storage_classes() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let diagnostics = tu_diagnostics_with_lang("int main(void) { int *p = &(static int){ 1 }; return *p; }", &c17);
@@ -4229,6 +4252,7 @@ fn c23_bare_static_assert() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(tu_diagnostics_with_lang("static_assert(1);", &c23).is_empty());
@@ -5906,6 +5930,7 @@ fn c23_labels_before_declarations_and_at_block_end() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let c17 = LangOpts {
@@ -5916,6 +5941,7 @@ fn c23_labels_before_declarations_and_at_block_end() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(tu_diagnostics_with_lang("int main(void) { goto L; L: int x = 1; return x; }", &c23).is_empty());
@@ -5934,6 +5960,7 @@ fn c23_bool_true_false() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(
@@ -5959,6 +5986,7 @@ fn c23_nullptr() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(
@@ -6000,6 +6028,7 @@ fn c23_nullptr_t_type_keyword() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(
@@ -6034,6 +6063,7 @@ fn c23_char8_t_type_keyword() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(
@@ -6066,6 +6096,7 @@ fn c23_auto_deduces_from_initializer() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let src = "int main(void) {\n\
@@ -6097,6 +6128,7 @@ fn c23_constexpr_values_fold_in_constant_contexts() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let src = "constexpr int n = 3;\n\
@@ -6126,6 +6158,7 @@ fn c23_constexpr_rejects_nonconstant_initializers_and_writes() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     for (src, expected) in [
@@ -6152,6 +6185,7 @@ fn c23_attributes_parse_and_drive_warnings() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let src = "[[nodiscard]] int f(void);\n\
@@ -6186,6 +6220,7 @@ fn c23_attributes_parse_and_drive_warnings() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     let diagnostics = tu_diagnostics_with_lang("[[deprecated]] int x;", &c17);
@@ -6202,6 +6237,7 @@ fn c23_auto_rejects_bad_declarations() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     for (src, expected) in [
@@ -6227,6 +6263,7 @@ fn c23_bitint_types_and_suffixes() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(
@@ -6301,6 +6338,7 @@ fn c23_bare_alignof() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert_eq!(enum_value_of_with_lang("enum { N = alignof(long long) };", "N", &c23), 8);
@@ -6332,6 +6370,7 @@ fn alignas_opens_a_declaration_at_file_and_block_scope() {
         strict: false,
         fast_math: false,
         prism: false,
+        instrument_functions: false,
         no_builtin: Default::default(),
     };
     assert!(tu_diagnostics("_Alignas(16) int x;").is_empty());

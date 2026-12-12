@@ -521,6 +521,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
                 func.inline = binding.inline;
                 func.force_inline = binding.forceinline;
                 func.noinline = binding.noinline;
+                func.no_instrument_function = binding.no_instrument_function;
                 func.section = binding.section.map(|s| lx.interner.resolve(s).expect("section name symbol").to_string());
                 // The fresh `Function` replaces the predeclared shell,
                 // so facts recorded at declaration time ride along: an
@@ -583,6 +584,7 @@ pub fn lower_translation_unit_with(sema: &fe::sema::Sema, interner: &fe::lexer::
             func.inline = binding.inline;
             func.force_inline = binding.forceinline;
             func.noinline = binding.noinline;
+                func.no_instrument_function = binding.no_instrument_function;
             func.section = binding.section.map(|s| lx.interner.resolve(s).expect("section name symbol").to_string());
             func.coroutine = module.module.funcs[fid].coroutine.clone();
             let mut frame = Frame::new();

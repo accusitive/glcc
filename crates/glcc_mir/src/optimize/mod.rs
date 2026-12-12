@@ -133,6 +133,9 @@ pub struct OptConfig {
     /// (freestanding/kernel targets, shader backends): introducing
     /// the call is a link-time dependency the source did not have.
     pub memcpy_idiom: bool,
+    /// `-finstrument-functions`: insert `__cyg_profile_func_enter`
+    /// / `..._exit` calls at function entries/exits.
+    pub instrument_functions: bool,
 }
 
 impl Default for OptConfig {
@@ -142,6 +145,7 @@ impl Default for OptConfig {
             max_scalar_int_bits: crate::ty::MAX_SCALAR_INT_BITS,
             fp_reassociate: false,
             memcpy_idiom: true,
+            instrument_functions: false,
         }
     }
 }
@@ -156,6 +160,7 @@ impl OptConfig {
             max_scalar_int_bits: crate::ty::LIMB_BITS,
             fp_reassociate: false,
             memcpy_idiom: true,
+            instrument_functions: false,
         }
     }
 
@@ -185,6 +190,7 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
     let mut report = PassManager::new()
         .add_module_pass(passes::LegalizeFloat16)
         .add_module_pass(passes::LegalizeWideInts::with_max_scalar_bits(cfg.max_scalar_int_bits))
+        .add_module_pass(passes::InstrumentFunctions { enabled: cfg.instrument_functions })
         .run(module);
     if !level.optimize() {
         return report;
