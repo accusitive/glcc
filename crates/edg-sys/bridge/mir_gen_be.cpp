@@ -1349,6 +1349,15 @@ std::string routine_symbol_name(a_routine_ptr rout) {
       "fmodl",
       "fmax", "fmaxf", "hypot", "hypotf", "sinh", "sinhf", "cosh",
       "coshf", "tanh", "tanhf",
+      // Complex libm: libstdc++'s <complex> forwards to the
+      // __builtin_c* forms (fftbench needs __builtin_cexp).
+      "cexp", "cexpf", "cexpl", "csqrt", "csqrtf", "csqrtl", "cpow",
+      "cpowf", "cpowl", "clog", "clogf", "clogl", "ccos", "ccosf",
+      "ccosl", "csin", "csinf", "csinl", "ccosh", "ccoshf", "ccoshl",
+      "csinh", "csinhf", "csinhl", "ctanh", "ctanhf", "ctanhl",
+      "cacos", "cacosf", "cacosl", "casin", "casinf", "casinl",
+      "catan", "catanf", "catanl", "cacosh", "cacoshf", "cacoshl",
+      "catanh", "catanhf", "catanhl", "carg", "cargf", "cargl",
       "abs", "labs", "llabs", "malloc", "calloc", "realloc", "free", NULL};
   if (name.rfind("__builtin_", 0) == 0) {
     std::string rest = name.substr(10);

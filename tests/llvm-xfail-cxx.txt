@@ -1,33 +1,18 @@
-# Current expected failures for run-cxx.sh. The runner compiles at -O0:
-# the -O2 pipeline has a known inst-combine miscompile (the GEP
-# zero-index fold in crates/glcc_mir/src/passes/instcombine/mod.rs
-# rewrites `gep base [0]` into a bitcast/value of the base; stepanov_vector
-# then reports wrong sums) that is parked until a dedicated root-cause
-# pass. Tests verified passing (dynamic global ctors/dtors, iostreams,
+# Current expected failures for run-cxx.sh. The runner compiles at -O0
+# (the -O2 GEP zero-index inst-combine miscompile named here earlier
+# no longer reproduces: stepanov_vector passes at both levels).
+# Tests verified passing (dynamic global ctors/dtors, iostreams,
 # pointer-to-data-member, non-PODs by value, virtual dispatch,
-# short-circuit dtor sequencing, the Adobe-C++ block after the extern
-# dedup + libc-builtin mapping + __builtin_clzg modeling, ...) were
-# un-xfail'd as fixed.
-
-# Emitter construct gaps (mir_gen_be unsupported-construct exits):
-# pointer_method2: pointer-to-member-function: member-pointer constant
-#   (Itanium ABI {fnptr, adjustment} aggregate) needs an aggregate->i64 cast,
-#   unsupported in the emitter's convert().
-# fftbench: "routine without a name" - entity_name() refuses a routine with
-#   NULL IL name (compiler-generated routine from <complex>/<iostream> that
-#   only carries a mangled name); needs a mangled-name fallback.
-pointer_method2
-fftbench
+# short-circuit dtor sequencing, pointer-to-member-function calls
+# (pointer_method2), std::thread state (stdthreadbug), the Adobe-C++
+# block after the extern dedup + libc-builtin mapping +
+# __builtin_clzg modeling, ...) were un-xfail'd as fixed.
 
 # Codegen run bugs (-O0-independent, not optimizer miscompiles):
-# stepanov_abstraction: segfault. benchmark::quicksort recurses without
-#   terminating (stack overflow) even at -O0.
+# stepanov_abstraction: hangs (timeout) at -O0; benchmark::quicksort
+#   recurses without terminating. Passes at -O2.
 # pointer_method: segfault. Member-pointer constant copy is stored to one
 #   stack slot but read back 16 bytes off (vmovdqu (%rsp) store vs
 #   0x10(%rsp) load), so (b.*Fn)() calls through a garbage function pointer.
-# stdthreadbug: segfault in the new thread. std::thread's heap _State_impl
-#   (vptr + lambda closure copy) is miscompiled: libstdc++'s
-#   execute_native_thread_routine calls _M_run() through a null vptr slot.
 stepanov_abstraction
 pointer_method
-stdthreadbug
