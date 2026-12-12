@@ -348,13 +348,21 @@ pub(super) fn encode_asm(inst: &MInst, out: &mut crate::isa::EncOut) {
     // are authoritative).
     assert_eq!(relocs.len(), blob.sym_relocs.len());
     for (rel, (resolved, symop)) in relocs.iter().zip(&blob.sym_relocs) {
+        // The probe rendered with stand-in registers may have
+        // compressed differently than the real allocation (RISC-V
+        // compression depends on register numbers): the fresh
+        // encode-time relocation type is authoritative for the kind.
+        let mut symop = symop.clone();
+        if let Some(kind) = rv_reloc_kind(rel) {
+            symop.reloc = kind;
+        }
         out.relocs.push(RelocReq {
             at: rel.offset,
             size: rel.size,
             pcrel: rel.pcrel,
             addend: rel.addend,
             local: resolved.local.clone(),
-            sym: symop.clone(),
+            sym: symop,
         });
     }
     assert_eq!(sides.len(), blob.side_sections.len());
@@ -374,6 +382,10 @@ pub(super) fn encode_asm(inst: &MInst, out: &mut crate::isa::EncOut) {
                     .into_iter()
                     .zip(resolved.relocs.iter())
                     .map(|(rel, (resolved, symop))| {
+                        let mut symop = symop.clone();
+                        if let Some(kind) = rv_reloc_kind(&rel) {
+                            symop.reloc = kind;
+                        }
                         (
                             crate::machine::AsmSymReloc {
                                 offset: rel.offset,
@@ -383,7 +395,7 @@ pub(super) fn encode_asm(inst: &MInst, out: &mut crate::isa::EncOut) {
                                 local: resolved.local.clone(),
                                 sym: resolved.sym.clone(),
                             },
-                            symop.clone(),
+                            symop,
                         )
                     })
                     .collect(),
