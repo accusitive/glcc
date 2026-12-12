@@ -379,8 +379,8 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                                             for info in reginfo.pregs.iter().filter(|p| {
                                                 // Never round-trip through the hardwired zero
                                                 // register (writes are discarded) or the
-                                                // link/global-pointer/thread registers (live across calls).
-                                                p.preg.class == crate::machine::RegClass::Gpr && !p.allocatable && p.preg != reginfo.stack_ptr && p.preg != reginfo.frame_ptr && p.preg.hw != 0 && p.preg.hw != 1 && p.preg.hw != 3 && p.preg.hw != 4
+                                                // the hardwired zero register (writes discarded).
+                                                p.preg.class == crate::machine::RegClass::Gpr && !p.allocatable && p.preg != reginfo.stack_ptr && p.preg != reginfo.frame_ptr && p.preg.hw != 0
                                             }) {
                                                 if free(&info.preg, &scratches) {
                                                     picked = Some((info.preg, None));
@@ -674,9 +674,9 @@ fn scratch_registers(reginfo: &crate::isa::RegInfo, used: &[PReg], count: usize,
     let mut fixed: Vec<PReg> = reginfo
         .pregs
         .iter()
-        // Excluding hw 0/1/4 keeps hardwired-zero and link/global-pointer/thread
+        // Excluding hw 0/1/4 keeps the hardwired-zero register
         // registers out of the scratch pool (see the ASM spill path).
-        .filter(|p| p.preg.class == crate::machine::RegClass::Gpr && !p.allocatable && p.preg != reginfo.stack_ptr && p.preg != reginfo.frame_ptr && p.preg.hw != 0 && p.preg.hw != 1 && p.preg.hw != 3 && p.preg.hw != 4)
+        .filter(|p| p.preg.class == crate::machine::RegClass::Gpr && !p.allocatable && p.preg != reginfo.stack_ptr && p.preg != reginfo.frame_ptr && p.preg.hw != 0)
         .map(|p| p.preg)
         .collect();
     if let Some(scratch) = reginfo.scratch[crate::machine::RegClass::Gpr as usize]
