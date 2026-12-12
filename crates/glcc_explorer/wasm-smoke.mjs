@@ -42,14 +42,14 @@ for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64'], [2, 'riscv64']]) {
   check(`${name} emits object bytes`, object.length === json.object_len && object.length > 0, `${object.length} bytes`);
 }
 
-// Bit 4 of flags selects the native backend (0 = Cranelift).
-for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64'], [3, 'ppc64']]) {
+// Bit 4 of flags selects the native backend (0 = Cranelift). Every
+// target code the wasm API exposes is native-supported now
+// (riscv64 included), so there is no unsupported pairing to check.
+for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64'], [2, 'riscv64'], [3, 'ppc64']]) {
   const { json, object } = compile('int add(int a, int b) { return a + b; }', 0, target, 1 << 4);
   check(`native ${name} compile succeeds`, json.success, JSON.stringify(json.errors));
   check(`native ${name} emits object bytes`, object.length === json.object_len && object.length > 0, `${object.length} bytes`);
 }
-const { json: nativeRiscvJson } = compile('int add(int a, int b) { return a + b; }', 0, 2, 1 << 4);
-check('native riscv64 reports an unsupported target', !nativeRiscvJson.success && nativeRiscvJson.errors.some((e) => e.includes('does not support')), JSON.stringify(nativeRiscvJson.errors));
 // Cranelift has no ppc64: the page disables that pairing, and the
 // compiler still reports it cleanly when asked directly.
 const { json: craneliftPpcJson } = compile('int add(int a, int b) { return a + b; }', 0, 3);
