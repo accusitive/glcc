@@ -636,6 +636,7 @@ impl Preproc {
             syms: &syms,
             optimistic: false,
             unknown_hit: None,
+            norvc: false,
         };
         match expr.eval(&ctx).map_err(|msg| fatal(line, msg))? {
             RValue::Const(v) => Ok(v),

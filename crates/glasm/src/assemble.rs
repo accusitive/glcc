@@ -490,6 +490,9 @@ fn run_pass(
     let mut cur_sect = 0usize;
     let mut cur_off = 0i64;
     let mut insn_index = 0usize;
+    // RISC-V `.option norvc` state (`Stmt::OptionCtl`).
+    let mut norvc = false;
+    let mut norvc_stack: Vec<bool> = Vec::new();
     // GAS section stack: `.section`/`.pushsection` save the section
     // active before them, `.previous`/`.popsection` restore it.
     let mut prev_sect: Option<usize> = None;
@@ -580,6 +583,7 @@ fn run_pass(
                                     syms: &tab,
                                     optimistic: true,
                                     unknown_hit: None,
+                                    norvc,
                                 };
                                 match backend.encode(ins, &ctx, 0) {
                                     Ok(e) => {
@@ -716,6 +720,16 @@ fn run_pass(
             // Width selection is stamped onto instructions at parse
             // time (see gas::parse_module); nothing to do here.
             Stmt::Bits(..) | Stmt::BitsGcc16(..) | Stmt::Ignored(..) => {}
+            Stmt::OptionCtl(kind, _) => match kind {
+                0 => norvc_stack.push(norvc),
+                1 => {
+                    if let Some(v) = norvc_stack.pop() {
+                        norvc = v;
+                    }
+                }
+                2 => norvc = true,
+                _ => norvc = false,
+            },
             Stmt::Align { value, fill, max, line } => {
                 let eval_const = |e: &Expr, errors: &mut Vec<AsmError>| match eval_expr(symbols, undefined, cur_sect, cur_off, e) {
                     Ok(RValue::Const(n)) => Some(n),
@@ -1065,6 +1079,7 @@ fn run_pass(
                                 undefined,
                                 0,
                                 Some(insn_index),
+                                norvc,
                             );
                             insn_index += 1;
                         }
@@ -1342,6 +1357,7 @@ fn run_pass(
                     undefined,
                     force_long.get(&insn_index).copied().unwrap_or(0),
                     Some(insn_index),
+                    norvc,
                 );
                 insn_index += 1;
             }
@@ -1404,6 +1420,7 @@ fn eval_expr(syms: &[Symbol], undefined: &RefCell<Vec<String>>, cur_sect: usize,
         syms: &tab,
         optimistic: true,
         unknown_hit: None,
+        norvc: false,
     };
     e.eval(&ctx)
 }
@@ -1416,6 +1433,7 @@ fn eval_mod_expr(syms: &[Symbol], undefined: &RefCell<Vec<String>>, cur_sect: us
         syms: &tab,
         optimistic: true,
         unknown_hit: None,
+        norvc: false,
     };
     let (kind, stripped) = e.strip_mod();
     Ok((kind, stripped.eval(&ctx)?))
@@ -1516,6 +1534,7 @@ fn emit_insn(
     undefined: &RefCell<Vec<String>>,
     relax_state: u8,
     insn_index: Option<usize>,
+    norvc: bool,
 ) {
     let tab = SymTab { syms: symbols, undefined };
     let ctx = EvalCtx {
@@ -1524,6 +1543,7 @@ fn emit_insn(
         syms: &tab,
         optimistic: true,
         unknown_hit: None,
+        norvc,
     };
     let encoded = backend.encode(insn, &ctx, relax_state);
     match encoded {

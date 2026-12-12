@@ -489,6 +489,7 @@ fn eval_operand(o: &Operand, ctx: &EvalCtx) -> Result<NOperand, String> {
         syms: ctx.syms,
         optimistic: ctx.optimistic,
         unknown_hit: Some(&unknown),
+        norvc: ctx.norvc,
     };
     let eval_expr = |e: &Expr, ctx: &mut EvalCtx| -> Result<Val, String> {
         unknown.set(false);

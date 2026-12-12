@@ -803,7 +803,14 @@ fn resolve_function_refs(
                 let inst_start = *field_off as i64 - req.at as i64;
                 (func_sect, func_start as i64 + inst_start + *label + req.addend)
             } else {
-                let target_sect = ensure_section(asm, base_section_name(section), side_flags(section));
+                // `.text.subsection1` sides land in the enclosing
+                // function's own section (see side placement), so
+                // their relocs must target it, not the `.text` section.
+                let target_sect = if section.ends_with(".subsection1") && base_section_name(section) == ".text" {
+                    func_sect
+                } else {
+                    ensure_section(asm, base_section_name(section), side_flags(section))
+                };
                 let base = side_ref.map(|i| side_layout[i].1).unwrap_or_else(|| *side_bases.get(section.as_str()).unwrap_or(&0));
                 (target_sect, base + *label + req.addend)
             };
@@ -975,7 +982,7 @@ fn resolve_function_refs(
     for (side_idx, (side, (idx, base))) in tb.sides.iter().zip(&side_layout).enumerate() {
         for (rel, symop) in &side.relocs {
             let (target, addend) = if let Some((section, label)) = &rel.local {
-                let target_idx = if section == ".text" {
+                let target_idx = if section == ".text" || (section.ends_with(".subsection1") && base_section_name(section) == ".text") {
                     func_sect
                 } else {
                     ensure_section(asm, base_section_name(section), side_flags(section))

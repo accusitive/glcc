@@ -461,6 +461,7 @@ fn high_part(v: i64) -> i64 {
 struct Enc {
     bytes: Vec<u8>,
     fixups: Vec<FixupReq>,
+    norvc: bool,
 }
 
 impl Enc {
@@ -516,6 +517,7 @@ impl Backend for RiscvBackend {
         let mut enc = Enc {
             bytes: Vec::new(),
             fixups: Vec::new(),
+            norvc: ctx.norvc,
         };
         encode_one(&mut enc, rv, ctx, relax_state, self.rv64())?;
         Ok(Encoded {
@@ -853,7 +855,7 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
                 _ => return Err(err_op(mn)),
             };
             match &imm {
-                Imm::Const(c) if rs1 == 0 && rd != 0 && fits_signed(*c, 6) => {
+                Imm::Const(c) if !enc.norvc && rs1 == 0 && rd != 0 && fits_signed(*c, 6) => {
                     enc.push_c(enc_ci(1, rd, *c)); // c.addiw == c.li slot? no
                 }
                 Imm::PcrelLo(_) => return Err("%pcrel_lo is not an addiw immediate".into()),
@@ -961,7 +963,11 @@ fn encode_one(enc: &mut Enc, insn: &Insn, ctx: &EvalCtx, relax_state: u8, rv64: 
         }
         "ebreak" => {
             expect_ops(ops, 0, mn)?;
-            enc.push_c(0x9002); // c.ebreak
+            if enc.norvc {
+                enc.push(0x0010_0073);
+            } else {
+                enc.push_c(0x9002); // c.ebreak
+            }
         }
         "csrrw" | "csrrs" | "csrrc" | "csrrwi" | "csrrsi" | "csrrci" | "csrr" | "csrw" | "csrs" | "csrc" | "csrwi" | "csrsi" | "csrcsi" => {
             encode_csr(enc, mn, ops)?;
@@ -1380,6 +1386,9 @@ fn compress_rtype(enc: &mut Enc, mn: &str, rd: u8, rs1: u8, rs2: u8) {
 
 /// Replaces the trailing 4-byte word with a 2-byte compressed form.
 fn replace_with_compressed(enc: &mut Enc, word: u32) {
+    if enc.norvc {
+        return;
+    }
     let n = enc.bytes.len();
     if n < 4 {
         return;
@@ -1738,7 +1747,7 @@ fn csr_by_name(name: &str) -> Option<u32> {
 /// addi rd, rs, imm with c.li / c.mv / c.addi / c.addi16sp / c.addi4spn
 /// / c.nop compression.
 fn emit_addi(enc: &mut Enc, rd: u8, rs1: u8, imm: Imm, _ctx: &EvalCtx) -> Result<(), String> {
-    if let Imm::Const(c) = &imm {
+    if !enc.norvc && let Imm::Const(c) = &imm {
         if rs1 == 0 && rd != 0 && fits_signed(*c, 6) {
             enc.push_c(enc_ci(2, rd, *c)); // c.li
             return Ok(());
@@ -1788,7 +1797,7 @@ fn emit_addi(enc: &mut Enc, rd: u8, rs1: u8, imm: Imm, _ctx: &EvalCtx) -> Result
 
 /// andi with c.andi compression (CB format, *p regs).
 fn emit_andi(enc: &mut Enc, rd: u8, rs1: u8, imm: Imm, _ctx: &EvalCtx) -> Result<(), String> {
-    if let Imm::Const(c) = &imm
+    if !enc.norvc && let Imm::Const(c) = &imm
         && rd == rs1
         && *c != 0
         && fits_signed(*c, 6)
@@ -1835,7 +1844,7 @@ fn emit_lui(enc: &mut Enc, rd: u8, val: RValue, pcrel: bool) -> Result<(), Strin
             // value is sext20(c) << 12); c.lui covers sext-6 fields.
             let field = sext(c & 0xfffff, 20);
             let z = field & 0x3f;
-            if rd != 0 && rd != 2 && z != 0 && sext(z, 6) == field {
+            if !enc.norvc && rd != 0 && rd != 2 && z != 0 && sext(z, 6) == field {
                 enc.push_c(enc_ci(3, rd, z));
             } else {
                 enc.push(enc_u(field & 0xfffff, rd, OPC_LUI));
@@ -1886,11 +1895,11 @@ fn emit_call_jalr(enc: &mut Enc, rd: u8, rs1: u8, val: RValue) -> Result<(), Str
 
 fn emit_jalr(enc: &mut Enc, rd: u8, rs1: u8, imm: Imm, _ctx: &EvalCtx) -> Result<(), String> {
     match &imm {
-        Imm::Const(0) if rd == 0 && is_rvc_wide(rs1) => {
+        Imm::Const(0) if !enc.norvc && rd == 0 && is_rvc_wide(rs1) => {
             enc.push_c(enc_cr(8, false, rs1, 0)); // c.jr rs
             return Ok(());
         }
-        Imm::Const(0) if rd == 1 && is_rvc_wide(rs1) => {
+        Imm::Const(0) if !enc.norvc && rd == 1 && is_rvc_wide(rs1) => {
             enc.push_c(enc_cr(9, false, rs1, 0)); // c.jalr rs
             return Ok(());
         }
@@ -1902,7 +1911,7 @@ fn emit_jalr(enc: &mut Enc, rd: u8, rs1: u8, imm: Imm, _ctx: &EvalCtx) -> Result
 
 fn emit_jal(enc: &mut Enc, rd: u8, target: Imm, ctx: &EvalCtx, relax_state: u8) -> Result<(), String> {
     // j -> c.j when rd == 0 and the displacement fits the CJ window.
-    if rd == 0 && relax_state == 0 {
+    if !enc.norvc && rd == 0 && relax_state == 0 {
         match &target {
             Imm::Const(t) => {
                 let d = *t - ctx.cur_off;
@@ -1944,7 +1953,7 @@ fn emit_jal(enc: &mut Enc, rd: u8, target: Imm, ctx: &EvalCtx, relax_state: u8) 
 /// - state 2: inverted branch over `jal zero, target`.
 fn emit_branch(enc: &mut Enc, funct3: u32, rs1: u8, rs2: u8, target: Imm, ctx: &EvalCtx, relax_state: u8) -> Result<(), String> {
     // Compressed forms exist only for beqz/bnez.
-    if relax_state == 0 && funct3 <= 1 && rs2 == 0 {
+    if !enc.norvc && relax_state == 0 && funct3 <= 1 && rs2 == 0 {
         let c_funct = if funct3 == 0 { 6 } else { 7 };
         if let Some(rp) = rvc_reg(rs1) {
             match &target {
@@ -1969,7 +1978,7 @@ fn emit_branch(enc: &mut Enc, funct3: u32, rs1: u8, rs2: u8, target: Imm, ctx: &
         // Far sequence. A branch with a compressed form inverts it over
         // a 4-byte `jal zero, target` (6 bytes total, like GNU as);
         // otherwise the inverted B-type opens the 8-byte form.
-        let head: usize = if funct3 <= 1 && rs2 == 0 && rvc_reg(rs1).is_some() {
+        let head: usize = if !enc.norvc && funct3 <= 1 && rs2 == 0 && rvc_reg(rs1).is_some() {
             let rp = rvc_reg(rs1).unwrap();
             let c_funct = if funct3 == 0 { 7 } else { 6 };
             enc.push_c(enc_cb(c_funct, rp, 6));
@@ -2281,7 +2290,7 @@ fn load_const(enc: &mut Enc, reg: u8, value: i64, ctx: &EvalCtx, rv64: bool) -> 
                 if rs1 == 0 {
                     // GAS keeps `addiw reg, zero, imm` uncompressed.
                     emit_i(enc, reg, 0, Imm::Const(lower), 0x0, OPC_OP_IMM + 8)?;
-                } else if reg != 0 && fits_signed(lower, 6) {
+                } else if !enc.norvc && reg != 0 && fits_signed(lower, 6) {
                     enc.push_c(enc_ci(1, reg, lower)); // c.addiw
                 } else {
                     emit_i(enc, reg, rs1, Imm::Const(lower), 0x0, OPC_OP_IMM + 8)?;

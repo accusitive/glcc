@@ -296,6 +296,9 @@ pub enum Stmt {
     BitsGcc16(u8, u32),
     /// A directive with no encoding effect (`.cfi_*`, `.ident`, ...).
     Ignored(u32),
+    /// RISC-V `.option` toggle: 0 = push, 1 = pop, 2 = norvc on,
+    /// 3 = norvc off.
+    OptionCtl(u8, u32),
     /// `.incbin "file"[, skip[, count]]`: raw bytes from a file.
     IncBin {
         path: String,
@@ -403,6 +406,7 @@ impl Stmt {
             | Stmt::Bits(_, l)
             | Stmt::BitsGcc16(_, l)
             | Stmt::Ignored(l)
+            | Stmt::OptionCtl(_, l)
             | Stmt::Rept { line: l, .. }
             | Stmt::Times { line: l, .. }
             | Stmt::Comm { line: l, .. }

@@ -234,6 +234,9 @@ pub struct EvalCtx<'a> {
     /// Set when evaluation hit an undefined (not merely forward) symbol
     /// in optimistic mode; nasm's OPFLAG_UNKNOWN.
     pub unknown_hit: Option<&'a std::cell::Cell<bool>>,
+    /// RISC-V `.option norvc` is in effect: plain instructions must
+    /// not be compressed.
+    pub norvc: bool,
 }
 
 impl Expr {

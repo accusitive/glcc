@@ -48,10 +48,6 @@ const IGNORED_DIRECTIVES: &[&str] = &[
     "bundle_align_mode",
     // PowerPC `.machine "power8"` CPU selection (no encoding effect).
     "machine",
-    // RISC-V `.option push/pop/arch/norelax/pic/medany` feature
-    // toggles: glasm accepts the wider instruction set unconditionally
-    // and always relaxes, so they have no encoding effect here.
-    "option",
 ];
 
 /// `.word` is 2 bytes on x86 and 4 bytes on the fixed-width ISAs, like
@@ -360,6 +356,22 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
                 _ => String::new(),
             };
             Ok(Stmt::Arch(arg, line_no))
+        }
+        // RISC-V `.option push/pop/norvc/rvc`: only norvc affects
+        // encoding (other toggles such as norelax keep glasm's
+        // unconditional relaxation).
+        "option" => {
+            let kind = match t.bump() {
+                Some(GTok::Ident(w)) if w == "push" => Some(0),
+                Some(GTok::Ident(w)) if w == "pop" => Some(1),
+                Some(GTok::Ident(w)) if w == "norvc" => Some(2),
+                Some(GTok::Ident(w)) if w == "rvc" => Some(3),
+                _ => None,
+            };
+            Ok(match kind {
+                Some(k) => Stmt::OptionCtl(k, line_no),
+                None => Stmt::Ignored(line_no),
+            })
         }
         // Instruction width selectors; only 64-bit encodings exist here.
         "code16" => Ok(Stmt::Bits(16, line_no)),
