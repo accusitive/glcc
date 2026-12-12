@@ -1368,7 +1368,27 @@ fn complex_zero(part: &Ty, long_double: LongDoubleKind) -> Option<Value> {
 fn cast_scalar(target: &Ty, v: Value, target_desc: Target) -> Option<Value> {
     match (target, v) {
         (t, Value::Int(i)) if crate::check::is_integer(t) => wrap(i, t, target_desc).map(Value::Int),
-        (t, Value::Float(f)) if crate::check::is_integer(t) => f.to_int_trunc().and_then(|n| wrap(n, t, target_desc)).map(Value::Int),
+        (t, Value::Float(f)) if crate::check::is_integer(t) => {
+            // Out-of-range float-to-int is undefined behavior in C;
+            // GCC's constant folder saturates to the target range
+            // (with a warning), so fold the same way instead of
+            // wrapping like an integer conversion would.
+            let n = f.to_int_trunc()?;
+            if matches!(t.unqualified(), Ty::Bool) {
+                wrap(n, t, target_desc).map(Value::Int)
+            } else {
+                let bits = width(t, target_desc)?.min(128);
+                let signed = is_signed_int_in(t, target_desc.char_signed)?;
+                let (min, max): (i128, i128) = if signed {
+                    if bits >= 128 { (i128::MIN, i128::MAX) } else { (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1) }
+                } else if bits >= 128 {
+                    (0, i128::MAX)
+                } else {
+                    (0, low_mask(bits) as i128)
+                };
+                Some(Value::Int(n.clamp(min, max)))
+            }
+        }
         (t, Value::Int(i)) if float_kind(t, target_desc.long_double).is_some() => Some(Value::Float(FloatValue::from_int(i, float_kind(t, target_desc.long_double)?))),
         (t, Value::Float(f)) if float_kind(t, target_desc.long_double).is_some() => Some(Value::Float(f.convert_to(float_kind(t, target_desc.long_double)?))),
         _ => None,

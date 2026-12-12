@@ -102,6 +102,22 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 }
             }
             fe::check::CheckedExprKind::Cast { ty, expr: inner } | fe::check::CheckedExprKind::Convert { expr: inner, ty } => {
+                // A cast of a constant folds through constant
+                // evaluation (GCC folds out-of-range float-to-int
+                // by saturating; the runtime conversion would wrap
+                // or trap instead).
+                if let Some(v) = fe::eval::eval_const(expr, self.sema, self.interner) {
+                    match &v {
+                        fe::eval::Value::Int(n) if matches!(mir_ty, mir::Ty::Int { .. }) => {
+                            return self.iconst(func, int_bits(&mir_ty), *n);
+                        }
+                        fe::eval::Value::Float(f) if matches!(mir_ty, mir::Ty::Float(_)) => {
+                            let kind = float_kind(&mir_ty);
+                            return func.push_const(mir::Const::Float { kind, bits: float_bits(*f, &mir_ty) });
+                        }
+                        _ => {}
+                    }
+                }
                 let from_ty = &inner.ty;
                 let from = self.expr_value(module, func, frame, funcs, externs, globals, inner);
                 self.convert(func, frame, from, from_ty, ty)
