@@ -998,9 +998,30 @@ fn legalize_function(func: &mut Function, helpers: &HashMap<(u32, DivKind), Func
                     build_wide(func, block, bits, &limbs, Some(result));
                 }
                 InstKind::Bitcast(a) => {
-                    let bits = wide_result_bits(func, result, &result_ty);
-                    let limbs = limbs_of(func, block, *a);
-                    build_wide(func, block, bits, &limbs, Some(result));
+                    let src_ty = func.values[*a].ty.clone();
+                    if matches!(src_ty, Ty::Float(_)) {
+                        // Float -> wide int (F80/F128 -> i128, from
+                        // fpclassify's float_magnitude): re-bitcast to
+                        // the wide type first so limbs_of can split
+                        // the aggregate; the backend lowers this
+                        // same-size bitcast as a slot reinterpret.
+                        let bits = wide_result_bits(func, result, &result_ty);
+                        let wide_src = emit_value(func, block, InstKind::Bitcast(*a), Ty::WideInt { bits });
+                        let limbs = limbs_of(func, block, wide_src);
+                        build_wide(func, block, bits, &limbs, Some(result));
+                    } else if matches!(result_ty, Ty::Float(_)) {
+                        // Wide int -> float: split the source, rebuild
+                        // the aggregate, then bitcast to define the
+                        // float result from it.
+                        let bits = wide_bits(func, *a);
+                        let limbs = limbs_of(func, block, *a);
+                        let agg = build_wide(func, block, bits, &limbs, None);
+                        emit_as(func, block, InstKind::Bitcast(agg), result_ty.clone(), result);
+                    } else {
+                        let bits = wide_result_bits(func, result, &result_ty);
+                        let limbs = limbs_of(func, block, *a);
+                        build_wide(func, block, bits, &limbs, Some(result));
+                    }
                 }
                 InstKind::Udiv(a, b) => {
                     let bits = wide_bits(func, *a);

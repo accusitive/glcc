@@ -458,6 +458,25 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             let dst = result_vreg(sel, mir, inst);
             let src_v = single_value(mir, inst);
             let src = single_operand(sel, mir, inst);
+            // Wide-float <-> aggregate bitcasts (F80/F128 to/from
+            // i128 limbs after wide-int legalization) reinterpret
+            // the full 16-byte pattern through memory; the scalar
+            // GPR/XMM moves below would carry only the low qword
+            // (in the aggregate direction, the slot address).
+            {
+                let src_ty = &mir.values[src_v].ty;
+                let dst_ty = &mir.values[mir.insts[inst].result.expect("cast has a result")].ty;
+                if crate::sel::is_wide_float(src_ty) && !matches!(dst_ty, glcc_mir::Ty::Float(_)) {
+                    let dst_mem = sel.mem_of(mir, mir.insts[inst].result.expect("cast has a result"));
+                    sel.emit(MInst::new(op_id(Op::MovupsS), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(src)), Operand::Mem(dst_mem)]));
+                    return true;
+                }
+                if crate::sel::is_wide_float(dst_ty) && !matches!(src_ty, glcc_mir::Ty::Float(_)) {
+                    let src_mem = sel.mem_of(mir, src_v);
+                    sel.emit(MInst::new(op_id(Op::MovupsL), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(src_mem)]));
+                    return true;
+                }
+            }
             // Same-width integer/pointer casts were preassigned to the
             // source register: the identity needs no instruction.
             if dst == src && !matches!(mir.values[src_v].ty, glcc_mir::Ty::Float(_)) {
