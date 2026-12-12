@@ -245,6 +245,12 @@ impl<'a> Sema<'a> {
             // promoted left type (C17 §6.5.7p3).
             Shl | Shr => {
                 let (l, r) = (self.decay_checked(lhs), self.decay_checked(rhs));
+                // Vector shifts (`2 << v0`, `v0 << v1`) are lane-wise
+                // with the count splatted or per-lane, like the other
+                // vector binary operators.
+                if let Some(result) = self.check_vector_binary(op, l.clone(), r.clone(), interner, span) {
+                    return result;
+                }
                 if !is_integer(&l.ty) || !is_integer(&r.ty) {
                     return Err(CompileError::new("shift operands must have integer type", span));
                 }

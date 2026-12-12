@@ -59,10 +59,58 @@ impl<'m> Body<'m> {
             IntBinOp::And => builder.ins().band(x, y),
             IntBinOp::Or => builder.ins().bor(x, y),
             IntBinOp::Xor => builder.ins().bxor(x, y),
-            IntBinOp::Shl => builder.ins().ishl(x, y),
-            IntBinOp::Lshr => builder.ins().ushr(x, y),
-            IntBinOp::Ashr => builder.ins().sshr(x, y),
+            IntBinOp::Shl => self.emit_shift(builder, IntBinOp::Shl, x, y),
+            IntBinOp::Lshr => self.emit_shift(builder, IntBinOp::Lshr, x, y),
+            IntBinOp::Ashr => self.emit_shift(builder, IntBinOp::Ashr, x, y),
         }
+    }
+
+    /// A shift: scalar counts take the Clif three-address form
+    /// directly, but Cranelift's vector `ishl`/`ushr`/`sshr` take a
+    /// scalar count, so packed shifts expand per lane (extract,
+    /// shift, insert over a zero vector).
+    fn emit_shift(&self, builder: &mut FunctionBuilder, op: IntBinOp, x: ClifValue, y: ClifValue) -> ClifValue {
+        let ty = builder.func.dfg.value_type(x);
+        if !ty.is_vector() {
+            return match op {
+                IntBinOp::Shl => builder.ins().ishl(x, y),
+                IntBinOp::Lshr => builder.ins().ushr(x, y),
+                _ => builder.ins().sshr(x, y),
+            };
+        }
+        let lane = ty.lane_type();
+        let resize_count = |builder: &mut FunctionBuilder, v: ClifValue| {
+            let got = builder.func.dfg.value_type(v);
+            if got == lane {
+                v
+            } else if got.bytes() > lane.bytes() {
+                builder.ins().ireduce(lane, v)
+            } else {
+                builder.ins().uextend(lane, v)
+            }
+        };
+        let y_vec = builder.func.dfg.value_type(y).is_vector();
+        let scalar_count = if y_vec { None } else { Some(resize_count(builder, y)) };
+        let zero_scalar = builder.ins().iconst(lane, 0);
+        let zero = builder.ins().splat(ty, zero_scalar);
+        let mut result = zero;
+        for i in 0..ty.lane_count() {
+            let xv = builder.ins().extractlane(x, i as u8);
+            let cnt = match scalar_count {
+                Some(c) => c,
+                None => {
+                    let raw = builder.ins().extractlane(y, i as u8);
+                    resize_count(builder, raw)
+                }
+            };
+            let shifted = match op {
+                IntBinOp::Shl => builder.ins().ishl(xv, cnt),
+                IntBinOp::Lshr => builder.ins().ushr(xv, cnt),
+                _ => builder.ins().sshr(xv, cnt),
+            };
+            result = builder.ins().insertlane(result, shifted, i as u8);
+        }
+        result
     }
 
     /// Signed division that faults with SIGFPE on a zero divisor. `sdiv`
