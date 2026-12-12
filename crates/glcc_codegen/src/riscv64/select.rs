@@ -238,12 +238,96 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             }
             let width = value_width(&ty);
             let dst = result_vreg(sel, mir, inst);
-            let mem = cas_mem(sel, mir, *addr);
             // Narrow compares read whole W registers: zero-extend the
             // expected and replacement values to match the zero-
             // extending `ldaxr`.
             let expected = canonicalize(sel, mir, *expected, false);
             let replacement = canonicalize(sel, mir, *replacement, false);
+            let bits = scalar_bits_of(mir, result);
+            if bits < 32 {
+                // Subword CAS via an aligned-word CAS loop.
+                let (aligned, shift, mask) = narrow_parts(sel, mir, *addr, bits);
+                let mem = narrow_mem(aligned);
+                let first_word = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    op_id(Op::Load),
+                    Width::W32,
+                    smallvec::smallvec![Operand::Reg(Reg::V(first_word)), Operand::Mem(mem.clone())],
+                ));
+                let loop_block = sel.new_block();
+                let word_old = sel.alloc_vreg();
+                sel.f.blocks[loop_block as usize].params.push(word_old);
+                sel.emit_branch(MInst::new(crate::machine::OpId::JMP, Width::W64, smallvec::smallvec![]), &[loop_block], &[&[first_word]]);
+                sel.set_cur(loop_block);
+                let extracted = extract_sub(sel, word_old, shift, mask);
+                // Compare is on the extracted subword: retry only
+                // when it still equals the expected subword.
+                let exp_sub = {
+                    let m = sel.alloc_vreg();
+                    sel.emit(MInst::new(
+                        op_id(Op::AndRR),
+                        Width::W64,
+                        smallvec::smallvec![Operand::Reg(Reg::V(m)), Operand::Reg(Reg::V(expected)), Operand::Reg(Reg::V(mask))],
+                    ));
+                    m
+                };
+                let exit_block = sel.new_block();
+                let ex_param = sel.alloc_vreg();
+                sel.f.blocks[exit_block as usize].params.push(ex_param);
+                let try_block = sel.new_block();
+                let try_word = sel.alloc_vreg();
+                let try_extracted = sel.alloc_vreg();
+                sel.f.blocks[try_block as usize].params.push(try_word);
+                sel.f.blocks[try_block as usize].params.push(try_extracted);
+                // Mismatch: exit with the extracted old value, no store.
+                sel.emit_branch(
+                    MInst::new(
+                        op_id(Op::BrCond),
+                        Width::W64,
+                        smallvec::smallvec![
+                            Operand::Reg(Reg::V(extracted)),
+                            Operand::Reg(Reg::V(exp_sub)),
+                            Operand::Imm(pred_imm(glcc_mir::IcmpPred::Eq)),
+                        ],
+                    ),
+                    &[try_block, exit_block],
+                    &[&[word_old, extracted], &[extracted]],
+                );
+                sel.set_cur(try_block);
+                let desired = merge_sub(sel, try_word, replacement, shift, mask);
+                let cas_old = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    op_id(Op::Cas),
+                    Width::W32,
+                    smallvec::smallvec![
+                        Operand::Reg(Reg::V(cas_old)),
+                        Operand::Reg(Reg::V(try_word)),
+                        Operand::Reg(Reg::V(desired)),
+                        Operand::Mem(mem),
+                    ],
+                ));
+                sel.emit_branch(
+                    MInst::new(
+                        op_id(Op::BrCond),
+                        Width::W64,
+                        smallvec::smallvec![
+                            Operand::Reg(Reg::V(cas_old)),
+                            Operand::Reg(Reg::V(try_word)),
+                            Operand::Imm(pred_imm(glcc_mir::IcmpPred::Eq)),
+                        ],
+                    ),
+                    &[exit_block, loop_block],
+                    &[&[try_extracted], &[cas_old]],
+                );
+                sel.set_cur(exit_block);
+                sel.emit(MInst::new(
+                    crate::machine::OpId::MOVE,
+                    Width::W64,
+                    smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(ex_param))],
+                ));
+                return true;
+            }
+            let mem = cas_mem(sel, mir, *addr);
             sel.emit(MInst::new(
                 op_id(Op::Cas),
                 width,
@@ -692,6 +776,99 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
 /// register copy. Exclusives encode only `[base]`, so the copy keeps
 /// the address computation (and any displacement the peephole would
 /// fold into it) out of the operand.
+/// Aligned-word decomposition for sub-32-bit atomics: LL/SC word
+/// operations cannot address subword locations, so narrow atomics
+/// round-trip through the containing aligned word. Returns
+/// (aligned address, bit shift, subword mask) vregs.
+fn narrow_parts(sel: &mut FuncSel, mir: &Function, addr: Value, bits: u32) -> (crate::machine::VReg, crate::machine::VReg, crate::machine::VReg) {
+    let base = sel.value_vreg(mir, addr);
+    let aligned = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::AndI),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(aligned)), Operand::Reg(Reg::V(base)), Operand::Imm(-4)],
+    ));
+    let off = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::AndI),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(off)), Operand::Reg(Reg::V(base)), Operand::Imm(3)],
+    ));
+    let shift = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::ShlI),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(shift)), Operand::Reg(Reg::V(off)), Operand::Imm(3)],
+    ));
+    let mask = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::Const64),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(mask)), Operand::Imm(((1u64 << bits) - 1) as i64)],
+    ));
+    (aligned, shift, mask)
+}
+
+fn narrow_mem(v: crate::machine::VReg) -> crate::machine::MemOperand {
+    crate::machine::MemOperand { base: Some(Reg::V(v)), index: None, scale: 0, disp: 0, sym: None }
+}
+
+fn extract_sub(sel: &mut FuncSel, word: crate::machine::VReg, shift: crate::machine::VReg, mask: crate::machine::VReg) -> crate::machine::VReg {
+    let t = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::LshrRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(word)), Operand::Reg(Reg::V(shift))],
+    ));
+    let o = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::AndRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(o)), Operand::Reg(Reg::V(t)), Operand::Reg(Reg::V(mask))],
+    ));
+    o
+}
+
+fn merge_sub(sel: &mut FuncSel, word: crate::machine::VReg, sub: crate::machine::VReg, shift: crate::machine::VReg, mask: crate::machine::VReg) -> crate::machine::VReg {
+    let sm = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::AndRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(sm)), Operand::Reg(Reg::V(sub)), Operand::Reg(Reg::V(mask))],
+    ));
+    let sw = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::ShlRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(sw)), Operand::Reg(Reg::V(sm)), Operand::Reg(Reg::V(shift))],
+    ));
+    let mw = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::ShlRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(mw)), Operand::Reg(Reg::V(mask)), Operand::Reg(Reg::V(shift))],
+    ));
+    let inv = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::Not),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(inv)), Operand::Reg(Reg::V(mw))],
+    ));
+    let keep = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::AndRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(keep)), Operand::Reg(Reg::V(word)), Operand::Reg(Reg::V(inv))],
+    ));
+    let d = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::OrRR),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(d)), Operand::Reg(Reg::V(keep)), Operand::Reg(Reg::V(sw))],
+    ));
+    d
+}
+
 fn cas_mem(sel: &mut FuncSel, mir: &Function, addr: Value) -> crate::machine::MemOperand {
     let base = sel.value_vreg(mir, addr);
     let copy = sel.alloc_vreg();
@@ -726,6 +903,97 @@ fn atomic_rmw(sel: &mut FuncSel, mir: &Function, inst: Inst, op: glcc_mir::Atomi
     let dst = result_vreg(sel, mir, inst);
     let signed = matches!(op, Smin | Smax);
     let val_vr = canonicalize(sel, mir, val, signed);
+    let bits = scalar_bits_of(mir, result);
+    if bits < 32 {
+        // Subword RMW via an aligned-word CAS loop.
+        let (aligned, shift, mask) = narrow_parts(sel, mir, addr, bits);
+        let mem = narrow_mem(aligned);
+        let first_word = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            Width::W32,
+            smallvec::smallvec![Operand::Reg(Reg::V(first_word)), Operand::Mem(mem.clone())],
+        ));
+        let loop_block = sel.new_block();
+        let word_old = sel.alloc_vreg();
+        sel.f.blocks[loop_block as usize].params.push(word_old);
+        sel.emit_branch(MInst::new(crate::machine::OpId::JMP, Width::W64, smallvec::smallvec![]), &[loop_block], &[&[first_word]]);
+        sel.set_cur(loop_block);
+        let extracted = extract_sub(sel, word_old, shift, mask);
+        let mut new_vr = val_vr;
+        match op {
+            Xchg => {}
+            Add | Sub | And | Or | Xor | Nand => {
+                new_vr = sel.alloc_vreg();
+                sel.emit(MInst::new(
+                    op_id(match op {
+                        Add => Op::AddRR,
+                        Sub => Op::SubRR,
+                        And | Nand => Op::AndRR,
+                        Or => Op::OrRR,
+                        _ => Op::EorRR,
+                    }),
+                    width,
+                    smallvec::smallvec![Operand::Reg(Reg::V(new_vr)), Operand::Reg(Reg::V(extracted)), Operand::Reg(Reg::V(val_vr))],
+                ));
+                if op == Nand {
+                    let not_vr = sel.alloc_vreg();
+                    sel.emit(MInst::new(
+                        op_id(Op::Not),
+                        width,
+                        smallvec::smallvec![Operand::Reg(Reg::V(not_vr)), Operand::Reg(Reg::V(new_vr))],
+                    ));
+                    new_vr = not_vr;
+                }
+            }
+            Umin | Umax | Smin | Smax => {
+                new_vr = sel.alloc_vreg();
+                let pred = match op {
+                    Umin => glcc_mir::IcmpPred::Ult,
+                    Umax => glcc_mir::IcmpPred::Ugt,
+                    Smin => glcc_mir::IcmpPred::Slt,
+                    _ => glcc_mir::IcmpPred::Sgt,
+                };
+                let old_c = super::helpers::canonicalize_vreg(sel, extracted, bits, signed);
+                select_regs(sel, new_vr, old_c, val_vr, pred_imm(pred), extracted, val_vr);
+            }
+        }
+        let desired = merge_sub(sel, word_old, new_vr, shift, mask);
+        let cas_old = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::Cas),
+            Width::W32,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(cas_old)),
+                Operand::Reg(Reg::V(word_old)),
+                Operand::Reg(Reg::V(desired)),
+                Operand::Mem(mem),
+            ],
+        ));
+        let exit_block = sel.new_block();
+        let ex_param = sel.alloc_vreg();
+        sel.f.blocks[exit_block as usize].params.push(ex_param);
+        sel.emit_branch(
+            MInst::new(
+                op_id(Op::BrCond),
+                Width::W64,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::V(cas_old)),
+                    Operand::Reg(Reg::V(word_old)),
+                    Operand::Imm(pred_imm(glcc_mir::IcmpPred::Eq)),
+                ],
+            ),
+            &[exit_block, loop_block],
+            &[&[extracted], &[cas_old]],
+        );
+        sel.set_cur(exit_block);
+        sel.emit(MInst::new(
+            crate::machine::OpId::MOVE,
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(ex_param))],
+        ));
+        return;
+    }
     let mem = cas_mem(sel, mir, addr);
     let loop_block = sel.new_block();
     let old_param = sel.alloc_vreg();
