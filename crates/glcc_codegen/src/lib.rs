@@ -60,6 +60,11 @@ pub enum Arch {
     /// objects. The calling convention stays LP64D internally; the
     /// kernel passes no FP by value across those boundaries.
     Riscv64Soft,
+    /// AArch64 with the soft-float variadic ABI (`-mabi=lp64`, the
+    /// Linux kernel build): variadic FP arguments pass in GP
+    /// registers and no FP register save area is spilled (which
+    /// would trap before FPEN is enabled in early boot).
+    Aarch64Soft,
 }
 
 impl Arch {
@@ -68,6 +73,7 @@ impl Arch {
             Arch::X86_64 => &x64::X64_ISA,
             Arch::X86_64Win => &x64::X64_WIN64_ISA,
             Arch::Aarch64 => &aarch64::A64_ISA,
+            Arch::Aarch64Soft => &aarch64::A64_SOFT_ISA,
             Arch::Ppc64 => &ppc64::PPC64_ISA,
             Arch::Ppc64Ps3 => &ppc64::PPC64_PS3_ISA,
             Arch::Ppc64Xenon => &ppc64::PPC64_XENON_ISA,

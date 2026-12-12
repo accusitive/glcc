@@ -202,6 +202,9 @@ pub struct Job {
     /// `-mabi=lp64` (soft-float RISC-V objects) vs `-mabi=lp64d`:
     /// last wins. Only the native RISC-V backend reads it today.
     pub riscv_soft_float: bool,
+    /// `-mabi=lp64` on AArch64: soft-float variadic ABI (the kernel
+    /// build). Last `-mabi=` wins, like `riscv_soft_float`.
+    pub aarch64_soft_float: bool,
     /// `-fglcc-async`: enables the async extension (`__attribute__((async))`,
     /// `_Future(T)`, `__builtin_await`). Off by default so no existing
     /// code can accidentally compile as coroutines.
@@ -327,6 +330,7 @@ impl Default for Job {
             no_builtin: Vec::new(),
             short_wchar: false,
             riscv_soft_float: false,
+            aarch64_soft_float: false,
             pp_native: None,
             async_enabled: false,
             prism: false,

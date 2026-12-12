@@ -41,9 +41,12 @@ use crate::sel::FuncSel;
 
 use tables::{Op, op_id, op_of};
 
-pub struct A64;
+pub struct A64 {
+    soft_float_variadic: bool,
+}
 
-pub static A64_ISA: A64 = A64;
+pub static A64_ISA: A64 = A64 { soft_float_variadic: false };
+pub static A64_SOFT_ISA: A64 = A64 { soft_float_variadic: true };
 
 impl TargetIsa for A64 {
     fn name(&self) -> &'static str {
@@ -82,6 +85,10 @@ impl TargetIsa for A64 {
 
     fn fuse_load_into_extend(&self) -> bool {
         true
+    }
+
+    fn soft_float_variadic(&self) -> bool {
+        self.soft_float_variadic
     }
 
     fn fuse_fcmp_branch_pred(&self, pred: glcc_mir::FcmpPred) -> bool {

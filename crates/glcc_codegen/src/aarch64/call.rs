@@ -105,6 +105,106 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     }
     for (idx, arg) in args.iter().enumerate() {
         let ty = sig.params.get(idx).unwrap_or(&mir.values[*arg].ty).clone();
+        // Soft-float variadics (`-mabi=lp64`): unnamed FP arguments
+        // ride GP registers (both scalar floats and HFA pieces),
+        // matching what the soft entry/va_arg paths consume.
+        let soft_var = sel.isa.soft_float_variadic() && sig.variadic && idx >= sig.params.len();
+        if soft_var {
+            let stack_loc = |stack_off: &mut i64, stack: &mut Vec<(Value, i64, glcc_mir::Ty)>| {
+                let align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64;
+                *stack_off = (*stack_off + align - 1) / align * align;
+                let slot = *stack_off;
+                *stack_off += ty.size_bytes().next_multiple_of(8) as i64;
+                stack.push((*arg, slot, ty.clone()));
+            };
+            match &ty {
+                Ty::Float(FloatKind::F32 | FloatKind::F64) if gp < regs::ARG_REGS.len() => {
+                    let preg = regs::ARG_REGS[gp];
+                    gp += 1;
+                    let width = if matches!(ty, Ty::Float(FloatKind::F64)) { Width::W64 } else { Width::W32 };
+                    let tmp = sel.alloc_vreg();
+                    let src_vr = sel.value_vreg(mir, *arg);
+                    sel.emit(MInst::new(
+                        op_id(Op::VecToGpr),
+                        width,
+                        smallvec::smallvec![Operand::Reg(Reg::V(tmp)), Operand::Reg(Reg::V(src_vr))],
+                    ));
+                    reg_args.push(preg);
+                    ops.push(Operand::Reg(Reg::V(tmp)));
+                    continue;
+                }
+                Ty::Float(FloatKind::F128) => {
+                    let start = gp.next_multiple_of(2);
+                    if start + 1 < regs::ARG_REGS.len() {
+                        // Spill the quad to a slot, load both GP halves.
+                        let slot = sel.slot(16, 16);
+                        let src_vr = sel.value_vreg(mir, *arg);
+                        sel.emit(MInst::new(
+                            op_id(Op::FStore),
+                            Width::W128,
+                            smallvec::smallvec![
+                                Operand::Reg(Reg::V(src_vr)),
+                                Operand::Mem(crate::machine::MemOperand {
+                                    base: Some(Reg::FI(slot)),
+                                    index: None,
+                                    scale: 0,
+                                    disp: 0,
+                                    sym: None
+                                })
+                            ],
+                        ));
+                        for half in 0..2 {
+                            let preg = regs::ARG_REGS[start + half];
+                            let tmp = sel.alloc_vreg();
+                            sel.emit(MInst::new(
+                                op_id(Op::Load),
+                                Width::W64,
+                                smallvec::smallvec![
+                                    Operand::Reg(Reg::V(tmp)),
+                                    Operand::Mem(crate::machine::MemOperand {
+                                        base: Some(Reg::FI(slot)),
+                                        index: None,
+                                        scale: 0,
+                                        disp: (half * 8) as i64,
+                                        sym: None
+                                    })
+                                ],
+                            ));
+                            ops.push(Operand::FixedReg(Reg::V(tmp), preg));
+                        }
+                        gp = start + 2;
+                    } else {
+                        stack_loc(&mut stack_off, &mut stack);
+                    }
+                    continue;
+                }
+                Ty::Struct { .. } if abi::hfa_pieces(&ty).is_some() => {
+                    let chunks = ty.size_bytes().div_ceil(8) as usize;
+                    let start = if glcc_mir::ty::ty_align(&ty) == 16 && chunks > 1 { gp.next_multiple_of(2) } else { gp };
+                    if start + chunks <= regs::ARG_REGS.len() {
+                        let addr = sel.mem_of(mir, *arg);
+                        for i in 0..chunks {
+                            let preg = regs::ARG_REGS[start + i];
+                            let tmp = sel.alloc_vreg();
+                            sel.emit(MInst::new(
+                                op_id(Op::Load),
+                                Width::W64,
+                                smallvec::smallvec![
+                                    Operand::Reg(Reg::V(tmp)),
+                                    Operand::Mem(crate::machine::MemOperand { disp: addr.disp + (i as i64) * 8, ..addr.clone() })
+                                ],
+                            ));
+                            ops.push(Operand::FixedReg(Reg::V(tmp), preg));
+                        }
+                        gp = start + chunks;
+                    } else {
+                        stack_loc(&mut stack_off, &mut stack);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
         match sel.isa.abi().param_loc(gp, fp, &ty) {
             ParamLoc::Reg(preg) => {
                 match preg.class {

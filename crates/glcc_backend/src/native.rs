@@ -29,10 +29,11 @@ impl NativeBackend {
 /// The `glcc_codegen` architecture for `target`, when this backend has
 /// one. `supports` and `emit` both go through this, so they cannot
 /// disagree about which targets exist.
-fn codegen_arch(target: &Target, soft_float: bool) -> Option<glcc_codegen::Arch> {
+fn codegen_arch(target: &Target, soft_float: bool, aarch64_soft_float: bool) -> Option<glcc_codegen::Arch> {
     match (target.arch, target.os) {
         (Arch::X86_64, Os::Windows) => Some(glcc_codegen::Arch::X86_64Win),
         (Arch::X86_64, _) => Some(glcc_codegen::Arch::X86_64),
+        (Arch::Aarch64, _) if aarch64_soft_float => Some(glcc_codegen::Arch::Aarch64Soft),
         (Arch::Aarch64, _) => Some(glcc_codegen::Arch::Aarch64),
         (Arch::Riscv64, _) if soft_float => Some(glcc_codegen::Arch::Riscv64Soft),
         (Arch::Riscv64, _) => Some(glcc_codegen::Arch::Riscv64),
@@ -64,7 +65,7 @@ impl MirBackend for NativeBackend {
             (Os::Windows, Arch::X86_64) => true,
             (Os::Windows, _) => false,
         };
-        os_supported && codegen_arch(target, false).is_some()
+        os_supported && codegen_arch(target, false, false).is_some()
     }
 
     fn emit(&self, module: &Module, options: &EmitOptions) -> Result<Emitted, BackendError> {
@@ -74,7 +75,7 @@ impl MirBackend for NativeBackend {
                 eprintln!("glcc: warning: cannot write MIR dump '{}': {error}", std::path::Path::new(&path).display());
             }
         }
-        let arch = codegen_arch(&options.target, options.riscv_soft_float).ok_or_else(|| support::unsupported("this target"))?;
+        let arch = codegen_arch(&options.target, options.riscv_soft_float, options.aarch64_soft_float).ok_or_else(|| support::unsupported("this target"))?;
         if !self.supports(&options.target) {
             return Err(support::unsupported("this target"));
         }

@@ -154,7 +154,13 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
             ));
             tail_gp.push((k, vr));
         }
+        // Soft-float variadics never place unnamed arguments in FP
+        // registers, and reading them would trap before FPEN is
+        // enabled (early kernel boot): leave the FP tail unpinned.
         for k in named_fp..regs::VEC_ARG_REGS.len() {
+            if sel.isa.soft_float_variadic() {
+                break;
+            }
             let vr = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
             sel.emit(MInst::new(
                 OpId::MOVE,
@@ -262,7 +268,10 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                 _ => false,
             });
         }
-        if needs_fp_spill {
+        // Soft-float variadics pass FP arguments in GP registers
+        // (already spilled by the GP tail above): never store the
+        // FP register file.
+        if needs_fp_spill && !sel.isa.soft_float_variadic() {
             for (at, vr) in fp_save.iter() {
                 spill_save_area(sel, save_slot, 64 + *at, *vr, true);
             }

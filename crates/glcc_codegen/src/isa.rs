@@ -346,6 +346,13 @@ pub trait TargetIsa: Sync {
         false
     }
 
+    /// Soft-float variadic ABI (`-mabi=lp64` on AArch64): variadic
+    /// floating-point arguments pass in GP registers and there is
+    /// no FP register save area.
+    fn soft_float_variadic(&self) -> bool {
+        false
+    }
+
     /// Whether a `neg`/`add-one` feeding only a conditional select
     /// against its operand may be fused into the select (one
     /// conditional-negate/increment instruction).

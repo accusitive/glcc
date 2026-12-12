@@ -106,6 +106,7 @@ pub(crate) fn emit_object(
     pic: bool,
     kernel_code_model: bool,
     riscv_soft_float: bool,
+    aarch64_soft_float: bool,
     opt_level: OptLevel,
     backend: Backend,
 ) -> std::result::Result<(Vec<u8>, String), ()> {
@@ -124,6 +125,7 @@ pub(crate) fn emit_object(
         pic,
         kernel_code_model,
         riscv_soft_float,
+        aarch64_soft_float,
         opt_level,
         asm_text: if takes_asm { asm_text.clone() } else { String::new() },
     };

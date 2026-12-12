@@ -530,8 +530,14 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     // default hard-float objects.
                     if let Some(v) = s.strip_prefix("-mabi=") {
                         match v {
-                            "lp64" | "ilp32" => job.riscv_soft_float = true,
-                            "lp64d" | "ilp32d" | "lp64f" | "ilp32f" => job.riscv_soft_float = false,
+                            "lp64" | "ilp32" => {
+                                job.riscv_soft_float = true;
+                                job.aarch64_soft_float = true;
+                            }
+                            "lp64d" | "ilp32d" | "lp64f" | "ilp32f" => {
+                                job.riscv_soft_float = false;
+                                job.aarch64_soft_float = false;
+                            }
                             _ => {}
                         }
                     }

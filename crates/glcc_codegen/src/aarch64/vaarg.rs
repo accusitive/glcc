@@ -277,8 +277,58 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         return va_arg_aggregate(sel, mir, inst, ap);
     }
     let is_float = matches!(res_ty, Ty::Float(_));
-    let (off_field, top_field, step) = if is_float { (28i64, 16i64, 16i64) } else { (24, 8, 8) };
     let dst = result_vreg(sel, mir, inst);
+    if is_float && sel.isa.soft_float_variadic() {
+        // Soft-float variadics: the bits rode in GP registers (or
+        // the stack overflow), so read through the GP cursor and
+        // move into the FP result register.
+        let width = float_width(mir, res);
+        if width == Width::W128 {
+            let slot = sel.slot(16, 16);
+            for half in 0..2 {
+                let tmp = sel.alloc_vreg();
+                va_scalar_path(sel, mir, ap, 24, 8, 8, tmp, Width::W64, false);
+                sel.emit(MInst::new(
+                    op_id(Op::Store),
+                    Width::W64,
+                    smallvec::smallvec![
+                        Operand::Reg(Reg::V(tmp)),
+                        Operand::Mem(crate::machine::MemOperand {
+                            base: Some(Reg::FI(slot)),
+                            index: None,
+                            scale: 0,
+                            disp: half * 8,
+                            sym: None
+                        })
+                    ],
+                ));
+            }
+            sel.emit(MInst::new(
+                op_id(Op::FLoad),
+                Width::W128,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::V(dst)),
+                    Operand::Mem(crate::machine::MemOperand {
+                        base: Some(Reg::FI(slot)),
+                        index: None,
+                        scale: 0,
+                        disp: 0,
+                        sym: None
+                    })
+                ],
+            ));
+        } else {
+            let tmp = sel.alloc_vreg();
+            va_scalar_path(sel, mir, ap, 24, 8, 8, tmp, width, false);
+            sel.emit(MInst::new(
+                op_id(Op::GprToVec),
+                width,
+                smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(tmp))],
+            ));
+        }
+        return true;
+    }
+    let (off_field, top_field, step) = if is_float { (28i64, 16i64, 16i64) } else { (24, 8, 8) };
     let width = if is_float { float_width(mir, res) } else { value_width(&res_ty) };
     va_scalar_path(sel, mir, ap, off_field, top_field, step, dst, width, is_float);
     true
@@ -321,10 +371,18 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
     // Piece layout: HFA members at member width, else 8-byte chunks.
     // 16-byte-aligned multi-chunk composites start at an even X
     // register (single-chunk and HFA pieces need no pair).
-    if hfa.is_none() && glcc_mir::ty::ty_align(&ty) == 16 && size > 8 {
+    if (hfa.is_none() || sel.isa.soft_float_variadic()) && glcc_mir::ty::ty_align(&ty) == 16 && size > 8 {
         va_gp_align16(sel, mir, ap);
     }
-    let pieces: Vec<(u64, bool, u64)> = match hfa {
+    // Soft-float variadics carry aggregate pieces in GP registers:
+    // read HFAs as 8-byte GP chunks (the by-reference test above
+    // still uses the hard-float HFA classification).
+    let soft = sel.isa.soft_float_variadic();
+    let pieces: Vec<(u64, bool, u64)> = if soft {
+        let chunks = size.div_ceil(8);
+        (0..chunks).map(|i| (i * 8, false, 8)).collect()
+    } else {
+        match hfa {
         Some(widths) => {
             let mut off = 0u64;
             widths
@@ -339,6 +397,7 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value) ->
         None => {
             let chunks = size.div_ceil(8);
             (0..chunks).map(|i| (i * 8, false, 8)).collect()
+        }
         }
     };
     let slot = sel.slot(size.max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
