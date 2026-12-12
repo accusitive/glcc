@@ -42,7 +42,7 @@ for dir in $CXX_DIRS; do
       else echo "FAIL (compile)"; fail=$((fail+1)); fails_list="$fails_list $base"; fi
       continue
     fi
-    timeout 60 "$tmp/a.out" >"$tmp/out" 2>"$tmp/run.err"; rc=$?
+    timeout 240 "$tmp/a.out" >"$tmp/out" 2>"$tmp/run.err"; rc=$?
     if [ $rc -ne 0 ]; then
       if [ "$want" = xfail ]; then echo "xfail (run rc=$rc)"; xf=$((xf+1));
       else echo "FAIL (run rc=$rc)"; fail=$((fail+1)); fails_list="$fails_list $base"; fi

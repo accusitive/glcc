@@ -8,7 +8,6 @@
 # block after the extern dedup + libc-builtin mapping +
 # __builtin_clzg modeling, ...) were un-xfail'd as fixed.
 
-# Codegen run bugs:
-# stepanov_abstraction: hangs (timeout) at -O0; benchmark::quicksort
-#   recurses without terminating. Passes at -O2.
-stepanov_abstraction
+# (stepanov_abstraction was listed here for exceeding the runner's
+# 60s timeout at -O0; it takes ~61s at -O0 under GCC too, so the
+# runner timeout is now 240s and it passes.)
