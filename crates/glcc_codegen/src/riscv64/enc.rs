@@ -476,7 +476,17 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             });
         }
         Op::Blr => {
-            let rs = ops_reg(inst, 0);
+            // Call operands are dynamic (result/argument pins around
+            // the target): the callee is the one plain register
+            // operand, pinned to the non-allocatable IP0 by selection.
+            let rs = inst
+                .ops
+                .iter()
+                .find_map(|o| match o {
+                    Operand::Reg(Reg::P(p)) => Some(p.hw as u32),
+                    _ => None,
+                })
+                .expect("blr without a register callee");
             word(out, enc_i(0, rs, 0, regs::RA as u32, OPC_JALR));
         }
         Op::Fence => {

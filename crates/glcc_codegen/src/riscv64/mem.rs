@@ -5,11 +5,9 @@ use crate::sel::{FuncSel, ValLoc, gep_layout, result_vreg};
 
 use super::tables::{Op, op_id};
 
-/// Address of a function/global/extern. Symbols this module defines
-/// use adrp+add with the full addend folded into both relocations;
-/// everything else (extern declarations, extern data) goes through the
-/// GOT — PIE linkers cannot resolve adrp+add against preemptible
-/// symbols.
+/// Address of a function/global/extern via an auipc+addi
+/// PC-relative pair (medany), or through the GOT for preemptible
+/// symbols when building PIC.
 pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTarget) {
     let dst = result_vreg(sel, mir, inst);
     // Thread-local globals: load the initial-exec GOT thread-pointer
@@ -43,11 +41,16 @@ pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTar
         ));
         return;
     }
-    let preemptible = match target {
-        SymTarget::Global(g) => sel.module.globals[g.index()].external && !sel.module.globals[g.index()].hidden,
-        SymTarget::Extern(e) => !sel.module.externs[e.index()].hidden,
-        SymTarget::Func(_) | SymTarget::Named(_) => false,
-    };
+    // GOT-indirect addressing is only for PIC: without it the
+    // linker resolves the PC-relative pair directly (medany), which
+    // the kernel's pre-MMU code depends on — a GOT slot holds the
+    // link-time VA, unusable before the MMU is on.
+    let preemptible = sel.pic
+        && match target {
+            SymTarget::Global(g) => sel.module.globals[g.index()].external && !sel.module.globals[g.index()].hidden,
+            SymTarget::Extern(e) => !sel.module.externs[e.index()].hidden,
+            SymTarget::Func(_) | SymTarget::Named(_) => false,
+        };
     let mem = crate::machine::MemOperand {
         base: None,
         index: None,

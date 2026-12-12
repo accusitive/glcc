@@ -218,7 +218,7 @@ configure() {
 			./scripts/config -e PRINTK -e BLK_DEV_INITRD -e BINFMT_ELF -e TTY -e SERIAL_EARLYCON -e DEVTMPFS &&
 			{ [[ $arch != arm64 ]] || ./scripts/config -e SERIAL_AMBA_PL011 -e SERIAL_AMBA_PL011_CONSOLE; } &&
 			{ [[ $arch == riscv64 ]] || ./scripts/config -e SERIAL_8250 -e SERIAL_8250_CONSOLE; } &&
-			{ [[ $arch != riscv64 ]] || ./scripts/config -e SERIAL_SIFIVE -e SERIAL_SIFIVE_CONSOLE -e FPU; } &&
+			{ [[ $arch != riscv64 ]] || ./scripts/config -e SERIAL_SIFIVE -e SERIAL_SIFIVE_CONSOLE -e FPU -e SERIAL_EARLYCON_RISCV_SBI; } &&
 			{ [[ -z $kselftest ]] || ./scripts/config -e MULTIUSER -e PROC_FS -e SYSFS -e SHMEM -e TMPFS -e DEVPTS_FS -e BINFMT_SCRIPT -e POSIX_TIMERS -e HIGH_RES_TIMERS -e MEMBARRIER -e RSEQ -e CHECKPOINT_RESTORE -e KCMP -e SYSVIPC -e FUTEX -e FUTEX_PI -e EPOLL -e EVENTFD -e TIMERFD -e SIGNALFD -e INOTIFY_USER -e NET -e UNIX -e NAMESPACES -e UTS_NS -e IPC_NS -e PID_NS -e NET_NS -e USER_NS -e MEMFD_CREATE; } &&
 			make ARCH=$karch olddefconfig
 	) || {
