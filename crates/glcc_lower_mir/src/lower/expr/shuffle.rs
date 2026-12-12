@@ -46,9 +46,20 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             _ => lane_ty.clone(),
         };
         let out_slot = self.alloca(func, frame, lower_ty(&expr.ty, self.sema, self.interner));
+        // GCC takes mask indices modulo the total lane count of the
+        // concatenation (the operand itself for the two-argument
+        // form); unwrapped indices would form out-of-bounds
+        // addresses for the unconditional lane loads below.
+        let total_lanes = shape.lanes
+            + match v1 {
+                Some(v1) => self.vector_shape(&v1.ty).lanes,
+                None => shape.lanes,
+            };
         for lane in 0..shape.lanes {
             let sel = self.emit(func, frame, mir::InstKind::ExtractLane { vec: mask_val, lane: lane as u8 }, mask_elem.clone());
-            let lanes_i64 = self.emit(func, frame, mir::InstKind::Zext(sel), mir::Ty::int(64));
+            let lanes_raw = self.emit(func, frame, mir::InstKind::Zext(sel), mir::Ty::int(64));
+            let total = self.iconst(func, 64, i128::from(total_lanes));
+            let lanes_i64 = self.emit(func, frame, mir::InstKind::Urem(lanes_raw, total), mir::Ty::int(64));
             let lane_count = self.iconst(func, 64, i128::from(shape.lanes));
             let in_v0 = self.emit(
                 func,
@@ -112,7 +123,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
                 a_val
             };
             let total_lanes = shape.lanes * if args.len() > 1 { 2 } else { 1 };
-            let lanes: SmallVec<[u8; 8]> = indices.iter().map(|i| if *i >= 0 && *i <= i128::from(total_lanes) { *i as u8 } else { 0 }).collect();
+            let lanes: SmallVec<[u8; 8]> = indices.iter().map(|i| if *i >= 0 && *i < i128::from(total_lanes) { *i as u8 } else { 0 }).collect();
             self.emit(func, frame, mir::InstKind::ShuffleVector { lhs: a_val, rhs: b_val, lanes }, mir_ty)
         } else {
             let elem_size = shape.elem_mir.size_bytes();
