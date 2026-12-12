@@ -29,6 +29,7 @@ pub(crate) fn emit(module: &glcc_mir::Module, backend: Backend, target: Frontend
         opt_level: opt,
         kernel_code_model: false,
         riscv_soft_float: false,
+        aarch64_soft_float: false,
         asm_text: String::new(),
     };
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_backend(backend, module, &options)));

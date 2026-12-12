@@ -23,6 +23,7 @@ pub fn build_module_object(src: &str, target: Target, object_path: &Path) -> Res
         pic: true,
         opt_level: OptLevel::None,
         kernel_code_model: false,
+        aarch64_soft_float: false,
         riscv_soft_float: false,
         asm_text: String::new(),
     };
