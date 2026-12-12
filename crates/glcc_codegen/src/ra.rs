@@ -1385,20 +1385,13 @@ impl<'a> Adapter<'a> {
                     .filter(|(_, slot)| slot.is_use && !slot.is_def && !slot.early)
                     .filter_map(|(i, slot)| slot.pin.map(|preg| (preg, slot_base[i])))
                     .collect();
-                // CPUIID is the one early-boot template with matching
-                // inputs on multiple pinned outputs (`"0"`/`"2"`); keep
-                // the general Reuse path for everything else until
-                // regalloc2 can encode that shape directly.
-                let cpuid = blob.template.contains("cpuid");
-                let tied_targets: Vec<bool> = {
-                    let mut v = vec![false; blob.slots.len()];
-                    for slot in &blob.slots {
-                        if let Some(target) = slot.rides {
-                            v[target] = true;
-                        }
-                    }
-                    v
-                };
+                // (Pinned read-modify-write defs take FixedReg below:
+                // a Reuse tie to a fixed use does not reliably keep
+                // the def in the pinned register — regalloc2 may
+                // allocate it elsewhere and copy in/out around the
+                // template, reading back the stale pre-asm value.
+                // __sbi_ecall's "+r"(a1) return readback broke
+                // exactly that way, hanging SBI timer setup.)
                 let mut next = 0usize;
                 let mut ra_index = 0usize;
                 for (slot_index, slot) in blob.slots.iter().enumerate() {
@@ -1415,13 +1408,11 @@ impl<'a> Adapter<'a> {
                         // the same register when there is one, giving the
                         // allocator a single fixed range.
                         let constraint = if slot.is_use && slot.is_def && k == 1 {
-                            // A matching input gives regalloc2 a fixed use
-                            // and a def in the same register; pinning the
-                            // def too is the only way it keeps them
-                            // together. Plain `+` inouts reuse the use.
+                            // Pin the def to the same register as the
+                            // use; plain `+` inouts reuse the use.
                             match pin {
-                                Some(preg) if cpuid && tied_targets[slot_index] => OperandConstraint::FixedReg(RaPReg::new(preg.hw as usize, ra_class(preg.class))),
-                                Some(_) | None => OperandConstraint::Reuse(ra_index - 1),
+                                Some(preg) => OperandConstraint::FixedReg(RaPReg::new(preg.hw as usize, ra_class(preg.class))),
+                                None => OperandConstraint::Reuse(ra_index - 1),
                             }
                         } else if let Some(preg) = pin {
                             let tied = (!slot.early && slot.is_def && !slot.is_use)
