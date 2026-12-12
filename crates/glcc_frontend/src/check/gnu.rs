@@ -248,6 +248,31 @@ impl<'a> Sema<'a> {
     /// accepted here. The operand must be real floating point (GCC
     /// rejects integers and complex; integers would have a constant
     /// category) and evaluates once.
+    /// The two-operand floating-point comparisons
+    /// (`__builtin_isunordered`, `__builtin_islessgreater`,
+    /// `__builtin_isless`, ...): both operands evaluate once under
+    /// the usual arithmetic conversions.
+    pub(super) fn check_fp_cmp(&self, args: &[Expr<'a>], interner: &Interner, span: Span, op: FpCmpPred, what: &str) -> Result<CheckedExpr<'a>, CompileError> {
+        let [lhs, rhs] = args else {
+            return Err(CompileError::new(format!("`{what}` takes exactly two arguments"), span));
+        };
+        let lhs = self.decay_checked(self.check_expr(lhs, interner)?);
+        let rhs = self.decay_checked(self.check_expr(rhs, interner)?);
+        if !is_arithmetic(&lhs.ty) || !is_arithmetic(&rhs.ty) {
+            return Err(CompileError::new(format!("`{what}` needs arithmetic arguments"), span));
+        }
+        let (lhs, rhs, _) = self.usual_arithmetic_conversions(lhs, rhs);
+        Ok(CheckedExpr {
+            ty: Ty::Int,
+            span,
+            kind: CheckedExprKind::FpCmp {
+                op,
+                lhs: self.alloc(lhs),
+                rhs: self.alloc(rhs),
+            },
+        })
+    }
+
     pub(super) fn check_fpclassify(&self, args: &[Expr<'a>], interner: &Interner, span: Span) -> Result<CheckedExpr<'a>, CompileError> {
         let [nan, inf, normal, subnormal, zero, arg] = args else {
             return Err(CompileError::new("`__builtin_fpclassify` takes five `int` codes and a floating-point operand", span));

@@ -162,6 +162,19 @@ pub enum FpPredicate {
     SignBit,
 }
 
+/// Which two-operand floating-point comparison a `FpCmp` node
+/// computes. All are ordered comparisons (false on NaN operands)
+/// except `IsUnordered`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpCmpPred {
+    IsUnordered,
+    IsLessGreater,
+    IsLess,
+    IsGreater,
+    IsLessEqual,
+    IsGreaterEqual,
+}
+
 /// Which GCC overflow builtin an `Overflow` node computes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OverflowOp {
@@ -256,6 +269,7 @@ pub enum CheckedKind {
     ConstantP,
     ObjectSize,
     FpClass(FpPredicate),
+    FpCmp(FpCmpPred),
     FpClassify,
     ClassifyType,
     ChooseExpr,
@@ -517,6 +531,12 @@ pub static BUILTINS: &[BuiltinSpec] = &[
     row("__builtin_isnormal", &[], BuiltinClass::Checked(CheckedKind::FpClass(FpPredicate::IsNormal)), Guard::Always),
     row("__builtin_signbit", &["__builtin_signbitf", "__builtin_signbitl"], BuiltinClass::Checked(CheckedKind::FpClass(FpPredicate::SignBit)), Guard::Always),
     row("__builtin_fpclassify", &[], BuiltinClass::Checked(CheckedKind::FpClassify), Guard::Always),
+    row("__builtin_isunordered", &["__builtin_isunorderedf", "__builtin_isunorderedl"], BuiltinClass::Checked(CheckedKind::FpCmp(FpCmpPred::IsUnordered)), Guard::Always),
+    row("__builtin_islessgreater", &["__builtin_islessgreaterf", "__builtin_islessgreaterl"], BuiltinClass::Checked(CheckedKind::FpCmp(FpCmpPred::IsLessGreater)), Guard::Always),
+    row("__builtin_isless", &["__builtin_islessf", "__builtin_islessl"], BuiltinClass::Checked(CheckedKind::FpCmp(FpCmpPred::IsLess)), Guard::Always),
+    row("__builtin_isgreater", &["__builtin_isgreaterf", "__builtin_isgreaterl"], BuiltinClass::Checked(CheckedKind::FpCmp(FpCmpPred::IsGreater)), Guard::Always),
+    row("__builtin_islessequal", &["__builtin_islessequalf", "__builtin_islessequall"], BuiltinClass::Checked(CheckedKind::FpCmp(FpCmpPred::IsLessEqual)), Guard::Always),
+    row("__builtin_isgreaterequal", &["__builtin_isgreaterequalf", "__builtin_isgreaterequall"], BuiltinClass::Checked(CheckedKind::FpCmp(FpCmpPred::IsGreaterEqual)), Guard::Always),
     // ---- expression-shaped builtins ----
     row("__builtin_choose_expr", &[], BuiltinClass::Checked(CheckedKind::ChooseExpr), Guard::Always),
     row("__builtin_shuffle", &[], BuiltinClass::Checked(CheckedKind::Shuffle), Guard::Always),
@@ -690,6 +710,7 @@ impl<'a> Sema<'a> {
             Checked(ConstantP) => self.check_constant_p(args, interner, span),
             Checked(ObjectSize) => self.check_object_size(args, interner, span),
             Checked(FpClass(op)) => self.check_fp_class(args, interner, span, op, fp_class_name(op)),
+            Checked(FpCmp(op)) => self.check_fp_cmp(args, interner, span, op, fp_cmp_name(op)),
             Checked(FpClassify) => self.check_fpclassify(args, interner, span),
             Checked(ClassifyType) => self.check_classify_type(args, interner, span),
             Checked(ChooseExpr) => self.check_choose_expr(args, interner, span),
@@ -723,6 +744,17 @@ impl<'a> Sema<'a> {
 
 /// The canonical spelling used in the classifier diagnostics, so an
 /// alias (`__builtin_isnanf`) reports like its family name.
+fn fp_cmp_name(op: FpCmpPred) -> &'static str {
+    match op {
+        FpCmpPred::IsUnordered => "__builtin_isunordered",
+        FpCmpPred::IsLessGreater => "__builtin_islessgreater",
+        FpCmpPred::IsLess => "__builtin_isless",
+        FpCmpPred::IsGreater => "__builtin_isgreater",
+        FpCmpPred::IsLessEqual => "__builtin_islessequal",
+        FpCmpPred::IsGreaterEqual => "__builtin_isgreaterequal",
+    }
+}
+
 fn fp_class_name(op: FpPredicate) -> &'static str {
     match op {
         FpPredicate::IsNan => "__builtin_isnan",

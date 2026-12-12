@@ -200,6 +200,83 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         }
     }
 
+    /// Two-operand floating-point comparisons
+    /// (`__builtin_isunordered`, `__builtin_islessgreater`, ...):
+    /// ordered predicates are false on NaN operands, unordered is
+    /// true exactly when either operand is NaN. Integer operands
+    /// (both sides converted to the common type by the checker)
+    /// compare as integers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn lower_fp_cmp(
+        &self,
+        module: &mut mir::ModuleBuilder,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        funcs: &HashMap<fe::sema::DeclId, mir::Func>,
+        externs: &HashMap<fe::sema::DeclId, mir::Extern>,
+        globals: &HashMap<fe::sema::DeclId, mir::Global>,
+        op: &fe::check::FpCmpPred,
+        lhs: &fe::check::CheckedExpr,
+        rhs: &fe::check::CheckedExpr,
+        mir_ty: &mir::Ty,
+    ) -> mir::Value {
+        let l = self.expr_value(module, func, frame, funcs, externs, globals, lhs);
+        let r = self.expr_value(module, func, frame, funcs, externs, globals, rhs);
+        let is_float = matches!(lower_ty(&lhs.ty, self.sema, self.interner), mir::Ty::Float(_));
+        let mut fcmp = |func: &mut mir::Function, pred: mir::FcmpPred| {
+            self.emit(func, frame, mir::InstKind::Fcmp { pred, lhs: l, rhs: r }, mir::Ty::Bool)
+        };
+        let test = match op {
+            fe::check::FpCmpPred::IsUnordered => {
+                if is_float {
+                    fcmp(func, mir::FcmpPred::Uno)
+                } else {
+                    self.icmp(func, frame, mir::IcmpPred::Slt, l, l)
+                }
+            }
+            fe::check::FpCmpPred::IsLessGreater => {
+                if is_float {
+                    let lt = fcmp(func, mir::FcmpPred::Lt);
+                    let gt = fcmp(func, mir::FcmpPred::Gt);
+                    self.emit(func, frame, mir::InstKind::Or(lt, gt), mir::Ty::Bool)
+                } else {
+                    let lt = self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Slt, lhs: l, rhs: r }, mir::Ty::Bool);
+                    let gt = self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Sgt, lhs: l, rhs: r }, mir::Ty::Bool);
+                    self.emit(func, frame, mir::InstKind::Or(lt, gt), mir::Ty::Bool)
+                }
+            }
+            fe::check::FpCmpPred::IsLess => {
+                if is_float {
+                    fcmp(func, mir::FcmpPred::Lt)
+                } else {
+                    self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Slt, lhs: l, rhs: r }, mir::Ty::Bool)
+                }
+            }
+            fe::check::FpCmpPred::IsGreater => {
+                if is_float {
+                    fcmp(func, mir::FcmpPred::Gt)
+                } else {
+                    self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Sgt, lhs: l, rhs: r }, mir::Ty::Bool)
+                }
+            }
+            fe::check::FpCmpPred::IsLessEqual => {
+                if is_float {
+                    fcmp(func, mir::FcmpPred::Le)
+                } else {
+                    self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Sle, lhs: l, rhs: r }, mir::Ty::Bool)
+                }
+            }
+            fe::check::FpCmpPred::IsGreaterEqual => {
+                if is_float {
+                    fcmp(func, mir::FcmpPred::Ge)
+                } else {
+                    self.emit(func, frame, mir::InstKind::Icmp { pred: mir::IcmpPred::Sge, lhs: l, rhs: r }, mir::Ty::Bool)
+                }
+            }
+        };
+        self.convert_bool(func, frame, test, mir_ty)
+    }
+
     /// `__builtin_fpclassify(nan, inf, normal, subnormal, zero, x)`: the
     /// category code for `x`, selecting among the five `int` codes. The
     /// categories come from quiet comparisons: NaN is unordered with

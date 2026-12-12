@@ -310,6 +310,17 @@ fn dump_ex(e: &CheckedExpr, sema: &Sema, interner: &Interner) -> String {
             };
             format!("({what} {} :{})", dump_ex(arg, sema, interner), t)
         }
+        CheckedExprKind::FpCmp { op, lhs, rhs } => {
+            let what = match op {
+                crate::check::FpCmpPred::IsUnordered => "isunordered",
+                crate::check::FpCmpPred::IsLessGreater => "islessgreater",
+                crate::check::FpCmpPred::IsLess => "isless",
+                crate::check::FpCmpPred::IsGreater => "isgreater",
+                crate::check::FpCmpPred::IsLessEqual => "islessequal",
+                crate::check::FpCmpPred::IsGreaterEqual => "isgreaterequal",
+            };
+            format!("({what} {} {} :{})", dump_ex(lhs, sema, interner), dump_ex(rhs, sema, interner), t)
+        }
         CheckedExprKind::FpClassify { codes, arg } => {
             let mut parts = vec![dump_ex(arg, sema, interner)];
             parts.extend(codes.iter().map(|code| dump_ex(code, sema, interner)));

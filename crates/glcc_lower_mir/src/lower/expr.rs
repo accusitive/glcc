@@ -282,6 +282,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             fe::check::CheckedExprKind::ObjectSize(types_0_1) => self.iconst(func, int_bits(&mir_ty), if *types_0_1 { -1 } else { 0 }),
             fe::check::CheckedExprKind::ClassifyType(code) => self.iconst(func, int_bits(&mir_ty), i128::from(*code)),
             fe::check::CheckedExprKind::FpClass { op, arg } => self.lower_fp_class(module, func, frame, funcs, externs, globals, op, arg, &mir_ty),
+            fe::check::CheckedExprKind::FpCmp { op, lhs, rhs } => self.lower_fp_cmp(module, func, frame, funcs, externs, globals, op, lhs, rhs, &mir_ty),
             fe::check::CheckedExprKind::FpClassify { codes, arg } => self.lower_fp_classify(module, func, frame, funcs, externs, globals, codes, arg, &mir_ty),
             fe::check::CheckedExprKind::Atomic { op, args } => self.lower_atomic(module, func, frame, funcs, externs, globals, op, args, &expr.ty, &mir_ty),
             fe::check::CheckedExprKind::Ia32 { op, args } => self.lower_ia32(module, func, frame, funcs, externs, globals, op, args, &expr.ty),

@@ -56,7 +56,7 @@ mod sync;
 
 pub use atomic::{AtomicOp, RmwOp};
 pub use builtins::{
-    AltivecOp, BuiltinClass, BuiltinSpec, CheckedKind, ComplexKind, ElementwiseKind, FpConstKind, FpPredicate, Guard, OverflowOp, PrismKind, Proto, ScalarKind, TySpec, VaKind,
+    AltivecOp, BuiltinClass, BuiltinSpec, CheckedKind, ComplexKind, ElementwiseKind, FpCmpPred, FpConstKind, FpPredicate, Guard, OverflowOp, PrismKind, Proto, ScalarKind, TySpec, VaKind,
     builtin_class, builtin_spec,
 };
 pub use ia32::{BlendKind, CmpPred, ComiPred, CvtfTy, Ia32Op, PcmpFlagSel, PsBitOp, PtestKind, SsOp, Vec128BinOp, Vec128PackKind, Vec128ShiftDir, Vec128ShufMode};
@@ -225,6 +225,15 @@ pub enum CheckedExprKind<'a> {
     FpClass {
         op: FpPredicate,
         arg: &'a CheckedExpr<'a>,
+    },
+    /// A two-operand floating-point comparison builtin
+    /// (`__builtin_isunordered`, `__builtin_islessgreater`, ...):
+    /// operands already carry their usual-arithmetic-conversion
+    /// common type.
+    FpCmp {
+        op: FpCmpPred,
+        lhs: &'a CheckedExpr<'a>,
+        rhs: &'a CheckedExpr<'a>,
     },
     /// `__builtin_fpclassify(nan, inf, normal, subnormal, zero, x)`: the
     /// `int` code for `x`'s category, supplied by the caller (the

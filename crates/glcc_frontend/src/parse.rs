@@ -3131,6 +3131,10 @@ impl<'a, 'b> Parser<'a, 'b> {
             CheckedExprKind::FpClass { arg, .. } => {
                 self.check_flow_expr(arg, gotos, scope, fv);
             }
+            CheckedExprKind::FpCmp { lhs, rhs, .. } => {
+                self.check_flow_expr(lhs, gotos, scope, fv);
+                self.check_flow_expr(rhs, gotos, scope, fv);
+            }
             CheckedExprKind::FpClassify { codes, arg } => {
                 for code in codes {
                     self.check_flow_expr(code, gotos, scope, fv);

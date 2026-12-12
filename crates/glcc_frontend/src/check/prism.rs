@@ -619,6 +619,10 @@ impl PrismCheck<'_, '_> {
                 self.walk_expr(count);
             }
             CheckedExprKind::FpClass { arg, .. } => self.walk_expr(arg),
+            CheckedExprKind::FpCmp { lhs, rhs, .. } => {
+                self.walk_expr(lhs);
+                self.walk_expr(rhs);
+            }
             CheckedExprKind::FpClassify { codes, arg } => {
                 for code in codes.iter().copied() {
                     self.walk_expr(code);

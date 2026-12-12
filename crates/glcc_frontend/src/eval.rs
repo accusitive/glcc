@@ -1006,6 +1006,27 @@ fn eval_bitcount_call(func: &CheckedExpr, args: &[CheckedExpr], sema: &Sema, int
     })
 }
 
+/// `__builtin_inf*` / `__builtin_nan*` fold to the canonical
+/// infinity / quiet NaN in the call's result precision (the
+/// `nan(n-char-sequence)` payload is ignored, as in the runtime
+/// lowering). This lets static initializers holding them fold.
+fn eval_fp_const_call(func: &CheckedExpr, ty: &Ty, sema: &Sema, interner: &Interner) -> Option<Value> {
+    let CheckedExprKind::Ident(id) = &func.kind else { return None };
+    let binding = sema.decls.get(id.0 as usize)?;
+    let name = interner.resolve(binding.name?)?;
+    let crate::check::BuiltinClass::FpConst(kind) = builtin_class(name)? else { return None };
+    let nan = matches!(kind, crate::check::FpConstKind::Nan);
+    let fk = float_kind(ty, sema.target.long_double)?;
+    let v = match fk {
+        FloatKind::F16 => FloatValue::F16(if nan { Half::NAN } else { Half::INFINITY }),
+        FloatKind::F32 => FloatValue::F32(if nan { Single::NAN } else { Single::INFINITY }),
+        FloatKind::F64 => FloatValue::F64(if nan { Double::NAN } else { Double::INFINITY }),
+        FloatKind::F80 => FloatValue::F80(if nan { X87DoubleExtended::NAN } else { X87DoubleExtended::INFINITY }),
+        FloatKind::F128 => FloatValue::F128(if nan { Quad::NAN } else { Quad::INFINITY }),
+    };
+    Some(Value::Float(v))
+}
+
 fn eval_const_in(expr: &CheckedExpr, sema: &Sema, interner: &Interner, addr_conds: bool) -> Option<Value> {
     match &expr.kind {
         CheckedExprKind::Int(lit) => {
@@ -1103,6 +1124,32 @@ fn eval_const_in(expr: &CheckedExpr, sema: &Sema, interner: &Interner, addr_cond
             // check time); a complex constant is not a classification.
             Value::Complex(..) => None,
         },
+        CheckedExprKind::FpCmp { op, lhs, rhs } => {
+            let (l, r) = (eval_const(lhs, sema, interner)?, eval_const(rhs, sema, interner)?);
+            let b = match (&l, &r) {
+                (Value::Float(a), Value::Float(b)) => {
+                    let ord = a.to_quad().partial_cmp(&b.to_quad());
+                    match op {
+                        crate::check::FpCmpPred::IsUnordered => a.is_nan() || b.is_nan(),
+                        crate::check::FpCmpPred::IsLessGreater => ord.is_some_and(|o| o != std::cmp::Ordering::Equal),
+                        crate::check::FpCmpPred::IsLess => ord == Some(std::cmp::Ordering::Less),
+                        crate::check::FpCmpPred::IsGreater => ord == Some(std::cmp::Ordering::Greater),
+                        crate::check::FpCmpPred::IsLessEqual => ord.is_some_and(|o| o != std::cmp::Ordering::Greater),
+                        crate::check::FpCmpPred::IsGreaterEqual => ord.is_some_and(|o| o != std::cmp::Ordering::Less),
+                    }
+                }
+                (Value::Int(a), Value::Int(b)) => match op {
+                    crate::check::FpCmpPred::IsUnordered => false,
+                    crate::check::FpCmpPred::IsLessGreater => a != b,
+                    crate::check::FpCmpPred::IsLess => a < b,
+                    crate::check::FpCmpPred::IsGreater => a > b,
+                    crate::check::FpCmpPred::IsLessEqual => a <= b,
+                    crate::check::FpCmpPred::IsGreaterEqual => a >= b,
+                },
+                _ => return None,
+            };
+            Some(Value::Int(i128::from(b)))
+        }
         // The five codes select on the operand's category, so a
         // constant operand folds to the constant code.
         CheckedExprKind::FpClassify { codes, arg } => {
@@ -1165,7 +1212,7 @@ fn eval_const_in(expr: &CheckedExpr, sema: &Sema, interner: &Interner, addr_cond
             Some(Value::Int(swapped as i128))
         }
         CheckedExprKind::ObjectSize(types_0_1) => Some(Value::Int(if *types_0_1 { -1 } else { 0 })),
-        CheckedExprKind::Call { func, args } => eval_bitcount_call(func, args, sema, interner, addr_conds),
+        CheckedExprKind::Call { func, args } => eval_bitcount_call(func, args, sema, interner, addr_conds).or_else(|| eval_fp_const_call(func, &expr.ty, sema, interner)),
         CheckedExprKind::Clz { ctz, arg, fallback } => {
             let (v, width) = eval_const_in(arg, sema, interner, addr_conds).and_then(|v| unsigned_width(arg, sema, &v))?;
             let folded = if *ctz {

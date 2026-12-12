@@ -1616,6 +1616,11 @@ fn remap_expr_ident<'a>(expr: &CheckedExpr<'a>, arena: &'a bumpalo::Bump, inits:
             op: *op,
             arg: arena.alloc(remap_expr_ident(arg, arena, inits, map)),
         },
+        CheckedExprKind::FpCmp { op, lhs, rhs } => CheckedExprKind::FpCmp {
+            op: *op,
+            lhs: arena.alloc(remap_expr_ident(lhs, arena, inits, map)),
+            rhs: arena.alloc(remap_expr_ident(rhs, arena, inits, map)),
+        },
         CheckedExprKind::FpClassify { codes, arg } => CheckedExprKind::FpClassify {
             codes: core::array::from_fn(|i| &*arena.alloc(remap_expr_ident(codes[i], arena, inits, map))),
             arg: arena.alloc(remap_expr_ident(arg, arena, inits, map)),
