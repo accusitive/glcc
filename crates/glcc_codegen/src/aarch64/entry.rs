@@ -234,12 +234,34 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         for (k, vr) in tail_gp.iter() {
             spill_save_area(sel, save_slot, (*k * 8) as i64, *vr, false);
         }
-        // FP registers spill only when the body consumes FP varargs
-        // (GCC's rule): an unconditional spill traps in kernel
-        // printk-family calls made before FP is enabled.
-        let needs_fp_spill = mir.insts.iter().any(|inst| {
-            matches!(inst.kind, glcc_mir::InstKind::VaArg { .. }) && matches!(inst.result.map(|r| &mir.values[r].ty), Some(Ty::Float(_)))
-        });
+        // FP registers spill when the body consumes FP varargs, or
+        // when the va_list escapes (passed to a callee, stored, or
+        // copied): the consumer reads FP arguments from this frame's
+        // save area (sqlite3_str_appendf forwarding to vappendf).
+        // An unconditional spill traps in kernel printk-family calls
+        // made before FP is enabled.
+        let mut ap_vals: Vec<Value> = Vec::new();
+        let mut needs_fp_spill = false;
+        for inst in &mir.insts {
+            match &inst.kind {
+                glcc_mir::InstKind::VaStart { ap } => ap_vals.push(*ap),
+                glcc_mir::InstKind::VaArg { ap } => {
+                    ap_vals.push(*ap);
+                    if matches!(inst.result.map(|r| &mir.values[r].ty), Some(Ty::Float(_))) {
+                        needs_fp_spill = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !needs_fp_spill && !ap_vals.is_empty() {
+            needs_fp_spill = mir.insts.iter().any(|inst| match &inst.kind {
+                glcc_mir::InstKind::Call { args, .. } | glcc_mir::InstKind::CallExtern { args, .. } | glcc_mir::InstKind::CallIndirect { args, .. } => args.iter().any(|a| ap_vals.contains(a)),
+                glcc_mir::InstKind::VaCopy { src, .. } => ap_vals.contains(src),
+                glcc_mir::InstKind::Store { val, .. } => ap_vals.contains(val),
+                _ => false,
+            });
+        }
         if needs_fp_spill {
             for (at, vr) in fp_save.iter() {
                 spill_save_area(sel, save_slot, 64 + *at, *vr, true);

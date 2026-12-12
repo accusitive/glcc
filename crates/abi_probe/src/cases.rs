@@ -284,6 +284,25 @@ pub fn cases() -> Vec<Case> {
             xfail: &[],
         },
         Case {
+            name: "v_forward",
+            // Regression: a variadic whose va_list is forwarded to a
+            // helper (sqlite3_str_appendf -> vappendf) must spill the
+            // FP argument registers into its save area even though
+            // its own body never va_args a float; the helper reads
+            // them from there. Without the spill aarch64 forwarded
+            // doubles read as garbage (sqlite intck2 hang).
+            module_src: "typedef __builtin_va_list va_list;\nstatic double inner(int n, va_list ap) {\ndouble d = __builtin_va_arg(ap, double);\nint i = __builtin_va_arg(ap, int);\ndouble e = __builtin_va_arg(ap, double);\n(void)n;\nreturn d + i + e;}\ndouble fwd(int n, ...) {\nva_list ap; __builtin_va_start(ap, n);\ndouble r = inner(n, ap);\n__builtin_va_end(ap);\nreturn r;}\n",
+            harness_src: "#include <stdio.h>\ndouble fwd(int, ...);\nint main(){printf(\"%f\\n\", fwd(0, 1.5, 7, 2.5)); return 0;}\n",
+            expected_stdout: "11.000000\n",
+            needs_glccrt: false,
+            // Not Riscv64: the Cranelift RISC-V va_arg walk folds in
+            // the caller's spill layout, so a va_list read in a
+            // non-variadic helper panics there (documented in
+            // glcc_lower_cl varargs).
+            machines: &[Machine::X86_64, Machine::Aarch64],
+            xfail: &[],
+        },
+        Case {
             name: "switch",
             module_src: "int f(int x){switch(x){case 1: return 10; case 2: case 3: return 20; default: return 30;}}\nint fall(int x){int s = 0; switch(x){case 1: s += 1; case 2: s += 10; default: s += 100;} return s;}\n",
             harness_src: "#include <stdio.h>\nint f(int);\nint fall(int);\nint main(){printf(\"%d %d %d %d %d\\n\", f(1), f(3), f(9), fall(1), fall(2)); return 0;}\n",
