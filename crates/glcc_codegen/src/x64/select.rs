@@ -1380,10 +1380,38 @@ fn atomic_rmw(sel: &mut FuncSel, mir: &Function, inst: Inst, op: glcc_mir::Atomi
 }
 
 fn reg_by_name_generic(name: &str, reginfo: &crate::isa::RegInfo) -> crate::machine::PReg {
+    // Kernel headers spell registers AT&T-style (`%rax`, sometimes
+    // subregisters like `%eax`/`%al`): canonicalize to the 64-bit
+    // REGINFO spelling before lookup.
+    let canon = |raw: &str| -> String {
+        let n = raw.trim_start_matches('%');
+        let sub = match n {
+            "eax" | "ax" | "al" => Some("rax"),
+            "ecx" | "cx" | "cl" => Some("rcx"),
+            "edx" | "dx" | "dl" => Some("rdx"),
+            "ebx" | "bx" | "bl" => Some("rbx"),
+            "esp" | "sp" => Some("rsp"),
+            "ebp" | "bp" => Some("rbp"),
+            "esi" | "si" | "sil" => Some("rsi"),
+            "edi" | "di" | "dil" => Some("rdi"),
+            _ => None,
+        };
+        if let Some(c) = sub {
+            return c.to_string();
+        }
+        if let Some(digits) = n.strip_prefix('r')
+            && let Some(num) = digits.strip_suffix(['d', 'w', 'b'])
+            && num.parse::<u32>().is_ok_and(|v| (8..16).contains(&v))
+        {
+            return format!("r{num}");
+        }
+        n.to_string()
+    };
+    let want = canon(name);
     reginfo
         .pregs
         .iter()
-        .find(|info| info.name == name)
+        .find(|info| info.name == want)
         .map(|info| info.preg)
         .unwrap_or_else(|| panic!("glcc native backend: register variable `{name}` is not a known register on this target"))
 }

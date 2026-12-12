@@ -40,7 +40,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             );
         }
         if let fe::check::CheckedExprKind::Ident(id) = &lhs.kind
-            && let Some(reg) = self.register_var_name(*id)
+            && let Some(reg) = self.register_var_slotless(frame, *id)
         {
             let rhs_val = self.expr_value(module, func, frame, funcs, externs, globals, rhs);
             let narrowed = self.convert(func, frame, rhs_val, &rhs.ty, &lhs.ty);
@@ -77,7 +77,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         // unit and evaluate to the stored (width-clamped)
         // value.
         if let fe::check::CheckedExprKind::Ident(id) = &lhs.kind
-            && let Some(reg) = self.register_var_name(*id)
+            && let Some(reg) = self.register_var_slotless(frame, *id)
         {
             let mir_ty = lower_ty(&expr.ty, self.sema, self.interner);
             let rhs_val = self.expr_value(module, func, frame, funcs, externs, globals, rhs);

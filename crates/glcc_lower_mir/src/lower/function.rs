@@ -403,8 +403,31 @@ fn riscv_reg_name_valid(name: &str) -> bool {
         let mut operands = Vec::with_capacity(asm.outputs.len() + asm.inputs.len());
         let mut conversion: Vec<(fe::parse::Ty, Option<fe::parse::Ty>)> = Vec::with_capacity(asm.outputs.len());
         let mut bitfield_outs: Vec<BitfieldOut> = Vec::new();
+        // Slotless (file-scope) register variables have no place for
+        // the backends to store through: their outputs round-trip
+        // through a temp, loaded from the register for `+` operands
+        // and written back after the block.
+        let mut reg_outs: Vec<(mir::Value, String, mir::Ty)> = Vec::new();
         for output in asm.outputs {
-            let (addr, _) = self.place(module, func, frame, funcs, externs, globals, &output.expr);
+            let slotless_reg = match &output.expr.kind {
+                fe::check::CheckedExprKind::Ident(id) => self.register_var_slotless(frame, *id),
+                _ => None,
+            };
+            let addr = if let Some(reg) = slotless_reg {
+                let ty = lower_ty(&output.expr.ty, self.sema, self.interner);
+                if ty.is_aggregate() {
+                    panic!("register variable `{reg}` of aggregate type is not supported");
+                }
+                let temp = self.alloca(func, frame, ty.clone());
+                if output.constraint.contains('+') {
+                    let cur = self.emit(func, frame, mir::InstKind::ReadRegister { reg: reg.clone() }, ty.clone());
+                    self.store(func, frame, temp, cur, false);
+                }
+                reg_outs.push((temp, reg, ty));
+                temp
+            } else {
+                self.place(module, func, frame, funcs, externs, globals, &output.expr).0
+            };
             let name = output.name.and_then(|sym| self.interner.resolve(sym)).map(str::to_string);
             let bitfield = match &output.expr.kind {
                 fe::check::CheckedExprKind::Member {
@@ -558,6 +581,10 @@ fn riscv_reg_name_valid(name: &str) -> bool {
             let unit_mir = lower_ty(&out.decl_ty, self.sema, self.interner);
             let value = self.load(func, frame, out.temp, unit_mir, false);
             self.bitfield_store(func, frame, out.addr, &out.decl_ty, value, out.bit, out.width, out.volatile);
+        }
+        for (temp, reg, ty) in reg_outs {
+            let value = self.load(func, frame, temp, ty, false);
+            self.emit_unit(func, frame, mir::InstKind::WriteRegister { reg, val: value });
         }
         if let Some(selector) = selector {
             // The wrapper returns 0 when the template fell through and
@@ -1318,7 +1345,7 @@ fn riscv_reg_name_valid(name: &str) -> bool {
             .register_vars
             .get(&id)
             .and_then(|reg| self.interner.resolve(*reg))
-            .map(|s| s.to_string())
+            .map(|s| s.trim_start_matches('%').to_string())
     }
 
     pub(crate) fn place_of_var(&self, func: &mut mir::Function, frame: &mut Frame, globals: &HashMap<fe::sema::DeclId, mir::Global>, id: fe::sema::DeclId) -> mir::Value {

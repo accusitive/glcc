@@ -29,6 +29,29 @@ impl<'m> Body<'m> {
         builder.ins().extractlane(v, lane)
     }
 
+    pub(super) fn emit_shuffle_vector(&mut self, builder: &mut FunctionBuilder, lhs: mir::Value, rhs: mir::Value, lanes: &[u8], result_ty: &Option<mir::Ty>) -> ClifValue {
+        // LoopVec emits shufflevector for constant building and
+        // horizontal reductions, with lane counts that need not
+        // match either operand (widening/narrowing forms), which
+        // `shuffle` cannot type. Compose from extractlane into an
+        // insertlane chain over a zero vector instead.
+        let ty = result_clif(result_ty);
+        let a = self.operand(builder, lhs);
+        let b = self.operand(builder, rhs);
+        let a_lanes = builder.func.dfg.value_type(a).lane_count();
+        let mut result = self.sssea_vconst(builder, ty, &vec![0; ty.bytes() as usize]);
+        for (i, lane) in lanes.iter().enumerate() {
+            let (src, src_lane) = if (*lane as u32) < a_lanes {
+                (a, *lane)
+            } else {
+                (b, *lane - a_lanes as u8)
+            };
+            let scalar = builder.ins().extractlane(src, src_lane);
+            result = builder.ins().insertlane(result, scalar, i as u8);
+        }
+        result
+    }
+
     /// One SSSE3 instruction over 128-bit vectors. Cranelift has
     /// direct forms for the pairwise add, `pmaddubsw`, `pmulhrsw`,
     /// `pshufb`, and absolute value; pairwise subtract, per-lane

@@ -208,9 +208,9 @@ impl<'m> Body<'m> {
             // The coroutine pass rewrites every `await` to a poll loop
             // before Clif lowering; one here means the pass was skipped.
             mir::InstKind::Await { .. } => panic!("`await` instruction survived coroutine lowering"),
+            mir::InstKind::ShuffleVector { lhs, rhs, lanes } => Some(self.emit_shuffle_vector(builder, lhs, rhs, lanes.as_slice(), &result_ty)),
             // prism shader operations: only the prism backend consumes
             // them, so the CPU backends never see one.
-            mir::InstKind::ShuffleVector { .. } => panic!("`shufflevector` reached the CPU backend"),
             mir::InstKind::SampleImage { .. } => panic!("`sampleimage` reached the CPU backend"),
             mir::InstKind::Min { .. } | mir::InstKind::Max { .. } => panic!("prism `min`/`max` reached the CPU backend"),
             mir::InstKind::VaStart { ap } => {

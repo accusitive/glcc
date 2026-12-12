@@ -4165,6 +4165,18 @@ fn local_register_variable_pins_asm_operand() {
 }
 
 #[test]
+fn file_scope_register_variable_asm_output_roundtrips() {
+    // `register unsigned long sp asm("rsp")` at file scope is
+    // slotless; used as a "+r" asm output (the x86 kernel's
+    // ASM_CALL_CONSTRAINT) it must round-trip through a temp with
+    // ReadRegister/WriteRegister, not panic in place_of_var.
+    let (module, _) = lower_with_asm("register unsigned long sp asm(\"rsp\"); int main(){ asm(\"\" : \"+r\"(sp)); return 0;}");
+    let main = module.funcs.iter().find(|f| f.name == "main").expect("main");
+    assert!(main.insts.iter().any(|inst| matches!(inst.kind, mir::InstKind::ReadRegister { .. })));
+    assert!(main.insts.iter().any(|inst| matches!(inst.kind, mir::InstKind::WriteRegister { .. })));
+}
+
+#[test]
 fn asm_immediate_operands_fold_constants() {
     // `"i"` takes any integer constant expression, not just a
     // literal: `-5` must reach the wrapper as a constant.

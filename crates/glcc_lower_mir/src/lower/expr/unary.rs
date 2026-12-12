@@ -18,7 +18,7 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         use fe::parse::UnaryOp::*;
         if matches!(op, PreInc | PreDec | PostInc | PostDec) {
             if let fe::check::CheckedExprKind::Ident(id) = &inner.kind
-                && let Some(reg) = self.register_var_name(*id)
+                && let Some(reg) = self.register_var_slotless(frame, *id)
             {
                 let inner_ty = lower_ty(&inner.ty, self.sema, self.interner);
                 let cur = self.emit(func, frame, mir::InstKind::ReadRegister { reg: reg.clone() }, inner_ty.clone());
