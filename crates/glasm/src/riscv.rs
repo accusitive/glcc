@@ -2117,7 +2117,7 @@ fn compress_load(enc: &mut Enc, rd: u8, base: u8, disp: i64, funct3: u32) {
                 && disp < 256
             {
                 let u = disp as u32;
-                let field = (((u >> 3) & 7) << 10) | (((u >> 6) & 3) << 6);
+                let field = (((u >> 3) & 7) << 10) | (((u >> 6) & 3) << 5);
                 replace_with_compressed(enc, enc_cl(3, rdp, field, rs1p));
             }
         }
@@ -2231,7 +2231,7 @@ fn compress_store(enc: &mut Enc, rs2: u8, base: u8, disp: i64, funct3: u32) {
                 && disp < 256
             {
                 let u = disp as u32;
-                let field = (((u >> 3) & 7) << 10) | (((u >> 6) & 3) << 6);
+                let field = (((u >> 3) & 7) << 10) | (((u >> 6) & 3) << 5);
                 replace_with_compressed(enc, enc_cs(7, rsp, field, rs1p));
             }
         }
