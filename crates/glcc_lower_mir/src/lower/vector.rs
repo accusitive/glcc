@@ -320,6 +320,25 @@ impl<'s, 'i> Lowerer<'s, 'i> {
             let y = self.expr_value(module, func, frame, funcs, externs, globals, rhs);
             (self.vector_splat(func, frame, scalar, &shape), y)
         };
+        self.vector_binary_values(func, frame, op, x, y, &shape, mir_ty, comparison)
+    }
+
+    /// Vector binary operation on already-evaluated operands (`x`
+    /// and `y` both carry the vector shape, scalars already
+    /// splatted): the tail of `vector_binary`, shared with compound
+    /// assignment, whose operands arrive as values.
+    pub(crate) fn vector_binary_values(
+        &self,
+        func: &mut mir::Function,
+        frame: &mut Frame,
+        op: fe::parse::BinaryOp,
+        x: mir::Value,
+        y: mir::Value,
+        shape: &VecShape,
+        mir_ty: &mir::Ty,
+        comparison: bool,
+    ) -> mir::Value {
+        use fe::parse::BinaryOp::*;
         if !shape.first_class {
             return self.vec_image_binary(func, frame, op, x, y, &shape, mir_ty, comparison);
         }

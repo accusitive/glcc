@@ -261,6 +261,15 @@ impl<'s, 'i> Lowerer<'s, 'i> {
         if is_complex(op_ty) {
             return self.complex_binop(func, frame, &bin_op, x, y, op_ty);
         }
+        if fe::check::is_vector(op_ty) {
+            // Both operands already carry the vector type (the
+            // caller converted them): share the vector binary tail
+            // so float lanes take FAdd & kin and bit-punned images
+            // expand per lane, instead of integer ops on the image.
+            let shape = self.vector_shape(op_ty);
+            let result_ty = lower_ty(op_ty, self.sema, self.interner);
+            return self.vector_binary_values(func, frame, bin_op, x, y, &shape, &result_ty, false);
+        }
         let kind = match (bin_op, lower_ty(op_ty, self.sema, self.interner)) {
             (Add, mir::Ty::Float(_)) => mir::InstKind::FAdd(x, y),
             (Sub, mir::Ty::Float(_)) => mir::InstKind::FSub(x, y),

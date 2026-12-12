@@ -74,7 +74,13 @@ pub(crate) fn atomic_load_value(builder: &mut FunctionBuilder, ty: Type, addr: C
         let raw = builder.ins().atomic_load(int_ty, MemFlagsData::new(), addr);
         if int_ty == ty { raw } else { builder.ins().bitcast(ty, MemFlagsData::new(), raw) }
     } else {
-        builder.ins().atomic_load(ty, MemFlagsData::new(), addr)
+        // 16-byte scalars (F80/F128 carriers, I128) and vectors have
+        // no atomic_load lowering (the verifier rejects them), so
+        // load plainly between fences, like `volatile_load`.
+        builder.ins().fence();
+        let value = builder.ins().load(ty, MemFlagsData::new(), addr, Offset32::new(0));
+        builder.ins().fence();
+        value
     }
 }
 
@@ -84,7 +90,9 @@ pub(crate) fn atomic_store_value(builder: &mut FunctionBuilder, ty: Type, val: C
         let raw = if int_ty == ty { val } else { builder.ins().bitcast(int_ty, MemFlagsData::new(), val) };
         builder.ins().atomic_store(MemFlagsData::new(), raw, addr);
     } else {
-        builder.ins().atomic_store(MemFlagsData::new(), val, addr);
+        builder.ins().fence();
+        builder.ins().store(MemFlagsData::new(), val, addr, Offset32::new(0));
+        builder.ins().fence();
     }
 }
 

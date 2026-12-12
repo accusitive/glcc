@@ -18,6 +18,28 @@ impl<'m> Body<'m> {
     pub(super) fn emit_splat(&mut self, builder: &mut FunctionBuilder, a: mir::Value, result_ty: &Option<mir::Ty>) -> ClifValue {
         let scalar = self.operand(builder, a);
         let ty = result_clif(result_ty);
+        // The MIR scalar can be wider than the lane (an `int`
+        // constant splatted into an `i16x8`): `splat` requires the
+        // exact lane type, so narrow/widen first.
+        let lane = ty.lane_type();
+        let got = builder.func.dfg.value_type(scalar);
+        let scalar = if got == lane {
+            scalar
+        } else if got.is_int() && lane.is_int() {
+            if got.bytes() > lane.bytes() {
+                builder.ins().ireduce(lane, scalar)
+            } else {
+                builder.ins().uextend(lane, scalar)
+            }
+        } else if got.is_float() && lane.is_float() {
+            if got.bytes() > lane.bytes() {
+                builder.ins().fdemote(lane, scalar)
+            } else {
+                builder.ins().fpromote(lane, scalar)
+            }
+        } else {
+            scalar
+        };
         builder.ins().splat(ty, scalar)
     }
 
