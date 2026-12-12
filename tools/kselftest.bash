@@ -175,6 +175,25 @@ done
 ntests=$(wc -l <"$work/kselftest-list.txt")
 echo "running $ntests test binaries"
 
+# pidfd_test's child threads exec /bin/sleep; the initramfs has no
+# userland beyond the test binaries, so pack a static sleep there.
+case " $targets " in
+*" pidfd "*)
+    cat >"$work/sleep.c" <<'EOF'
+#include <time.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+  long sec = argc > 1 ? atol(argv[1]) : 0;
+  struct timespec req = {sec, 0}, rem;
+  while (nanosleep(&req, &rem) != 0) req = rem;
+  return 0;
+}
+EOF
+    "${cross}gcc" -static -O2 -o "$work/sleep" "$work/sleep.c" || exit 1
+    pack_args+=("$work/sleep:bin/sleep:755")
+    ;;
+esac
+
 echo "== runner + initramfs"
 GLCC_CC=${cross}gcc "$glcc" --target="$target" -fbackend=native -fintegrated-as \
     -nostdlib -static -Os -fmin-function-alignment=4 "$repo/tests/kselftest/runner.c" -o "$work/init" || exit 1
