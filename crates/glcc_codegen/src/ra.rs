@@ -662,33 +662,19 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     }
 }
 
-/// Pick scratch registers for spill reloads. Non-allocatable registers
-/// are preferred; if more are needed, allocatable GPRs are borrowed and
-/// their previous values saved in the spare spill slots (the second
-/// element is that slot). `used` lists registers the instruction itself
-/// pins or clobbers.
+/// Pick scratch registers for spill reloads. Allocatable GPRs are
+/// borrowed first with their previous values saved in the spare
+/// spill slots (the second element is that slot): fixed encoder
+/// scratches can be clobbered by the following instruction's own
+/// expansion, and the hardwired zero register silently discards
+/// reloads. Fixed scratches are only a fallback (excluding the
+/// zero, link, global-pointer, and thread registers). `used`
+/// lists registers the instruction itself pins or clobbers.
 fn scratch_registers(reginfo: &crate::isa::RegInfo, used: &[PReg], count: usize, spare_base: u32, spare_count: u32) -> Vec<(PReg, Option<u32>)> {
     let mut out: Vec<(PReg, Option<u32>)> = Vec::new();
     fn claim(out: &mut Vec<(PReg, Option<u32>)>, used: &[PReg], preg: PReg, save: Option<u32>) {
         if !used.contains(&preg) && !out.iter().any(|(p, _)| *p == preg) {
             out.push((preg, save));
-        }
-    }
-    let mut fixed: Vec<PReg> = reginfo
-        .pregs
-        .iter()
-        .filter(|p| p.preg.class == crate::machine::RegClass::Gpr && !p.allocatable && p.preg != reginfo.stack_ptr && p.preg != reginfo.frame_ptr)
-        .map(|p| p.preg)
-        .collect();
-    if let Some(scratch) = reginfo.scratch[crate::machine::RegClass::Gpr as usize]
-        && let Some(pos) = fixed.iter().position(|p| *p == scratch)
-    {
-        fixed.swap(0, pos);
-    }
-    for preg in fixed {
-        claim(&mut out, used, preg, None);
-        if out.len() >= count {
-            return out;
         }
     }
     let mut spare = 0u32;
@@ -707,7 +693,24 @@ fn scratch_registers(reginfo: &crate::isa::RegInfo, used: &[PReg], count: usize,
             spare += 1;
         }
         if out.len() >= count {
-            break;
+            return out;
+        }
+    }
+    let mut fixed: Vec<PReg> = reginfo
+        .pregs
+        .iter()
+        .filter(|p| p.preg.class == crate::machine::RegClass::Gpr && !p.allocatable && p.preg != reginfo.stack_ptr && p.preg != reginfo.frame_ptr && p.preg.hw != 0 && p.preg.hw != 1 && p.preg.hw != 3 && p.preg.hw != 4)
+        .map(|p| p.preg)
+        .collect();
+    if let Some(scratch) = reginfo.scratch[crate::machine::RegClass::Gpr as usize]
+        && let Some(pos) = fixed.iter().position(|p| *p == scratch)
+    {
+        fixed.swap(0, pos);
+    }
+    for preg in fixed {
+        claim(&mut out, used, preg, None);
+        if out.len() >= count {
+            return out;
         }
     }
     out
