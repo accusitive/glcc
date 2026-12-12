@@ -499,7 +499,12 @@ fn riscv_reg_name_valid(name: &str) -> bool {
         for (i, input) in asm.inputs.iter().enumerate() {
             let name = input.name.and_then(|sym| self.interner.resolve(sym)).map(str::to_string);
             let mir_ty = lower_ty(&input.expr.ty, self.sema, self.interner);
-            let aggregate = mir_ty.is_aggregate();
+            // An array input decays to a pointer value (`"0"(buf1)`
+            // tied to a `long *` output): it shares the output's
+            // register like a scalar pointer, not the aggregate
+            // copy-into-memory-output path structs take.
+            let is_array = matches!(input.expr.ty.unqualified(), fe::parse::Ty::Array { .. });
+            let aggregate = mir_ty.is_aggregate() && !is_array;
             let memory = fe::check::memory_only_constraint(&input.constraint, self.sema.target.arch);
             let value = match input.tie() {
                 Some(n) if aggregate => {
@@ -540,7 +545,7 @@ fn riscv_reg_name_valid(name: &str) -> bool {
             };
             // An aggregate in a register constraint crosses as its
             // address, like an array operand in GCC.
-            let ty = if aggregate && !memory { mir::Ty::ptr(mir::Ty::Void) } else { mir_ty };
+            let ty = if (aggregate && !memory) || is_array { mir::Ty::ptr(mir::Ty::Void) } else { mir_ty };
             // A local `register ... asm("reg")` variable used in a
             // register operand must be pinned to that register. The
             // kernel's uaccess wrapper picks its ABI registers this
