@@ -13,6 +13,21 @@ use super::tables::{Op, op_id};
 /// (one parallel move set), copy stack parameters home, and — for
 /// variadic definitions — spill a0-a7 into the save area at
 /// FP+16..FP+80 that `va_start` cursors walk.
+/// Number of leading GP-register chunks for a boundary aggregate
+/// (first chunks in registers, the rest on the stack), when the
+/// aggregate does not fit in the remaining GP registers.
+fn split_reg_chunks(gp: usize, ty: &glcc_mir::Ty) -> Option<usize> {
+    if !matches!(ty, Ty::Struct { .. }) || ty.size_bytes() > 16 || gp >= regs::ARG_REGS.len() {
+        return None;
+    }
+    let chunks = ty.size_bytes().div_ceil(8).max(1) as usize;
+    if gp + chunks > regs::ARG_REGS.len() {
+        Some(regs::ARG_REGS.len() - gp)
+    } else {
+        None
+    }
+}
+
 pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     let base = sel.isa.abi().incoming_stack_base();
     // Memory-class returns take the hidden out-pointer in a0, which
@@ -28,17 +43,27 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         sel.sret_loc = Some(vr);
     }
     // Pre-pass: stack offsets in signature order.
-    let mut stack_params: Vec<(Value, glcc_mir::Ty, i64)> = Vec::new();
+    // (param, type, stack offset, byte offset within the value, byte length)
+    let mut stack_params: Vec<(Value, glcc_mir::Ty, i64, i64, u64)> = Vec::new();
     let (mut gp, mut fp) = (gp_init, 0usize);
     let (gp_init_saved, fp_init_saved) = (gp, fp);
     let mut stack_off = 0i64;
     for &p in mir.blocks[mir.entry].params.iter() {
         let ty = mir.values[p].ty.clone();
+        if let Some(reg_chunks) = split_reg_chunks(gp, &ty) {
+            let align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64;
+            stack_off = (stack_off + align - 1) / align * align;
+            let tail = ty.size_bytes() - (reg_chunks as u64) * 8;
+            stack_params.push((p, ty.clone(), stack_off, (reg_chunks as i64) * 8, tail));
+            stack_off += tail.next_multiple_of(8) as i64;
+            gp = regs::ARG_REGS.len();
+            continue;
+        }
         match sel.isa.abi().param_loc(gp, fp, &ty) {
             ParamLoc::Stack => {
                 let align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64;
                 stack_off = (stack_off + align - 1) / align * align;
-                stack_params.push((p, ty.clone(), stack_off));
+                stack_params.push((p, ty.clone(), stack_off, 0, ty.size_bytes()));
                 stack_off += ty.size_bytes().next_multiple_of(8) as i64;
             }
             ParamLoc::Reg(preg) => match preg.class {
@@ -63,6 +88,22 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     let mut gp_named = gp; // slots consumed incl. the sret slot
     for &p in mir.blocks[mir.entry].params.iter() {
         let ty = mir.values[p].ty.clone();
+        if let Some(reg_chunks) = split_reg_chunks(gp, &ty) {
+            let slot = sel.slot(ty.size_bytes().next_multiple_of(8).max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u32);
+            sel.set_slot(p, slot);
+            for i in 0..reg_chunks {
+                let pv = sel.alloc_vreg_class(crate::machine::RegClass::Gpr);
+                sel.emit(MInst::new(
+                    OpId::MOVE,
+                    Width::W64,
+                    smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Reg(Reg::P(regs::ARG_REGS[gp]))],
+                ));
+                piece_stores.push((pv, slot, (i as u64) * 8));
+                gp += 1;
+            }
+            gp_named = gp;
+            continue;
+        }
         match sel.isa.abi().param_loc(gp, fp, &ty) {
             ParamLoc::Reg(preg) => {
                 let vr = sel.value_vreg(mir, p);
@@ -132,7 +173,7 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         };
         sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Mem(dst)]));
     }
-    for (p, ty, off) in stack_params {
+    for (p, ty, off, byte_off, byte_len) in stack_params {
         if ty.is_aggregate() {
             let slot = sel.slot(ty.size_bytes().max(1) as u32, glcc_mir::ty::ty_align(&ty).max(1) as u32);
             sel.set_slot(p, slot);
@@ -140,17 +181,17 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
                 base: Some(Reg::P(PReg::gpr(regs::FP))),
                 index: None,
                 scale: 0,
-                disp: base + off,
+                disp: base + off + byte_off,
                 sym: None,
             };
             let dst = crate::machine::MemOperand {
                 base: Some(Reg::FI(slot)),
                 index: None,
                 scale: 0,
-                disp: 0,
+                disp: byte_off,
                 sym: None,
             };
-            copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
+            copy_bytes(sel, &dst, &src, byte_len, glcc_mir::ty::ty_align(&ty).max(1).max(8) as u64);
         } else {
             let vr = sel.value_vreg(mir, p);
             let is_float = matches!(ty, Ty::Float(_));
@@ -183,6 +224,10 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         let mut f = 0usize;
         for &p in mir.blocks[mir.entry].params.iter() {
             let ty = mir.values[p].ty.clone();
+            if split_reg_chunks(g, &ty).is_some() {
+                g = regs::ARG_REGS.len();
+                continue;
+            }
             match sel.isa.abi().param_loc(g, f, &ty) {
                 ParamLoc::Reg(preg) => {
                     if preg.class == crate::machine::RegClass::Gpr {

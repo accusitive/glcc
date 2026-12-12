@@ -77,7 +77,8 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
     let mut fp = 0usize;
     let mut reg_args: smallvec::SmallVec<[PReg; 8]> = smallvec::SmallVec::new();
     reg_args.extend(target_preg);
-    let mut stack: Vec<(Value, i64, glcc_mir::Ty)> = Vec::new();
+    // (value, stack slot, type, byte offset within the value, byte length)
+    let mut stack: Vec<(Value, i64, glcc_mir::Ty, i64, u64)> = Vec::new();
     let mut stack_off = 0i64;
     let mut sret_slot: Option<u32> = None;
     if let Some(res) = result
@@ -126,6 +127,49 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             gp += 1;
             ops.push(Operand::Reg(Reg::V(tmp)));
             continue;
+        }
+        if variadic_fp {
+            // GP register save area is full: overflow to the stack
+            // like any other stack-passed argument (never to an FP
+            // register; the callee reads variadic FP from GP slots).
+            let align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64;
+            stack_off = (stack_off + align - 1) / align * align;
+            let slot = stack_off;
+            stack_off += ty.size_bytes().next_multiple_of(8) as i64;
+            stack.push((*arg, slot, ty.clone(), 0, ty.size_bytes()));
+            continue;
+        }
+        // Boundary aggregate: first chunks in the remaining GP
+        // registers, the rest on the stack (psABI split rule).
+        if matches!(ty, Ty::Struct { .. }) && ty.size_bytes() <= 16 && gp < regs::ARG_REGS.len() {
+            let chunks = ty.size_bytes().div_ceil(8).max(1) as usize;
+            if gp + chunks > regs::ARG_REGS.len() {
+                let reg_chunks = regs::ARG_REGS.len() - gp;
+                let addr = sel.mem_of(mir, *arg);
+                for i in 0..reg_chunks {
+                    let tmp = sel.alloc_vreg_class(crate::machine::RegClass::Gpr);
+                    sel.emit(MInst::new(
+                        op_id(Op::Load),
+                        Width::W64,
+                        smallvec::smallvec![
+                            Operand::Reg(Reg::V(tmp)),
+                            Operand::Mem(crate::machine::MemOperand { disp: addr.disp + (i as i64) * 8, ..addr.clone() }),
+                        ],
+                    ));
+                    let preg = regs::ARG_REGS[gp + i];
+                    // Pinned chunks are already in place: they do not
+                    // join call_args (RA argmoves cover unpinned args).
+                    ops.push(Operand::FixedReg(Reg::V(tmp), preg));
+                }
+                gp = regs::ARG_REGS.len();
+                let align = glcc_mir::ty::ty_align(&ty).max(1).max(8) as i64;
+                stack_off = (stack_off + align - 1) / align * align;
+                let slot = stack_off;
+                let tail = ty.size_bytes() - (reg_chunks as u64) * 8;
+                stack_off += tail.next_multiple_of(8) as i64;
+                stack.push((*arg, slot, ty.clone(), (reg_chunks as i64) * 8, tail));
+                continue;
+            }
         }
         match sel.isa.abi().param_loc(gp, fp, &ty) {
             ParamLoc::Reg(preg) => {
@@ -204,7 +248,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 stack_off = (stack_off + align - 1) / align * align;
                 let slot = stack_off;
                 stack_off += ty.size_bytes().next_multiple_of(8) as i64;
-                stack.push((*arg, slot, ty.clone()));
+                stack.push((*arg, slot, ty.clone(), 0, ty.size_bytes()));
             }
         }
     }
@@ -218,9 +262,10 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
         for inst in pre {
             sel.emit(inst);
         }
-        for (arg, off, ty) in stack.iter() {
+        for (arg, off, ty, byte_off, byte_len) in stack.iter() {
             if ty.is_aggregate() {
-                let src = sel.mem_of(mir, *arg);
+                let mut src = sel.mem_of(mir, *arg);
+                src.disp += *byte_off;
                 let dst = crate::machine::MemOperand {
                     base: Some(Reg::P(sp)),
                     index: None,
@@ -228,7 +273,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                     disp: *off,
                     sym: None,
                 };
-                copy_bytes(sel, &dst, &src, ty.size_bytes(), glcc_mir::ty::ty_align(ty).max(1).max(8) as u64);
+                copy_bytes(sel, &dst, &src, *byte_len, glcc_mir::ty::ty_align(ty).max(1).max(8) as u64);
                 continue;
             }
             let v = sel.value_vreg(mir, *arg);

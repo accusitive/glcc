@@ -134,6 +134,9 @@ fn va_arg_aggregate(sel: &mut FuncSel, mir: &Function, inst: Inst, ap: Value, ty
     // members are last-piece only in our model (GP chunks), so a
     // plain load/store per chunk matches the call hook verbatim.
     let chunks = size.div_ceil(8).max(1);
+    // Boundary aggregates are split by the caller (first chunks in
+    // GP registers, the rest on the stack), so sequential slot
+    // reads through the contiguous save area + stack match.
     for i in 0..chunks {
         let tmp = sel.alloc_vreg();
         va_next_slot(sel, mir, ap, tmp, Width::W64, false);
