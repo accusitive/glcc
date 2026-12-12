@@ -69,10 +69,13 @@ declare -A SUITE=(
     [vDSO]="vdso_test_gettimeofday vdso_test_getcpu vdso_test_abi vdso_test_clock_getres vdso_test_getrandom vdso_test_chacha vdso_test_correctness"
 )
 
-# Expected failures: "<target>/<binary>" -> glcc kernel bug it exposes.
+# Expected failures: "<target>/<binary>" -> reason it cannot pass in
+# this harness. Verified 2026-12-12: both fail identically on
+# GCC-built kernels (tinyconfig and defconfig) under QEMU/TCG, so
+# they are harness/environment limitations, not glcc divergences.
 declare -A XFAIL=(
-    [timers/posix_timers]="check_sig_ign SIGEV_SIGNAL, check_rearm and check_delete fail (POSIX-timer signal delivery)"
-    [mincore/mincore_selftest]="kernel Oops in the mincore page-table walk (check_anonymous_locked_pages)"
+    [timers/posix_timers]="check_sig_ign SIGEV_SIGNAL, check_rearm and check_delete fail under QEMU/TCG (also on GCC-built kernels)"
+    [mincore/mincore_selftest]="check_anonymous_locked_pages/check_file_mmap fail under QEMU/TCG tinyconfig (also on GCC-built kernels; defconfig passes the former via THP)"
 )
 
 while [[ $# -gt 0 ]]; do
