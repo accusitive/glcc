@@ -1300,6 +1300,17 @@ fn riscv_reg_name_valid(name: &str) -> bool {
         }
     }
 
+    /// The physical register name for a register variable that has
+    /// no frame slot (file-scope register variables): block-scope
+    /// ones keep their slot and reach the register through the
+    /// inline-asm pin moves instead.
+    pub(crate) fn register_var_slotless(&self, frame: &Frame, id: fe::sema::DeclId) -> Option<String> {
+        if frame.slots.contains_key(&id) {
+            return None;
+        }
+        self.register_var_name(id)
+    }
+
     /// The physical register name a register-variable declaration is
     /// bound to, resolved through the interner.
     pub(crate) fn register_var_name(&self, id: fe::sema::DeclId) -> Option<String> {
