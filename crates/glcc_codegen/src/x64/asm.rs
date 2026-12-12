@@ -206,14 +206,13 @@ TEMPLATE:
                         src
                     }
                 };
-                // For `+`, the load above wrote into a fresh vreg
-                // nothing else reads: reuse it as the def too, so
-                // the pair is one vreg the allocator must keep in
-                // the pinned register (a separate def vreg with a
-                // Reuse tie can be allocated elsewhere, and the
-                // template's write to the pinned register is then
-                // never read back — __sbi_ecall's "+r"(a1)).
-                let d = if block.operands[i].constraint.starts_with('+') { read_side } else { sel.alloc_vreg() };
+                // NOTE: x64 does not coalesce the '+' pair into one
+                // vreg (riscv64/aarch64 do): x86 templates substitute
+                // the allocated register names, so copy-in/out
+                // around a separately allocated def is correct here,
+                // and coalescing broke kernel asm (pidfd double
+                // fault, RSP=0 in copy_process).
+                let d = sel.alloc_vreg();
                 ops.push(match slot.pin {
                     Some(pin) => Operand::FixedReg(Reg::V(read_side), pin),
                     None => Operand::Reg(Reg::V(read_side)),
