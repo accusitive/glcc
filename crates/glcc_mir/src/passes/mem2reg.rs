@@ -47,6 +47,52 @@ impl FunctionPass for Mem2Reg {
     }
 }
 
+/// `Mem2Reg` restricted to slots with no debug home: the `-O0`
+/// pipeline's promotion step. Declared variables and parameters
+/// keep their frame slots (the DWARF writer anchors their homes
+/// there), while expression temporaries — which no debug record
+/// names — promote exactly as at optimized levels, so downstream
+/// folding (`Sccp`) sees the same SSA shapes it relies on at `-O1`.
+#[derive(Default)]
+pub struct Mem2RegDebugSafe;
+
+impl FunctionPass for Mem2RegDebugSafe {
+    fn name(&self) -> &'static str {
+        "mem2reg-debug-safe"
+    }
+
+    fn run(&mut self, func: &mut Function) -> bool {
+        promote_slots_except(func, &debug_home_slots(func))
+    }
+}
+
+fn debug_home_slots(func: &Function) -> std::collections::HashSet<Value> {
+    use crate::debug::{ScopeDebug, VarHome};
+    fn collect_scope(scope: &ScopeDebug, out: &mut std::collections::HashSet<Value>) {
+        for var in &scope.vars {
+            if let VarHome::Slot(slot) = var.home {
+                out.insert(slot);
+            }
+        }
+        for child in &scope.children {
+            collect_scope(child, out);
+        }
+    }
+    let mut out = std::collections::HashSet::new();
+    let Some(debug) = &func.debug else {
+        return out;
+    };
+    for var in debug.params.iter().chain(&debug.vars) {
+        if let VarHome::Slot(slot) = var.home {
+            out.insert(slot);
+        }
+    }
+    for s in &debug.scopes {
+        collect_scope(s, &mut out);
+    }
+    out
+}
+
 /// A store through a promotable slot.
 struct SlotStore {
     block: Block,
@@ -70,6 +116,10 @@ struct SlotSites {
 }
 
 fn promote_slots(func: &mut Function) -> bool {
+    promote_slots_except(func, &std::collections::HashSet::new())
+}
+
+fn promote_slots_except(func: &mut Function, skip: &std::collections::HashSet<Value>) -> bool {
     // A `setjmp` call site can be re-entered by `longjmp` with the
     // registers of the first return: any slot written between the two
     // would read stale. Leave every slot in memory.
@@ -107,7 +157,7 @@ fn promote_slots(func: &mut Function) -> bool {
             continue;
         }
         let Some(addr) = inst.result else { continue };
-        if escaped[addr.index()] {
+        if escaped[addr.index()] || skip.contains(&addr) {
             continue;
         }
         slot_of_addr[addr.index()] = candidates.len() as u32;

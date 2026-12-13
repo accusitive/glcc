@@ -46,13 +46,14 @@
  cleanup()
 --- a/arch/x86/kernel/vmlinux.lds.S
 +++ b/arch/x86/kernel/vmlinux.lds.S
-@@ -266,6 +266,19 @@
+@@ -266,6 +266,22 @@
  	}
  #endif
  
 +/* glcc: the alternative code references these even when the
 + * mitigation is compiled out; empty ranges make the apply passes
-+ * no-ops.
++ * no-ops. (__ibt_endbr_seal is referenced at every opt level when
++ * its apply stub stays out-of-line, i.e. at `-O0`.)
 + */
 +__retpoline_sites = .;
 +__retpoline_sites_end = .;
@@ -62,6 +63,8 @@
 +__call_sites_end = .;
 +__cfi_sites = .;
 +__cfi_sites_end = .;
++__ibt_endbr_seal = .;
++__ibt_endbr_seal_end = .;
 +
  #ifdef CONFIG_MITIGATION_RETPOLINE
  	/*

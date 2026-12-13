@@ -192,3 +192,112 @@ fn pipeline_removes_inlined_and_propagated_internal_definitions() {
     assert_eq!(reader.const_value(returned(reader)), Some(&Const::Int { bits: 32, value: 17 }));
     assert!(crate::verify::verify_module(&module).is_empty());
 }
+
+#[test]
+fn o0_pipeline_folds_asm_operands_but_keeps_debug_slots() {
+    // At `-O0` an `always_inline` helper's `"i"` asm operand must
+    // still materialize (inlined, then folded through its spill
+    // slot), while a declared variable's slot — a DWARF home —
+    // must survive promotion.
+    let mut module = Module::new();
+    let helper_sig = Signature::new(vec![Ty::int(32)], Ty::int(32));
+    let (mut helper, hentry) = Function::new("has_bit", helper_sig);
+    helper.inline = true;
+    helper.local = true;
+    let bit = helper.values.push(ValueData {
+        ty: Ty::int(32),
+        def: Def::Param(hentry, 0),
+    });
+    helper.blocks[hentry].params.push(bit);
+    let bit_slot = emit(&mut helper, hentry, InstKind::Alloca { pointee: Ty::int(32), count: 1 }, Ty::ptr(Ty::int(32)));
+    let store = helper.insts.push(InstData {
+        block: hentry,
+        kind: InstKind::Store { addr: bit_slot, val: bit, flags: Default::default() },
+        result: None,
+        loc: None,
+    });
+    helper.blocks[hentry].insts.push(store);
+    let out_slot = emit(&mut helper, hentry, InstKind::Alloca { pointee: Ty::int(32), count: 1 }, Ty::ptr(Ty::int(32)));
+    let loaded_bit = emit(&mut helper, hentry, InstKind::Load { addr: bit_slot, flags: Default::default() }, Ty::int(32));
+    let asm = crate::ir::AsmBlock {
+        template: "mov %1, %0".to_string(),
+        operands: vec![
+            crate::ir::AsmOperand {
+                value: out_slot,
+                constraint: "=r".to_string(),
+                ty: Ty::int(32),
+                tie: None,
+                name: None,
+            },
+            crate::ir::AsmOperand {
+                value: loaded_bit,
+                constraint: "i".to_string(),
+                ty: Ty::int(32),
+                tie: None,
+                name: None,
+            },
+        ],
+        outputs: 1,
+        clobbers: Vec::new(),
+        labels: Vec::new(),
+        is_volatile: true,
+        is_basic: false,
+    };
+    let inst = helper.insts.push(InstData {
+        block: hentry,
+        kind: InstKind::InlineAsm { block: Box::new(asm) },
+        result: None,
+        loc: None,
+    });
+    helper.blocks[hentry].insts.push(inst);
+    let out = emit(&mut helper, hentry, InstKind::Load { addr: out_slot, flags: Default::default() }, Ty::int(32));
+    helper.blocks[hentry].term = Some(Terminator::Return { val: Some(out) });
+    let helper_id = module.push_func(helper);
+
+    let (mut caller, centry) = Function::new("caller", Signature::new(vec![], Ty::int(32)));
+    let home = emit(&mut caller, centry, InstKind::Alloca { pointee: Ty::int(32), count: 1 }, Ty::ptr(Ty::int(32)));
+    let nine = caller.push_const(Const::Int { bits: 32, value: 9 });
+    let store = caller.insts.push(InstData {
+        block: centry,
+        kind: InstKind::Store { addr: home, val: nine, flags: Default::default() },
+        result: None,
+        loc: None,
+    });
+    caller.blocks[centry].insts.push(store);
+    let two = caller.push_const(Const::Int { bits: 32, value: 2 });
+    let called = emit(&mut caller, centry, InstKind::Call { callee: helper_id, args: [two].into_iter().collect() }, Ty::int(32));
+    let from_home = emit(&mut caller, centry, InstKind::Load { addr: home, flags: Default::default() }, Ty::int(32));
+    let sum = emit(&mut caller, centry, InstKind::Add(from_home, called), Ty::int(32));
+    caller.blocks[centry].term = Some(Terminator::Return { val: Some(sum) });
+    caller.debug = Some(crate::debug::FunctionDebug {
+        vars: vec![crate::debug::VarDebug {
+            name: Some("x".to_string()),
+            decl: None,
+            debug_ty: None,
+            home: crate::debug::VarHome::Slot(home),
+        }],
+        ..Default::default()
+    });
+    module.push_func(caller);
+
+    optimize(&mut module, OptLevel::None);
+
+    assert!(crate::verify::verify_module(&module).is_empty(), "verifier: {:?}", crate::verify::verify_module(&module));
+    assert_eq!(module.funcs.len(), 1, "inlined local helper is swept");
+    let caller = &module.funcs[0];
+    assert_eq!(caller.name, "caller");
+    let operand = caller
+        .blocks
+        .iter()
+        .flat_map(|b| b.insts.iter())
+        .find_map(|inst| match &caller.insts[*inst].kind {
+            InstKind::InlineAsm { block } => Some(block.operands[1].value),
+            _ => None,
+        })
+        .expect("asm survives inlining");
+    assert_eq!(caller.const_value(operand), Some(&Const::Int { bits: 32, value: 2 }), "asm operand folded to a constant");
+    assert!(
+        caller.blocks.iter().flat_map(|b| b.insts.iter()).any(|inst| matches!(&caller.insts[*inst].kind, InstKind::Alloca { .. } if caller.insts[*inst].result == Some(home))),
+        "debug-home slot survives -O0 promotion"
+    );
+}

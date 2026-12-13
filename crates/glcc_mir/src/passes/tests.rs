@@ -3534,3 +3534,162 @@ fn mem2reg_leaves_aggregate_slots_in_memory() {
     assert!(!pass.run(&mut func));
     assert!(has_memory_ops(&func));
 }
+
+#[test]
+fn o0_fold_materializes_asm_operand_through_slot() {
+    // The inlined `always_inline` shape: a bit parameter spilled to
+    // a slot, reloaded into an `"i"` asm operand. Folding must hand
+    // the planner a constant while leaving the slot store in place.
+    let sig = Signature::new(vec![], Ty::int(32));
+    let (mut func, entry) = Function::new("has_bit_inlined", sig);
+    let mut b = FunctionBuilder::new(&mut func, entry);
+    let bit_slot = b.alloca(Ty::int(32), 1);
+    let two = b.iconst(32, 2);
+    b.store(bit_slot, two);
+    let out_slot = b.alloca(Ty::int(32), 1);
+    let loaded_bit = b.load(bit_slot, Ty::int(32));
+    let block = AsmBlock {
+        template: "mov %1, %0".to_string(),
+        operands: vec![
+            AsmOperand {
+                value: out_slot,
+                constraint: "=r".to_string(),
+                ty: Ty::int(32),
+                tie: None,
+                name: None,
+            },
+            AsmOperand {
+                value: loaded_bit,
+                constraint: "i".to_string(),
+                ty: Ty::int(32),
+                tie: None,
+                name: None,
+            },
+        ],
+        outputs: 1,
+        clobbers: Vec::new(),
+        labels: Vec::new(),
+        is_volatile: true,
+        is_basic: false,
+    };
+    let inst = b.func.insts.push(InstData {
+        block: entry,
+        kind: InstKind::InlineAsm { block: Box::new(block) },
+        result: None,
+        loc: None,
+    });
+    b.func.blocks[entry].insts.push(inst);
+    let out = b.load(out_slot, Ty::int(32));
+    b.ret(Some(out));
+
+    let mut pass = O0Fold;
+    assert!(pass.run(&mut func));
+    let operand = func.blocks[entry]
+        .insts
+        .iter()
+        .find_map(|inst| match &func.insts[*inst].kind {
+            InstKind::InlineAsm { block } => Some(block.operands[1].value),
+            _ => None,
+        })
+        .expect("asm survives");
+    assert_eq!(func.const_value(operand), Some(&Const::Int { bits: 32, value: 2 }));
+    // The slot store the debugger reads is still there.
+    assert!(func.blocks[entry].insts.iter().any(|inst| matches!(&func.insts[*inst].kind, InstKind::Store { addr, .. } if *addr == bit_slot)));
+}
+
+#[test]
+fn o0_fold_folds_branch_on_result_slot() {
+    // The `a && b` lowering: a result slot stored with `0` on one
+    // arm and with the condition itself (false on that edge) on
+    // the other, then loaded into a branch. Path-sensitive slot
+    // evaluation proves the load is always false.
+    let sig = Signature::new(vec![Ty::Bool], Ty::int(32));
+    let (mut func, entry) = Function::new("both", sig);
+    let cond = func.values.push(ValueData {
+        ty: Ty::Bool,
+        def: Def::Param(entry, 0),
+    });
+    func.blocks[entry].params.push(cond);
+    let then_block = func.push_block(vec![]);
+    let else_block = func.push_block(vec![]);
+    let join = func.push_block(vec![]);
+    let dead = func.push_block(vec![]);
+    let live = func.push_block(vec![]);
+    let mut b = FunctionBuilder::new(&mut func, entry);
+    let result = b.alloca(Ty::Bool, 1);
+    let zero = b.func.push_const(Const::Int { bits: 1, value: 0 });
+    b.cond_br(cond, then_block, else_block, vec![], vec![]);
+    b.switch_block(then_block);
+    b.store(result, zero);
+    b.br(join, vec![]);
+    b.switch_block(else_block);
+    b.store(result, cond);
+    b.br(join, vec![]);
+    b.switch_block(join);
+    let loaded = b.load(result, Ty::Bool);
+    b.cond_br(loaded, dead, live, vec![], vec![]);
+    b.switch_block(dead);
+    let one = b.iconst(32, 1);
+    b.ret(Some(one));
+    b.switch_block(live);
+    let zero32 = b.iconst(32, 0);
+    b.ret(Some(zero32));
+
+    let mut pass = O0Fold;
+    assert!(pass.run(&mut func));
+    assert!(
+        matches!(func.blocks[join].term, Some(Terminator::Br { dest, .. }) if dest == live),
+        "join branch folds to the live arm: {:?}",
+        func.blocks[join].term
+    );
+    assert!(func.blocks[dead].insts.is_empty(), "orphaned arm is cleared");
+    assert!(matches!(func.blocks[dead].term, Some(Terminator::Unreachable)));
+}
+
+#[test]
+fn mem2reg_debug_safe_keeps_home_slots() {
+    // A declared variable's slot (a DWARF home) must survive at
+    // `-O0`; a nameless temporary slot in the same function promotes.
+    let sig = Signature::new(vec![Ty::int(32)], Ty::int(32));
+    let (mut func, entry) = Function::new("with_home", sig);
+    let arg = func.values.push(ValueData {
+        ty: Ty::int(32),
+        def: Def::Param(entry, 0),
+    });
+    func.blocks[entry].params.push(arg);
+    let mut b = FunctionBuilder::new(&mut func, entry);
+    let home = b.alloca(Ty::int(32), 1);
+    b.store(home, arg);
+    let temp = b.alloca(Ty::int(32), 1);
+    let seven = b.iconst(32, 7);
+    b.store(temp, seven);
+    let from_temp = b.load(temp, Ty::int(32));
+    let from_home = b.load(home, Ty::int(32));
+    let sum = b.add(Ty::int(32), from_home, from_temp);
+    b.ret(Some(sum));
+    func.debug = Some(crate::debug::FunctionDebug {
+        vars: vec![crate::debug::VarDebug {
+            name: Some("x".to_string()),
+            decl: None,
+            debug_ty: None,
+            home: crate::debug::VarHome::Slot(home),
+        }],
+        ..Default::default()
+    });
+
+    let mut pass = Mem2RegDebugSafe;
+    assert!(pass.run(&mut func));
+    let entry_insts = &func.blocks[entry].insts;
+    assert!(
+        entry_insts.iter().any(|inst| matches!(&func.insts[*inst].kind, InstKind::Alloca { .. } if func.insts[*inst].result == Some(home))),
+        "debug-home slot stays allocated"
+    );
+    assert!(
+        !entry_insts.iter().any(|inst| matches!(&func.insts[*inst].kind, InstKind::Load { addr, .. } if *addr == temp)),
+        "temporary slot promotes: its load is gone"
+    );
+    assert!(
+        entry_insts.iter().any(|inst| matches!(&func.insts[*inst].kind, InstKind::Load { addr, .. } if *addr == home)),
+        "debug-home load stays a load"
+    );
+}

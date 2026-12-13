@@ -23,7 +23,8 @@ use crate::passes;
 /// `-Og` maps to `One` and bare `-O` to `One`, matching GCC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OptLevel {
-    /// `-O0` (default): no optimization, best debug fidelity.
+    /// `-O0` (default): correctness folding only (see
+    /// `optimize_with`), best debug fidelity.
     #[default]
     None,
     /// `-O1`/`-Og`/bare `-O`: cheap optimization, no code growth.
@@ -193,6 +194,26 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
         .add_module_pass(passes::InstrumentFunctions { enabled: cfg.instrument_functions })
         .run(module);
     if !level.optimize() {
+        // `-O0` still folds, but only what codegen correctness
+        // forces: `always_inline` helpers (their asm operands are
+        // constants only once inlined), plain constant arithmetic
+        // and branches (`ConstFold`), lattice-provable constants
+        // (`Sccp`), and asm operands / branches that read back
+        // through a slot (`O0Fold`, path-sensitively). Only then do
+        // slots with no debug home promote (`Mem2RegDebugSafe`, for
+        // a second `Sccp` round): declared variables keep their
+        // frame slots, so `-g` variable homes keep pointing at
+        // slots a debugger can read.
+        let mut pm = PassManager::new()
+            .add_module_pass(level.inline())
+            .add_func_pass(passes::ConstFold)
+            .add_func_pass(passes::Sccp)
+            .add_func_pass(passes::O0Fold)
+            .add_func_pass(passes::Mem2RegDebugSafe)
+            .add_func_pass(passes::Sccp)
+            .add_func_pass(passes::DeadCodeElim)
+            .add_module_pass(passes::DeadModuleItems);
+        report.extend(pm.run(module));
         return report;
     }
     let mut module_passes = PassManager::new()
