@@ -16,7 +16,7 @@
 use super::{eval_icmp, int_ty_bits, mask, wrap};
 use crate::ir::{Block, Const, Def, FcmpPred, Function, IcmpPred, Inst, InstData, InstKind, Value, ValueData};
 use crate::pass::FunctionPass;
-use crate::ty::{FloatKind, GepIndex, Ty};
+use crate::ty::{FloatKind, GepIndex, Signature, Ty};
 
 mod magic;
 use magic::{narrow_signed_magic, signed_magic, unsigned_magic};
@@ -421,11 +421,35 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
             }
         }
         InstKind::GetElementPtr { base, indices } => {
-            let zero = indices.iter().all(|index| match index {
-                GepIndex::Field(field) => *field == 0,
-                GepIndex::ConstIndex(index) => *index == 0,
-                GepIndex::Index(value) => int_const(func, *value).is_some_and(|(_, value)| value == 0),
-            });
+            // A GEP is the identity only when every step has
+            // offset 0. `Field(i)` is the i-th field, whose offset
+            // need not be 0: out-of-order (repr(Rust)) layouts put
+            // field 0 at a nonzero offset, so test the offset at
+            // each step, walking the stepped types.
+            let zero = {
+                let mut cur = match &func.values[*base].ty {
+                    Ty::Ptr { pointee, .. } => Some((**pointee).clone()),
+                    _ => None,
+                };
+                let mut all_zero = cur.is_some();
+                for index in indices.iter() {
+                    let Some(c) = &cur else {
+                        all_zero = false;
+                        break;
+                    };
+                    let step_zero = match index {
+                        GepIndex::Field(field) => matches!(c, Ty::Struct { offsets, .. } if offsets.get(*field as usize) == Some(&0)),
+                        GepIndex::ConstIndex(i) => *i == 0,
+                        GepIndex::Index(value) => int_const(func, *value).is_some_and(|(_, value)| value == 0),
+                    };
+                    if !step_zero {
+                        all_zero = false;
+                        break;
+                    }
+                    cur = Signature::gep_step(c, index);
+                }
+                all_zero
+            };
             if !zero {
                 return None;
             }

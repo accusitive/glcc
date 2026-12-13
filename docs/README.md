@@ -33,6 +33,7 @@ the inline-asm notes as appropriate.
 |---|---|
 | [backend-guide.md](backend-guide.md) | How to add a code generator: the `MirBackend` contract, `EmitOptions`/`Emitted`, registry/`-fbackend=` resolution, MIR guarantees and rejection duties, text output via `glasm`, the feature-gated `TemplateBackend` worked example, a minimal skeleton, and an afternoon-backend checklist. |
 | [embedding.md](embedding.md) | Embedding a single crate (preprocessor, frontend, MIR, one backend) without the whole pipeline: the feature flags that gate the assembler tables and backends, how to turn inline asm off, and worked examples under `examples/`. |
+| [rustc-codegen-glcc.md](rustc-codegen-glcc.md) | The `rustc_codegen_glcc` backend: rustc MIR lowered to glcc MIR and emitted with the native backend as a `-Zcodegen-backend` dylib (standalone crate, not a workspace member): translation strategy, status, and known gaps. |
 | [edg-mir-backend.md](edg-mir-backend.md) | The C++ path: EDG `cpfe` IL → MIR text via `mir_gen_be`, replacing the generated-C round trip (the legacy path remains as `GLCPP_EDG_BACKEND=cgen`). |
 | [inline-asm.md](inline-asm.md) | Inline-asm design for bare-metal code: the native `inline_asm` instruction path vs out-of-line wrapper asm, constraints, and target coverage. |
 | [inline-asm-plan.md](inline-asm-plan.md) | Implementation plan and status for inline asm (P0–P2), with exact files and acceptance tests. |

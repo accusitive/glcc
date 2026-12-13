@@ -1,0 +1,39 @@
+# rustc_codegen_glcc: a rustc codegen backend that lowers rustc's MIR
+# to glcc_mir and emits objects through glcc's native backend
+# (`glcc_backend`), mirroring rustc_codegen_cranelift's role.
+#
+# This crate is deliberately NOT a member of the glcc workspace: it
+# links rustc's private crates (`rustc_private`), so it can only be
+# built with the nightly toolchain whose libraries it dlopens into,
+# exactly like rustc_codegen_cranelift / rustc_codegen_gcc. The empty
+# [workspace] table below keeps Cargo from joining the root workspace.
+# Build it with plain `cargo build` in this directory (a nightly
+# rustc must be the active toolchain; see docs/rustc-codegen-glcc.md).
+
+[package]
+name = "rustc_codegen_glcc"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "rustc codegen backend lowering rustc MIR to glcc_mir, emitted with glcc's native backend"
+
+[lib]
+crate-type = ["dylib"]
+
+[dependencies]
+glcc_mir = { path = "../glcc_mir" }
+glcc_backend = { path = "../glcc_backend", features = ["native", "inline-asm"] }
+# No rustc_* dependencies: with `#![feature(rustc_private)]` rustc
+# supplies the sysroot crates as implicit externs (the same trick
+# rustc_codegen_cranelift relies on), and `extern crate rustc_driver`
+# below keeps the host rustc's copies from being duplicated.
+
+[profile.release]
+# Codegen backends are loaded into rustc; keep symbols so rustc can
+# find `__rustc_codegen_backend`.
+lto = false
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[workspace]

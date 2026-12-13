@@ -34,7 +34,10 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     if let Some(path) = std::env::var_os("GLCC_RA_DUMP") {
         let mut printer = crate::printer::Printer::new();
         printer.function(f, isa);
-        let _ = std::fs::write(&path, printer.finish());
+        use std::io::Write as _;
+        if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = fh.write_all(printer.finish().as_bytes());
+        }
     }
     let pin_live = live_entry_pins(f, isa);
     let remats = rematerializable_values(f, isa);
@@ -51,7 +54,10 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                 if let Some(path) = std::env::var_os("GLCC_RA_DUMP") {
                     let mut printer = crate::printer::Printer::new();
                     printer.function(f, isa);
-                    let _ = std::fs::write(&path, printer.finish());
+                    use std::io::Write as _;
+                    if let Ok(mut fh) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                        let _ = fh.write_all(printer.finish().as_bytes());
+                    }
                 }
                 panic!("regalloc2 failed on {}: {e:?}", f.name);
             }

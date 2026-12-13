@@ -1,7 +1,7 @@
 use glcc_mir::{Def, FloatKind, Function, Inst, InstKind, Ty, Value};
 
 use crate::machine::{MInst, MemOperand, Operand, PReg, Reg, SymOperand, SymTarget, VReg, Width};
-use crate::sel::{FuncSel, result_vreg, scalar_bits_of, single_operand, single_value};
+use crate::sel::{FuncSel, result_dest, result_vreg, scalar_bits_of, single_operand, single_value, store_result};
 
 use super::cond::cond_cc;
 use super::enc;
@@ -58,7 +58,7 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let a = sel.value_vreg(mir, a);
     let b = sel.value_vreg(mir, b);
     sel.emit(MInst::new(op_id(Op::FCmp), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
-    let dst = result_vreg(sel, mir, inst);
+    let (dst, slot) = result_dest(sel, mir, inst);
     use glcc_mir::FcmpPred::*;
     let (cc1, cc2): (u8, Option<u8>) = match pred {
         Eq => (enc::cc::EQ, Some(enc::cc::VC)), // eq & !unordered
@@ -89,6 +89,7 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             Width::W32,
             smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(t1)), Operand::Reg(Reg::V(t2))],
         ));
+        store_result(sel, slot, dst, Width::W8);
         return;
     }
     sel.emit(MInst::new(
@@ -96,6 +97,7 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         Width::W32,
         smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc1 as i64)],
     ));
+    store_result(sel, slot, dst, Width::W8);
 }
 
 // -- quad (F128) libcalls ---------------------------------------------------
@@ -255,12 +257,13 @@ fn quad_fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::Fcmp
     let cmp = sel.alloc_vreg();
     call_helper(sel, cc.1, Some((cmp, sel.isa.abi().ret_reg())), &[(av, vargs[0]), (bv, vargs[1])]);
     sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(cmp)), Operand::Imm(0)]));
-    let dst = result_vreg(sel, mir, inst);
+    let (dst, slot) = result_dest(sel, mir, inst);
     sel.emit(MInst::new(
         op_id(Op::Cset),
         Width::W32,
         smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc.0 as i64)],
     ));
+    store_result(sel, slot, dst, Width::W8);
 }
 
 /// Integer/float conversions involving a quad, through the vendored

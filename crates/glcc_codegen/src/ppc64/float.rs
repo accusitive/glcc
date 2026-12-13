@@ -1,7 +1,7 @@
 use glcc_mir::{Def, Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, Operand, Reg, Width};
-use crate::sel::{FuncSel, result_vreg};
+use crate::sel::{FuncSel, result_dest, store_result};
 
 use super::cond::{EQ, GT, LT, UN};
 use super::helpers::float_width;
@@ -70,10 +70,11 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let b = sel.value_vreg(mir, b);
     sel.emit(MInst::new(op_id(Op::FCmp), width, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
     let bit = cond_bit(sel, pred);
-    let dst = result_vreg(sel, mir, inst);
+    let (dst, slot) = result_dest(sel, mir, inst);
     sel.emit(MInst::new(
         op_id(Op::Cset),
         Width::W32,
         smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(bit as i64)],
     ));
+    store_result(sel, slot, dst, Width::W8);
 }

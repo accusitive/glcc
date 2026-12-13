@@ -79,7 +79,7 @@ pub struct PatternTable {
 /// 64-bit limbs.
 pub fn aggregate_field(ty: &glcc_mir::Ty, index: u32) -> (u64, glcc_mir::Ty) {
     match ty {
-        glcc_mir::Ty::Struct { fields, offsets, .. } => (*offsets.get(index as usize).expect("aggregate index in range"), fields[index as usize].clone()),
+        glcc_mir::Ty::Struct { fields, offsets, .. } => (*offsets.get(index as usize).unwrap_or_else(|| panic!("aggregate index {index} out of range for {ty:?}")), fields[index as usize].clone()),
         glcc_mir::Ty::Array { elem, .. } => (elem.size_bytes() * index as u64, (**elem).clone()),
         glcc_mir::Ty::WideInt { .. } => (index as u64 * (glcc_mir::ty::LIMB_BITS / 8) as u64, ty.limb_ty(index)),
         other => panic!("glcc native backend: aggregate element through {other:?}"),
@@ -1586,6 +1586,39 @@ pub fn value_width(ty: &glcc_mir::Ty) -> crate::machine::Width {
 /// The result register of `inst`, materializing it if needed.
 pub fn result_vreg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> VReg {
     sel.value_vreg(mir, mir.insts[inst].result.expect("instruction has a result"))
+}
+
+/// Destination for a result-producing arm: the preassigned register, or
+/// a fresh temp when the result is slot-homed (aggregates), paired with
+/// the slot `store_result` writes the temp into afterwards. Defining
+/// the instruction into `result_vreg`'s slot-address register instead
+/// would define that vreg twice.
+pub fn result_dest(sel: &mut FuncSel, mir: &Function, inst: Inst) -> (VReg, Option<u32>) {
+    let res = mir.insts[inst].result.expect("instruction has a result");
+    match sel.value_loc(mir, res) {
+        ValLoc::Slot(slot) => (sel.alloc_vreg_class(FuncSel::value_class(sel.isa, &mir.values[res].ty)), Some(slot)),
+        ValLoc::Reg(vr) => (vr, None),
+    }
+}
+
+/// Write `v` into the slot `result_dest` returned (no-op for register
+/// results) at `width`.
+pub fn store_result(sel: &mut FuncSel, slot: Option<u32>, v: VReg, width: Width) {
+    let Some(slot) = slot else { return };
+    sel.emit(MInst::new(
+        sel.isa.store_op(),
+        width,
+        smallvec![
+            Operand::Reg(Reg::V(v)),
+            Operand::Mem(crate::machine::MemOperand {
+                base: Some(Reg::FI(slot)),
+                index: None,
+                scale: 0,
+                disp: 0,
+                sym: None
+            })
+        ],
+    ));
 }
 
 /// Width of the result type of `inst`.

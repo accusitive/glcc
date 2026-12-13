@@ -6,7 +6,7 @@
 use glcc_mir::{FloatKind, Function, Inst, InstKind, Ty, Value};
 
 use crate::machine::{MInst, Operand, Reg, Width};
-use crate::sel::{FuncSel, result_vreg, value_width};
+use crate::sel::{FuncSel, ValLoc, result_dest, store_result, value_width};
 
 use super::tables::{Op, op_id};
 
@@ -158,9 +158,22 @@ where
     load_vec_dst(sel, dst, sd);
 }
 
-/// Result vreg for a vector inst, asserting the VMX class.
-pub(super) fn vec_dst(sel: &mut FuncSel, mir: &Function, inst: Inst) -> crate::machine::VReg {
-    result_vreg(sel, mir, inst)
+/// Destination for a vector inst: the preassigned register, or a
+/// fresh VMX temp paired with the result slot when slot-homed (an
+/// aggregate wrapper around the vector type); `store_vec_result`
+/// writes the temp's 16 bytes into that slot afterwards.
+pub(super) fn vec_dst(sel: &mut FuncSel, mir: &Function, inst: Inst) -> (crate::machine::VReg, Option<u32>) {
+    let res = mir.insts[inst].result.expect("vector inst has a result");
+    match sel.value_loc(mir, res) {
+        ValLoc::Slot(slot) => (sel.alloc_vreg_class(crate::machine::RegClass::Vmx), Some(slot)),
+        ValLoc::Reg(vr) => (vr, None),
+    }
+}
+
+pub(super) fn store_vec_result(sel: &mut FuncSel, slot: Option<u32>, dst: crate::machine::VReg) {
+    if let Some(slot) = slot {
+        store_vec(sel, dst, slot);
+    }
 }
 
 pub(super) fn emit3(sel: &mut FuncSel, op: Op, width: Width, dst: crate::machine::VReg, a: crate::machine::VReg, b: crate::machine::VReg) {
@@ -181,7 +194,7 @@ fn operands(mir: &Function, inst: Inst) -> Vec<Value> {
 /// native VMX forms by element size; multiply (and 64-bit lanes)
 /// scalarize lane-wise.
 pub(super) fn int_binop(sel: &mut FuncSel, mir: &Function, inst: Inst) {
-    let dst = vec_dst(sel, mir, inst);
+    let (dst, slot) = vec_dst(sel, mir, inst);
     let res_ty = mir.values[mir.insts[inst].result.expect("vector binop result")].ty.clone();
     let (elem, lanes) = elem_of(&res_ty);
     let width = elem_width(&elem);
@@ -215,12 +228,13 @@ pub(super) fn int_binop(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         InstKind::Xor(..) => emit3(sel, Op::VXor, width, dst, av, bv),
         _ => scalarize_binary_into(sel, dst, a, b, mir, &elem, lanes, scalar_op),
     }
+    store_vec_result(sel, slot, dst);
 }
 
 /// Float vector FAdd/FSub/FMul/FDiv/FNeg. Native VMX float ops are
 /// single-precision; double lanes and division scalarize.
 pub(super) fn float_binop(sel: &mut FuncSel, mir: &Function, inst: Inst) {
-    let dst = vec_dst(sel, mir, inst);
+    let (dst, slot) = vec_dst(sel, mir, inst);
     let ops = operands(mir, inst);
     let (elem, lanes) = elem_of(&mir.values[ops[0]].ty);
     let is_f64 = matches!(elem, Ty::Float(FloatKind::F64));
@@ -234,6 +248,7 @@ pub(super) fn float_binop(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             _ => Op::VFMul,
         };
         emit3(sel, op, width, dst, av, bv);
+        store_vec_result(sel, slot, dst);
         return;
     }
     let lane_op = match &mir.insts[inst].kind {
@@ -251,12 +266,13 @@ pub(super) fn float_binop(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         ));
         r
     });
+    store_vec_result(sel, slot, dst);
 }
 
 /// Vector Neg/Not: scalarize lane-wise (int neg is also a
 /// `vsub*` from zero, but lane-wise is uniform).
 pub(super) fn unary_op(sel: &mut FuncSel, mir: &Function, inst: Inst) {
-    let dst = vec_dst(sel, mir, inst);
+    let (dst, slot) = vec_dst(sel, mir, inst);
     let ops = operands(mir, inst);
     let (elem, lanes) = elem_of(&mir.values[ops[0]].ty);
     match &mir.insts[inst].kind {
@@ -293,13 +309,14 @@ pub(super) fn unary_op(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         }
         _ => unreachable!(),
     }
+    store_vec_result(sel, slot, dst);
 }
 
 /// Vector shifts. Native `vsl*/vsr*` when the count is a vector of
 /// ≤32-bit lanes; a scalar count is splatted first. 64-bit lanes
 /// scalarize.
 pub(super) fn shift_op(sel: &mut FuncSel, mir: &Function, inst: Inst) {
-    let dst = vec_dst(sel, mir, inst);
+    let (dst, slot) = vec_dst(sel, mir, inst);
     let ops = operands(mir, inst);
     let (elem, lanes) = elem_of(&mir.values[ops[0]].ty);
     let width = elem_width(&elem);
@@ -328,6 +345,7 @@ pub(super) fn shift_op(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             load_vec(sel, sd)
         };
         emit3(sel, native, width, dst, av, bv);
+        store_vec_result(sel, slot, dst);
         return;
     }
     let scalar_cnt = !is_vector(&mir.values[ops[1]].ty);
@@ -354,6 +372,7 @@ pub(super) fn shift_op(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         lane_store(sel, sd, lane, &elem, r);
     }
     load_vec_dst(sel, dst, sd);
+    store_vec_result(sel, slot, dst);
 }
 
 fn invert_mask(sel: &mut FuncSel, dst: crate::machine::VReg, src: crate::machine::VReg, width: Width) {
@@ -367,7 +386,7 @@ fn invert_mask(sel: &mut FuncSel, dst: crate::machine::VReg, src: crate::machine
 /// lanes are 32-bit ints, operands narrower) scalarize per lane.
 pub(super) fn vec_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::IcmpPred) {
     use glcc_mir::IcmpPred::*;
-    let dst = vec_dst(sel, mir, inst);
+    let (dst, slot) = vec_dst(sel, mir, inst);
     let ops = operands(mir, inst);
     let (elem, lanes) = elem_of(&mir.values[ops[0]].ty);
     let res_ty = mir.values[mir.insts[inst].result.expect("icmp result")].ty.clone();
@@ -403,6 +422,7 @@ pub(super) fn vec_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc
         } else {
             emit3(sel, op, width, dst, x, y);
         }
+        store_vec_result(sel, slot, dst);
         return;
     }
     let signed = matches!(pred, Slt | Sle | Sgt | Sge);
@@ -467,13 +487,14 @@ pub(super) fn vec_icmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc
         lane_store(sel, sd, lane, &res_elem, neg);
     }
     load_vec_dst(sel, dst, sd);
+    store_vec_result(sel, slot, dst);
 }
 
 /// Float vector compare producing a vector mask (F32 native;
 /// F64 scalarized through scalar FCmp per lane).
 pub(super) fn vec_fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::FcmpPred) {
     use glcc_mir::FcmpPred::*;
-    let dst = vec_dst(sel, mir, inst);
+    let (dst, slot) = vec_dst(sel, mir, inst);
     let ops = operands(mir, inst);
     let (elem, lanes) = elem_of(&mir.values[ops[0]].ty);
     let res_elem = elem_of(&mir.values[mir.insts[inst].result.expect("fcmp result")].ty).0;
@@ -521,6 +542,7 @@ pub(super) fn vec_fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc
                 }
             }
         }
+        store_vec_result(sel, slot, dst);
         return;
     }
     let (sa, sb, sd) = (vec_slot(sel), vec_slot(sel), vec_slot(sel));
@@ -552,11 +574,12 @@ pub(super) fn vec_fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc
         lane_store(sel, sd, lane, &res_elem, neg);
     }
     load_vec_dst(sel, dst, sd);
+    store_vec_result(sel, slot, dst);
 }
 
 /// MIR Splat: broadcast a scalar to all lanes.
 pub(super) fn splat(sel: &mut FuncSel, mir: &Function, inst: Inst, scalar: Value) {
-    let dst = vec_dst(sel, mir, inst);
+    let (dst, slot) = vec_dst(sel, mir, inst);
     let (elem, lanes) = elem_of(&mir.values[mir.insts[inst].result.expect("splat result")].ty);
     // `vsplt*` splat a vector-register lane, not a GPR, so scalar
     // splats go through a slot (the immediate forms are separate).
@@ -566,6 +589,7 @@ pub(super) fn splat(sel: &mut FuncSel, mir: &Function, inst: Inst, scalar: Value
         lane_store(sel, sd, lane, &elem, sv);
     }
     load_vec_dst(sel, dst, sd);
+    store_vec_result(sel, slot, dst);
 }
 
 /// MIR ExtractLane.
@@ -576,23 +600,36 @@ pub(super) fn extract_lane(sel: &mut FuncSel, mir: &Function, inst: Inst, vec: V
     let sa = vec_slot(sel);
     let v = sel.value_vreg(mir, vec);
     store_vec(sel, v, sa);
-    let dst = result_vreg(sel, mir, inst);
+    let is_float_lane = matches!(elem, Ty::Float(_));
+    let (dst, dst_slot) = if is_float_lane {
+        let res = mir.insts[inst].result.expect("extractlane has a result");
+        match sel.value_loc(mir, res) {
+            ValLoc::Slot(slot) => (sel.alloc_vreg_class(crate::machine::RegClass::Vec), Some(slot)),
+            ValLoc::Reg(vr) => (vr, None),
+        }
+    } else {
+        result_dest(sel, mir, inst)
+    };
     let mem = slot_mem(sa, lane as i64 * elem.size_bytes() as i64);
-    if matches!(elem, Ty::Float(_)) {
+    if is_float_lane {
         let width = if matches!(elem, Ty::Float(FloatKind::F64)) { Width::W64 } else { Width::W32 };
         sel.emit(MInst::new(op_id(Op::FLoad), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+        if let Some(slot) = dst_slot {
+            sel.emit(MInst::new(op_id(Op::FStore), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, 0))]));
+        }
     } else {
         sel.emit(MInst::new(
             op_id(Op::Load),
             value_width(&elem),
             smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)],
         ));
+        store_result(sel, dst_slot, dst, value_width(&elem));
     }
 }
 
 /// MIR ShuffleVector via slots (lane indices may cross elements).
 pub(super) fn shuffle(sel: &mut FuncSel, mir: &Function, inst: Inst, lhs: Value, rhs: Value, lanes: &[u8]) {
-    let dst = vec_dst(sel, mir, inst);
+    let (dst, slot) = vec_dst(sel, mir, inst);
     let (elem, _) = elem_of(&mir.values[lhs].ty);
     let lhs_lanes = elem_of(&mir.values[lhs].ty).1;
     let (sl, sr, sd) = (vec_slot(sel), vec_slot(sel), vec_slot(sel));
@@ -606,13 +643,14 @@ pub(super) fn shuffle(sel: &mut FuncSel, mir: &Function, inst: Inst, lhs: Value,
         lane_store(sel, sd, i as u32, &elem, v);
     }
     load_vec_dst(sel, dst, sd);
+    store_vec_result(sel, slot, dst);
 }
 
 /// Vector ternary with a scalar condition (MIR Select lowering
 /// rejects vector conditions, so vec_sel scalarizes in the
 /// frontend lowering instead; this covers `cond ? vec : vec`).
 pub(super) fn vec_select(sel: &mut FuncSel, mir: &Function, inst: Inst, cond: Value, then_v: Value, else_v: Value) {
-    let dst = vec_dst(sel, mir, inst);
+    let (dst, slot) = vec_dst(sel, mir, inst);
     let (elem, lanes) = elem_of(&mir.values[then_v].ty);
     let bit = super::cond::cond_cc(sel, mir, cond);
     let (st, se, sd) = (vec_slot(sel), vec_slot(sel), vec_slot(sel));
@@ -651,12 +689,13 @@ pub(super) fn vec_select(sel: &mut FuncSel, mir: &Function, inst: Inst, cond: Va
         lane_store(sel, sd, lane, &elem, r);
     }
     load_vec_dst(sel, dst, sd);
+    store_vec_result(sel, slot, dst);
 }
 
 /// Vector converts (SItoF/UItoF/SFtoI/UFtoI and lane trunc/ext
 /// shapes): scalarize per lane with the scalar convert ops.
 pub(super) fn convert(sel: &mut FuncSel, mir: &Function, inst: Inst, src: Value) {
-    let dst = vec_dst(sel, mir, inst);
+    let (dst, slot) = vec_dst(sel, mir, inst);
     let src_ty = mir.values[src].ty.clone();
     let res_ty = mir.values[mir.insts[inst].result.expect("convert result")].ty.clone();
     let (src_elem, lanes) = elem_of(&src_ty);
@@ -714,4 +753,5 @@ pub(super) fn convert(sel: &mut FuncSel, mir: &Function, inst: Inst, src: Value)
         sel.emit(MInst::new(op_id(op), width, ops));
         r
     });
+    store_vec_result(sel, slot, dst);
 }

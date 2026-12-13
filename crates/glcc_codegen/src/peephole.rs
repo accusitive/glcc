@@ -240,6 +240,9 @@ pub fn drop_redundant_vec_copies(f: &mut MFunction, isa: &'static dyn TargetIsa)
 /// same slot is read on other paths.
 pub fn drop_dead_spill_stores(f: &mut MFunction) {
     use crate::machine::OpId;
+    if std::env::var("GLCC_NO_SPILLDROP").is_ok_and(|n| f.name.contains(&n)) {
+        return;
+    }
     if f.blocks.iter().any(|b| b.insts.iter().any(|i| i.asm.is_some())) {
         return;
     }

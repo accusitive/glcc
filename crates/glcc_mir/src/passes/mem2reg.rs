@@ -208,7 +208,11 @@ fn promote_slots_except(func: &mut Function, skip: &std::collections::HashSet<Va
                         break;
                     }
                 },
-                InstKind::Store { flags, .. } if !flags.volatile => {
+                InstKind::Store { val, flags, .. } if !flags.volatile => {
+                    if func.values[*val].ty != slot.pointee {
+                        ok = false;
+                        break;
+                    }
                     slot.stores.push(SlotStore { block: data.block, inst: site });
                 }
                 _ => {
@@ -373,8 +377,9 @@ fn promote_batch(
 
 /// Cytron's iterated dominance frontier: a block that merges definitions
 /// of the slot gets a phi only when the slot is live-in there. Returns
-/// `None` when a phi would land somewhere unsupported (the entry block
-/// or a `Switch` target), leaving the caller to keep the slot in memory.
+/// `None` when a phi would land somewhere unsupported (the entry block,
+/// a `Switch` target, or a landing pad), leaving the caller to keep
+/// the slot in memory.
 fn place_phis(func: &Function, dom: &DomInfo, store_blocks: &[Block], switch_targets: &std::collections::HashSet<Block>, live_in: &BitMatrix, slot: usize) -> Option<Vec<Block>> {
     let mut placed: std::collections::HashSet<Block> = std::collections::HashSet::new();
     let mut work: Vec<Block> = store_blocks.to_vec();
@@ -384,7 +389,13 @@ fn place_phis(func: &Function, dom: &DomInfo, store_blocks: &[Block], switch_tar
             if !placed.insert(frontier) || !live_in.get(frontier.index(), slot) {
                 continue;
             }
-            if frontier == func.entry || switch_targets.contains(&frontier) {
+            if frontier == func.entry
+                || switch_targets.contains(&frontier)
+                || func.blocks[frontier].lpad.is_some()
+            {
+                // Landing pads take exactly the unwind payload
+                // params; a phi param would break that invariant.
+                // Keep the slot in memory instead.
                 return None;
             }
             phis.push(frontier);

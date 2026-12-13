@@ -1,7 +1,7 @@
 use glcc_mir::{Const, Def, Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, Operand, PReg, Reg, SymOperand, SymTarget, Width};
-use crate::sel::{FuncSel, is_f64, is_wide_float, result_vreg, result_width, scalar_bits_of, single_operand, single_value, value_width};
+use crate::sel::{FuncSel, is_f64, is_wide_float, result_dest, result_vreg, result_width, scalar_bits_of, single_operand, single_value, store_result, value_width};
 
 use super::arith::{divide, mulh};
 #[cfg(feature = "inline-asm")]
@@ -203,12 +203,13 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 return true;
             }
             let cc = emit_icmp(sel, mir, inst, *pred);
-            let dst = sel.value_vreg(mir, mir.insts[inst].result.expect("icmp has a result"));
+            let (dst, slot) = result_dest(sel, mir, inst);
             sel.emit(MInst::new(
                 op_id(Op::Setcc),
                 Width::W8,
                 smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc as i64)],
             ));
+            store_result(sel, slot, dst, Width::W8);
             true
         }
         InstKind::Select { .. } => {
@@ -454,6 +455,53 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 && sel.is_fused(shape.chain[2])
             {
                 return fabs(sel, mir, inst);
+            }
+            // Aggregate operands have no register form: a cast to an
+            // aggregate result writes the source bits into its slot,
+            // and a cast from an aggregate source loads the result
+            // bits out of the source's slot. Moving registers instead
+            // would redefine the slot-address register `result_vreg`
+            // defines with a `lea` (or read that address as the value).
+            {
+                let res = mir.insts[inst].result.expect("cast has a result");
+                let dst_ty = mir.values[res].ty.clone();
+                let src_v0 = single_value(mir, inst);
+                let src_ty = mir.values[src_v0].ty.clone();
+                if dst_ty.is_aggregate() && src_ty.is_aggregate() && !crate::sel::is_wide_float(&src_ty) {
+                    let align = glcc_mir::ty::ty_align(&dst_ty).max(1);
+                    let slot = sel.ensure_slot(res, dst_ty.size_bytes().max(1) as u32, align as u32);
+                    let dst_mem = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                    let src_mem = sel.mem_of(mir, src_v0);
+                    copy_bytes(sel, &dst_mem, &src_mem, dst_ty.size_bytes(), align);
+                    return true;
+                }
+                if dst_ty.is_aggregate() && !crate::sel::is_wide_float(&src_ty) {
+                    let align = glcc_mir::ty::ty_align(&dst_ty).max(1);
+                    let slot = sel.ensure_slot(res, dst_ty.size_bytes().max(1) as u32, align as u32);
+                    let dst_mem = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                    if matches!(src_ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F32 | glcc_mir::FloatKind::F64)) {
+                        store_float(sel, mir, res, src_v0);
+                    } else if matches!(src_ty, glcc_mir::Ty::Vector { .. }) {
+                        let v = sel.value_vreg(mir, src_v0);
+                        sel.emit(MInst::new(op_id(Op::MovupsS), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(dst_mem)]));
+                    } else {
+                        let v = sel.value_vreg(mir, src_v0);
+                        sel.emit(MInst::new(op_id(Op::Store), value_width(&src_ty), smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(dst_mem)]));
+                    }
+                    return true;
+                }
+                if src_ty.is_aggregate() && !crate::sel::is_wide_float(&src_ty) && !crate::sel::is_wide_float(&dst_ty) {
+                    let dst = result_vreg(sel, mir, inst);
+                    let mem = sel.mem_of(mir, src_v0);
+                    let (op, width) = match &dst_ty {
+                        glcc_mir::Ty::Float(glcc_mir::FloatKind::F64) => (Op::MovsdL, Width::W64),
+                        glcc_mir::Ty::Float(_) => (Op::MovssL, Width::W32),
+                        glcc_mir::Ty::Vector { .. } => (Op::MovupsL, Width::W64),
+                        _ => (Op::Load, value_width(&dst_ty)),
+                    };
+                    sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+                    return true;
+                }
             }
             let dst = result_vreg(sel, mir, inst);
             let src_v = single_value(mir, inst);
@@ -1116,6 +1164,30 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         unreachable!()
     };
     let result_ty = &mir.values[mir.insts[inst].result.expect("select has a result")].ty;
+    // Aggregate arms are slot addresses: cmov picks the chosen address
+    // into a temp, then its bytes land in the result slot.
+    if result_ty.is_aggregate() {
+        let (dst, slot) = result_dest(sel, mir, inst);
+        let then_vr = sel.value_vreg(mir, then_val);
+        let else_vr = sel.value_vreg(mir, else_val);
+        let cc = select_cc(sel, mir, cond);
+        sel.emit(MInst::new(
+            op_id(Op::Cmov),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Reg(Reg::V(else_vr)),
+                Operand::Reg(Reg::V(then_vr)),
+                Operand::Imm(cc as i64)
+            ],
+        ));
+        if let Some(slot) = slot {
+            let dst_mem = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+            let src_mem = crate::machine::MemOperand { base: Some(Reg::V(dst)), index: None, scale: 0, disp: 0, sym: None };
+            copy_bytes(sel, &dst_mem, &src_mem, result_ty.size_bytes(), glcc_mir::ty::ty_align(result_ty).max(1) as u64);
+        }
+        return;
+    }
     // Min/max idiom: `a<b ? a : b` (and its symmetric/Gt forms) is
     // one scalar min/max. The operand tied to the destination is the
     // `then` arm, so the source operand is the `else` arm: unordered

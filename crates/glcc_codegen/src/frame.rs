@@ -22,6 +22,12 @@ pub fn layout(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         slot.offset = base + slot.size;
         cursor = base + slot.size;
     }
+    if std::env::var_os("GLCC_FRAME_DEBUG").is_some() {
+        eprintln!("FRAME {} size={} outgoing={} cursor={}", f.name, align_up(cursor + f.frame.outgoing_args.max(isa.abi().shadow_space().max(0) as u32), 16), f.frame.outgoing_args, cursor);
+        for (i, slot) in f.frame.slots.iter().enumerate() {
+            eprintln!("  slot{} size={} align={} offset={}", i, slot.size, slot.align, slot.offset);
+        }
+    }
     // Win64's shadow store is required at every call site, so the frame
     // always reserves at least that much outgoing space.
     let outgoing = f.frame.outgoing_args.max(isa.abi().shadow_space().max(0) as u32);

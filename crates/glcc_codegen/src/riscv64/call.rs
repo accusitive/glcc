@@ -16,6 +16,60 @@ enum CallTarget {
     Indirect(Value),
 }
 
+/// Memory operand holding an aggregate argument's bytes. Aggregate
+/// values live in slots, but a scalar-bits argument (a constant the
+/// producer decomposed into a raw integer/float value) is register-
+/// resident: spill it into a fresh slot, zero-filling the tail, so
+/// piece loads read real bytes instead of dereferencing the bits.
+fn arg_mem(sel: &mut FuncSel, mir: &Function, arg: Value, ty: &Ty) -> crate::machine::MemOperand {
+    let arg_ty = mir.values[arg].ty.clone();
+    if arg_ty.is_aggregate() {
+        return sel.mem_of(mir, arg);
+    }
+    let size = ty.size_bytes().max(arg_ty.size_bytes()).max(1);
+    let slot = sel.slot(size as u32, 8);
+    let mem = crate::machine::MemOperand {
+        base: Some(Reg::FI(slot)),
+        index: None,
+        scale: 0,
+        disp: 0,
+        sym: None,
+    };
+    let v = sel.value_vreg(mir, arg);
+    let (op, width) = match &arg_ty {
+        Ty::Float(FloatKind::F64) => {
+            check_no_quad(&arg_ty);
+            (Op::FStore, Width::W64)
+        }
+        Ty::Float(_) => {
+            check_no_quad(&arg_ty);
+            (Op::FStore, Width::W32)
+        }
+        Ty::Vector { .. } => (Op::FStore, Width::W128),
+        _ => (Op::Store, value_width(&arg_ty)),
+    };
+    sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(mem.clone())]));
+    let arg_bytes = arg_ty.size_bytes();
+    if ty.size_bytes() > arg_bytes {
+        let zero = sel.alloc_vreg();
+        sel.emit(MInst::new(sel.isa.const_move_op(0), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(zero)), Operand::Imm(0)]));
+        for off in arg_bytes..ty.size_bytes() {
+            sel.emit(MInst::new(
+                op_id(Op::Store),
+                Width::W8,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::V(zero)),
+                    Operand::Mem(crate::machine::MemOperand {
+                        disp: off as i64,
+                        ..mem.clone()
+                    })
+                ],
+            ));
+        }
+    }
+    mem
+}
+
 /// Emit the call instruction with arguments/results as fixed-register
 /// operands: the allocator inserts the argument moves itself and
 /// resolves overlaps between the fixed targets.
@@ -145,7 +199,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
             let chunks = ty.size_bytes().div_ceil(8).max(1) as usize;
             if gp + chunks > regs::ARG_REGS.len() {
                 let reg_chunks = regs::ARG_REGS.len() - gp;
-                let addr = sel.mem_of(mir, *arg);
+                let addr = arg_mem(sel, mir, *arg, &ty);
                 for i in 0..reg_chunks {
                     let tmp = sel.alloc_vreg_class(crate::machine::RegClass::Gpr);
                     sel.emit(MInst::new(
@@ -197,7 +251,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                             })
                         ],
                     ));
-                    let src = sel.mem_of(mir, *arg);
+                    let src = arg_mem(sel, mir, *arg, &ty);
                     let dst = crate::machine::MemOperand {
                         base: Some(Reg::FI(slot)),
                         index: None,
@@ -215,7 +269,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
                 // Load each piece from the aggregate's address into a
                 // temp pinned to its piece register. HFA pieces sit at
                 // member stride; integer chunks at 8 bytes.
-                let addr = sel.mem_of(mir, *arg);
+                let addr = arg_mem(sel, mir, *arg, &ty);
                 let stride = piece_stride(&ty);
                 for (i, preg) in pregs.iter().take(n as usize).enumerate() {
                     let off = addr.disp + (i as i64) * stride as i64;
@@ -264,7 +318,7 @@ fn emit_call_inst(sel: &mut FuncSel, mir: &Function, result: Option<Value>, targ
         }
         for (arg, off, ty, byte_off, byte_len) in stack.iter() {
             if ty.is_aggregate() {
-                let mut src = sel.mem_of(mir, *arg);
+                let mut src = arg_mem(sel, mir, *arg, &ty);
                 src.disp += *byte_off;
                 let dst = crate::machine::MemOperand {
                     base: Some(Reg::P(sp)),

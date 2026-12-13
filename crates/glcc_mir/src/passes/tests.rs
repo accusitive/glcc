@@ -3001,6 +3001,53 @@ fn mem2reg_refuses_volatile_slot() {
 }
 
 #[test]
+fn mem2reg_refuses_type_punning_store() {
+    // A relay slot whose stored value has a different type than the
+    // pointee (aggregate stored through a pointer slot) must stay in
+    // memory: promoting it would replace the pointee-typed load with
+    // the differently-typed stored value.
+    let ptr_ty = Ty::ptr(Ty::Void);
+    let agg_ty = Ty::Struct {
+        fields: vec![ptr_ty.clone()],
+        offsets: vec![0],
+        size: 8,
+    };
+    let sig = Signature::new(vec![ptr_ty.clone(), ptr_ty.clone()], Ty::Bool);
+    let (mut func, entry) = Function::new("pun", sig);
+    let base = entry_param(&mut func, entry, ptr_ty.clone(), 0);
+    let other = entry_param(&mut func, entry, ptr_ty.clone(), 1);
+    let agg = push_value(&mut func, entry, InstKind::Bitcast(base), agg_ty.clone());
+    let relay = emit_alloca(&mut func, entry, ptr_ty.clone());
+    emit_store(&mut func, entry, relay, agg, false);
+    let loaded_relay = emit_load(&mut func, entry, relay, ptr_ty.clone(), false);
+    let dst = emit_alloca(&mut func, entry, ptr_ty.clone());
+    emit_store(&mut func, entry, dst, loaded_relay, false);
+    let loaded_dst = emit_load(&mut func, entry, dst, ptr_ty.clone(), false);
+    let cmp = push_value(
+        &mut func,
+        entry,
+        InstKind::Icmp {
+            pred: IcmpPred::Eq,
+            lhs: loaded_dst,
+            rhs: other,
+        },
+        Ty::Bool,
+    );
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(cmp) });
+
+    let mut pass = Mem2Reg;
+    pass.run(&mut func);
+    assert!(crate::verify::verify_func(&func).is_empty());
+    let Def::Inst(cmp_inst) = func.values[cmp].def else { panic!("compare has no inst") };
+    let InstKind::Icmp { lhs, rhs, .. } = func.insts[cmp_inst].kind else {
+        panic!("compare rewritten");
+    };
+    assert_eq!(lhs, loaded_relay);
+    assert_eq!(func.values[lhs].ty, ptr_ty);
+    assert_eq!(rhs, other);
+}
+
+#[test]
 fn escaping_addresses_marks_non_memory_uses() {
     let sig = Signature::new(vec![], Ty::int(32));
     let (mut func, entry) = Function::new("esc2", sig);

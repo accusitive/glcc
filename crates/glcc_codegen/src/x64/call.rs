@@ -1,10 +1,10 @@
-use glcc_mir::{Function, Inst, Value};
+use glcc_mir::{FloatKind, Function, Inst, Ty, Value};
 
 use crate::isa::{ParamLoc, RetLoc};
 use crate::machine::{BlockId, MInst, OpId, Operand, PReg, Reg, SymOperand, SymTarget, Width};
 use crate::sel::{FuncSel, ValLoc, value_width};
 
-use super::mem::copy_bytes;
+use super::mem::{copy_bytes, memset_inline};
 use super::regs;
 use super::tables::{Op, op_id};
 
@@ -23,6 +23,47 @@ enum CallTarget {
 /// its result value is the normal block's parameter, so the parameter's
 /// vreg must be defined by the branch's argument move, not here.
 ///
+/// Memory operand holding an aggregate argument's bytes. Aggregate
+/// values live in slots, but a scalar-bits argument (a constant the
+/// producer decomposed into a raw integer/float value) is register-
+/// resident: spill it into a fresh slot, zero-filling the tail, so
+/// piece loads read real bytes instead of dereferencing the bits.
+fn arg_mem(sel: &mut FuncSel, mir: &Function, arg: Value, ty: &Ty) -> crate::machine::MemOperand {
+    let arg_ty = mir.values[arg].ty.clone();
+    if arg_ty.is_aggregate() {
+        return sel.mem_of(mir, arg);
+    }
+    let size = ty.size_bytes().max(arg_ty.size_bytes()).max(1);
+    let slot = sel.slot(size as u32, 8);
+    let mem = crate::machine::MemOperand {
+        base: Some(Reg::FI(slot)),
+        index: None,
+        scale: 0,
+        disp: 0,
+        sym: None,
+    };
+    let v = sel.value_vreg(mir, arg);
+    let (op, width) = if crate::sel::is_wide_float(&arg_ty) || matches!(arg_ty, Ty::Vector { .. }) {
+        (Op::MovupsS, Width::W64)
+    } else {
+        match &arg_ty {
+            Ty::Float(FloatKind::F64) => (Op::MovsdS, Width::W64),
+            Ty::Float(_) => (Op::MovssS, Width::W32),
+            _ => (Op::Store, value_width(&arg_ty)),
+        }
+    };
+    sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(mem.clone())]));
+    let arg_bytes = arg_ty.size_bytes();
+    if ty.size_bytes() > arg_bytes {
+        let tail = crate::machine::MemOperand {
+            disp: arg_bytes as i64,
+            ..mem.clone()
+        };
+        memset_inline(sel, &tail, 0, ty.size_bytes() - arg_bytes);
+    }
+    mem
+}
+
 /// Copy a by-reference argument into a fresh frame temporary and return
 /// the vreg holding that copy's address. The callee may write through
 /// the pointer, so the caller's own object must not be exposed.
@@ -47,7 +88,7 @@ fn by_ref_temp(sel: &mut FuncSel, mir: &Function, arg: Value, ty: &glcc_mir::Ty)
             smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(dst.clone())],
         ));
     } else {
-        let src = sel.mem_of(mir, arg);
+        let src = arg_mem(sel, mir, arg, ty);
         copy_bytes(sel, &dst, &src, ty.size_bytes(), align);
     }
     let addr = sel.alloc_vreg();
@@ -225,10 +266,13 @@ fn emit_call_inst(
                     crate::machine::RegClass::Gpr => gp += 1,
                     crate::machine::RegClass::Vec | crate::machine::RegClass::Vmx => fp += 1,
                 }
-                if ty.is_aggregate() {
+                if ty.is_aggregate() && preg.class == crate::machine::RegClass::Vec {
                     // A struct that is one vector rides whole in one
                     // XMM register; load its 16 bytes from its address.
-                    let addr = sel.mem_of(mir, *arg);
+                    // Other aggregates reaching a single-register slot
+                    // (decayed arrays) pass their address instead,
+                    // through `value_vreg` below.
+                    let addr = arg_mem(sel, mir, *arg, &ty);
                     let v = sel.alloc_vreg_class(crate::machine::RegClass::Vec);
                     sel.emit(MInst::new(op_id(Op::MovupsL), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(addr)]));
                     reg_args.push(preg);
@@ -257,7 +301,7 @@ fn emit_call_inst(
             ParamLoc::Regs(pregs, n) => {
                 // Load each eightbyte piece from the aggregate's
                 // address into a temp, pinned to its piece register.
-                let addr = sel.mem_of(mir, *arg);
+                let addr = arg_mem(sel, mir, *arg, &ty);
                 for (i, preg) in pregs.iter().take(n as usize).enumerate() {
                     let piece_bytes = (ty.size_bytes() - (i as u64) * 8).min(8);
                     let tmp = sel.alloc_vreg_class(if preg.class == crate::machine::RegClass::Vec {
@@ -362,7 +406,7 @@ fn emit_call_inst(
             }
             if ty.is_aggregate() {
                 // By-value aggregate: copy the bytes into the slot.
-                let src = sel.mem_of(mir, *arg);
+                let src = arg_mem(sel, mir, *arg, &ty);
                 let dst = crate::machine::MemOperand {
                     base: Some(Reg::P(PReg::gpr(regs::RSP))),
                     index: None,

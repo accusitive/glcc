@@ -1,7 +1,7 @@
 use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, Ty};
 
 use crate::machine::{MInst, OpId, Operand, PReg, Reg, SymOperand, SymTarget, Width};
-use crate::sel::{FuncSel, is_f64, result_vreg, result_width, scalar_bits_of, single_operand, single_value, value_width};
+use crate::sel::{FuncSel, is_f64, result_dest, result_vreg, result_width, scalar_bits_of, single_operand, single_value, store_result, value_width};
 
 use super::arith::{alu, count_zeros, divide, mulh, popcount, shift};
 use super::call::call;
@@ -66,13 +66,14 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             if sel.is_fused(mir.insts[inst].result.expect("icmp has a result")) {
                 return true;
             }
-            let dst = result_vreg(sel, mir, inst);
+            let (dst, slot) = result_dest(sel, mir, inst);
             let bit = emit_icmp(sel, mir, inst, *pred);
             sel.emit(MInst::new(
                 op_id(Op::Cset),
                 Width::W32,
                 smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(bit as i64)],
             ));
+            store_result(sel, slot, dst, Width::W8);
             true
         }
         InstKind::Select { cond, then_val, else_val } => {
@@ -147,7 +148,54 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
             true
         }
         InstKind::PtrToInt(_) | InstKind::IntToPtr(_) | InstKind::Bitcast(_) => {
-            let dst = result_vreg(sel, mir, inst);
+            // Aggregate operands have no register form (mirrors the
+            // x86-64 arm): copy slot-to-slot, store a scalar source's
+            // bits into the result slot, or load a scalar result out
+            // of the source slot.
+            {
+                let res = mir.insts[inst].result.expect("cast has a result");
+                let dst_ty = mir.values[res].ty.clone();
+                let src_v0 = single_value(mir, inst);
+                let src_ty = mir.values[src_v0].ty.clone();
+                if dst_ty.is_aggregate() && src_ty.is_aggregate() && !crate::sel::is_wide_float(&src_ty) {
+                    let align = glcc_mir::ty::ty_align(&dst_ty).max(1);
+                    let slot = sel.ensure_slot(res, dst_ty.size_bytes().max(1) as u32, align as u32);
+                    let dst_mem = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                    let src_mem = sel.mem_of(mir, src_v0);
+                    copy_bytes(sel, &dst_mem, &src_mem, dst_ty.size_bytes(), align);
+                    return true;
+                }
+                if dst_ty.is_aggregate() && !crate::sel::is_wide_float(&src_ty) {
+                    let align = glcc_mir::ty::ty_align(&dst_ty).max(1);
+                    let slot = sel.ensure_slot(res, dst_ty.size_bytes().max(1) as u32, align as u32);
+                    let dst_mem = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                    let v = sel.value_vreg(mir, src_v0);
+                    if super::vmx::is_vector(&src_ty) {
+                        sel.emit(MInst::new(op_id(Op::VStore), Width::W128, smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(dst_mem)]));
+                    } else if matches!(src_ty, Ty::Float(_)) {
+                        check_no_quad(&src_ty);
+                        sel.emit(MInst::new(op_id(Op::FStore), float_width(mir, src_v0), smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(dst_mem)]));
+                    } else {
+                        sel.emit(MInst::new(op_id(Op::Store), value_width(&src_ty), smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(dst_mem)]));
+                    }
+                    return true;
+                }
+                if src_ty.is_aggregate() && !crate::sel::is_wide_float(&src_ty) && !crate::sel::is_wide_float(&dst_ty) {
+                    let dst = result_vreg(sel, mir, inst);
+                    let mem = sel.mem_of(mir, src_v0);
+                    let (op, width) = if super::vmx::is_vector(&dst_ty) {
+                        (Op::VLoad, Width::W128)
+                    } else if matches!(dst_ty, Ty::Float(_)) {
+                        check_no_quad(&dst_ty);
+                        (Op::FLoad, float_width(mir, res))
+                    } else {
+                        (Op::Load, value_width(&dst_ty))
+                    };
+                    sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(mem)]));
+                    return true;
+                }
+            }
+            let (dst, slot) = result_dest(sel, mir, inst);
             let src_v = single_value(mir, inst);
             let src = single_operand(sel, mir, inst);
             // Same-width integer/pointer casts were preassigned to the
@@ -184,6 +232,7 @@ pub(super) fn inst_hook(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
                 Width::W64
             };
             sel.emit(MInst::new(op_id(op), width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src))]));
+            store_result(sel, slot, dst, width);
             true
         }
         InstKind::Memcpy { dst, src, len } => {
@@ -666,6 +715,33 @@ fn select(sel: &mut FuncSel, mir: &Function, inst: Inst, cond: glcc_mir::Value, 
     if super::vmx::is_vector(&mir.values[mir.insts[inst].result.expect("select has a result")].ty) {
         super::vmx::vec_select(sel, mir, inst, cond, then_val, else_val);
         return;
+    }
+    // Aggregate arms are slot addresses: Sel picks the chosen address
+    // into a temp, then its bytes land in the result slot.
+    {
+        let result_ty = mir.values[mir.insts[inst].result.expect("select has a result")].ty.clone();
+        if result_ty.is_aggregate() {
+            let (dst, slot) = result_dest(sel, mir, inst);
+            let then_vr = sel.value_vreg(mir, then_val);
+            let else_vr = sel.value_vreg(mir, else_val);
+            let bit = cond_cc(sel, mir, cond);
+            sel.emit(MInst::new(
+                op_id(Op::Sel),
+                Width::W64,
+                smallvec::smallvec![
+                    Operand::Reg(Reg::V(dst)),
+                    Operand::Reg(Reg::V(then_vr)),
+                    Operand::Reg(Reg::V(else_vr)),
+                    Operand::Imm(bit as i64)
+                ],
+            ));
+            if let Some(slot) = slot {
+                let dst_mem = crate::machine::MemOperand { base: Some(Reg::FI(slot)), index: None, scale: 0, disp: 0, sym: None };
+                let src_mem = crate::machine::MemOperand { base: Some(Reg::V(dst)), index: None, scale: 0, disp: 0, sym: None };
+                copy_bytes(sel, &dst_mem, &src_mem, result_ty.size_bytes(), glcc_mir::ty::ty_align(&result_ty).max(1) as u64);
+            }
+            return;
+        }
     }
     let dst = result_vreg(sel, mir, inst);
     let then_vr = sel.value_vreg(mir, then_val);

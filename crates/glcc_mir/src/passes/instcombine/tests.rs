@@ -197,6 +197,47 @@ fn zero_index_gep_retypes_with_a_bitcast() {
 }
 
 #[test]
+fn gep_field_zero_offset_is_not_an_identity_gep() {
+    // Field 0 of this struct sits at offset 8 (out-of-order
+    // layout): a GEP to it must not fold away, or loads through
+    // it read the field at offset 0 instead.
+    let st = Ty::Struct {
+        fields: vec![Ty::int(64), Ty::int(64)],
+        offsets: vec![8, 0],
+        size: 16,
+    };
+    for (field, folds) in [(0u32, false), (1, true)] {
+        let source_ty = Ty::ptr(st.clone());
+        let dest_ty = Ty::ptr(Ty::int(64));
+        let sig = Signature::new(vec![source_ty.clone()], dest_ty.clone());
+        let (mut func, entry) = Function::new("f", sig);
+        let source = param(&mut func, entry, source_ty, 0);
+        let gep = emit(
+            &mut func,
+            entry,
+            InstKind::GetElementPtr {
+                base: source,
+                indices: smallvec::smallvec![GepIndex::Field(field)],
+            },
+            dest_ty,
+        );
+        func.blocks[entry].term = Some(Terminator::Return { val: Some(gep) });
+        let changed = run(&mut func);
+        if folds {
+            assert!(changed, "field {field} at offset 0 should fold");
+            let inst = def_inst(&func, returned(&func)).expect("pointer conversion");
+            match &func.insts[inst].kind {
+                InstKind::Bitcast(ptr) => assert_eq!(*ptr, source),
+                other => panic!("expected a pointer bitcast, got {other:?}"),
+            }
+        } else {
+            assert!(!changed, "field {field} at offset 8 must not fold");
+            assert_eq!(returned(&func), gep);
+        }
+    }
+}
+
+#[test]
 fn int_to_ptr_of_a_converted_pointer_retypes_without_round_tripping() {
     let array = Ty::Array {
         elem: Box::new(Ty::int(8)),

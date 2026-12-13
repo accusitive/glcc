@@ -1,5 +1,9 @@
 [workspace]
 members = ["crates/glcc_frontend", "crates/glcc_cxx", "crates/edg-sys", "crates/glcc_mir", "crates/glcc_dwarf", "crates/glcc_lower_cl", "crates/glcc_lower_mir", "crates/glcc_codegen", "crates/glcc_backend", "crates/glcc_prism", "crates/abi_probe", "crates/glcc_explorer", "crates/glcc_pp", "crates/glcc_toolchain", "crates/glcc_make", "crates/glasm", "crates/glasm_data"]
+# rustc_codegen_glcc is a standalone rustc_private crate (own
+# [workspace], built like rustc_codegen_cranelift); see
+# docs/rustc-codegen-glcc.md.
+exclude = ["crates/rustc_codegen_glcc"]
 
 [workspace.lints.clippy]
 # CompileError is the frontend's deliberate internal error type

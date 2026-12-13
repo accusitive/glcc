@@ -1,7 +1,7 @@
 use glcc_mir::{Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, MemOperand, Operand, PReg, Reg, SymOperand, SymTarget, VReg, Width};
-use crate::sel::{FuncSel, is_f64, is_wide_float, result_vreg, single_operand, single_value};
+use crate::sel::{FuncSel, is_f64, is_wide_float, result_dest, result_vreg, single_operand, single_value, store_result};
 
 use super::tables::{Op, op_id};
 
@@ -322,11 +322,12 @@ pub(super) fn wide_float_fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) -> 
     let mut operands: Vec<Value> = Vec::new();
     mir.insts[inst].kind.for_each_operand(&mut |v| operands.push(v));
     let (a, b) = (operands[0], operands[1]);
-    let dst = result_vreg(sel, mir, inst);
+    let (dst, slot) = result_dest(sel, mir, inst);
     let av = sel.value_vreg(mir, a);
     let bv = sel.value_vreg(mir, b);
     if !is_f80(mir, a) {
         f128_fcmp(sel, pred, av, bv, dst);
+        store_result(sel, slot, dst, Width::W8);
         return true;
     }
     let arg_regs = sel.isa.abi().arg_regs();
@@ -383,6 +384,7 @@ pub(super) fn wide_float_fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) -> 
             cmp(sel, name, av, bv, dst);
         }
     }
+    store_result(sel, slot, dst, Width::W8);
     true
 }
 
@@ -560,14 +562,15 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         let x = sel.value_vreg(mir, x);
         let y = sel.value_vreg(mir, y);
         sel.emit(MInst::new(op_id(op), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(x)), Operand::Reg(Reg::V(y))]));
-        let dst = result_vreg(sel, mir, inst);
+        let (dst, slot) = result_dest(sel, mir, inst);
         sel.emit(MInst::new(op_id(Op::Setcc), Width::W8, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc as i64)]));
+        store_result(sel, slot, dst, Width::W8);
         return;
     }
     let a = sel.value_vreg(mir, a_val);
     let b = sel.value_vreg(mir, b_val);
     sel.emit(MInst::new(op_id(op), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(a)), Operand::Reg(Reg::V(b))]));
-    let dst = result_vreg(sel, mir, inst);
+    let (dst, slot) = result_dest(sel, mir, inst);
     let (cc1, cc2): (u8, u8) = match pred {
         glcc_mir::FcmpPred::Eq => (0x4, 0xB),      // e & np
         glcc_mir::FcmpPred::Ne => (0x5, 0xA),      // ne | p
@@ -584,6 +587,7 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             Width::W8,
             smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Imm(cc1 as i64)],
         ));
+        store_result(sel, slot, dst, Width::W8);
         return;
     }
     let t1 = sel.alloc_vreg();
@@ -604,6 +608,7 @@ pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
         Width::W32,
         smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(t1)), Operand::Reg(Reg::V(t2))],
     ));
+    store_result(sel, slot, dst, Width::W8);
 }
 
 /// Emit an ordered `fcmp` for a fused branch/select and return the
