@@ -102,6 +102,108 @@ pub fn fold_addresses(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     }
 }
 
+/// Sink pure address bumps below the memory operations that use their
+/// source.
+///
+/// Selection emits `p + 2` (the next iteration's pointer, say) before
+/// the load through `p` itself, because that is the MIR order. The
+/// bump's live range then overlaps the load's, so the allocator cannot
+/// give the bump the same register as `p`: every copy pays a
+/// `mov bump, p; add bump, 2` plus the edge copy into the next block's
+/// parameter instead of one in-place `add`. The bump is pure, so it
+/// can sink below flag-neutral loads and stores that read its source
+/// (never past a use of its result, a redefinition of a source, or any
+/// other instruction), ending the source's live range at its last
+/// memory use and letting the allocator share the register.
+pub fn sink_address_bumps(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    if f.blocks.iter().any(|b| b.insts.iter().any(|i| i.asm.is_some())) {
+        return;
+    }
+    for block in &mut f.blocks {
+        loop {
+            let mut moved = false;
+            let mut i = 0;
+            while i < block.insts.len() {
+                let Some(expr) = isa.addr_expr(&block.insts[i]) else {
+                    i += 1;
+                    continue;
+                };
+                let mut sources: Vec<VReg> = Vec::new();
+                if let Reg::V(v) = expr.base {
+                    sources.push(v);
+                }
+                if let Some(Reg::V(v)) = expr.index {
+                    sources.push(v);
+                }
+                if sources.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let mut last = i;
+                let mut crosses_source_use = false;
+                for j in i + 1..block.insts.len() {
+                    let inst = &block.insts[j];
+                    if !crossable_memory(isa, inst) {
+                        break;
+                    }
+                    let defs: Vec<VReg> = inst.ops.iter().enumerate().filter_map(|(k, op)| match op {
+                        Operand::Reg(Reg::V(v)) if operand_is_def(isa, inst, k) => Some(*v),
+                        _ => None,
+                    }).collect();
+                    if defs.contains(&expr.dst) || sources.iter().any(|s| defs.contains(s)) || inst_uses_vreg(isa, inst, expr.dst) {
+                        break;
+                    }
+                    if inst.ops.iter().any(|op| matches!(op, Operand::Mem(m) if mem_names(m, &sources))) {
+                        crosses_source_use = true;
+                    }
+                    last = j;
+                }
+                if last > i && crosses_source_use {
+                    let inst = block.insts.remove(i);
+                    block.insts.insert(last, inst);
+                    moved = true;
+                    i = last + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            if !moved {
+                break;
+            }
+        }
+    }
+}
+
+/// Whether `inst` is a plain load/store the bump sink may cross: a
+/// memory operation that neither branches, calls, nor touches flags
+/// (crossing a flag op could reorder its flags against a consumer).
+fn crossable_memory(isa: &'static dyn TargetIsa, inst: &MInst) -> bool {
+    if inst.op.is_pseudo()
+        || inst.branch.is_some()
+        || inst.asm.is_some()
+        || inst.eh_unwind.is_some()
+        || inst.jump_table.is_some()
+        || inst.call_args.is_some()
+        || isa.opcodes().spec(inst.op).flags.call
+        || isa.op_accesses_flags(inst.op)
+    {
+        return false;
+    }
+    isa.is_memory_op(inst.op) || (!isa.is_pure_materialize_op(inst.op) && inst.ops.iter().any(|op| matches!(op, Operand::Mem(_))))
+}
+
+fn inst_uses_vreg(isa: &'static dyn TargetIsa, inst: &MInst, v: VReg) -> bool {
+    inst.ops.iter().enumerate().any(|(k, op)| match op {
+        Operand::Reg(Reg::V(u)) => *u == v && !operand_is_def(isa, inst, k),
+        Operand::FixedReg(Reg::V(u), _) => *u == v,
+        _ => false,
+    }) || inst.ops.iter().any(|op| matches!(op, Operand::Mem(m) if mem_names(m, &[v])))
+}
+
+fn mem_names(m: &MemOperand, vs: &[VReg]) -> bool {
+    [m.base, m.index].iter().flatten().any(|r| matches!(r, Reg::V(v) if vs.contains(v)))
+}
+
 /// Drop register-to-register moves whose source and destination are the
 /// same physical register, which the allocator leaves behind after
 /// coalescing and which encode as true no-ops. 32-bit moves are kept:
@@ -935,4 +1037,83 @@ fn disp_encodes(isa: &str, width: Width, disp: i64) -> bool {
     }
     let size = width.bytes() as i64;
     (disp >= 0 && disp % size == 0 && disp / size < 4096) || (-256..=255).contains(&disp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::machine::{MemOperand, RegClass};
+    use crate::x64::tables::{Op, op_id};
+    use crate::x64::X64_ISA;
+
+    fn vreg(n: u32) -> Operand {
+        Operand::Reg(Reg::V(VReg(n)))
+    }
+
+    fn mem(base: u32) -> Operand {
+        Operand::Mem(MemOperand {
+            base: Some(Reg::V(VReg(base))),
+            index: None,
+            scale: 0,
+            disp: 0,
+            sym: None,
+        })
+    }
+
+    fn bump(dst: u32, src: u32) -> MInst {
+        MInst::new(op_id(Op::AddI), Width::W64, smallvec::smallvec![vreg(dst), vreg(src), Operand::Imm(2)])
+    }
+
+    fn one_block(insts: Vec<MInst>) -> MFunction {
+        let mut block = crate::machine::MBlock::default();
+        block.insts = insts;
+        MFunction {
+            name: "t".into(),
+            local: true,
+            weak: false,
+            blocks: vec![block],
+            frame: Default::default(),
+            num_vregs: 0,
+            vreg_class: vec![RegClass::Gpr; 8],
+            value_slots: Vec::new(),
+            personality: None,
+            eh_type_table: Vec::new(),
+            refptrs: Vec::new(),
+        }
+    }
+
+    fn ops(f: &MFunction) -> Vec<crate::machine::OpId> {
+        f.blocks[0].insts.iter().map(|i| i.op).collect()
+    }
+
+    #[test]
+    fn bump_sinks_below_load_and_store_through_its_source() {
+        // `v1 = v0 + 2; v2 = load (v0); store v2 -> (v3)`: the bump
+        // crosses both memory ops, so v0 dies at the load and the
+        // allocator can share its register with v1.
+        let load = MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![vreg(2), mem(0)]);
+        let store = MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![mem(3), vreg(2)]);
+        let mut f = one_block(vec![bump(1, 0), load, store]);
+        sink_address_bumps(&mut f, &X64_ISA);
+        assert_eq!(ops(&f), vec![op_id(Op::Load), op_id(Op::Store), op_id(Op::AddI)]);
+    }
+
+    #[test]
+    fn bump_never_crosses_a_use_of_its_result() {
+        // The load addresses through the bump itself: sinking would
+        // read the un-bumped pointer, so nothing moves.
+        let load = MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![vreg(2), mem(1)]);
+        let mut f = one_block(vec![bump(1, 0), load]);
+        sink_address_bumps(&mut f, &X64_ISA);
+        assert_eq!(ops(&f), vec![op_id(Op::AddI), op_id(Op::Load)]);
+    }
+
+    #[test]
+    fn bump_stays_put_without_a_source_memory_use() {
+        // No memory op reads the source, so sinking buys nothing.
+        let load = MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![vreg(2), mem(3)]);
+        let mut f = one_block(vec![bump(1, 0), load]);
+        sink_address_bumps(&mut f, &X64_ISA);
+        assert_eq!(ops(&f), vec![op_id(Op::AddI), op_id(Op::Load)]);
+    }
 }

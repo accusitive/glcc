@@ -686,7 +686,17 @@ impl<'a> FuncSel<'a> {
         let mut floats = 0usize;
         let mut ints: Vec<Value> = Vec::new();
         for (v, data) in mir.values.iter_enumerated() {
-            if !matches!(data.def, Def::Const(_)) || self.use_count(v) == 0 || self.locs.contains_key(&v) {
+            // Undef/null/zero materialize for nothing at their use
+            // site (`value_loc` caches per block); hoisting a
+            // single-use one (a `ret undef`) instead keeps its
+            // register live across the whole function, and the
+            // allocator pays save/restore moves around every loop
+            // that clobbers it.
+            if !matches!(data.def, Def::Const(_))
+                || matches!(data.def, Def::Const(glcc_mir::Const::Undef | glcc_mir::Const::Null | glcc_mir::Const::Zero))
+                || self.use_count(v) == 0
+                || self.locs.contains_key(&v)
+            {
                 continue;
             }
             match &data.ty {

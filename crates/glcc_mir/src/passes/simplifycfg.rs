@@ -863,13 +863,22 @@ fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::coll
         }
     }
     let needs_param: Vec<Value> = params.iter().copied().filter(|p| !body_remap.contains_key(p)).collect();
+    // A header-defined value flowing back on the latch edge (the
+    // canonical `--n` shape: the header computes the decrement and
+    // the latch passes it as the IV's next value) rotates by seeding
+    // the latch clone from the body parameter instead: the clone
+    // recomputes the decrement from the entering value, and its
+    // result rides the back edge. Only the latch terminator may use
+    // header-defined values this way, and only when the body's
+    // parameters are exactly the synthesized ones (in header order).
+    let latch_term_ok = body_args.is_empty();
     for (idx, block) in func.blocks.iter().enumerate() {
         let b = Block::from_usize(idx);
         if b == header {
             continue;
         }
         let mut bad = false;
-        let check = |v: Value, bad: &mut bool| {
+        let check_inst = |v: Value, bad: &mut bool| {
             if header_defined.contains(&v) {
                 *bad = true;
             }
@@ -878,10 +887,18 @@ fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::coll
             }
         };
         for &inst in &block.insts {
-            func.insts[inst].kind.for_each_operand(&mut |v| check(v, &mut bad));
+            func.insts[inst].kind.for_each_operand(&mut |v| check_inst(v, &mut bad));
         }
         if let Some(term) = &block.term {
-            term.for_each_operand(&mut |v| check(v, &mut bad));
+            let check_term = |v: Value, bad: &mut bool| {
+                if header_defined.contains(&v) && !(b == latch && latch_term_ok) {
+                    *bad = true;
+                }
+                if param_index.contains_key(&v) && b != latch {
+                    *bad = true;
+                }
+            };
+            term.for_each_operand(&mut |v| check_term(v, &mut bad));
         }
         if bad {
             return false;
@@ -910,7 +927,23 @@ fn try_rotate(func: &mut Function, dom: &DomInfo, header: Block, set: &std::coll
         }
     }
     let back_args: Vec<Value> = back_args.iter().map(|v| body_remap.get(v).copied().unwrap_or(*v)).collect();
-    finish_rotate(func, dom, header, latch, exit, &params, &param_index, &snapshot, test_result, &body_args, &exit_args, &back_args, then_block == latch)
+    finish_rotate(
+        func,
+        dom,
+        header,
+        latch,
+        exit,
+        &params,
+        &param_index,
+        &snapshot,
+        test_result,
+        &body_args,
+        &exit_args,
+        &back_args,
+        then_block == latch,
+        &header_defined,
+        &body_remap,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -928,6 +961,8 @@ fn finish_rotate(
     exit_args: &[Value],
     back_args: &[Value],
     continues_then: bool,
+    header_defined: &std::collections::HashSet<Value>,
+    body_remap: &std::collections::HashMap<Value, Value>,
 ) -> bool {
     let set: std::collections::HashSet<Block> = [header, latch].into_iter().collect();
     let param_tys: Vec<Ty> = params.iter().map(|p| func.values[*p].ty.clone()).collect();
@@ -944,7 +979,20 @@ fn finish_rotate(
         map
     };
     let seed_pre: std::collections::HashMap<Value, Value> = params.iter().enumerate().map(|(i, p)| (*p, pre_params[i])).collect();
-    let seed_back: std::collections::HashMap<Value, Value> = params.iter().enumerate().map(|(i, p)| (*p, back_args[i])).collect();
+    // A back-edge value the header itself computed (`--n` passing
+    // its decrement back) is seeded from the body parameter, which
+    // carries this iteration's entering value into the latch: the
+    // clone recomputes the header value from it, and the clone's
+    // result (below) rides the back edge instead of the original.
+    let seed_back: std::collections::HashMap<Value, Value> = params
+        .iter()
+        .enumerate()
+        .map(|(i, &p)| {
+            let bv = back_args[i];
+            let seed = if header_defined.contains(&bv) { body_remap.get(&p).copied().unwrap_or(bv) } else { bv };
+            (p, seed)
+        })
+        .collect();
     let map_pre_map = clone_into(func, preheader, &seed_pre);
     let map_back_map = clone_into(func, latch, &seed_back);
     let map_pre = |v: Value| map_pre_map.get(&v).copied().unwrap_or(v);
@@ -966,10 +1014,19 @@ fn finish_rotate(
     });
 
     // Latch: cloned header instructions on the back-edge values, same arms.
+    // Header-computed back-edge values ride their latch clones (see
+    // `seed_back`); everything else passes through unchanged.
+    let back_mapped = |v: Value| {
+        if header_defined.contains(&v) {
+            map_back_map.get(&v).copied().unwrap_or(v)
+        } else {
+            v
+        }
+    };
     let (then_block, then_args, else_block, else_args) = if continues_then {
-        (latch, to_small(back_args, &|v| v), exit, to_small(exit_args, &map_back))
+        (latch, to_small(back_args, &back_mapped), exit, to_small(exit_args, &map_back))
     } else {
-        (exit, to_small(exit_args, &map_back), latch, to_small(back_args, &|v| v))
+        (exit, to_small(exit_args, &map_back), latch, to_small(back_args, &back_mapped))
     };
     func.blocks[latch].term = Some(Terminator::CondBr {
         cond: map_back_map[&test_result],

@@ -338,6 +338,7 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
     }
     crate::peephole::fold_loads(&mut mf, isa);
     crate::peephole::fold_addresses(&mut mf, isa);
+    crate::peephole::sink_address_bumps(&mut mf, isa);
     if trace {
         eprintln!("TRACE: ra {}", f.name);
     }
