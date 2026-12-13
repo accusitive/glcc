@@ -362,20 +362,26 @@ fn declare_static<'tcx>(ctx: &mut Ctx<'tcx>, def_id: DefId) -> TResult<Global> {
     let gty = glcc_ty(ctx, ty)?;
     let align = ctx.layout_of(ty)?.align.abi.bytes();
     let name = static_name(ctx.tcx, def_id);
+    let tls = ctx
+        .tcx
+        .codegen_fn_attrs(def_id)
+        .flags
+        .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::THREAD_LOCAL);
     let gid = if def_id.krate == LOCAL_CRATE {
         let g = ctx.module.push_global(&name, gty, None);
         let data = &mut ctx.module.globals[g];
         data.writable = ctx.tcx.is_mutable_static(def_id);
         data.align = Some(align);
-        data.tls = ctx
-            .tcx
-            .codegen_fn_attrs(def_id)
-            .flags
-            .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::THREAD_LOCAL);
+        data.tls = tls;
         g
     } else {
         // Upstream static: imported storage, defined in its own crate.
-        ctx.module.push_data_extern(&name, gty)
+        // A thread-local upstream static still needs IE access on our
+        // side: without the flag the backend PIC-loads the GOT offset
+        // as if it were the address.
+        let g = ctx.module.push_data_extern(&name, gty);
+        ctx.module.globals[g].tls = tls;
+        g
     };
     ctx.globals.insert(def_id, gid);
     ctx.global_names.insert(name, gid);
