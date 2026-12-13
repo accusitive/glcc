@@ -1261,6 +1261,16 @@ std::string global_name_for_routine(a_routine_ptr rout) {
   return name;
 }
 
+// EDG splits thread-local storage over two IL channels: is_thread_local
+// for the `thread_local` keyword and DM_THREAD in decl_modifiers for GNU
+// `__thread`. c_gen_be's is_thread_local_in_generated_c ORs both; do the
+// same here or `__thread` objects (including variable-template
+// instantiations, which EDG now marks DM_THREAD) silently share storage
+// across threads.
+bool var_is_thread_local(a_variable_ptr var) {
+  return var->is_thread_local || (var->decl_modifiers & DM_THREAD) != 0;
+}
+
 // Linkage attributes for a data definition: internal for `static`
 // storage and for the EH-lowering bookkeeping definitions (per-TU
 // state that must not collide with the runtime's own copies, crtbegin's
@@ -1272,6 +1282,7 @@ std::string var_data_attrs(a_variable_ptr var, const std::string &name) {
       name == "__dso_handle") {
     attrs += " local";
   }
+  if (var_is_thread_local(var)) attrs += " tls";
   // Vague-linkage entities (vtables, typeinfo, inline static data) are
   // emitted in every TU that needs them and must be link-once.
   if (var->comdat_group != NULL) attrs += " weak";
@@ -1370,6 +1381,15 @@ std::string routine_symbol_name(a_routine_ptr rout) {
   return name;
 }
 
+// A routine with a definition in this TU: normally function_def_number
+// is set, but thread_local init alias routines (_ZTH<n>) have no IL body
+// and are defined by emit_tls_init_alias_routine when the variable is
+// defined here (storage class other than sc_extern).
+bool routine_defined_here(a_routine_ptr rout) {
+  return rout->function_def_number != NULL_function_def_number ||
+         (rout->is_tls_init_alias &&
+          rout->storage_class != (a_storage_class)sc_extern);
+}
 
 // Number of named parameters of a routine (prototype list, no ellipsis).
 int routine_named_params(a_routine_ptr rout) {
@@ -2368,7 +2388,8 @@ struct FuncEmitter {
       // real object at link time (glibc's stderr was the failure).
       if (sc == (a_storage_class)sc_extern) {
         pending_module_lines.push_back(".dataextern @" + name + " ty=" +
-                                       ty_name(var->type));
+                                       ty_name(var->type) +
+                                       (var_is_thread_local(var) ? " tls" : ""));
         ensure_open();
         int n = new_value();
         emit("%%%d:ptr(%s) = globaladdr @%s", n, ty_name(var->type).c_str(),
@@ -4588,7 +4609,7 @@ a_type_ptr static_funcptr_type() {
 // otherwise). Function pointers carry no signature in their MIR type.
 Val FuncEmitter::call_addr(a_routine_ptr rout) {
   std::string name = routine_symbol_name(rout);
-  bool defined = rout->function_def_number != NULL_function_def_number;
+  bool defined = routine_defined_here(rout);
   ensure_open();
   int n = new_value();
   if (defined) {
@@ -5006,7 +5027,7 @@ Val FuncEmitter::call_emit(an_expr_node_ptr selector, an_expr_node_ptr args,
       terminated = true;
       return val(-1, result_ty);
     }
-    bool defined = rout->function_def_number != NULL_function_def_number;
+    bool defined = routine_defined_here(rout);
     const char *kw = defined ? "call" : "call.ext";
     bool is_void = skip_typerefs(result_ty)->kind == (a_type_kind)tk_void;
     if (eh_active) {
@@ -7197,15 +7218,13 @@ void emit_variable(a_variable_ptr var) {
     // walk, or a deferred .temp line created while emitting a body.
     return;
   }
-  if (var->is_thread_local) {
-    unsupported_f("thread_local variable '%s'", name.c_str());
-  }
+  // Thread-local storage rides on var_data_attrs ("tls") below.
   std::string ty = ty_name(var->type);
   if (var->storage_class == (a_storage_class)sc_extern) {
     if (!declared_globals.count(name)) {
       declared_globals.emplace(name, true);
-      std::fprintf(f_out, ".dataextern @%s ty=%s\n", name.c_str(),
-                   ty.c_str());
+      std::fprintf(f_out, ".dataextern @%s ty=%s%s\n", name.c_str(),
+                   ty.c_str(), var_is_thread_local(var) ? " tls" : "");
     }
     return;
   }
@@ -7285,7 +7304,34 @@ void emit_extern_routine(a_routine_ptr rout) {
   emitted_extern_syms.emplace(sym, true);
   std::string sig;
   emit_routine_sig(rout, &sig);
-  std::fprintf(f_out, ".extern @%s %s\n", sym.c_str(), sig.c_str());
+  // Weak references (EDG marks e.g. the _ZTH<n> thread_local init routines
+  // for variables defined in other TUs weak: an undefined weak reference
+  // resolves to null, which the generated wrapper tests before calling).
+  std::fprintf(f_out, ".extern @%s %s%s\n", sym.c_str(), sig.c_str(),
+               rout->is_weak ? " weak" : "");
+}
+
+// EDG's lazy thread_local initialization: a variable defined in this TU
+// gets an alias routine (_ZTH<name>, is_tls_init_alias, no IL body) that
+// the wrapper calls to run this TU's __tls_init routine. c_gen_be emits
+// an asm alias to __tls_init for gcc targets, or a body calling it;
+// MIR text has no function alias, so emit the body form.
+void emit_tls_init_alias_routine(a_routine_ptr rout, const std::string &tls_init) {
+  std::string sym = routine_symbol_name(rout);
+  if (emitted_extern_syms.count(sym)) return;
+  emitted_extern_syms.emplace(sym, true);
+  std::string sig;
+  emit_routine_sig(rout, &sig);
+  std::string attrs;
+  if (rout->storage_class == (a_storage_class)sc_static) attrs += " local";
+  if (rout->is_weak) attrs += " weak";
+  std::fprintf(f_out, ".func @%s%s %s\n", sym.c_str(), attrs.c_str(),
+               sig.c_str());
+  std::fprintf(f_out, "b0():\n");
+  if (!tls_init.empty()) {
+    std::fprintf(f_out, "  call @%s\n", tls_init.c_str());
+  }
+  std::fprintf(f_out, "  ret\n");
 }
 
 // Per-width floating-point classification entry points exported by
@@ -7578,6 +7624,15 @@ void mir_gen_be() {
   a_scope_ptr scope = il_header.primary_scope;
   primary_scope = scope;
   routines_by_symbol.clear();
+  // This TU's __tls_init routine (target of the _ZTH<n> alias routines
+  // below), if EDG created one.
+  std::string tls_init_name;
+  for (a_routine_ptr rout = scope->routines; rout != NULL; rout = rout->next) {
+    if (rout->is_tls_init_routine) {
+      tls_init_name = routine_symbol_name(rout);
+      break;
+    }
+  }
   // Interfaces to routines not defined in this TU.
   for (a_routine_ptr rout = scope->routines; rout != NULL; rout = rout->next) {
     if (ignore_routine_in_back_end(rout) || rout->superseded_external) continue;
@@ -7590,7 +7645,15 @@ void mir_gen_be() {
           builtin_intercepted(rout->source_corresp.name)) {
         continue;
       }
-      emit_extern_routine(rout);
+      // A thread_local init alias for a variable defined in this TU is
+      // defined here (as a call to __tls_init); one for a variable
+      // defined elsewhere stays a (weak) extern reference.
+      if (rout->is_tls_init_alias &&
+          rout->storage_class != (a_storage_class)sc_extern) {
+        emit_tls_init_alias_routine(rout, tls_init_name);
+      } else {
+        emit_extern_routine(rout);
+      }
     }
   }
   emit_eh_runtime_externs();

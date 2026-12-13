@@ -763,11 +763,18 @@ fn parse_dataextern_decl(builder: &mut ModuleBuilder, names: &mut Names, c: &mut
     c.expect_word("ty")?;
     c.expect_punct('=')?;
     let ty = parse_ty(c)?;
+    let tls = if c.peek_word() == Some("tls") {
+        c.next();
+        true
+    } else {
+        false
+    };
     expect_done(c)?;
     if names.globals.contains_key(name) {
         return Err(c.err(format!("duplicate data symbol @{name}")));
     }
     let id = builder.module.push_data_extern(name, ty);
+    builder.module.globals[id].tls = tls;
     names.globals.insert(name.to_string(), id);
     Ok(())
 }
