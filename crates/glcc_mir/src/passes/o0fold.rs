@@ -19,6 +19,7 @@
 //! and leaving them behind would make the backend lower asm it can
 //! prove dead but not encode.
 
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{Block, Const, Def, Function, Inst, InstKind, Terminator, Value};
@@ -48,6 +49,30 @@ struct Ctx<'a> {
     /// Predecessor edges per block, with the branch-condition
     /// assumption each edge carries (see `build_preds`).
     preds: Vec<Vec<(Block, Option<(Value, i128)>)>>,
+    /// Remaining evaluation steps. Backstop only: the predecessor
+    /// walks below fan out over shared subgraphs, so without the
+    /// memo tables (and this cap) a long diamond chain evaluates
+    /// the same slot exponentially many times.
+    budget: Cell<u64>,
+    /// `eval_with` results by (value, assumptions). A cached `None`
+    /// computed under a visiting-set cut is conservative, and a
+    /// cached `Some` is a genuine derivation under the keyed
+    /// assumptions, so results are safe to reuse across walks.
+    cache: RefCell<HashMap<(Value, Vec<(Value, i128)>), Option<(u32, i128)>>>,
+    /// `slot_at_block_end` results by (block, slot, load bits,
+    /// assumptions); same soundness argument as `cache`.
+    slot_cache: RefCell<HashMap<(Block, Value, Option<u32>, Vec<(Value, i128)>), Option<(u32, i128)>>>,
+}
+
+/// Total `eval`/`slot_at_block_end`/`materialize` steps one pass run
+/// may take. Legitimate folds need orders of magnitude less; the cap
+/// only bounds adversarial shapes.
+const EVAL_BUDGET: u64 = 1_000_000;
+
+fn assumptions_key(assumptions: &HashMap<Value, i128>) -> Vec<(Value, i128)> {
+    let mut key: Vec<(Value, i128)> = assumptions.iter().map(|(k, v)| (*k, *v)).collect();
+    key.sort_unstable();
+    key
 }
 
 impl FunctionPass for O0Fold {
@@ -69,6 +94,9 @@ impl FunctionPass for O0Fold {
             reachable: &reachable,
             slots,
             preds,
+            budget: Cell::new(EVAL_BUDGET),
+            cache: RefCell::new(HashMap::new()),
+            slot_cache: RefCell::new(HashMap::new()),
         };
 
         let mut edits: Vec<(Inst, usize, Const)> = Vec::new();
@@ -351,14 +379,33 @@ impl Ctx<'_> {
 
     /// As `eval`, with branch conditions assumed along the path
     /// being evaluated (edge assumptions from `slot_at_block_end`).
+    fn spend(&self) -> bool {
+        let left = self.budget.get();
+        if left == 0 {
+            return false;
+        }
+        self.budget.set(left - 1);
+        true
+    }
+
     fn eval_with(&self, v: Value, depth: u32, visiting: &mut HashSet<Value>, assumptions: &HashMap<Value, i128>) -> Option<(u32, i128)> {
         if depth > 64 || !visiting.insert(v) {
             return None;
+        }
+        if !self.spend() {
+            visiting.remove(&v);
+            return None;
+        }
+        let key = (v, assumptions_key(assumptions));
+        if let Some(hit) = self.cache.borrow().get(&key).copied() {
+            visiting.remove(&v);
+            return hit;
         }
         let out = match assumptions.get(&v) {
             Some(value) => int_ty_bits(&self.func.values[v].ty).map(|bits| (bits, *value)),
             None => self.eval_inner(v, depth, visiting, assumptions),
         };
+        self.cache.borrow_mut().insert(key, out);
         visiting.remove(&v);
         out
     }
@@ -514,7 +561,17 @@ impl Ctx<'_> {
         if depth > 64 || !visiting_blocks.insert(block) {
             return None;
         }
+        if !self.spend() {
+            visiting_blocks.remove(&block);
+            return None;
+        }
+        let key = (block, slot, int_ty_bits(load_ty), assumptions_key(assumptions));
+        if let Some(hit) = self.slot_cache.borrow().get(&key).copied() {
+            visiting_blocks.remove(&block);
+            return hit;
+        }
         let result = self.slot_at_block_end_inner(block, slot, load_ty, depth, visiting, visiting_blocks, assumptions);
+        self.slot_cache.borrow_mut().insert(key, result);
         visiting_blocks.remove(&block);
         result
     }
@@ -613,7 +670,7 @@ impl Ctx<'_> {
     /// collected, not applied, so a chain that turns out not to be
     /// relocatable leaves no half-rewritten terms behind.
     fn materialize(&self, v: Value, depth: u32, edits: &mut HashMap<Value, (u32, i128)>, value_edits: &mut HashMap<Value, Value>) -> bool {
-        if depth > 64 {
+        if depth > 64 || !self.spend() {
             return false;
         }
         if matches!(self.func.values[v].def, Def::Const(_)) {

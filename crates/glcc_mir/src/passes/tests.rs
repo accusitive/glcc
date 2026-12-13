@@ -3647,6 +3647,60 @@ fn o0_fold_folds_branch_on_result_slot() {
 }
 
 #[test]
+fn o0_fold_terminates_on_diamond_chain() {
+    // A slot stored once in the entry, then read after a long chain
+    // of empty diamonds: evaluating the load walks predecessor
+    // paths backwards, and shared join blocks are reached through
+    // exponentially many paths. Without memoization this never
+    // finishes (stage2's folding.c); the walk must stay near-linear
+    // and still fold the load to the stored constant.
+    let sig = Signature::new(vec![Ty::Bool], Ty::int(32));
+    let (mut func, entry) = Function::new("diamonds", sig);
+    let cond = func.values.push(ValueData {
+        ty: Ty::Bool,
+        def: Def::Param(entry, 0),
+    });
+    func.blocks[entry].params.push(cond);
+    let mut b = FunctionBuilder::new(&mut func, entry);
+    let result = b.alloca(Ty::Bool, 1);
+    let zero = b.func.push_const(Const::Int { bits: 1, value: 0 });
+    b.store(result, zero);
+    let mut prev = entry;
+    let mut join = entry;
+    for _ in 0..25 {
+        let then_block = b.func.push_block(vec![]);
+        let else_block = b.func.push_block(vec![]);
+        join = b.func.push_block(vec![]);
+        b.switch_block(prev);
+        b.cond_br(cond, then_block, else_block, vec![], vec![]);
+        b.switch_block(then_block);
+        b.br(join, vec![]);
+        b.switch_block(else_block);
+        b.br(join, vec![]);
+        prev = join;
+    }
+    let dead = b.func.push_block(vec![]);
+    let live = b.func.push_block(vec![]);
+    b.switch_block(join);
+    let loaded = b.load(result, Ty::Bool);
+    b.cond_br(loaded, dead, live, vec![], vec![]);
+    b.switch_block(dead);
+    let one = b.iconst(32, 1);
+    b.ret(Some(one));
+    b.switch_block(live);
+    let zero32 = b.iconst(32, 0);
+    b.ret(Some(zero32));
+
+    let mut pass = O0Fold;
+    assert!(pass.run(&mut func));
+    assert!(
+        matches!(func.blocks[join].term, Some(Terminator::Br { dest, .. }) if dest == live),
+        "join branch folds to the live arm: {:?}",
+        func.blocks[join].term
+    );
+}
+
+#[test]
 fn mem2reg_debug_safe_keeps_home_slots() {
     // A declared variable's slot (a DWARF home) must survive at
     // `-O0`; a nameless temporary slot in the same function promotes.
