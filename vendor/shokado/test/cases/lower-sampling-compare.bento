@@ -1,0 +1,78 @@
+// Comparisons with depth textures of 8 by 8 texels with 4 levels. The texel at x and y of level l
+// and layer or face f contains (512 * f + 64 * l + 8 * y + x + 0.5) / 16384. Comparisons against k
+// / 16384 pass where the value of that texel is at least k / 16384. A binary search over k then
+// recovers which texel was compared. Comparison i / 8 is made in thread i for lane i % 8, against
+// texel (lane, 7 - lane) of level 0 or the texel of the cubes in the direction for that lane.
+
+import std;
+
+const DIRECTIONS = [array; 8]f32x3 {
+	f32x3 { 1.0, -0.4, 0.2 }, f32x3 { -1.0, 0.3, -0.55 }, f32x3 { 0.27, 1.0, -0.6 },
+	f32x3 { -0.7, -1.0, 0.45 }, f32x3 { 0.35, 0.55, 1.0 }, f32x3 { -0.15, -0.65, -1.0 },
+	f32x3 { 1.0, 0.6, -0.3 }, f32x3 { 0.45, 0.2, -1.0 },
+};
+
+const AROUND = std::Offsets {
+	[array; 4]i32x2 { i32x2 { 0, 0 }, i32x2 { -1, -2 }, i32x2 { 1, 0 }, i32x2 { 0, 2 } }
+};
+
+struct Data {
+	[[storage(0)]] values:  [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+	[[texture(0)]] depth:   [sampled; 2]f32,
+	[[texture(1)]] sky:     [sampled; 6]f32,
+	[[texture(2)]] stack:   [layer; _][sampled; 2]f32,
+	[[texture(3)]] skies:   [layer; 2][sampled; 6]f32,
+}
+
+[[stage(.Compute), workgroup_size(112)]]
+fn compare(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let part = i / 8;
+	let lane = i % 8;
+	let at = lane as f32;
+	let uv = f32x2 { at + 0.75, 7.75 - at } / 8.0;
+	let dir = DIRECTIONS[lane];
+	let level = std::Level { 0.0 };
+	let found: u32 = 0;
+	for let bit: u32 = 8192; bit != 0; bit /= 2 {
+		let r = (found + bit) as f32 / 16384.0;
+		let (dense, resident) = cs.depth.compare(uv, r, level);
+		let pass = 0.0;
+		if part == 0 {
+			pass = cs.depth.compare(uv, r, level);
+		} else if part == 1 {
+			pass = cs.depth.compare(uv, r, std::Level { 1.0 });
+		} else if part == 2 {
+			pass = cs.depth.compare(uv, r, level, std::Offset { i32x2 { 1, -1 } });
+		} else if part == 3 {
+			let grad = std::Grad { f32x2 { 0.25, 0.0 }, f32x2 { 0.0, 0.25 } };
+			pass = cs.depth.compare(uv, r, grad, std::Clamp { 2.0 });
+		} else if part == 4 {
+			let grad = std::Grad { f32x2 { 0.03125, 0.0 }, f32x2 { 0.0, 0.03125 } };
+			pass = cs.depth.compare(uv, r, grad, std::Offset { i32x2 { -1, 0 } });
+		} else if part == 5 {
+			pass = cs.depth.gather(uv, r).x;
+		} else if part == 6 {
+			pass = cs.depth.gather(uv, r, std::Offset { i32x2 { 1, 1 } }).z;
+		} else if part == 7 {
+			pass = cs.depth.gather(uv, r, AROUND).y;
+		} else if part == 8 {
+			pass = cs.sky.compare(dir, r, level);
+		} else if part == 9 {
+			pass = cs.sky.gather(dir, r).w;
+		} else if part == 10 {
+			pass = cs.stack[lane % 4].compare(uv, r, level);
+		} else if part == 11 {
+			pass = cs.skies[1].compare(dir, r, std::Level { 1.0 });
+		} else if part == 12 {
+			pass = cs.stack[lane % 4].gather(uv, r).y;
+		} else {
+			pass = resident ? dense : 0.0;
+		}
+		if pass == 1.0 {
+			found += bit;
+		}
+	}
+	cs.results[i] = found as f32;
+}

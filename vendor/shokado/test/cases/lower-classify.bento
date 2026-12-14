@@ -1,0 +1,28 @@
+// isfinite and isnormal are lowered to isnan, isinf, and abs for GLSL and SPIR-V. All four are
+// generated directly for AIR and DXIL. The math flags of the block are left to the optimizer.
+
+import std;
+
+[[opcode(168)]] fn isfinite(x: f32x2) -> b32x2;
+[[opcode(169)]] fn isnormal(x: f32) -> b32;
+
+struct Tests {
+	[[storage(0)]] out: [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn tests(cs: Tests) with (t: std::Dispatch) {
+	let x = cs.out[0] as f32;
+	let v = f32x2 { x, -x };
+	cs.out[1] = isfinite(v).y as u32 + isnormal(x) as u32;
+	[[math(.NoNaNs)]] {
+		cs.out[2] = isfinite(v).y as u32 + isnormal(x) as u32;
+	}
+	[[math(.NoInfs)]] {
+		cs.out[3] = isfinite(v).y as u32 + isnormal(x) as u32;
+	}
+	[[math(.NoNaNs, .NoInfs)]] {
+		cs.out[4] = isfinite(v).y as u32 + isnormal(x) as u32;
+	}
+}
+

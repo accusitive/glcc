@@ -1,0 +1,30 @@
+// member and rank of float domains with negative values and zero, compared by bit pattern. -0 is
+// treated as 0. A digit is added to the result for every domain: rank + 1 for a member and 0 for a
+// value outside it.
+
+import std;
+
+domain Signs : f32 { -2.0, -0.5, 0.0, 0.75, 3.0 }
+domain Mixed : f32 { -4.0, -3.0, -2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 2.0, 4.0 }
+
+[[opcode(221)]] fn member(x: Signs) -> b32;
+[[opcode(221)]] fn member(x: Mixed) -> b32;
+[[opcode(222)]] fn rank(x: Signs) -> u32;
+[[opcode(222)]] fn rank(x: Mixed) -> u32;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn digit(inside: b32, at: u32, place: u32) -> u32 {
+	return inside ? (at + 1) << (place * 4) : 0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn floats(cs: Data) with (t: std::Dispatch) {
+	let x = -(cs.values[t.thread.id.x] - 32.0) * 0.25;
+	let signs = x as Signs;
+	let mixed = x as Mixed;
+	let sum = digit(member(signs), rank(signs), 0) + digit(member(mixed), rank(mixed), 1);
+	cs.values[t.thread.id.x] = sum as f32;
+}

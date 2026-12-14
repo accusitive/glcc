@@ -1,0 +1,26 @@
+const DEBUG = false;
+const ORDER: u32 = 4;
+
+fn known() -> f32 {
+	const if DEBUG {
+		let v = f32x2 { 1, 2 };
+		return v.z; // error: 'z' is out of range for 'f32x2'
+	}
+	const if !DEBUG {
+		const inner = 2.0;
+	}
+	return inner; // error: undeclared name 'inner'
+}
+
+fn assigned() -> f32 {
+	let scale = 0.0;
+	const if ORDER > 1 {
+		scale = 2.0;
+	} else {
+		scale = 1.0;
+	}
+	const if ORDER > 10 {
+		let never: [array; ORDER - ORDER]f32; // error: expected a positive, non-zero integer for array length
+	}
+	return scale;
+}

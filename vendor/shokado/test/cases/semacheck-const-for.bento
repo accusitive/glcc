@@ -1,0 +1,36 @@
+fn fixed(const n: u32, xs: [array; 4]f32) -> f32 requires n <= 64 {
+	let s = 0.0;
+	const for let i: u32 = 0; i < n; i += 1 {
+		s += xs[i]; // error: index 'i' is out of range when 'n' is 5 // help: add 'n <= 4' to the 'requires' clause // help: or wrap it in 'const if n <= 4'
+	}
+	return s;
+}
+
+fn bounded(const n: u32, xs: [array; 4]f32) -> f32 requires n <= 4 {
+	let s = 0.0;
+	const for let i: u32 = 0; i < n; i += 1 {
+		s += xs[i];
+	}
+	return s;
+}
+
+fn shaped(const n: u32) {
+	const for let i: u32 = 0; i <= n; i += 1 {}
+}
+
+fn stepped(const n: u32) {
+	const for let i: u32 = 0; i < n; i += 0 {}
+}
+
+fn sized(const n: u32) requires n <= 16 {
+	const for let i: u32 = 0; i < n; i += 1 {
+		let a: [array; i]f32; // error: 'i' has no value here // note: 'const for' variables have no value until the loop is unrolled
+	}
+}
+
+fn unchecked() {
+	const for { // error: a 'const for' starts with 'let name = value;'
+		const for k in 0..<4 {}
+	}
+	return;
+}

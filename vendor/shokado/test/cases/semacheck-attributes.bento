@@ -1,0 +1,157 @@
+// Attributes refused by sema.
+
+[[inlin]] fn misspelled() {} // error: unknown attribute 'inlin'
+[[stage(.Compute)]] struct Staged { x: f32, } // error: 'stage' does not go here
+[[location(1)]] struct Located { x: f32, } // error: 'location' does not go here
+[[workgroup_size(8)]] fn sized() {} // error: 'workgroup_size' does not go here
+[[storage(0)]] fn stored() {} // error: 'storage' does not go here
+[[opcode(71), opcode(42)]] fn twice(x: f32) -> f32; // error: duplicate attribute 'opcode'
+enum Marked { export A, } // error: 'export' does not go here
+fn bound([[location(0)]] a: f32) {} // error: 'location' does not go here
+[[inline(1)]] fn numbered() {} // error: expected 'b32' but found an integer literal
+[[inline(true)]] // error: 'inline' needs a function with a body
+fn bodiless(); // error: function 'bodiless' has no body and no opcode
+[[inline(true, false)]] fn either() {} // error: 'inline' requires 1 argument, not 2
+[[math(.Fast)]] fn hurried() {} // error: 'Math' has no enumerator 'Fast'
+[[math(1)]] fn counted() {} // error: expected 'Math' but found an integer literal
+
+struct Misspelled {
+	[[location(0), interploate(.Flat)]] p: f32x2, // error: unknown attribute 'interploate'
+}
+
+struct Fields {
+	[[location(0)]] p: f32x2,
+	[[position, position]] at: f32x4, // error: duplicate attribute 'position'
+	[[location()]] a: f32, // error: 'location' requires 1 argument, not 0
+}
+
+struct Surface { [[location(0)]] p: f32x2, }
+struct Shaded { [[color(0)]] color: f32x4, }
+struct VertexIn { [[attribute(0)]] p: f32x4, }
+struct VertexOut { [[position]] p: f32x4, }
+struct Depth { [[depth(.Greater, .Less)]] d: f32, } // error: 'depth' requires 0 to 1 arguments, not 2
+struct Sideways { [[depth(.Sideways)]] d: f32, } // error: 'Depth' has no enumerator 'Sideways'
+struct Steady { [[location(0), interpolate(.Flat, .Sample)]] id: u32, } // error: '.Flat' cannot be used with '.Sample'
+struct Edged { [[location(0), interpolate(.Smooth, .Edge)]] p: f32, } // error: 'Sampling' has no enumerator 'Edge'
+struct Centered { [[location(0), interpolate(.Centroid)]] p: f32, } // error: 'Interpolate' has no enumerator 'Centroid'
+struct Thrice { [[location(0), interpolate(.Smooth, .Sample, .Sample)]] p: f32, } // error: 'interpolate' requires 1 to 2 arguments, not 3
+
+[[stage(.Fragment)]]
+fn steady(fs: Steady) -> Shaded { return { f32x4 { fs.id as f32, 0, 0, 1 } }; }
+struct Grid { [[dispatch_thread_id]] id: u32x3, } // error: unknown attribute 'dispatch_thread_id'
+struct Lanes { [[lane_id]] lane: u32, } // error: unknown attribute 'lane_id'
+
+[[stage(.Fragment), stage(.Vertex)]] // error: duplicate attribute 'stage'
+fn restaged(fs: Surface) -> Shaded { return { f32x4 { fs.p, 0, 1 } }; }
+
+[[stage(.Vertex), early_depth_test]] // error: 'early_depth_test' is only allowed on a '.Fragment' entry point
+fn early(vs: VertexIn) -> VertexOut { return { vs.p }; }
+
+[[stage(.Fragment), early_depth_test(1)]] // error: 'early_depth_test' is not a parameterized attribute
+fn argued(fs: Surface) -> Shaded { return { f32x4 { fs.p, 0, 1 } }; }
+
+[[stage(.Fragment), workgroup_size(8)]] // error: 'workgroup_size' is only allowed on a '.Compute' entry point
+fn grouped(fs: Surface) -> Shaded { return { f32x4 { fs.p, 0, 1 } }; }
+
+[[stage(.Compute), workgroup_size()]] // error: 'workgroup_size' requires 1 to 3 arguments, not 0
+fn empty(cs: Dispatch) {}
+
+[[stage(.Compute), workgroup_size(1, 2, 3, 4)]] // error: 'workgroup_size' requires 1 to 3 arguments, not 4
+fn wide(cs: Dispatch) {}
+
+[[stage(.Compute), inline(true)]] // error: 'inline' does not go here
+fn entered(cs: Dispatch) {}
+
+[[stage]] // error: 'stage' requires 1 argument, not 0
+fn bare(fs: Surface) -> Shaded { return { f32x4 { fs.p, 0, 1 } }; }
+
+[[stage(.Fragment), early_depth_test]]
+fn shade(fs: Surface) -> Shaded {
+	[[storage(0)]] let a = 1; // error: 'storage' does not go here
+	[[unroll(4)]] for let i = 0; i < 2; i += 1 {} // error: unknown attribute 'unroll'
+	[[math(.Reassoc)]] let b = 2; // error: 'math' does not go here
+	[[math(.Reassoc, .NoNaNs)]] {}
+	[[math(.Contract), math()]] {} // error: duplicate attribute 'math'
+	export struct Local { x: f32, } // error: 'export' does not go here
+	const if false {
+		[[inline]] {} // error: 'inline' does not go here
+	}
+	return { f32x4 { fs.p, 0, 1 } };
+}
+
+const TILE: u32 = 8;
+
+struct Blended {
+	[[color(0)]]       color: f32x4,
+	[[color(0, 1)]]    cover: f32x4,
+}
+
+struct Doubled { [[color(1, 1)]] a: f32x4, } // error: dual source blending only applies to color 0
+struct Tripled { [[color(0, 2)]] a: f32x4, } // error: 2 is not a value of 'ColorIndex'
+
+[[stage(.Fragment)]]
+fn blend(fs: Surface) -> Blended { return { f32x4 { fs.p, 0, 1 }, f32x4 { fs.p, 1, 0 } }; }
+
+[[stage(.Fragment)]]
+fn doubled(fs: Surface) -> Doubled { return { f32x4 { fs.p, 0, 1 } }; }
+
+[[stage(.Compute), workgroup_size(8, 8 / 2)]]
+fn tiled() {}
+
+[[stage(.Compute), workgroup_size(0)]] // error: 0 is not a value of 'WorkgroupSize'
+fn idle() {}
+
+[[stage(.Compute), workgroup_size(TILE)]] // error: expected 'WorkgroupSize' but found 'u32'
+fn typed() {}
+
+[[intrinsic(999)]] const fn bogus() -> u32; // error: 999 is not a value of 'Intrinsic'
+[[opcode(99999)]] fn wrong(x: u32) -> u32; // error: 99999 is not a value of 'Opcode'
+[[opcode(242)]] fn unfenced() -> u32; // error: opcode 242 requires 2 operands, not 0
+[[opcode(2)]] fn unadded(x: u32, y: u32); // error: opcode 2 returns 1 value, not 0
+[[opcode(2)]] fn paired(x: u32, y: u32) -> (u32, u32); // error: opcode 2 returns 1 value, not 2
+[[opcode(205)]] fn converted(x: u32, y: u32) -> f32; // error: opcode 205 requires 2 operands, not 3
+[[opcode(225)]] fn gathered(x: u32) -> u32; // error: opcode 225 requires 4 to 5 operands, not 2
+[[opcode(279)]] fn summed(x: u32) -> u32; // error: opcode 279 requires 2 to 3 operands, not 1
+[[opcode(311)]] fn jumped(x: u32); // error: opcode 311 cannot be declared
+
+[[stage(.Compute), workgroup_size(1)]]
+fn uses() {
+	let a = bogus();
+	let b = wrong(a);
+	let c = unfenced();
+	unadded(a, a);
+	let (d, e) = paired(a, a);
+	let f = converted(a, a);
+	let g = gathered(a);
+	let h = summed(a);
+}
+
+const SIZES = [array; 4]u32 { 8, 4, 1, 1 };
+const REALS = f32x2 { 8.0, 4.0 };
+const PAIR = u32x2 { 1, 2 };
+
+[[stage(.Compute), workgroup_size(...SIZES)]] // error: 'workgroup_size' requires 1 to 3 arguments, not 4
+fn spread_wide() {}
+
+[[stage(.Compute), workgroup_size(...REALS)]] // error: expected 'WorkgroupSize' but found 'f32'
+fn spread_real() {}
+
+struct SpreadOut { [[color(...PAIR)]] c: f32x4, } // error: 2 is not a value of 'ColorIndex'
+
+struct PlainFormat {
+	[[format(.RGBA, .F16)]] x: f32, // error: 'format' is only allowed on an 'image' binding
+}
+
+struct BadFormats {
+	[[texture(0), format(.RGBA, .F16)]]     t: [texture; 2]f32, // error: 'format' is only allowed on an 'image' binding
+	[[image(0), format(.RGBA)]]             a: [image; 2]f32,   // error: '.RGBA' requires a component format
+	[[image(1), format(.RGB10A2, .UNORM8)]] b: [image; 2]f32,   // error: '.RGB10A2' does not take a component format
+	[[image(2), format(.NONE, .F32)]]       c: [image; 2]f32,   // error: '.NONE' does not take a component format
+	[[image(3), format(.R11G11B10)]]        d: [image; 2]u32,   // error: this format does not fit '[image; 2]u32'
+	[[image(4), format(.RGB10A2)]]          e: [image; 2]i32,   // error: this format does not fit '[image; 2]i32'
+	[[image(5), format(.RGBA, .F16)]]       f: [image; 2]u32,   // error: this format does not fit '[image; 2]u32'
+	[[image(6), format(.RGBA, .U8)]]        g: [image; 2]f32,   // error: this format does not fit '[image; 2]f32'
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn bad_formats(cs: BadFormats) {}

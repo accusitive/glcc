@@ -1,0 +1,82 @@
+// Run-time indices out of range that become literals once variables are promoted to registers or
+// calls are inlined. Reading or writing past the end is undefined, but the IR is valid and is
+// generated for every target.
+
+struct Surface { [[location(0)]] p: f32x3, }
+struct Shaded { [[color(0)]] color: f32x4, }
+
+[[stage(.Fragment)]]
+fn shade(fs: Surface) -> Shaded {
+	let i = 5;
+	let j = 2;
+	let z = [array; 3]f32 { 1, 2, fs.p.x };
+	let a = z[i];
+	let b = fs.p[i];
+	let w = z;
+	w[i] = 3.0;
+	let m = f32x3x3 { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+	let column = m[i];
+	let fine = z[j] + fs.p[j] + m[j].x;
+	return { f32x4 { a, b, w[0], column.x + fine } };
+}
+
+fn pick(v: f32x3, i: u32) -> f32 { return v[i]; }
+
+fn at(x: f32, i: u32) -> f32 {
+	let z = [array; 3]f32 { 1, 2, x };
+	return z[i];
+}
+
+[[stage(.Fragment)]]
+fn inlined(fs: Surface) -> Shaded {
+	return { f32x4 { pick(fs.p, 5), at(fs.p.x, 5), 0.0, 1.0 } };
+}
+
+struct Buffers { [[storage(0)]] data: [array; 4]f32, [[storage(1)]] rest: [array; _]f32, }
+
+[[stage(.Compute), workgroup_size(1)]]
+fn fill(cs: Buffers) {
+	let i = 4;
+	cs.data[i] = 1.0;
+	cs.rest[i] = 2.0;
+}
+
+struct Layered {
+	[[texture(0)]] four: [layer; 4][sampled; 2]f32,
+	[[texture(1)]] open: [layer; _][sampled; 2]f32,
+}
+
+[[stage(.Fragment)]]
+fn layered(fs: Layered) -> Shaded {
+	let i: u32 = 4;
+	let j = 3;
+	let k = -1;
+	let a = fs.four[i][0, 0];
+	let b = fs.open[k][0, 0];
+	let c = fs.open[i][0, 0] + fs.four[j][0, 0];
+	return { a + b + c };
+}
+
+struct Samples {
+	[[texture(0)]] four: [texture; 2][array; 4]f32,
+	[[texture(1)]] open: [texture; 2][array; _]f32,
+}
+
+[[stage(.Fragment)]]
+fn samples(fs: Samples) -> Shaded {
+	let i = 4;
+	let j = 64;
+	let k = 3;
+	let a = fs.four[0, 0][i];
+	let b = fs.open[0, 0][j];
+	let c = fs.four[0, 0][k] + fs.open[0, 0][k];
+	return { a + b + c };
+}
+
+[[stage(.Fragment)]]
+fn inferred(fs: Surface) -> Shaded {
+	let i = 2;
+	let w: [array; ?]f32 = { 1.0, fs.p.x };
+	let a = w[i];
+	return { f32x4 { a, w[1], 0.0, 1.0 } };
+}

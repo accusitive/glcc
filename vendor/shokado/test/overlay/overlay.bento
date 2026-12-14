@@ -1,0 +1,64 @@
+import std;
+using module std;
+
+const ADVANCE = 12.0;
+const LINE    = 24.0;
+const MARGIN  = 8.0;
+const PAD     = 2.0;
+const SCALE   = 2.0;
+const SPREAD  = 4.0;
+const CELL    = f32x2 { 32.0, 48.0 };
+const ATLAS   = f32x2 { 512.0, 288.0 };
+const COLUMNS = 16 as u32;
+const PAPER   = f32x4 { 0.05, 0.05, 0.05, 1.0 };
+const INK     = f32x4 { 1.0, 1.0, 1.0, 1.0 };
+
+[[layout(.Std140)]]
+struct Text {
+	resolution: f32x2,
+	cells:      [array; 64]u32x4,
+}
+
+struct Corner {
+	[[constant(0)]] text: Text,
+}
+
+struct Glyph {
+	[[position]]                        position: f32x4,
+	[[location(0), interpolate(.Flat)]] code:     u32,
+	[[location(1)]]                     at:       f32x2,
+}
+
+struct Lit {
+	[[texture(0)]]                      glyphs: [sampled; 2]f32,
+	[[location(0), interpolate(.Flat)]] code:   u32,
+	[[location(1)]]                     at:     f32x2,
+}
+
+struct Ink {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn glyph(vs: Corner) -> Glyph with (v: Vertex) {
+	let quad = (v.index / 6) as u32;
+	let corner = (v.index % 6) as u32;
+	let cell = vs.text.cells[quad / 4][quad % 4];
+	let right = corner == 1 || corner == 4 || corner == 5;
+	let down = corner == 2 || corner == 3 || corner == 5;
+	let at = f32x2 { right ? ADVANCE : 0.0, down ? LINE : 0.0 };
+	let place = f32x2 { ((cell >> 8) & 255) as f32 * ADVANCE, ((cell >> 16) & 255) as f32 * LINE };
+	let clip = (place + at + MARGIN) / vs.text.resolution * 2.0 - 1.0;
+	return { f32x4 { clip.x, -clip.y, 0.0, 1.0 }, cell & 255, at };
+}
+
+[[stage(.Fragment)]]
+fn ink(fs: Lit) -> Ink {
+	let glyph = fs.code - 32;
+	let origin = f32x2 { (glyph % COLUMNS) as f32, (glyph / COLUMNS) as f32 } * CELL;
+	let pen = (fs.at - f32x2 { 0.0, PAD }) * SCALE + SPREAD;
+	let local = clamp(pen, f32x2 { 0.5, 0.5 }, CELL - 0.5);
+	let distance = (0.5 - fs.glyphs.sample((origin + local) / ATLAS).x) * 2.0 * SPREAD;
+	let coverage = clamp(0.5 - distance / SCALE, 0.0, 1.0);
+	return { mix(PAPER, INK, f32x4 { coverage, coverage, coverage, coverage }) };
+}

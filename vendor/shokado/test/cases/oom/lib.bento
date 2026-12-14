@@ -1,0 +1,19 @@
+module lib;
+export struct Light { direction: f32x3, color: f32x3, }
+export fn half[T: Floating](x: T) -> T { return x * 0.5; }
+export const fn doubled(n: u32) -> u32 { return n * 2; }
+export const fn tripled[T: Numeric](x: T) -> T { return x + x + x; }
+fn dot[T: Floating](a: [vector; const N]T, b: [vector; N]T) -> T {
+	let d = a * b;
+	return d.x + half(d.y);
+}
+fn facing(light: Light, normal: f32x3) -> f32 {
+	return dot(normal, light.direction) + dot(normal.xy, light.direction.xy);
+}
+export fn shade(light: Light, normal: f32x3, steps: u32) -> f32x4 {
+	let amount = 0.0;
+	for let i: u32 = 0; i < steps; i += 1 {
+		amount += facing(light, normal) * 0.5;
+	}
+	return f32x4 { ...light.color * amount, 1.0 };
+}

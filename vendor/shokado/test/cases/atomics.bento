@@ -1,0 +1,90 @@
+// Atomics on workgroup memory, storage buffers, and the texels of a storage image, ordered by
+// barriers. Since each operation involves every thread of a workgroup before any of the 16 checks
+// is written, results are the same however the threads are scheduled.
+
+import std;
+
+struct Data {
+	[[storage(0)]] input:   [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+	[[storage(2)]] counts:  [array; _]u32,
+	[[image(0)]]   marks:   [image; 2]u32,
+}
+
+const ORDERED = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY | std::STORAGE_MEMORY
+              | std::IMAGE_MEMORY;
+
+[[stage(.Compute), workgroup_size(64)]]
+fn counters(cs: Data) with (t: std::Dispatch, group: std::WorkGroup) {
+	let count: workgroup u32;
+	let winners: workgroup u32;
+	let slot: workgroup u32;
+	let low: workgroup u32;
+	let high: workgroup u32;
+	let least: workgroup i32;
+	let bits: workgroup u32;
+	let kept: workgroup u32;
+	let flipped: workgroup u32;
+	let left: workgroup u32;
+	let slots: workgroup [array; 64]u32;
+	let data: workgroup [array; 64]u32;
+	let l = group.thread.index;
+	let g = group.id.x;
+	thread if l == 0 {
+		count = 0;
+		winners = 0;
+		slot = 0;
+		std::atomic_store(&low, 4294967295, .Workgroup, 0);
+		high = 0;
+		least = 0;
+		bits = 0;
+		kept = 4294967295;
+		flipped = 0;
+		left = 1000;
+	}
+	thread if l < 9 {
+		cs.marks[l, g] = u32x4 { 0, 0, 0, 0 };
+	}
+	std::atomic_store(&slots[l], l, .Workgroup, std::RELEASE | std::WORKGROUP_MEMORY);
+	data[l] = l * 3;
+	std::barrier(.Workgroup, .Workgroup, ORDERED);
+	std::atomic_add(&count, 1, .Workgroup, 0);
+	let won = std::atomic_compare_exchange(&slot, 0, l + 1, .Workgroup, std::ACQUIRE_RELEASE
+		| std::WORKGROUP_MEMORY) == 0;
+	thread if won {
+		std::atomic_add(&winners, 1, .Workgroup, 0);
+	}
+	let first = std::atomic_compare_exchange(&slots[l], l, 100 + l, .Workgroup, 0);
+	let second = std::atomic_compare_exchange(&slots[l], l, 7, .Workgroup, 0);
+	std::atomic_exchange(&slots[l], 5, .Workgroup, 0);
+	std::atomic_min(&low, l + 10, .Workgroup, 0);
+	std::atomic_max(&high, l, .Workgroup, 0);
+	std::atomic_min(&least, 5 - l as i32, .Workgroup, 0);
+	std::atomic_or(&bits, 1 << (l % 32), .Workgroup, 0);
+	std::atomic_and(&kept, ~(1 << (l % 16)), .Workgroup, 0);
+	std::atomic_xor(&flipped, l * 3, .Workgroup, 0);
+	std::atomic_sub(&left, 2, .Workgroup, 0);
+	std::atomic_add(&cs.counts[g], 1, .Dispatch, 0);
+	std::atomic_add(std::texel(cs.marks, i32x2 { (l % 8) as i32, g as i32 }), 1, .Dispatch, 0);
+	std::atomic_max(std::texel(cs.marks, i32x2 { 8, g as i32 }), l, .Dispatch, 0);
+	std::barrier(.Workgroup, .Workgroup, ORDERED);
+	let checks = [array; 16]u32 {
+		std::atomic_load(&count, .Workgroup, 0),
+		winners,
+		first,
+		second,
+		std::atomic_load(&slots[l], .Workgroup, std::ACQUIRE | std::WORKGROUP_MEMORY),
+		low,
+		high,
+		(least + 100) as u32,
+		std::bit_count(bits),
+		kept >> 16,
+		flipped,
+		left,
+		data[63 - l],
+		std::atomic_load(&cs.counts[g], .Dispatch, 0),
+		std::atomic_load(std::texel(cs.marks, i32x2 { (l % 8) as i32, g as i32 }), .Dispatch, 0),
+		std::atomic_load(std::texel(cs.marks, i32x2 { 8, g as i32 }), .Dispatch, 0),
+	};
+	cs.results[t.thread.id.x] = checks[l % 16] as f32;
+}

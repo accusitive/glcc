@@ -1,0 +1,31 @@
+// SKD(name, a, b, c, d, e)
+#ifndef SKD
+#define SKD(...)
+#endif
+
+SKD(NONE,        VALUE,     VALUE,       VALUE,      VALUE,       VALUE)
+SKD(GLOBAL,      GLOBAL,    VALUE,       VALUE,      VALUE,       VALUE)
+SKD(INPUT,       CONTEXT,   VALUE,       VALUE,      VALUE,       VALUE)
+SKD(BARRIER,     EXECUTION, SCOPE,       ORDER,      VALUE,       VALUE)
+SKD(FENCE,       SCOPE,     FENCE_ORDER, VALUE,      VALUE,       VALUE)
+SKD(BLOCK,       BLOCK,     VALUE,       VALUE,      VALUE,       VALUE)
+SKD(JUMP,        TARGET,    VALUE,       VALUE,      VALUE,       VALUE)
+SKD(EDGE,        EDGE,      VALUE,       VALUE,      VALUE,       VALUE)
+SKD(IF,          VALUE,     BLOCK,       BLOCK,      VALUE,       VALUE)
+SKD(POWER,       VALUE,     LITERAL,     VALUE,      VALUE,       VALUE)
+SKD(SHUFFLE,     VALUE,     LITERAL,     VALUE,      VALUE,       VALUE)
+SKD(BALLOTCOUNT, VALUE,     SCAN,        VALUE,      VALUE,       VALUE)
+SKD(QUADSWAP,    VALUE,     DIRECTION,   VALUE,      VALUE,       VALUE)
+SKD(SCAN,        VALUE,     SCAN,        CLUSTER,    VALUE,       VALUE)
+SKD(CALL,        FUNCTION,  VALUE,       VALUE,      VALUE,       VALUE)
+SKD(CALL_CONST,  CALLEE,    VALUE,       VALUE,      VALUE,       VALUE)
+SKD(PICK,        OPERATOR,  VALUE,       VALUE,      VALUE,       VALUE)
+SKD(TYPED,       NAMED,     VALUE,       VALUE,      VALUE,       VALUE)
+SKD(MASK2,       VALUE,     VALUE,       IMAGE,      VALUE,       VALUE)
+SKD(MASK3,       VALUE,     VALUE,       VALUE,      IMAGE,       VALUE)
+SKD(LOAD,        VALUE,     SCOPE,       LOAD_ORDER, VALUE,       VALUE)
+SKD(STORE,       VALUE,     VALUE,       SCOPE,      STORE_ORDER, VALUE)
+SKD(ATOMIC,      VALUE,     VALUE,       SCOPE,      ORDER,       VALUE)
+SKD(CMPXCHG,     VALUE,     VALUE,       VALUE,      SCOPE,       ORDER)
+
+#undef SKD

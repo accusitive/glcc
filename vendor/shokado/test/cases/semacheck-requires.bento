@@ -1,0 +1,35 @@
+fn picky(v: [vector; const N]f32) -> f32 requires N == 2 || N == 4 { return v.x; }
+fn skips(xs: [array; const N]f32) -> f32 requires N != 3 && !(N >= 5 && N <= 7) { return xs[0]; }
+
+fn caller(v: [vector; const M]f32) -> f32 { return picky(v); } // error: 'picky' requires 'N' in 2, 4, not 'M' in 2..=4 // help: add 'requires M != 3'
+fn narrowed(v: [vector; const M]f32) -> f32 {
+	const if M != 3 {
+		return picky(v);
+	}
+	return v.y;
+}
+
+fn chain(v: [vector; const M]f32) -> f32 {
+	const if M == 3 {
+		return v.z;
+	} else const if M != 3 {
+		return v.y;
+	} else { // error: no instance takes this arm
+		return v.x;
+	}
+}
+
+fn mixed(xs: [array; const N]f32, ys: [array; const M]f32) -> f32 requires N == 2 || M == 3 { return xs[0]; } // error: comparisons of 'N' and 'M' can't be joined by '||' in a 'requires' clause
+fn holes(xs: [array; const N]f32) -> f32 requires N != 1 && N != 3 && N != 5 && N != 7 && N != 9 && N != 11 && N != 13 && N != 15 && N != 17 && N != 19 && N != 21 && N != 23 && N != 25 && N != 27 && N != 29 && N != 31 { return xs[0]; } // error: this clause splits 'N' into more than 16 ranges
+
+fn use() -> f32 {
+	let a = picky(f32x3 { 1, 2, 3 }); // error: 'picky' requires 'N' in 2, 4, not 3
+	let b = skips([array; 6]f32 { 0, 0, 0, 0, 0, 0 }); // error: 'skips' requires 'N' in 1..=2, 4, 8.., not 6
+	return picky(f32x4 { 1, 2, 3, 4 }) + skips([array; 4]f32 { 0, 0, 0, 0 });
+}
+
+struct Scene { scale: f32, }
+
+fn framed[T: Numeric](x: T, v: [vector; const N]f32) -> T with (s: Scene) requires N >= 3 {
+	return x;
+}

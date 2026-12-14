@@ -1,0 +1,17 @@
+// Workgroup memory declared in an entry point. Since every thread uses a separate slot, no barrier
+// is needed.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn scratch(cs: Data) with (t: std::Dispatch, group: std::WorkGroup) {
+	let slots: workgroup [array; 64]f32;
+	let marks: workgroup [array; 64]u32;
+	slots[group.thread.index] = cs.values[t.thread.id.x] * 3.0;
+	marks[group.thread.index] = group.thread.index + 1;
+	cs.values[t.thread.id.x] = slots[group.thread.index] + marks[group.thread.index] as f32;
+}

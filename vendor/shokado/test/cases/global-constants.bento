@@ -1,0 +1,37 @@
+// Module constants read at run time: a table keyed by a domain, an array of vectors, an array of
+// structs with a b32 field, and an array of integers, some read through a call.
+
+import std;
+
+domain Tap : i32 { -2..=2 }
+
+struct Light {
+	color: f32x3,
+	power: f32,
+	on: b32,
+}
+
+const WEIGHTS = [table; Tap]f32 { 0.0625, 0.25, 0.375, 0.25, 0.0625 };
+const ROWS = [array; 3]f32x4 {
+	f32x4 { 1.0, 2.0, 3.0, 4.0 }, f32x4 { 5.0, 6.0, 7.0, 8.0 }, f32x4 { 9.0, 10.0, 11.0, 12.0 },
+};
+const LIGHTS = [array; 2]Light {
+	Light { f32x3 { 1.0, 0.5, 0.25 }, 2.0, true }, Light { f32x3 { 0.0, 1.0, 0.0 }, 3.0, false },
+};
+const STEPS = [array; 4]u32 { 1, 3, 5, 7 };
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn shade(i: u32) -> f32 {
+	let light = LIGHTS[i % 2];
+	return light.on ? light.color.y * light.power : light.power;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn tables(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let tap = ((i % 5) as i32 - 2) as Tap;
+	cs.values[i] = WEIGHTS[tap] * 16.0 + ROWS[i % 3].y + shade(i) + STEPS[i % 4] as f32 + WEIGHTS[2];
+}

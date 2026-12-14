@@ -1,0 +1,21 @@
+// Module of const fns calling into test/cases/consts.bento.
+
+module chain;
+
+import consts;
+
+export const fn quadrupled(n: u32) -> u32 {
+	return consts::doubled(consts::doubled(n));
+}
+
+export const fn split(n: u32) -> u32 {
+	return consts::divided(12, n);
+}
+
+export const fn high(n: u32) -> u32 {
+	return consts::spread(n).high;
+}
+
+export const fn sextupled[T: Numeric](x: T) -> T {
+	return consts::tripled(x) + consts::tripled(x);
+}

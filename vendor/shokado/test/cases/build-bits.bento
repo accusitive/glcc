@@ -1,0 +1,58 @@
+// Bit patterns written as '<name:width, ...>' and laid out from bit 0. After 'let', an integer or
+// integer vector is unpacked into the fields. As a value, the fields are packed into the integer
+// type of the context. '_' is a hole, fields of signed containers are sign-extended, and a scalar
+// is used for every lane of a vector. Number i of the table is written by thread i.
+
+import std;
+
+const SMALL: u32 = <1:4, 2:4, _:8, 3:4>;
+const RGB10A2: u32 = <1023:10, 512:10, 3:10, 2:2>;
+const WIDTH: u32 = 8;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+struct Key {
+	word: u32,
+}
+
+fn key(cell: u32x2, depth: u32) -> u32 {
+	return <cell.x:11, cell.y:11, depth:10>;
+}
+
+[[stage(.Compute), workgroup_size(12)]]
+fn bits(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let k = cs.values[1] as u32;
+	let ki = k as i32;
+	let table: [array; 12]f32;
+	let word = RGB10A2 * k;
+	let <r:10, g:10, b:10, a:2> = word;
+	table[0] = (r + g + b + a) as f32;
+	let m: i32 = <(-3 * ki):16, (7 * ki):16>;
+	let <dx:16, dy:16> = m;
+	table[1] = (dx * 10 + dy) as f32;
+	let <_:20, bb:WIDTH> = word;
+	let <c:2>= word;
+	table[2] = (bb + c * 10) as f32;
+	let <cx:11, cy:11, depth:10> = key(u32x2 { 5 * k, 6 * k }, 7 * k);
+	table[3] = (cx + cy * 10 + depth * 100) as f32;
+	let w: u32 = <(k + 4):8, 0xF:4, _:4, k:8>;
+	table[4] = w as f32;
+	let p: u32x4 = <(k * 3):4, 0xA:4>;
+	let <lo:4, hi:4> = p;
+	table[5] = (lo.w + hi.z) as f32;
+	let q: u32x4 = <(u32x4 { 1, 2, 3, 4 } * k):8, 1:8>;
+	table[6] = q.w as f32;
+	table[7] = SMALL as f32;
+	let <x0:4, x1:4> = 0x5A;
+	table[8] = (x0 * 10 + x1) as f32;
+	table[9] = (<k:4, 1:4> as u32) as f32;
+	let o = Key { 0 };
+	o.word = <(k * 2):4, 3:4>;
+	table[10] = o.word as f32;
+	let [<u0:8, u1:8>, other] = [array; 2]u32 { 0x0302 * k, 9 };
+	table[11] = (u0 + u1 * 10 + other * 100) as f32;
+	cs.values[i] = table[i];
+}

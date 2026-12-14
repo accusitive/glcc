@@ -1,0 +1,32 @@
+// Literals read out of a struct with a 64-bit field compare at the type of their field. Each
+// function folds to returning -1.
+
+module folds;
+
+struct Mixed {
+	lanes: i32x4,
+	wide:  i64,
+	small: i16,
+	word:  i32,
+	flag:  b32,
+}
+
+export fn lesser(p: i32) -> i32 {
+	let v = Mixed { i32x4 { 1, p, 3, p }, 3, 1, -5, true };
+	return v.small <= (-1 as i16) ? 255 : -1;
+}
+
+export fn below(p: i32) -> i32 {
+	let v = Mixed { i32x4 { 1, p, 3, p }, 3, 1, -5, true };
+	return v.word < 3 ? -1 : 255;
+}
+
+export fn above(p: i32) -> i32 {
+	let v = Mixed { i32x4 { 1, p, 3, p }, 3, 1, -5, true };
+	return 5 > v.word ? -1 : 255;
+}
+
+export fn flagged(p: i32) -> i32 {
+	let v = Mixed { i32x4 { 1, p, 3, p }, 3, 1, -5, true };
+	return v.flag == false ? 255 : -1;
+}

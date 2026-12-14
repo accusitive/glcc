@@ -1,0 +1,66 @@
+// Simdgroup operations with no DXIL instruction, lowered to other operations and to loops over the
+// lanes: clustered scans, scans of minimums, maximums, and bools, vectors of bools, ballot counts
+// of ballots made elsewhere, and ballot words given as values. Only the even lanes are active
+// inside the branch. The expected values do not depend on the simdgroup size as long as it is at
+// least 8 and divides 64.
+
+import std;
+
+struct Data {
+	[[storage(0)]] input:   [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+}
+
+fn flag(x: b32) -> u32 {
+	return x ? 1 : 0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn lowered(cs: Data) with (t: std::Dispatch, group: std::WorkGroup, simd: std::SimdGroup) {
+	let l = simd.lane;
+	let s = simd.size;
+	let even = l % 2 == 0;
+	let base = l & 4294967292;
+	let ballot = std::simdgroup_ballot(even);
+	let clustered = std::simdgroup_add(l, .Inclusive, 4);
+	let earlier = std::simdgroup_max(l, .Exclusive, 8);
+	let vote = std::simdgroup_or(b32x2 { l == 1, l == 2 }, .Reduce);
+	let prior = std::simdgroup_and(b32x2 { l != 3, true }, .Exclusive);
+	let least = std::simdgroup_min(l as f32, .Exclusive);
+	let paired = std::simdgroup_xor(i32x2 { 1, l as i32 }, .Reduce, 2);
+	let counted: u32 = 0;
+	let below: u32 = 0;
+	let best: u32 = 0;
+	let grouped: u32 = 0;
+	let parity = false;
+	thread if even {
+		counted = std::simdgroup_ballot_count(ballot, .Reduce);
+		below = std::simdgroup_ballot_count(ballot, .Exclusive);
+		best = std::simdgroup_max(l, .Exclusive);
+		grouped = std::simdgroup_add(1, .Inclusive, 4);
+		parity = std::simdgroup_xor(true, .Exclusive);
+	}
+	let words = u32x4 { 0, 0, 8, 1 };
+	let odd = u32x4 { 2863311530, 2863311530, 2863311530, 2863311530 };
+	let full = std::simdgroup_ballot_count(u32x4 { 4294967295, 4294967295, 4294967295, 4294967295 },
+		.Reduce);
+	let checks = [array; 16]u32 {
+		flag(clustered == (base + l) * (l - base + 1) / 2),
+		flag(earlier == (l % 8 == 0 ? 0 : l - 1)),
+		flag(vote.x && vote.y),
+		flag(prior.x == (l <= 3) && prior.y),
+		flag(!even || counted == s / 2),
+		flag(!even || below == l / 2),
+		flag(!even || best == (l == 0 ? 0 : l - 2)),
+		flag(!even || grouped == l % 4 / 2 + 1),
+		flag(!even || parity == (l / 2 % 2 == 1)),
+		std::simdgroup_ballot_lsb(words),
+		std::simdgroup_ballot_msb(words),
+		flag(full == s),
+		flag(std::simdgroup_ballot_bit(u32x4 { 32, 0, 0, 0 }, l) == (l == 5)),
+		flag(std::simdgroup_inverse_ballot(odd) == !even),
+		flag(l == 0 ? least > 1000000.0 : least == 0.0),
+		flag(paired.x == 0 && paired.y == 1),
+	};
+	cs.results[t.thread.id.x] = checks[group.thread.index % 16] as f32;
+}

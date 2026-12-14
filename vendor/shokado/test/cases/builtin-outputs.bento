@@ -1,0 +1,43 @@
+// The base vertex and instance, the layer written by a vertex shader, and depth only moved one way.
+
+import std;
+
+struct Attributes {
+	[[attribute(0)]] position: f32x3,
+}
+
+struct Varyings {
+	[[position]]    position: f32x4,
+	[[layer]]       layer:    i32,
+	[[location(0)]] tint:     f32,
+}
+
+struct Surface {
+	[[location(0)]] tint: f32,
+}
+
+[[stage(.Vertex)]]
+fn layered(vs: Attributes) -> Varyings with (v: std::Vertex) {
+	let shift = (v.base_vertex + v.base_instance) as f32;
+	return { f32x4 { vs.position.xy, shift, 1.0 }, v.instance & 5, vs.position.z };
+}
+
+struct Nearer {
+	[[color(0)]]        color: f32x4,
+	[[depth(.Greater)]] depth: f32,
+}
+
+[[stage(.Fragment)]]
+fn deeper(fs: Surface) -> Nearer with (f: std::Fragment) {
+	return { f.coord * fs.tint, f.coord.z + 0.25 };
+}
+
+struct Farther {
+	[[color(0)]]     color: f32x4,
+	[[depth(.Less)]] depth: f32,
+}
+
+[[stage(.Fragment)]]
+fn shallower(fs: Surface) -> Farther with (f: std::Fragment) {
+	return { f.coord * fs.tint, f.coord.z * 0.5 };
+}

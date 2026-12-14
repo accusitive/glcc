@@ -1,0 +1,54 @@
+// Compile-time calls of const fns from another module, generic or not, and of the const fns called
+// by them in a third module.
+
+import std;
+import chain;
+import consts;
+const SIXTEEN = chain::quadrupled(4);
+const SPLIT = chain::split(0); // error: division by zero
+
+const fn local(n: u32) -> u32 {
+	return chain::split(n); // error: division by zero
+}
+
+const FAILS = local(0); // note: called from here
+
+fn sized() {
+	let xs: [array; chain::quadrupled(1)]u32;
+	let ys: [array; SIXTEEN - 15]u32;
+	let zs: [array; chain::high(2)]u32;
+	xs[3] = 1;
+	xs[4] = 1; // error: index 4 is out of range
+	ys[0] = 1;
+	ys[1] = 1; // error: index 1 is out of range
+	zs[2] = 1;
+	zs[3] = 1; // error: index 3 is out of range
+}
+
+struct Wide {
+	low: u32,
+	high: u32,
+}
+
+const fn bumped(n: u32) -> u32 {
+	return n + 2;
+}
+
+const NINE = consts::tripled![u32](3);
+const FIVE = consts::halves![u32](10);
+const SIX = consts::applied(bumped, 3);
+const SEVEN = consts::second(Wide { 1, 2 }, Wide { 7, 8 }).low;
+const TWELVE = chain::sextupled![u32](2);
+
+fn generic_sized() {
+	let a: [array; NINE]u32;
+	let b: [array; FIVE]u32;
+	let c: [array; SIX]u32;
+	let d: [array; SEVEN]u32;
+	let e: [array; TWELVE]u32;
+	a[9] = 1; // error: index 9 is out of range
+	b[5] = 1; // error: index 5 is out of range
+	c[6] = 1; // error: index 6 is out of range
+	d[7] = 1; // error: index 7 is out of range
+	e[12] = 1; // error: index 12 is out of range
+}

@@ -1,0 +1,29 @@
+// Errors followed by explanatory notes or help lines with a fix.
+
+module asides;
+
+fn take(x: &thread f32) -> f32 { return *x; }
+fn give(x: f32) -> f32 { return x; }
+
+struct Data {
+	[[storage(0)]] out: [array; _]f32,
+	[[image(1)]] img: [image; 2]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Data) {
+	let v = 1.0;
+	let r = &v;
+	let a = take(v); // error: expected '&thread f32' but found 'f32' // help: add '&' to form a reference
+	let b = give(r); // error: expected 'f32' but found '&thread f32' // help: add '*' to dereference
+	r = &v; // error: the reference 'r' cannot be bound again // help: consider dereferencing here to assign
+	let rr = &r; // error: a reference can't refer to a reference // help: drop the '&', or write '&*' to refer to what it refers to
+	let t = &cs.img[0, 0]; // error: cannot form a reference to a texel // help: read it into a 'let' first
+	let w = cs.out; // error: an unsized array cannot be copied // help: index it or refer to it with '&'
+	let s: workgroup f32 = 1.0; // error: workgroup memory cannot be initialized // note: workgroup memory is undefined until it is written
+	let u = lib::thing(1); // error: undeclared function 'lib::thing' // help: add 'import lib;'
+	let c = take(&cs.out[0]); // error: expected '&thread f32' but found '&storage f32' // note: a reference to storage memory cannot be used as one to thread memory // help: copy the value into a 'let' and refer to that
+	const for let i: u32 = 0; i < 2; i += 1 {
+		let z: [array; i]f32; // error: 'i' has no value here // note: 'const for' variables have no value until the loop is unrolled
+	}
+}

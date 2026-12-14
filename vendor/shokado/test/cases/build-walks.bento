@@ -1,0 +1,150 @@
+// for x in X over the keys of enums and domains and the elements of arrays and vectors, as loops
+// and as const for. Elements are copied, or bound as references when walked through a reference.
+// Number i of the table is written by thread i.
+
+import std;
+
+enum Sparse { A = 0, B = 2, C = 10 }
+enum Dense { X, Y, Z }
+enum Empty {}
+domain Taps : u32 { 1, 2, 4, 8..=10 }
+domain Signed : i32 { -3..=-1, 5 }
+domain Reals : f32 { 0.5, 1.5, 2.5 }
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn total(xs: [array; const n]f32) -> f32 {
+	let s = 0.0;
+	for v in xs {
+		s += v;
+	}
+	return s;
+}
+
+fn unrolled(xs: [array; const n]f32) -> f32 {
+	let s = 0.0;
+	const for v in xs {
+		s += v;
+	}
+	return s;
+}
+
+fn bump(r: &thread [array; 3]f32) {
+	for x in r {
+		*x += 1.0;
+	}
+}
+
+fn sum(xs: [array; const n]f32) -> f32 {
+	let s = 0.0;
+	for v in xs {
+		s += v;
+	}
+	return s;
+}
+
+[[stage(.Compute), workgroup_size(16)]]
+fn walks(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let scale = (i / 16 + 1) as f32;
+	let table: [array; 16]f32;
+	let sparse: u32 = 0;
+	for k in Sparse {
+		sparse += k as u32;
+	}
+	let dense: u32 = 0;
+	for k in Dense {
+		dense += k as u32;
+	}
+	let taps: u32 = 0;
+	for k in Taps {
+		taps += k as u32;
+	}
+	let signed: i32 = 0;
+	for k in Signed {
+		signed += k as i32;
+	}
+	let reals = 0.0;
+	for k in Reals {
+		reals += k as f32;
+	}
+	let picked = 0.0;
+	for v in ([array; 5]f32 { 1.0, -2.0, 3.0, 50.0, 4.0 }) {
+		if v > 10.0 {
+			break;
+		} else if v < 0.0 {
+			continue;
+		}
+		picked += v;
+	}
+	let lanes = 0.0;
+	for v in (f32x4 { 1.0, 2.0, 3.0, 4.0 } * scale) {
+		lanes += v;
+	}
+	let marked: u32 = 0;
+	const for k in Sparse {
+		const if k == .B {
+			marked += 100;
+		}
+		marked += k as u32;
+	}
+	let nested: u32 = 0;
+	for a in Dense {
+		for b in Taps {
+			if b == 4 {
+				break;
+			}
+			nested += 1;
+		}
+	}
+	let skipped: u32 = 0;
+	for k in Taps {
+		if k == 8 {
+			continue;
+		}
+		skipped += k as u32;
+	}
+	let none = 0.0;
+	for k in Empty {
+		none += 100.0;
+	}
+	const for k in Signed {
+		none += (k as i32) as f32;
+	}
+	table[0] = sparse as f32;
+	table[1] = dense as f32;
+	table[2] = taps as f32;
+	table[3] = signed as f32;
+	table[4] = reals;
+	table[5] = picked;
+	table[6] = lanes;
+	table[7] = marked as f32;
+	table[8] = total([array; 3]f32 { 1.0, 2.0, 3.0 }) + unrolled([array; 2]f32 { 10.0, 20.0 });
+	table[9] = nested as f32;
+	table[10] = skipped as f32;
+	table[11] = none;
+	let doubled = [array; 3]f32 { 1.0, 2.0, 3.0 };
+	for x in &doubled {
+		*x *= 2.0;
+	}
+	table[12] = sum(doubled);
+	let bumped = [array; 3]f32 { 0.0, 0.0, 0.0 };
+	bump(&bumped);
+	table[13] = sum(bumped);
+	let quad = f32x4 { 1.0, 2.0, 3.0, 4.0 } * scale;
+	for x in &quad {
+		*x *= 10.0;
+	}
+	const for x in &quad {
+		*x += 1.0;
+	}
+	table[14] = quad.x + quad.y + quad.z + quad.w;
+	let kept = [array; 2]f32 { 1.0, 1.0 };
+	for x in kept {
+		x += 100.0;
+	}
+	table[15] = sum(kept);
+	cs.values[i] = table[i];
+}

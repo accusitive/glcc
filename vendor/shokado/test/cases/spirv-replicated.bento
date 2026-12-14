@@ -1,0 +1,48 @@
+// Replicated composite constants/constructs (VK_EXT_shader_replicated_composites) and
+// OpConstantNull for all-zero composites (core SPIR-V 1.0).
+
+const BIG = [array; 70000]f32 { 0..<70000 = 1.5 };
+const ZEROS = [array; 70000]f32 { 0..<70000 = 0.0 };
+const BYTES = [array; 5]u8 { 1, 2, 3, 4, 5 };
+const SHORTS = [array; 3]i16 { -1, 0x1234, -2 };
+const WORDS = [array; 4]u32 { 0x11111111, 0x22222222, 0x33333333, 0x44444444 };
+const LONGS = [array; 2]i64 { -1, 0x123456789abcdef0 };
+
+struct Data {
+	[[storage(0)]] out: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(4)]]
+fn main(d: Data) {
+	let s = d.out[0];
+	let idx = (s as u32) % 70000;
+	let v = f32x4 { s, s, s, s };
+	let c = f32x4 { 2.0, 2.0, 2.0, 2.0 };
+	let z = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let nz = f32x4 { -0.0, -0.0, -0.0, -0.0 };
+	let pair = f32x2 { s, s + 1.0 };
+	let joined = f32x4 { ...pair, ...pair };
+	let res = v * s + c + z + nz + joined + BIG[idx] + ZEROS[idx];
+	d.out[1] = res.x;
+	d.out[2] = res.y;
+	d.out[3] = res.z;
+	d.out[4] = res.w;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn nulls(d: Data) {
+	let idx = (d.out[0] as u32) % 70000;
+	let z = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	let nz = f32x4 { -0.0, -0.0, -0.0, -0.0 };
+	d.out[1] = ZEROS[idx] + z.x + nz.x;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn packed(d: Data) {
+	let i = d.out[0] as u32;
+	let a = BYTES[i % 5] as u32;
+	let b = SHORTS[i % 3] as i32 as u32;
+	let c = WORDS[i % 4];
+	let e = LONGS[i % 2] as u32;
+	d.out[1] = (a + b + c + e) as f32;
+}

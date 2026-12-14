@@ -1,43 +1,27 @@
 //! The prism shader backend.
 //!
-//! Prism is a C-subset shader language (see `docs/prism.md`): the
-//! frontend checks the prism profile, lowers to MIR like any other C,
-//! and this crate turns the optimized MIR into shader programs. All
-//! targets are produced from one shared shader IR, PrismIR — an
-//! SSA, width-typed, DX9-flavored IR with structured control flow:
+//! Prism is a C-subset shader language: the frontend checks the
+//! prism profile, lowers to MIR like any other C, and this crate
+//! turns the prepared MIR into a [shokado](https://github.com/shokado/shokado)
+//! module (vendored in `vendor/shokado`, driven through a small C
+//! shim). Shokado is now the shader IR: output is its text form
+//! (`.sll`), its bytecode image (`.sbc`, consumable by the vendored
+//! tools), or SPIR-V from shokado's own SPIR-V generator.
 //!
-//! ```text
-//! MIR ──► PrismIR ──┬── .isa  text (the IR's own canonical form)
-//!                    ├── SPIR-V binary
-//!                    ├── RSX (PS3) program text
-//!                    └── Xenos (Xbox 360) microcode text
-//! ```
-//!
-//! Physical registers, write-mask splitting, register banking, and
-//! target-specific packing (Xenos scalar/vector co-issue) are
-//! per-target lowering concerns; PrismIR only carries typed virtual
-//! registers and op widths. Instruction scheduling runs once, here,
-//! before any target consumes the IR.
-//!
-//! The pipeline ([`emit`]): the shader interface comes from the
-//! validated [`Sema`](glcc_frontend::sema::Sema) ([`interface`]); the
-//! MIR module is prepared ([`prep`]: inline everything, promote all
-//! locals to SSA); the structurizer and op lowering build PrismIR
-//! ([`build`]); the program is checked ([`validate`]); the selected
-//! target renders it. The ISA text target is [`isa`] and the binary
-//! Vulkan target is [`spirv`]; RSX and Xenos follow.
-
+//! Pipeline ([`emit`]): interface from the validated `Sema`
+//! ([`interface`]), MIR prepared to full SSA ([`prep`]: inline
+//! everything, promote all locals), then a structurizing walk
+//! lowers the entry point to shokado IR ([`lower`]) which is
+//! verified by shokado before rendering.
 
 #[cfg(test)]
 mod tests;
 
-pub mod build;
 pub mod interface;
-pub mod ir;
-pub mod isa;
+pub mod lower;
 pub mod prep;
-pub mod spirv;
-pub mod validate;
+pub mod sys;
+pub mod types;
 
 use glcc_frontend::lexer::Interner;
 use glcc_frontend::sema::Sema;
@@ -46,55 +30,41 @@ use glcc_frontend::sema::Sema;
 /// flags.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShaderTarget {
-    /// The PrismIR canonical text form (`--emit-isa`).
-    Isa,
-    /// SPIR-V binary (`--emit-spirv`).
+    /// Shokado IR text (`--emit-shokado`, `.sll`).
+    Shokado,
+    /// Shokado bytecode image (`--emit-sbc`, `.sbc`).
+    Sbc,
+    /// SPIR-V binary via shokado's generator (`--emit-spirv`, `.spv`).
     Spirv,
-    /// RSX (PS3) program text (`--emit-rsx`).
-    Rsx,
-    /// Xenos (Xbox 360) microcode text (`--emit-xenos`).
-    Xenos,
 }
 
 impl ShaderTarget {
-    /// The driver flag that selects this target.
     pub fn flag(self) -> &'static str {
         match self {
-            ShaderTarget::Isa => "--emit-isa",
+            ShaderTarget::Shokado => "--emit-shokado",
+            ShaderTarget::Sbc => "--emit-sbc",
             ShaderTarget::Spirv => "--emit-spirv",
-            ShaderTarget::Rsx => "--emit-rsx",
-            ShaderTarget::Xenos => "--emit-xenos",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            ShaderTarget::Shokado => "sll",
+            ShaderTarget::Sbc => "sbc",
+            ShaderTarget::Spirv => "spv",
         }
     }
 }
 
-/// Compile one optimized MIR module into `target`'s artifact.
-/// Errors are driver-renderable messages (e.g. "out of temporary
-/// registers"); frontend diagnostics were already reported by the
-/// time this runs.
-pub fn emit(module: &glcc_mir::Module, sema: &Sema, interner: &Interner, target: ShaderTarget) -> Result<Vec<u8>, String> {
-    match target {
-        ShaderTarget::Rsx => return Err("RSX emission is not implemented yet".into()),
-        ShaderTarget::Xenos => return Err("Xenos emission is not implemented yet".into()),
-        ShaderTarget::Isa | ShaderTarget::Spirv => {}
-    }
-    let program = build_program(module, sema, interner)?;
-    if let Err(errors) = validate::validate(&program) {
-        if std::env::var_os("GLCC_PRISM_DEBUG").is_some() {
-            eprintln!("{}", isa::print(&program));
-        }
-        return Err(errors);
-    }
-    match target {
-        ShaderTarget::Isa => Ok(isa::print(&program).into_bytes()),
-        ShaderTarget::Spirv => spirv::emit(&program),
-        ShaderTarget::Rsx | ShaderTarget::Xenos => unreachable!("handled above"),
-    }
-}
-
-/// The shared front half of every target: interface → prepared MIR →
-/// PrismIR.
-fn build_program(module: &glcc_mir::Module, sema: &Sema, interner: &Interner) -> Result<ir::Program, String> {
+/// Compile one MIR module into `target`'s artifact.
+/// Errors are driver-renderable messages; frontend diagnostics were
+/// already reported by the time this runs.
+pub fn emit(
+    module: &glcc_mir::Module,
+    sema: &Sema,
+    interner: &Interner,
+    target: ShaderTarget,
+) -> Result<Vec<u8>, String> {
     let interface = interface::build(sema, interner)?;
     let prepared = prep::prepare(module)?;
     let func = prepared
@@ -102,5 +72,10 @@ fn build_program(module: &glcc_mir::Module, sema: &Sema, interner: &Interner) ->
         .iter()
         .find(|f| f.name == interface.entry)
         .ok_or_else(|| format!("prism: entry point '{}' has no definition", interface.entry))?;
-    build::build(&interface, &prepared, func)
+    let mut skd = lower::run(&interface, &prepared, func)?;
+    match target {
+        ShaderTarget::Shokado => Ok(skd.print()?.into_bytes()),
+        ShaderTarget::Sbc => skd.write_image(),
+        ShaderTarget::Spirv => skd.gen_spirv(&interface.entry),
+    }
 }

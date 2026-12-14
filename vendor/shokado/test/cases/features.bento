@@ -1,0 +1,27 @@
+// Run-time reads of features declared here and imported from shading.bento.
+
+import shading;
+
+enum Model { Lambert, Phong, Toon }
+domain SampleCount : u32 { 1, 2, 4, 8 }
+
+feature Quality {
+	Shading: Model,
+	Samples: SampleCount,
+	Smooth: b8 requires Shading != .Toon || !shading::Lighting.Cascades,
+}
+
+fn passes() -> f32 {
+	return (shading::Lighting.Passes as u32) as f32;
+}
+
+struct Out {
+	[[storage(0)]] out: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn shade(cs: Out) {
+	let toon = Quality.Shading == .Toon ? 0.25 : 1.0;
+	cs.out[0] = shading::lit(toon) * passes();
+	cs.out[1] = (Quality.Samples as u32) as f32 + (Quality.Smooth ? 1.0 : 0.0);
+}

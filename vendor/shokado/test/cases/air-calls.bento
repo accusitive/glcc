@@ -1,0 +1,54 @@
+// Calls from entry points to functions left out of line. Buffers, builtins, and thread references
+// are passed to the callees.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+	[[storage(1)]] counts: [array; _]u32,
+}
+
+fn scale(values: &storage [array; _]f32, i: u32, by: f32) {
+	values[i] = values[i] * by;
+}
+
+fn bump(n: &thread u32) {
+	*n += 1;
+}
+
+fn index() -> u32 with (t: std::Dispatch) {
+	return t.thread.id.x;
+}
+
+fn count(counts: &storage [array; _]u32) -> u32 with (t: std::Dispatch) {
+	let n = counts[index()];
+	bump(&n);
+	return n;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn calls(cs: Data) with (t: std::Dispatch) {
+	let i = index();
+	let half = cs.values[i] * 0.5;
+	let whole = cs.values[i] as u32;
+	scale(&cs.values, i, half);
+	cs.counts[i] = count(&cs.counts) + whole;
+}
+
+struct Surface {
+	[[location(0)]] uv: f32x2,
+	[[location(1), interpolate(.Flat)]] id: u32,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+fn lit(uv: f32x2) -> f32 with (f: std::Fragment) {
+	return f.front_facing ? uv.x : uv.y;
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Surface) -> Pixel {
+	return { f32x4 { lit(fs.uv), fs.uv, fs.id as f32 } };
+}

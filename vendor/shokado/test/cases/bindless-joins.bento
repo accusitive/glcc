@@ -1,0 +1,103 @@
+// Textures and samplers are joined in every pairing of bound to the entry point, stored in a
+// buffer, and read from the heap. Every join is sampled, gathered, fetched, queried, passed to
+// functions, and marked non-uniform before and after the call.
+
+import std;
+
+struct Textures {
+	albedo: [array; 8][texture; 2]f32,
+}
+
+struct Filters {
+	linear: sampler,
+}
+
+[[layout(.Std430)]]
+struct Parts {
+	texture: [texture; 2]f32,
+	filter:  sampler,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+struct Draw {
+	[[storage(0)]]                      parts:  [array; _]Parts,
+	[[texture(0)]]                      albedo: [texture; 2]f32,
+	[[sampler(0)]]                      linear: sampler,
+	[[location(0), interpolate(.Flat)]] index:  u32,
+	[[location(1)]]                     uv:     f32x2,
+}
+
+struct Heaped {
+	[[constant(0), heap]]               textures: Textures,
+	[[constant(1), heap]]               filters:  Filters,
+	[[storage(0)]]                      parts:    [array; _]Parts,
+	[[texture(0)]]                      albedo:   [texture; 2]f32,
+	[[sampler(0)]]                      linear:   sampler,
+	[[location(0), interpolate(.Flat)]] index:    u32,
+	[[location(1)]]                     uv:       f32x2,
+}
+
+fn shade(t: [sampled; 2]f32, uv: f32x2) -> f32x4 {
+	return t.sample(uv) + t[0, 0];
+}
+
+fn use(t: [sampled; 2]f32, uv: f32x2) -> f32x4 {
+	let size = t.dimensions();
+	let marked = std::nuri(t);
+	return shade(t, uv) + marked.sample(uv) + t.gather(uv, .G) + t[1, 2]
+		+ f32x4 { size.x as f32, size.y as f32, 0.0, 0.0 };
+}
+
+fn join(texture: [texture; 2]f32, filter: sampler, uv: f32x2) -> f32x4 {
+	let t = [sampled; 2]f32 { texture, filter };
+	return use(t, uv) + use(std::nuri(t), uv) + t.sample(uv);
+}
+
+[[stage(.Fragment)]]
+fn bound_bound(fs: Draw) -> Pixel {
+	return { join(fs.albedo, fs.linear, fs.uv) };
+}
+
+[[stage(.Fragment)]]
+fn bound_stored(fs: Draw) -> Pixel {
+	return { join(fs.albedo, fs.parts[fs.index].filter, fs.uv) };
+}
+
+[[stage(.Fragment)]]
+fn stored_bound(fs: Draw) -> Pixel {
+	return { join(fs.parts[fs.index].texture, fs.linear, fs.uv) };
+}
+
+[[stage(.Fragment)]]
+fn stored_stored(fs: Draw) -> Pixel {
+	let parts = fs.parts[fs.index];
+	return { join(parts.texture, parts.filter, fs.uv) };
+}
+
+[[stage(.Fragment)]]
+fn bound_heap(fs: Heaped) -> Pixel {
+	return { join(fs.albedo, fs.filters.linear, fs.uv) };
+}
+
+[[stage(.Fragment)]]
+fn stored_heap(fs: Heaped) -> Pixel {
+	return { join(fs.parts[fs.index].texture, fs.filters.linear, fs.uv) };
+}
+
+[[stage(.Fragment)]]
+fn heap_bound(fs: Heaped) -> Pixel {
+	return { join(fs.textures.albedo[fs.index], fs.linear, fs.uv) };
+}
+
+[[stage(.Fragment)]]
+fn heap_stored(fs: Heaped) -> Pixel {
+	return { join(fs.textures.albedo[fs.index], fs.parts[fs.index].filter, fs.uv) };
+}
+
+[[stage(.Fragment)]]
+fn heap_heap(fs: Heaped) -> Pixel {
+	return { join(fs.textures.albedo[fs.index], fs.filters.linear, fs.uv) };
+}

@@ -1,0 +1,25 @@
+// Thread references passed to a function left out of line, to whole variables and to array
+// elements.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[inline(false)]]
+fn trade(a: &thread f32, b: &thread f32) {
+	let c = *a;
+	*a = *b + 1.0;
+	*b = c * 2.0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn trades(cs: Data) with (t: std::Dispatch) {
+	let a = cs.values[t.thread.id.x];
+	let b = a + 10.0;
+	trade(&a, &b);
+	let pair = [array; 2]f32 { a, b };
+	trade(&pair[0], &pair[1]);
+	cs.values[t.thread.id.x] = pair[0] * 100.0 + pair[1];
+}

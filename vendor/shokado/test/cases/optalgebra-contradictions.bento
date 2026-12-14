@@ -1,0 +1,31 @@
+// Pairs of comparisons that can never both be true are folded to false. Comparisons of a b32 with
+// the negation of itself are folded to a constant for any value.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+	[[storage(1)]] ints: [array; _]i32,
+	[[storage(2)]] marks: [array; _]u32,
+}
+
+fn bit(b: b32, place: u32) -> u32 {
+	let one: u32 = 1;
+	return b ? one << place : 0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn contradictions(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let x = cs.values[i];
+	let y = cs.values[i + 1];
+	let m = cs.ints[i];
+	let n = cs.ints[i + 1];
+	let u = cs.marks[i];
+	let v = cs.marks[i + 1];
+	let p = x < y;
+	let q = m > n;
+	cs.marks[i] = bit(x == y && x != y, 0) + bit(x < y && y < x, 1) + bit(m == n && m != n, 2)
+		+ bit(m < n && n < m, 3) + bit(u < v && v < u, 4) + bit(p == q && p != q, 5)
+		+ bit(p == !p, 6) + bit(q != !q, 7);
+}

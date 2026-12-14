@@ -1,0 +1,99 @@
+// Memory spaces as generic parameters, inferred from the reference or given with '![...]'. A
+// separate instance is made for each space. Storage instances, like other functions with storage
+// memory parameters, are copied for each buffer passed to them.
+
+import std;
+
+struct Particle { position: f32x3, speed: f32 }
+
+struct Data {
+	[[storage(0)]] values:  [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+}
+
+struct Fixed {
+	[[storage(0)]] results: [array; _]f32,
+	[[constant(1)]] weights: [array; 4]f32x4,
+}
+
+fn bump[T: Numeric, M: Writable](x: &M T, by: T) {
+	*x += by;
+}
+
+fn read[M: Readable](x: &M f32) -> f32 {
+	return *x;
+}
+
+// The concrete overload is ranked ahead of the generic one.
+fn read(x: &workgroup f32) -> f32 {
+	return *x + 1000.0;
+}
+
+// 'Writable' parameters are passed on to 'Readable' ones.
+fn doubled[M: Writable](x: &M f32) -> f32 {
+	bump(x, read(x));
+	return *x;
+}
+
+fn through[M: Readable](x: &M f32) -> f32 {
+	let r: &M f32 = &*x;
+	return *r;
+}
+
+fn total[M: Readable](xs: &M [array; 4]f32) -> f32 {
+	return xs[0] + xs[1] + xs[2] + xs[3];
+}
+
+fn firsts[M: Readable](xs: &M [array; 4]f32x4) -> f32 {
+	return xs[0].x + xs[1].x + xs[2].x + xs[3].x;
+}
+
+fn height[M: Readable](self: &M Particle) -> f32 {
+	return self.position.y;
+}
+
+fn fall[M: Writable](self: &M Particle, dt: f32) {
+	self.position.y -= self.speed * dt;
+}
+
+// Fields of a reference in 'M' are references in 'M'.
+fn rise[M: Writable](self: &M Particle, by: f32) {
+	bump(&self.position.y, by);
+}
+
+[[stage(.Compute), workgroup_size(16)]]
+fn spaces(cs: Data) with (t: std::Dispatch, group: std::WorkGroup) {
+	let shared: workgroup [array; 16]f32;
+	let i = t.thread.id.x;
+	let v = cs.values[i];
+	let local = v;
+	let count: i32 = 1;
+	bump(&local, 2.0);
+	bump(&count, 4);
+	shared[group.thread.index] = v;
+	bump![f32, workgroup](&shared[group.thread.index], 3.0);
+	cs.results[i] = v;
+	let d = doubled(&cs.results[i]);
+	let p = Particle { f32x3 { 0.0, v, 0.0 }, 2.0 };
+	p.fall(0.5);
+	let q = Particle { f32x3 { 0.0, v, 0.0 }, 0.0 };
+	q.rise(7.0);
+	let xs = [array; 4]f32 { v, 1.0, 2.0, 3.0 };
+	let parts = [array; 8]f32 {
+		local,
+		read(&shared[group.thread.index]),
+		read![thread](&local),
+		d,
+		p.height(),
+		through(&xs[0]) + total(&xs),
+		q.height() + count as f32,
+		through(&cs.values[i]),
+	};
+	cs.results[i] = parts[i % 8];
+}
+
+[[stage(.Compute), workgroup_size(4)]]
+fn fixed(cs: Fixed) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	cs.results[i] = firsts(&cs.weights) + read(&cs.weights[i].x) + through![constant](&cs.weights[0].x);
+}

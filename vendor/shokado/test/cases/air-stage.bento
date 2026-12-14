@@ -1,0 +1,42 @@
+// Vertex and fragment entry points for the AIR target with every kind of input and output a stage
+// has.
+
+import std;
+
+struct Attributes {
+	[[attribute(0)]] position: f32x3,
+	[[attribute(1)]] uv: f32x2,
+	[[attribute(2)]] tint: u32,
+	[[constant(0)]] scale: f32x4,
+}
+
+struct Varyings {
+	[[position]] position: f32x4,
+	[[location(0)]] uv: f32x2,
+	[[location(1), interpolate(.Flat)]] id: u32,
+	[[location(2), interpolate(.NoPerspective)]] shade: f32,
+}
+
+[[stage(.Vertex)]]
+fn project(vs: Attributes) -> Varyings with (v: std::Vertex) {
+	let p = f32x4 { vs.position, 1.0 } * vs.scale;
+	return { p, vs.uv, vs.tint + v.index as u32, p.z * 0.5 };
+}
+
+struct Surface {
+	[[location(0)]] uv: f32x2,
+	[[location(1), interpolate(.Flat)]] id: u32,
+	[[location(2), interpolate(.NoPerspective)]] shade: f32,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+	[[color(1)]] ids: u32x4,
+	[[depth]] depth: f32,
+}
+
+[[stage(.Fragment), early_depth_test]]
+fn shade(fs: Surface) -> Pixel with (f: std::Fragment) {
+	let lit = f.front_facing ? fs.shade : 1.0 - fs.shade;
+	return { f32x4 { fs.uv, lit, 1.0 }, u32x4 { fs.id, f.coord.xy as u32x2, 7 }, f.coord.z };
+}

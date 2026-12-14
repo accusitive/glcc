@@ -1,0 +1,73 @@
+// const if on the counts and sizes of generic parameters. Every arm is checked once under the
+// condition for it. Only the arm chosen by an instance survives in it.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn merged(v: [vector; const N]f32) -> f32 {
+	let r = 0.0;
+	const if N >= 3 {
+		r = v.z;
+	} else {
+		r = v.y;
+	}
+	return r * 2.0;
+}
+
+fn early(v: [vector; const N]f32) -> f32 {
+	const if N == 2 {
+		return v.x;
+	}
+	let s = v.x + v.y;
+	return s;
+}
+
+fn loopy(v: [vector; const N]f32) -> f32 {
+	let s = 0.0;
+	for let i: u32 = 0; i < 4; i += 1 {
+		const if N == 2 {
+			break;
+		}
+		s += v.x;
+	}
+	return s;
+}
+
+fn chain(v: [vector; const N]f32) -> f32 {
+	const if N == 2 {
+		return v.y;
+	} else const if N == 3 {
+		return v.z;
+	} else {
+		return v.w;
+	}
+}
+
+fn doubled(const n: u32) -> u32 {
+	const twice = n * 2;
+	return twice;
+}
+
+fn wide[T: Any]() -> f32 {
+	const if std::size_of![T]() >= 8 {
+		return 1.0;
+	} else {
+		return 0.0;
+	}
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn branches(cs: Data) {
+	const a = f32x2 { 1, 2 };
+	const b = f32x3 { 1, 2, 3 };
+	const c = f32x4 { 1, 2, 3, 4 };
+	cs.values[0] = merged(a) + merged(b);
+	cs.values[1] = early(a) + early(b);
+	cs.values[2] = loopy(a) + loopy(b);
+	cs.values[3] = chain(a) + chain(b) + chain(c);
+	cs.values[4] = doubled(3) as f32;
+	cs.values[5] = wide![f32]() + wide![f32x2]() * 2.0;
+}

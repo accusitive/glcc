@@ -1,0 +1,109 @@
+// Sampling builtins on every texture form, implicit and explicit, through bound, layered, joined,
+// and stored sampled textures.
+
+import std;
+
+struct Paint {
+	[[location(0)]] uv: f32x2,
+	[[texture(0)]] albedo: [sampled; 2]f32,
+	[[texture(1)]] ramp: [sampled; 1]f32,
+	[[texture(2)]] volume: [sampled; 3]f32,
+	[[texture(3)]] sky: [sampled; 6]f32,
+	[[texture(4)]] ids: [sampled; 2]u32,
+	[[texture(5)]] stack: [layer; _][sampled; 2]f32,
+	[[texture(6)]] skies: [layer; 4][sampled; 6]f32,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+fn shade(t: [sampled; 2]f32, at: f32x2) -> f32x4 {
+	return t.sample(at, std::Bias { 0.5 }) + t.sample(at, std::Clamp { 1.0 });
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Paint) -> Pixel {
+	let uv = fs.uv;
+	let dir = f32x3 { uv.x, uv.y, 1.0 };
+	let (level, unclamped) = fs.albedo.lod(uv);
+	let a = fs.albedo.sample(uv) + shade(fs.albedo, uv)
+		+ fs.albedo.sample(uv, std::Bias { -1.0 }, std::Clamp { 2.0 });
+	let b = fs.ramp.sample(uv.x) + fs.volume.sample(dir) + fs.sky.sample(dir, std::Bias { 1.0 });
+	let c = fs.stack[2].sample(uv) + fs.skies[uv.x as u32 & 3].sample(dir)
+		+ fs.stack[uv.y as u32].sample(uv, std::Level { level + unclamped });
+	let d = fs.albedo.gather(uv, .A) + fs.ids.gather(uv, .R) as f32x4;
+	return { a + b + c + d };
+}
+
+struct Level {
+	[[storage(0)]] out: [array; _]f32x4,
+	[[texture(0)]] albedo: [sampled; 2]f32,
+	[[texture(1)]] sky: [sampled; 6]f32,
+	[[texture(2)]] skies: [layer; _][sampled; 6]f32,
+	[[texture(3)]] ids: [sampled; 2]i32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn level(cs: Level) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let uv = f32x2 { i as f32 / 64.0, 0.25 };
+	let dir = f32x3 { 1.0, uv.x, uv.y };
+	let a = cs.albedo.sample(uv, std::Level { 2.0 }) + cs.sky.sample(dir, std::Level { 0.0 });
+	let b = cs.skies[i & 1].sample(dir, std::Level { 1.0 }) + cs.sky.gather(dir, .B);
+	cs.out[i] = a + b + cs.ids.gather(uv, .G) as f32x4;
+}
+
+[[layout(.Std430)]]
+struct Surface {
+	albedo: [sampled; 2]f32,
+	tint: f32x4,
+}
+
+struct Stored {
+	[[storage(0)]] surfaces: [array; _]Surface,
+	[[location(0), interpolate(.Flat)]] index: u32,
+	[[location(1)]] uv: f32x2,
+}
+
+[[stage(.Fragment)]]
+fn stored(fs: Stored) -> Pixel {
+	let surface = fs.surfaces[fs.index];
+	let lit = surface.albedo.sample(fs.uv) + surface.albedo.gather(fs.uv, .G);
+	return { lit * surface.tint + surface.albedo.sample(fs.uv, std::Level { 3.0 }) };
+}
+
+struct Joined {
+	[[location(0)]] uv: f32x2,
+	[[texture(0)]] albedo: [texture; 2]f32,
+	[[sampler(0)]] linear: sampler,
+	[[sampler(1)]] nearest: sampler,
+}
+
+[[stage(.Fragment)]]
+fn joined(fs: Joined) -> Pixel {
+	let smooth = [sampled; 2]f32 { fs.albedo, fs.linear };
+	let sharp = [sampled; 2]f32 { fs.albedo, fs.nearest };
+	return { smooth.sample(fs.uv) + sharp.sample(fs.uv, std::Level { 0.0 }) };
+}
+
+struct Textures {
+	albedo: [array; 64][texture; 2]f32,
+}
+
+struct Filters {
+	linear: sampler,
+}
+
+struct Heaped {
+	[[constant(0), heap]] textures: Textures,
+	[[constant(1), heap]] filters: Filters,
+	[[location(0), interpolate(.Flat)]] which: u32,
+	[[location(1)]] uv: f32x2,
+}
+
+[[stage(.Fragment)]]
+fn heaped(fs: Heaped) -> Pixel {
+	let lit = [sampled; 2]f32 { fs.textures.albedo[fs.which], fs.filters.linear };
+	return { lit.sample(fs.uv) + lit.gather(fs.uv, .B) + lit.sample(fs.uv, std::Level { 1.0 }) };
+}

@@ -1,0 +1,72 @@
+struct Pair {
+	a: f32,
+	b: u32,
+}
+
+struct One {
+	x: f32,
+}
+
+struct Images {
+	t: [texture; 2]f32,
+}
+
+fn two(x: f32) -> (f32, f32) {
+	return x, x;
+}
+
+fn swap(a: &thread f32, b: &thread f32) {
+	let t = *a;
+	*a = *b;
+	*b = t;
+}
+
+fn counts(p: Pair, o: One, xs: [array; 4]f32, w: [array; 1]u32) -> f32 {
+	let {a, b, c} = p; // error: 'Pair' has 2 fields, not 3
+	let {d} = p; // error: 'Pair' has 2 fields, not 1
+	let {e, f, g, ...} = p; // error: 'Pair' has 2 fields, not 3
+	let {q} = o;
+	let [h, i] = xs; // error: '[array; 4]f32' has 4 elements, not 2
+	let [j, k] = w; // error: '[array; 1]u32' has 1 element, not 2
+	let [l, m] = f32x3 { 1.0, 2.0, 3.0 }; // error: 'f32x3' has 3 lanes, not 2
+	let [n] = f32x2x2 { 1.0, 0.0, 0.0, 1.0 }; // error: 'f32x2x2' has 2 columns, not 1
+	let (r, s, t) = two(1.0); // error: 'two' returns 2 values, not 3
+	return q;
+}
+
+fn kinds(p: Pair, v: f32x3, x: f32) -> f32 {
+	let [a, b] = p; // error: expected an array, vector, matrix, or table but found 'Pair'
+	let {c, d, e} = v; // error: expected a struct but found 'f32x3'
+	let [f] = 1; // error: expected an array, vector, matrix, or table but found 'i32'
+	let (g, h) = v; // error: only a call can be unpacked into several variables
+	let {i: u32, j} = p; // error: expected 'u32' but found 'f32'
+	let {[k, l], m} = p; // error: expected an array, vector, matrix, or table but found 'f32'
+	return x;
+}
+
+fn lengths(xs: [array; const n]f32, ys: &storage [array; _]f32) -> f32 {
+	let [a, b] = xs; // error: '[array; n]f32' has a count that is not known here
+	let [c, ...] = ys; // error: an unsized array cannot be destructured
+	return 0.0;
+}
+
+fn references(images: &thread Images) -> f32 {
+	let ys = [array; 2]f32 { 1.0, 2.0 };
+	let [y0, y1] = &ys;
+	swap(y0, y1);
+	swap(y0, &ys[1]);
+	swap(y1, &ys[1]); // error: this reference may overlap another one given to the same call
+	let {t} = images; // error: a reference cannot refer to '[texture; 2]f32'
+	return ys[0];
+}
+
+fn placeholders(v: f32x3) -> f32 {
+	let [_, a, _] = v;
+	let (z, ...) = two(a);
+	let _ = a;
+	let _: f32; // error: expected '=' but found ';'
+	let [b, ..., c] = v; // error: '...' can only end a pattern
+	let [] = v; // error: expected a variable name but found ']'
+	let [d: workgroup f32, ...] = v; // error: workgroup memory cannot be initialized // note: workgroup memory is undefined until it is written
+	return _; // error: undeclared name '_'
+}

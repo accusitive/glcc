@@ -1,0 +1,61 @@
+// Checks depending on compile-time values are proven for every instance a function admits. Failures
+// are reported at the definition, including in arms never chosen by an instance.
+
+const ORDER: u32 = 4;
+const SCALE: f32 = 2.0;
+
+fn divided(const n: u32) -> u32 { return 10 / (n - 4); } // error: this expression permits a division or remainder by zero when 'n' is 4 // help: add 'requires n != 4' // help: or wrap it in 'const if n != 4'
+fn guarded(const n: u32) -> u32 requires n != 4 { return 10 / (n - 4); }
+fn shifted(const n: u32) -> u32 { return 1 << n; } // error: the shift amount must be in 0..<32 when 'n' is 32 // help: add 'requires n <= 31' // help: or wrap it in 'const if n <= 31'
+fn last(v: [vector; const N]f32) -> f32 { return v[N - 1]; }
+fn past(v: [vector; const N]f32) -> f32 { return v[N]; } // error: index 'N' is out of range
+fn remainder(const n: u32) -> u32 { return 7 % (n - 2); } // error: this expression permits a division or remainder by zero when 'n' is 2 // help: add 'requires n != 2' // help: or wrap it in 'const if n != 2'
+fn kept(const n: u32) -> u32 requires n != 2 { return 7 % (n - 2); }
+fn rebound(const n: u32) -> u32 { n = 5; return n; } // error: this cannot be assigned to
+fn truncated() -> i32 { return (SCALE * 1e30) as i32; } // error: this float is out of range for an integer
+fn floating(const k: f32) -> i32 { return k as i32; } // error: a float known only for each instance can't be cast to an integer
+
+fn overflowed(const n: u32) -> i32 requires n != 5 { return -2147483648 / (n as i32 - 5); } // error: this can divide the smallest 'i32' by -1 when 'n' is 4 // help: add 'n != 4' to the 'requires' clause // help: or wrap it in 'const if n != 4'
+fn quotient() -> i32 { const low: i32 = 2147483647 + 1; return low / -1; } // error: this can divide the smallest 'i32' by -1
+fn wrapped(const n: u32, xs: [array; 4]f32) -> f32 requires n >= 1 && n <= 3 { return xs[n + 4294967295 + 1]; }
+fn turned(const n: u32, xs: [array; 4]f32) -> f32 requires n >= 1 && n <= 3 { return xs[(n as i32 + 2147483647 + 2147483647 + 2) as u32]; }
+fn holed(const n: u32, xs: [array; 4]f32) -> f32 requires n == 1 || n == 5 { return xs[n != 3 ? 0 : 7]; }
+fn topped(const k: u64) -> u64 { return 10 / (k + 1); } // error: this expression permits a division or remainder by zero
+fn under(const k: u64) -> u64 { const if k != 1 { return 10 / (k - 1); } return 0; }
+fn flipped(const k: u64) -> u64 { return 10 / (5 - k); } // error: this expression permits a division or remainder by zero when 'k' is 5 // help: wrap it in 'const if k != 5'
+fn signed(const k: i64) -> i64 { return 7 / (k - 1); } // error: this expression permits a division or remainder by zero when 'k' is 1 // help: wrap it in 'const if k != 1'
+fn guarded64(const k: i64) -> i64 { const if k != 1 { return 7 / (k - 1); } return 0; }
+fn doubled(const k: i64) -> i64 { const if k != 0 { return 7 / (k * 2); } return 0; } // error: this expression permits a division or remainder by zero
+
+fn dead(xs: [array; ORDER]f32) -> f32 {
+	const if ORDER > 10 {
+		return xs[10]; // error: index 10 is out of range
+	}
+	return xs[0];
+}
+
+fn unrolled(xs: [array; ORDER]f32) -> f32 {
+	let s = 0.0;
+	const for let i: u32 = 0; i < 5; i += 1 {
+		s += xs[i]; // error: index 'i' is out of range when 'i' is 4 // help: wrap it in 'const if i <= 3'
+	}
+	return s;
+}
+
+fn bounded(xs: [array; const N]f32) -> f32 {
+	let s = 0.0;
+	const for let i: u32 = 0; i < N; i += 1 {
+		s += xs[i];
+	}
+	return s;
+}
+
+fn crowded(const n: u32) -> u32 {
+	let s: u32 = 0;
+	const for let i: u32 = 0; i < 2048; i += 1 {
+		const for let j: u32 = 0; j < n; j += 1 {
+			s += j;
+		}
+	}
+	return s;
+}

@@ -1,0 +1,106 @@
+import std;
+
+fn apply(cb: fn(i32) -> i32, x: i32) -> i32 { return cb(x); }
+fn same[T: Any](x: T) -> T { return x; }
+fn same[T: Any](x: T) -> T { return x; } // error: function 'same' is already defined with the same parameters and results
+fn twinned() -> i32 { return apply(same![i32], 2); }
+fn twice(x: i32) -> i32 { return x * 2; }
+fn halve(x: i32) -> i32 { return x / 2; }
+fn bump(x: f32) -> f32 { return x + 0.5; }
+fn bump(x: i32) -> i32 { return x + 1; }
+fn widen(x: f32) -> f32 { return x * 2.0; }
+fn shaky(x: f32) -> f32 { return x; }
+fn shaky(x: Missing) -> i32 { return 1; } // error: undeclared type 'Missing'
+fn id[T: Any](x: T) -> T { return x; }
+fn second(i32, y: i32) -> i32 { return y; }
+fn pair(cb: fn(i32, i32) -> i32) -> i32 { return cb(1, 2); }
+fn spin(const n: u32) -> u32 { return n; }
+fn turns(cb: fn(const u32) -> u32, x: u32) -> u32 { return cb(x) + cb(2); } // error: expected a constant expression
+fn sized_up(const n: u32) -> [array; n]u32 { let a: [array; n]u32; return a; }
+fn plain(cb: fn(u32) -> u32) -> u32 { return cb(1); }
+fn sized(f: const fn() -> u32) -> u32 { return f(); }
+fn given(f: const fn(u32) -> u32, x: u32) -> u32 { return f(x); }
+fn long(f: const fn() -> u32) -> u32 { let a: [array; f()]f32; return 0; } // error: 'f' is only known for each instance
+fn scale[T: Numeric](const n: u32, x: T) -> T { return x * (n as T); }
+fn four() -> u32 { return 4; }
+
+struct Holder { f: fn(i32) -> i32 } // error: a function type cannot go here
+fn table(fs: [array; 2]fn(i32) -> i32) -> i32 { return 0; } // error: a function type cannot go here
+fn maker() -> fn(i32) -> i32 { return twice; } // error: a function type cannot go here
+
+fn ping(cb: fn(i32) -> i32, x: i32) -> i32 { return cb(x); }
+fn pong(x: i32) -> i32 { return ping(pong, x); } // error: 'pong' calls itself // note: recursion is not allowed
+
+const PICKED: fn(i32) -> i32 = bump;
+
+[[stage(.Compute), workgroup_size(1)]]
+fn entry() {}
+const VAGUE = bump; // error: 'bump' has several overloads // help: give it a function type to pick one
+const CHOSEN = true ? bump : PICKED;
+const EITHER = false ? bump : bump; // error: 'bump' has several overloads // help: give it a function type to pick one
+
+fn mixed(const x: f32, y: i32, const z: b32) -> i32 { return y; }
+fn fixed(const n: u32, x: f32) -> f32 { return x; }
+fn fixed(x: f32, const n: u32) -> f32 { return x; }
+fn picky(const n: u32) -> u32 requires n >= 2 { return n; }
+fn holes(v: f32) -> i32 {
+	const a = mixed!(1.0, _); // error: 'mixed' requires 3 arguments, not 2
+	const b = mixed!(_, _, true); // error: expected a value for the 'const' parameter 'x' but found '_'
+	const c = mixed!(1.0, 5, true); // error: expected '_' for a run-time parameter // help: remove the '!' to call 'mixed'
+	const d = mixed![f32]!(1.0, _, true); // error: 'mixed' has 0 generic parameters, not 1
+	const o = mixed![f32](1.0, _, true); // error: '_' only leaves a parameter open in '!(...)' // help: write 'mixed![...]!(...)' to take 'mixed' without calling it
+	const e = mixed!(true, _, true); // error: expected 'f32' but found a bool literal
+	const f = mixed!(v, _, true); // error: expected a constant expression
+	const g = picky!(1); // error: 'picky' requires 'n' in 2.., not 1
+	const h = v!(1.0); // error: expected a function but found variable 'v'
+	const i = fixed!(_, _); // error: no overload of 'fixed' has these 'const' parameters
+	let j = twice(_); // error: '_' only leaves a parameter open in '!(...)' // help: write 'twice!(...)' to take 'twice' without calling it
+	let k = mixed!(1.0, _, false); // error: a function type cannot go here
+	let n = apply(id![i32](_), 3); // error: '_' only leaves a parameter open in '!(...)' // help: write 'id![...]!(...)' to take 'id' without calling it
+	const l = mixed!(1.0, _, false);
+	const m = fixed!(2, _);
+	return apply(l, 2) + apply(id![i32]!(_), 3) + mixed!(2.0, _, true)(4) + m(1.0) as i32;
+}
+
+fn misuse(cb: fn(i32) -> i32, flag: b32) -> i32 {
+	let p = twice; // error: a function type cannot go here
+	let q: fn(i32) -> i32 = twice; // error: a function type cannot go here
+	const r = twice;
+	r = halve; // error: 'r' is a 'fn(i32) -> i32' and cannot be bound again
+	cb = halve; // error: 'cb' is a 'fn(i32) -> i32' and cannot be bound again
+	const s = flag ? twice : halve; // error: expected a constant expression
+	let n = 3;
+	let a = n(1); // error: expected a function but found 'i32'
+	let b = apply(widen, 1); // error: expected 'fn(i32) -> i32' but found 'fn(f32) -> f32'
+	let c = apply(id, 1); // error: 'id' is generic and can't be a value // help: give every generic argument, as in 'id![...]'
+	let d = apply(std::abs, 1); // error: no overload of 'std::abs' is a 'fn(i32) -> i32'
+	let e = twice + 1; // error: expected 'fn(i32) -> i32' but found an integer literal
+	let g = apply(entry, 1); // error: an entry point can't be a value
+	let h = plain(spin); // error: expected 'fn(u32) -> u32' but found 'fn(const u32) -> u32'
+	const w = sized_up; // error: 'sized_up' has 'const' parameters and can't be a value // help: write 'sized_up!(...)' with '_' for each run-time parameter
+	const t = apply; // error: 'apply' takes functions and can't be a value
+	let i = sized(four); // error: expected 'const fn() -> u32' but found 'fn() -> u32'
+	let j = apply(std::size_of![i32], 1); // error: expected 'fn(i32) -> i32' but found 'const fn() -> u32'
+	let k = apply(id![i32, f32], 1); // error: 'id' has 1 generic parameter, not 2
+	let l = apply(scale![i32], 1); // error: 'scale' has 'const' parameters and can't be a value // help: write 'scale!(...)' with '_' for each run-time parameter
+	let m = apply(twice![i32], 1); // error: 'twice' has 0 generic parameters, not 1
+	let o = sized(std::size_of![f32x3]) + apply(id![i32], 2) as u32;
+	let u = apply(shaky, 1); // error: no overload of 'shaky' is a 'fn(i32) -> i32'
+	return apply(PICKED, 2) + apply(true ? bump : twice, 3) + CHOSEN(4) + pair(second);
+}
+
+const unknown = missing ? twice : halve; // error: undeclared name 'missing'
+const vague = absent(3) ? twice : halve; // error: undeclared function 'absent'
+fn cast() -> f32 {
+	return compares(1.0, 2.0) // error: undeclared function 'compares'
+		as f37; // error: undeclared type 'f37'
+}
+
+fn gained(x: f32) -> f32; // error: function 'gained' has no body and no opcode
+const GAINED = gained;
+fn gained_const(const a: f32, x: f32) -> f32; // error: function 'gained_const' has no body and no opcode
+const GAINED_CONST = gained_const!(1.0, _);
+fn call_bodiless() {
+	GAINED(0);
+	GAINED_CONST(0);
+}

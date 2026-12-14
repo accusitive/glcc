@@ -1,0 +1,13 @@
+fn wrap() -> u8 { return 256 as u8; }
+fn negative() -> u8 { return -1 as u8; }
+fn wide() -> u32 { return 3000000000 as u32; }
+fn huge() -> u8 { return 5000000001 as u8; }
+fn even() -> f32 { return 16777217 as f32; }
+fn exact() -> i32 { return 16777217.5 as i32; }
+fn toward() -> i32 { return -2.75 as i32; }
+fn truncated() -> u8 { return 300.7 as u8; }
+fn over() -> f16 { return 70000 as f16; }
+fn least() -> i64 { return -9223372036854775808 as i64; }
+fn top() -> f32 { return 18446744073709551615 as f32; }
+fn add[N: Signed](x: N) -> N { return x + 128 as N; }
+fn both() -> i32 { return add(1 as i32) + add(1 as i8) as i32; }

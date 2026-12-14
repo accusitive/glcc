@@ -164,9 +164,10 @@ caller out-pointer.
 
 | Crate | What it is |
 |---|---|
-| `glcc` (root) | Driver binary. Hand-rolled argv classifier (NOT clap — link order matters), actions: link/-c/-E/-M/-fsyntax-only/--emit-mir. Flags: `--target=`, `-std=`, `-O`, `-g`, `-fbackend=cranelift|native`, `-fintegrated-as`, `-fglcc-async`, `--pp=`, `--error-format=json`, `-###`. Code generators are cargo features: `native` (default) and `cranelift` (production, off by default); `-fbackend=` rejects a backend that is not compiled in. C++ path via `EdgOps` (enables `cranelift`). Links via host cc/mingw/MSVC + glccrt. 55 unit tests at bottom of driver.rs. |
+| `glcc` (root) | Driver binary. Hand-rolled argv classifier (NOT clap — link order matters), actions: link/-c/-E/-M/-fsyntax-only/--emit-mir/--emit-shokado (prism). Flags: `--target=`, `-std=`, `-O`, `-g`, `-fbackend=cranelift|native`, `-fintegrated-as`, `-fglcc-async`, `--pp=`, `--error-format=json`, `-###`. Code generators are cargo features: `native` (default) and `cranelift` (production, off by default); `-fbackend=` rejects a backend that is not compiled in. C++ path via `EdgOps` (enables `cranelift`). Links via host cc/mingw/MSVC + glccrt. 55 unit tests at bottom of driver.rs. |
 | `glcc_explorer` | Godbolt-style inspector: C source → MIR + asm panels. CLI + HTTP server (feature `server`) + wasm32 cdylib (`tools/build-wasm.sh`) running the full pipeline in the browser. |
 | `abi_probe` | ABI conformance prober ("executable specification" of the C ABI): compiles cases with glcc, harnesses with cc/zig, runs under qemu-user, diffs stdout. `cargo run -p abi_probe`. |
+| `glcc_prism` | The prism shader dialect (`-fprism`): C subset → MIR → shokado IR (`vendor/shokado`, compiled via `native/shokado_shim.c`). Outputs `--emit-shokado` (`.sll`), `--emit-sbc`, `--emit-spirv` (shokado's generator). See `prism-plan.md`. |
 | `fern` | An ML-family language (HM inference + type classes, monomorphizing lowering to glcc_mir). Shows MIR is language-agnostic. |
 | `fernc` / `fern_exec` / `fern_repl` | fern's batch compiler / persistent JIT session / REPL. |
 

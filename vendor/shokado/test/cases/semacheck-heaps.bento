@@ -1,0 +1,48 @@
+// Heap structs ending in arrays without a length, misused.
+
+module heaps;
+
+[[layout(.Std430)]]
+struct Open {
+	normals: [texture; 2]f32,
+	albedo:  [array; _][texture; 2]f32,
+}
+
+struct Loose {
+	count: f32,
+	items: [array; _]f32, // error: only a heap struct can end in an unsized array
+}
+
+struct Middle {
+	albedo: [array; _][texture; 2]f32, // error: an unsized array can only be a '[[storage(n)]]' parameter, behind '&storage', or the last field of a heap struct
+	normal: [texture; 2]f32,
+}
+
+struct Outer {
+	open:  Open, // error: 'Open' ends in an unsized array and can only be the last field
+	other: [texture; 2]f32,
+}
+
+struct Nested {
+	other: [texture; 2]f32,
+	open:  Open,
+}
+
+struct Many {
+	opens: [array; 2]Open, // error: 'Open' ends in an unsized array and cannot be an element
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+struct Draw {
+	[[constant(0), heap]] open:   Open,
+	[[constant(1), heap]] nested: Nested,
+	[[storage(0)]]        stored: Open, // error: 'Open' ends in an unsized array and can only be bound as a heap
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Draw) -> Pixel {
+	return { fs.open.albedo[3][0, 0] + fs.nested.open.albedo[1][0, 0] };
+}

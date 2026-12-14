@@ -1,0 +1,161 @@
+// const for over values known for each instance. The loop is unrolled for the count of each
+// instance.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn sum(v: [vector; const N]f32) -> f32 {
+	let s = 0.0;
+	const for let i: u32 = 0; i < N; i += 1 {
+		s += v[i];
+	}
+	return s;
+}
+
+fn evens(xs: [array; const N]f32) -> f32 requires N <= 16 {
+	let s = 0.0;
+	const for let i: u32 = 0; i < N; i += 2 {
+		const if i == 0 {
+			s += xs[i] * 10.0;
+		} else {
+			s += xs[i];
+		}
+	}
+	return s;
+}
+
+fn spins(const turns: u8) -> f32 {
+	let s = 0.0;
+	const for let i: u8 = 0; i < turns; i += 1 {
+		s += 1.0;
+	}
+	return s;
+}
+
+fn grid(const n: u32, const m: u32) -> f32 requires n <= 8 && m <= 8 {
+	let s = 0.0;
+	const for let i: u32 = 0; i < n; i += 1 {
+		const for let j: u32 = 0; j < m; j += 1 {
+			s += (i * 10 + j) as f32;
+		}
+	}
+	return s;
+}
+
+fn guarded(xs: [array; 4]f32) -> f32 {
+	let s = 0.0;
+	const for let i: u32 = 0; i < 6; i += 1 {
+		const if i <= 3 {
+			s += xs[i];
+		} else {
+			s += 100.0;
+		}
+	}
+	return s;
+}
+
+fn first(v: [vector; const N]f32) -> f32 {
+	const for let i: u32 = 0; i < N; i += 1 {
+		if v[i] > 1.5 {
+			return v[i];
+		}
+	}
+	return 0.0;
+}
+
+const fn fib(n: u32) -> u32 {
+	let a: u32 = 0;
+	let b: u32 = 1;
+	for let i: u32 = 0; i < n; i += 1 {
+		let t = a + b;
+		a = b;
+		b = t;
+	}
+	return a;
+}
+
+fn doubling(const n: u32) -> f32 {
+	let s = 0.0;
+	const for let i: u32 = 1; i <= n; i *= 2 {
+		s += i as f32;
+	}
+	return s;
+}
+
+fn strided(const n: u32) -> f32 {
+	let s = 0.0;
+	const for let i: u32 = n; i < fib(n + 3); i += n {
+		s += i as f32;
+	}
+	return s;
+}
+
+fn wrapped(const n: u8) -> f32 {
+	let s = 0.0;
+	const for let i: u8 = 250; i < n; i += 10 {
+		s += 1.0;
+	}
+	return s;
+}
+
+fn hunt(v: [vector; const N]f32) -> f32 {
+	let s = 0.0;
+	for let k: u32 = 0; k < 8; k += 1 {
+		const for let i: u32 = 0; i < N; i += 1 {
+			if v[i] == k as f32 {
+				continue;
+			}
+			if v[i] + k as f32 > 6.5 {
+				break;
+			}
+			s += v[i];
+		}
+	}
+	return s;
+}
+
+[[math(.NoNaNs)]]
+fn scan(xs: [array; 4]f32) -> f32 {
+	let s = 0.0;
+	for let k: u32 = 0; k < 3; k += 1 {
+		const for let i: u32 = 0; i < 4; i += 1 {
+			if xs[i] < 0.0 {
+				continue;
+			}
+			s += xs[i] * (k + 1) as f32;
+		}
+	}
+	return s;
+}
+
+fn factorial_ratio(const M: i32, const L: i32) -> f32 {
+	const aM = M < 0 ? -M : M;
+	const bM = std::abs(M);
+	let denom = 1.0;
+	const for let i: i32 = 1 - aM; i <= bM; i += 1 {
+		denom *= (L + i) as f32;
+	}
+	return denom;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn unrolled(cs: Data) {
+	cs.values[0] = sum(f32x3 { 1, 2, 3 });
+	cs.values[1] = evens([array; 5]f32 { 1, 2, 3, 4, 5 });
+	cs.values[2] = spins(4);
+	cs.values[3] = grid(2, 3);
+	cs.values[4] = first(f32x4 { 1, 2, 3, 4 });
+	cs.values[5] = sum(f32x2 { 5, 6 });
+	cs.values[6] = guarded([array; 4]f32 { 1, 2, 3, 4 });
+	cs.values[7] = doubling(20);
+	cs.values[8] = strided(2);
+	cs.values[9] = wrapped(254);
+	cs.values[10] = hunt(f32x4 { 1, 2, 3, 4 });
+	cs.values[11] = scan([array; 4]f32 { 1, 2, -1, 4 });
+	cs.values[12] = factorial_ratio(0, 3);
+	cs.values[13] = factorial_ratio(-2, 3);
+	cs.values[14] = factorial_ratio(1, 4);
+}

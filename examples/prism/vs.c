@@ -3,7 +3,7 @@
  * [[prism::semantic]]), matrix uniforms packed into c-registers, and
  * a helper function — prep force-inlines helpers into the entry.
  *
- *   make      # compiles to build/vs.isa
+ *   make      # compiles to build/vs.sll
  */
 #include <prism.h>
 

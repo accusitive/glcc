@@ -1,0 +1,32 @@
+// Calls made after a 'const fn' is evaluated belong to the same caller. Checking the body of
+// 'three' in the middle of 'shade' must not hide the sampling that follows from the stage check.
+
+import std;
+
+struct Data {
+	[[storage(0)]] out: [array; _]f32x4,
+	[[texture(0)]] albedo: [sampled; 2]f32,
+}
+
+fn half(x: f32) -> f32 {
+	return x * 0.5;
+}
+
+fn shade(t: [sampled; 2]f32) -> f32x4 {
+	let h = half(1.0);
+	let n = [array; three()]f32 { h, 2.0, 3.0 };
+	return t.sample(f32x2 { n[0], 0.5 });
+}
+
+const fn three() -> u32 {
+	return one() + 2;
+}
+
+const fn one() -> u32 {
+	return 1;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Data) {
+	cs.out[0] = shade(cs.albedo); // error: 'shade' cannot be called from a '.Compute' entry point // note: 'shade' needs derivatives, which only fragment shaders have
+}

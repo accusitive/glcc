@@ -1,0 +1,35 @@
+struct In { [[location(0)]] p: f32x3, }
+struct Out { [[color(0)]] c: f32x4, }
+fn e(x: f32) -> f32 {
+	return 1.0;
+	let y = x * 2.0; // warning: unreachable code
+}
+fn w(x: f32) -> f32 {
+	if x > 1.0 { return x; } else { return 0.5; }
+	let z = x + 1.0; // warning: unreachable code
+}
+fn u(x: f32) -> f32 {
+	for { if x > 1.0 { return x; } }
+	let z = x + 1.0; // warning: unreachable code
+}
+fn t(x: f32) -> (f32, f32) {
+	{ return x, x; }
+	let z = 1.0; // warning: unreachable code
+}
+fn r(x: f32) -> f32 {
+	for ; true; { if x > 1.0 { return x; } }
+}
+fn v(x: f32) -> f32 {
+	for true { return x; }
+}
+fn k(x: f32) -> f32 {
+	if x < 0.0 { return x; }
+	kill;
+	let y = 1.0; // warning: unreachable code
+}
+[[stage(.Fragment)]]
+fn main(fs: In) -> Out {
+	let (a, b) = t(fs.p.z);
+	return { f32x4 { e(fs.p.x), w(fs.p.y), u(a) + r(a) + v(b), k(b) } };
+	let q = 1.0; // warning: unreachable code
+}

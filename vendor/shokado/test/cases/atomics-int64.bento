@@ -1,0 +1,51 @@
+// Atomics on 64-bit integers in workgroup memory and storage buffers, available in Vulkan from 1.2
+// and in Direct3D 12 from Shader Model 6.6. Only one workgroup is dispatched. Since one buffer is
+// bound to every storage binding by the suite, every read of the counter is done before any result
+// is written.
+
+import std;
+
+struct Data {
+	[[storage(0)]] input:   [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+	[[storage(2)]] totals:  [array; _]u64,
+}
+
+const ORDERED = std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY | std::STORAGE_MEMORY;
+
+fn flag(x: b32) -> u32 {
+	return x ? 1 : 0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn wide(cs: Data) with (t: std::Dispatch, group: std::WorkGroup) {
+	let big: workgroup u64;
+	let low: workgroup i64;
+	let won: workgroup u32;
+	let l = group.thread.index;
+	let initial = std::atomic_load(&cs.totals[0], .Dispatch, 0);
+	thread if l == 0 {
+		big = 0;
+		low = 0;
+		won = 0;
+	}
+	std::barrier(.Workgroup, .Workgroup, ORDERED);
+	std::atomic_add(&big, 8589934592, .Workgroup, 0);
+	std::atomic_min(&low, -(l as i64) << 33, .Workgroup, 0);
+	std::atomic_add(&cs.totals[0], (l as u64) << 32, .Dispatch, 0);
+	std::barrier(.Workgroup, .Workgroup, ORDERED);
+	let total = std::atomic_load(&cs.totals[0], .Dispatch, 0);
+	let kept = std::atomic_compare_exchange(&cs.totals[0], total + 1, 7, .Dispatch, 0);
+	let swapped = std::atomic_compare_exchange(&big, 549755813888, 5, .Workgroup, 0);
+	thread if swapped == 549755813888 {
+		std::atomic_add(&won, 1, .Workgroup, 0);
+	}
+	std::barrier(.Workgroup, .Workgroup, ORDERED);
+	let checks = [array; 4]u32 {
+		flag((total - initial) >> 32 == 2016),
+		flag(kept == total),
+		flag(std::atomic_load(&low, .Workgroup, 0) >> 33 == -63),
+		std::atomic_load(&won, .Workgroup, 0),
+	};
+	cs.results[t.thread.id.x] = checks[l % 4] as f32;
+}

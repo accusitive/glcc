@@ -1,0 +1,308 @@
+// Structs 48 levels deep where each level contains two of the level below. The time of every pass
+// and generator has to grow with the distinct types, not with the 2^48 leaves.
+
+[[layout(.Std430)]]
+struct S0 {
+	a: f32,
+	b: f32,
+}
+
+[[layout(.Std430)]]
+struct S1 {
+	a: S0,
+	b: S0,
+}
+
+[[layout(.Std430)]]
+struct S2 {
+	a: S1,
+	b: S1,
+}
+
+[[layout(.Std430)]]
+struct S3 {
+	a: S2,
+	b: S2,
+}
+
+[[layout(.Std430)]]
+struct S4 {
+	a: S3,
+	b: S3,
+}
+
+[[layout(.Std430)]]
+struct S5 {
+	a: S4,
+	b: S4,
+}
+
+[[layout(.Std430)]]
+struct S6 {
+	a: S5,
+	b: S5,
+}
+
+[[layout(.Std430)]]
+struct S7 {
+	a: S6,
+	b: S6,
+}
+
+[[layout(.Std430)]]
+struct S8 {
+	a: S7,
+	b: S7,
+}
+
+[[layout(.Std430)]]
+struct S9 {
+	a: S8,
+	b: S8,
+}
+
+[[layout(.Std430)]]
+struct S10 {
+	a: S9,
+	b: S9,
+}
+
+[[layout(.Std430)]]
+struct S11 {
+	a: S10,
+	b: S10,
+}
+
+[[layout(.Std430)]]
+struct S12 {
+	a: S11,
+	b: S11,
+}
+
+[[layout(.Std430)]]
+struct S13 {
+	a: S12,
+	b: S12,
+}
+
+[[layout(.Std430)]]
+struct S14 {
+	a: S13,
+	b: S13,
+}
+
+[[layout(.Std430)]]
+struct S15 {
+	a: S14,
+	b: S14,
+}
+
+[[layout(.Std430)]]
+struct S16 {
+	a: S15,
+	b: S15,
+}
+
+[[layout(.Std430)]]
+struct S17 {
+	a: S16,
+	b: S16,
+}
+
+[[layout(.Std430)]]
+struct S18 {
+	a: S17,
+	b: S17,
+}
+
+[[layout(.Std430)]]
+struct S19 {
+	a: S18,
+	b: S18,
+}
+
+[[layout(.Std430)]]
+struct S20 {
+	a: S19,
+	b: S19,
+}
+
+[[layout(.Std430)]]
+struct S21 {
+	a: S20,
+	b: S20,
+}
+
+[[layout(.Std430)]]
+struct S22 {
+	a: S21,
+	b: S21,
+}
+
+[[layout(.Std430)]]
+struct S23 {
+	a: S22,
+	b: S22,
+}
+
+[[layout(.Std430)]]
+struct S24 {
+	a: S23,
+	b: S23,
+}
+
+[[layout(.Std430)]]
+struct S25 {
+	a: S24,
+	b: S24,
+}
+
+[[layout(.Std430)]]
+struct S26 {
+	a: S25,
+	b: S25,
+}
+
+[[layout(.Std430)]]
+struct S27 {
+	a: S26,
+	b: S26,
+}
+
+[[layout(.Std430)]]
+struct S28 {
+	a: S27,
+	b: S27,
+}
+
+[[layout(.Std430)]]
+struct S29 { // error: type 'S29' is too large // note: types cannot be larger than 2 GiB
+	a: S28,
+	b: S28,
+}
+
+[[layout(.Std430)]]
+struct S30 {
+	a: S29,
+	b: S29,
+}
+
+[[layout(.Std430)]]
+struct S31 {
+	a: S30,
+	b: S30,
+}
+
+[[layout(.Std430)]]
+struct S32 {
+	a: S31,
+	b: S31,
+}
+
+[[layout(.Std430)]]
+struct S33 {
+	a: S32,
+	b: S32,
+}
+
+[[layout(.Std430)]]
+struct S34 {
+	a: S33,
+	b: S33,
+}
+
+[[layout(.Std430)]]
+struct S35 {
+	a: S34,
+	b: S34,
+}
+
+[[layout(.Std430)]]
+struct S36 {
+	a: S35,
+	b: S35,
+}
+
+[[layout(.Std430)]]
+struct S37 {
+	a: S36,
+	b: S36,
+}
+
+[[layout(.Std430)]]
+struct S38 {
+	a: S37,
+	b: S37,
+}
+
+[[layout(.Std430)]]
+struct S39 {
+	a: S38,
+	b: S38,
+}
+
+[[layout(.Std430)]]
+struct S40 {
+	a: S39,
+	b: S39,
+}
+
+[[layout(.Std430)]]
+struct S41 {
+	a: S40,
+	b: S40,
+}
+
+[[layout(.Std430)]]
+struct S42 {
+	a: S41,
+	b: S41,
+}
+
+[[layout(.Std430)]]
+struct S43 {
+	a: S42,
+	b: S42,
+}
+
+[[layout(.Std430)]]
+struct S44 {
+	a: S43,
+	b: S43,
+}
+
+[[layout(.Std430)]]
+struct S45 {
+	a: S44,
+	b: S44,
+}
+
+[[layout(.Std430)]]
+struct S46 {
+	a: S45,
+	b: S45,
+}
+
+[[layout(.Std430)]]
+struct S47 {
+	a: S46,
+	b: S46,
+}
+
+struct Data {
+	[[storage(0)]] values: [array; _]S47,
+}
+
+fn pick(c: b32, x: S47, y: S47) -> S47 {
+	return c ? x : y;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Data) {
+	let x = cs.values[0];
+	let y = cs.values[1];
+	y.a = x.b;
+	cs.values[2] = pick(cs.values[3].a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a
+		.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b.b == 1.0, x, y);
+	cs.values[4].b.a = y.a.b;
+}

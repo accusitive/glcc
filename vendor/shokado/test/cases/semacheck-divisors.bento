@@ -1,0 +1,11 @@
+// Constant divisors and shift amounts are checked at their own value, however large. A constant
+// that wraps to zero is still a division by zero.
+
+fn a(x: u64) -> u64 { return x / (4611686018427387903 as u64); }
+fn b(x: u64) -> u64 { return x / (4611686018427387904 as u64); }
+fn c(x: i64) -> i64 { return x / (-4611686018427387903 as i64); }
+fn d(x: i64) -> i64 { return x / (-4611686018427387904 as i64); }
+fn e(x: u64) -> u64 { return x % (18446744073709551615 as u64); }
+fn f(x: i64) -> i64 { return x / (-9223372036854775808 as i64); }
+fn g(x: i64) -> i64 { return x / ((-9223372036854775808 as i64) * 2); } // error: this expression permits a division or remainder by zero
+fn h(x: u64) -> u64 { return x << (9223372036854775808 as u64); } // error: the shift amount must be in 0..<64

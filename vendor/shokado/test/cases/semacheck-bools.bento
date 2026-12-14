@@ -1,0 +1,63 @@
+// Bools of every width contain only true and false and only combine with bools of the same width.
+// Conversions to other widths require 'as'. Any width is allowed in conditions.
+
+fn literals(a: b8, b: b16) -> b32 {
+	let c: b8 = true;
+	let d: b16 = !false;
+	let e: b32 = a; // error: expected 'b32' but found 'b8'
+	let f: b8 = 1; // error: expected 'b8' but found an integer literal
+	let g = a && b; // error: '&&' cannot be used on 'b8' and 'b16'
+	let h = a + a; // error: '+' cannot be used on 'b8' and 'b8'
+	let k: b8 = a && false || c;
+	let m = b == d;
+	let n = (a as b16) != b;
+	return m && n && (k as b32) && e;
+}
+
+fn chosen(a: b8, x: f32) -> f32 {
+	if (a) {
+		return a ? x : -x;
+	}
+	return x ? 1.0 : 2.0; // error: expected 'b32' but found 'f32'
+}
+
+fn picked[T: Boolean](a: T, b: T) -> T {
+	if (a) {
+		return !b;
+	}
+	return a && b || false;
+}
+
+fn added[T: Boolean](a: T) -> T {
+	return a + a; // error: '+' cannot be used on 'T: Boolean' and 'T: Boolean'
+}
+
+fn counted[T: Boolean](a: T) -> T {
+	return 1; // error: expected 'T: Boolean' but found an integer literal
+}
+
+fn halved[T: Boolean](a: T) -> T {
+	return 0.5; // error: expected 'T: Boolean' but found a float literal
+}
+
+fn used(a: b8, b: b16) -> b16 {
+	return picked(a as b16, b) && picked(b, true);
+}
+
+fn compared[N: Numeric](x: u32, f: f32, v: u32x4, n: N, a: b8) -> u32 {
+	let p = x as b32; // error: 'u32' cannot be cast to 'b32'
+	let q = f as b8; // error: 'f32' cannot be cast to 'b8'
+	let r = v as b32x4; // error: 'u32x4' cannot be cast to 'b32x4'
+	let s = 1 as b16; // error: 'i32' cannot be cast to 'b16'
+	let t = n as b32; // error: 'N: Numeric' cannot be cast to 'b32'
+	return a as u32 + (x != 0) as u32;
+}
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Data) {
+	cs.values[0] = chosen(literals(true, false) as b8, 1.0);
+}

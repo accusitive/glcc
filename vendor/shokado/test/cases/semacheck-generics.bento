@@ -1,0 +1,150 @@
+// Generic functions misused in signatures, bodies, and calls.
+
+module generics;
+
+[[opcode(43)]] fn least[T: Floating](x: [vector; const N]T, y: [vector; N]T) -> [vector; N]T;
+[[opcode(69)]] fn sine[T: Floating](x: T) -> T;
+fn sized(const n: u32) -> u32 { return n * 2; }
+fn nothing[T: Floating](x: T) {}
+[[opcode(69)]] fn shiny[T: Shiny](x: T) -> T; // error: unknown bound 'Shiny'
+[[opcode(69)]] fn typo[T: Floatng](x: T) -> T; // error: unknown bound 'Floatng'; did you mean 'Floating'?
+[[opcode(69)]] fn bare[T](x: T) -> T; // error: 'T' needs a bound // help: write 'T: Any' to admit any type
+[[opcode(69)]] fn counted[T: Floating](x: [vector; T]f32) -> f32; // error: expected a count but found type 'T: Floating'
+[[opcode(1)]] fn zero[T: Floating]() -> T;
+[[opcode(69)]] fn twin[T: Any, T: Any](x: T) -> T; // error: 'T' is already declared in this scope
+[[opcode(69)]] fn either[T: Floating](x: T) -> T;
+[[opcode(297)]] fn either[T: Numeric](x: T) -> T;
+
+fn bits[T: Numeric](a: T) -> T { return a & a; } // error: '&' cannot be used on 'T: Numeric' and 'T: Numeric' // note: 'Numeric' allows floating-point types // help: consider a bound of 'Integral'
+fn big[T: Numeric](a: T) -> T { let x: T = 200; return a + x; } // error: 200 does not fit in 'T: Numeric'
+fn far[T: Floating](v: [vector; const N]T) -> T { return v.z; } // error: 'z' is out of range when 'N' is 2 // help: add 'requires N >= 3'
+fn last[T: Floating](v: [vector; const N]T) -> T { return v[4]; } // error: index 4 is out of range, as 'N' is at most 4
+fn fourth[T: Floating](v: [vector; const N]T) -> T requires N <= 4 { return v.w; } // error: 'w' is out of range when 'N' is 2 // help: add 'N >= 4' to the 'requires' clause
+fn made[T: Floating](v: [vector; const N]T) -> [vector; N]T { return [vector; N]T { 1.0 }; } // error: '[vector; N]T' has a count that is not known here
+fn spread(v: [vector; const N]f32) -> f32 { let w = f32x4 { ...v }; return w.x; } // error: '[vector; N]f32' cannot be spread
+fn plain[T: Any](a: T, b: T) -> T { return a * b; } // error: '*' cannot be used on 'T: Any' and 'T: Any' // note: this would permit '*' on types that do not support it
+fn down[T: Numeric](a: T) -> T { return sine(a); } // error: expected 'Floating' for 'T' of 'sine' but found 'T: Numeric'
+fn wide(xs: [array; const N]f32) -> f32 { let v: [vector; N]f32; return xs[0]; } // error: 'N' must be in 2..=4 here, not 1.. // help: add 'requires N >= 2 && N <= 4'
+export fn shown[T: Floating](a: T) -> T { return a; }
+fn fine[T: Signed](a: T) -> T { let m: T = -1; return -a * m; }
+fn whole(xs: [array; const N]u32) -> [array; N]u32 { let ys: [array; N]u32 = xs; return ys; }
+fn listed(xs: [array; const N]u32) -> u32 { let ys = [array; N]u32 { 1, 2, 3 }; return xs[0]; } // error: '[array; N]u32' has a count that is not known here
+fn shifted[T: Integral](x: T) -> T { return x << 8; } // error: the shift amount must be in 0..<8
+fn under[T: Integral](x: T) -> T { return x >> -1; } // error: -1 does not fit in 'T: Integral'
+fn narrow[T: Integral](x: T) -> T { return (x << 7) >> 1; }
+fn split[T: Numeric](x: T) -> T { return x / 0; } // error: this expression permits a division or remainder by zero
+fn rest[T: Integral](x: T) -> T { return x % 0; } // error: this expression permits a division or remainder by zero
+fn half[T: Floating](x: T) -> T { return x / 0.0; }
+fn fixed[T: Integral](x: T) -> T { const K: T = 3; return x + K; } // error: the type of a constant cannot depend on a generic parameter
+fn at[T: Integral](xs: [array; const N]f32, i: T) -> f32 { return xs[i]; }
+fn sixth(xs: [array; const N]f32) -> f32 requires N >= 6 { return xs[5]; }
+fn loose(xs: [array; const N]f32) -> f32 { return xs[5]; } // error: index 5 is out of range when 'N' is 1 // help: add 'requires N >= 6'
+fn below(xs: [array; const N]f32) -> f32 { return xs[-1]; } // error: index -1 is out of range
+fn third[T: Floating](v: [vector; const N]T) -> T requires N > 2 { return v.z + v[2]; }
+fn passes(xs: [array; const M]f32) -> f32 { return sixth(xs); } // error: 'sixth' requires 'N' in 6.., not 'M' in 1.. // help: add 'requires M >= 6'
+fn kept(xs: [array; const M]f32) -> f32 requires 7 <= M && M <= 64 { return sixth(xs); }
+fn unequal(xs: [array; const N]f32) -> f32 requires N != 3 { return xs[0]; }
+fn alternate(xs: [array; const N]f32) -> f32 requires N == 2 || N == 4 { return xs[0]; }
+fn typed[T: Floating](x: T) -> T requires T > 1 { return x; } // error: expected a count but found type 'T: Floating'
+fn five(v: [vector; const N]f32) -> f32 requires N >= 5 { return v.x; } // error: no 'N' satisfies this clause
+fn crossed(xs: [array; const N]f32) -> f32 requires N > 9 && N < 5 { return xs[0]; } // error: no 'N' satisfies this clause
+fn negated(xs: [array; const N]f32) -> f32 requires !(N == 3) { return xs[0]; }
+fn ordered(xs: [array; const N]f32, ys: [array; const M]f32) -> f32 requires N <= M { return xs[0]; } // error: comparing two parameters in a 'requires' clause is not supported yet
+fn summed(xs: [array; const N]f32) -> f32 requires N + 1 > 3 { return xs[0]; } // error: expected a 'u32' parameter compared with a constant
+
+struct Data { [[storage(0)]] out: [array; _]f32, }
+
+[[stage(.Compute), workgroup_size(1)]]
+fn entry[T: Floating](cs: Data) {} // error: an entry point cannot be generic
+
+fn calls(i: i32x2, v: f32x2) {
+	let a = least(i, i); // error: expected 'Floating' for 'T' of 'least' but found 'i32'
+	let b = least![f32, f32](v, v); // error: 'least' has 1 generic parameter, not 2
+	let y = least(v.x, v); // error: expected '[vector; const N]T' but found 'f32'
+	let c = sine; // error: 'sine' is a builtin and can't be a value
+	let d = sine![f32]; // error: 'sine' is a builtin and can't be a value
+	let e = zero(); // error: cannot infer 'T' of 'zero'
+	let g: f32 = zero();
+	let s = sized(); // error: 'sized' requires 1 argument, not 0
+	let t = sized(3);
+	let few: [array; 2]f32;
+	let w = sixth(few); // error: 'sixth' requires 'N' in 6.., not 2
+	let x = third(v); // error: 'third' requires 'N' in 3..=4, not 2
+	let h = either(v.x); // error: call to 'either' is ambiguous for (f32) here
+	let k = either(i.x) + fine(i.y);
+	let n: f32 = nothing(v.x); // error: 'nothing' returns 0 values, not 1
+}
+
+struct Grad(const n: u32) { dx: [vector; n]f32, dy: [vector; n]f32 }
+struct Pair[T: Numeric](const n: u32) requires n <= 3 { a: [vector; n]T, b: T }
+fn paired(v: [vector; const N]f32) -> Pair![f32]!(N) requires N <= 3 { return Pair![f32]!(N) { v, 1.0 }; }
+struct Never(const n: u32) requires n > 5 && n < 3 { x: f32 } // error: no 'n' satisfies this clause
+struct Loose[T: Any] { v: [vector; 2]T } // error: a vector's lanes are scalars, not 'T: Any'
+struct Nested[T: FloatingVector] { v: [vector; 2]T } // error: a vector's lanes are scalars, not 'T: FloatingVector'
+struct Shaped[T: FloatingLike] { v: T }
+struct Plain { x: f32 }
+struct Box[T: Any] { a: T, b: T }
+type Grad2 = Grad!(2);
+
+fn bare(g: Grad) -> f32 { return 1.0; } // error: cannot infer 'n' of 'Grad'
+fn many(g: Grad!(2, 3)) -> f32 { return 1.0; } // error: 'Grad' requires 1 argument, not 2
+fn scalar(g: f32![i32]) -> f32 { return 1.0; } // error: 'f32' has 0 generic parameters, not 1
+fn wide(p: Pair![f32]!(4)) -> f32 { return 1.0; } // error: 'Pair' requires 'n' in 2..=3, not 4
+fn again(g: Grad2!(3)) -> f32 { return 1.0; } // error: 'Grad2' requires 0 arguments, not 1
+fn doubled(v: [vector; const N]f32) -> Pair![f32]!(N) { return Pair { v + v, 1.0 }; } // error: 'Pair' requires 'n' in 2..=3, not 'N' in 2..=4 // help: add 'requires N <= 3'
+fn bounded(v: [vector; const N]f32) -> Pair![f32]!(N) requires N >= 2 && N <= 3 {
+	return Pair { v + v, 1.0 };
+}
+
+fn built() {
+	let a = Grad { f32x2 { 1.0, 2.0 } }; // error: 'Grad!(n)' has 2 fields, not 1
+	let b = Grad { f32x2 { 1.0, 2.0 }, f32x3 { 1.0, 2.0, 3.0 } }; // error: expected 'f32x2' but found 'f32x3'
+	let c = Plain!(2) { 1.0 }; // error: 'Plain' requires 0 arguments, not 1
+	let d = Grad!(2) { f32x2 { 1.0, 2.0 }, 3.0 }; // error: expected 'f32x2' but found a float literal
+	let e = Grad!(1.5) { f32x2 { 1.0, 2.0 }, f32x2 { 1.0, 2.0 } }; // error: expected 'u32' but found a float literal
+	let f = Pair { i32x4 { 1, 2, 3, 4 }, 5 }; // error: 'Pair' requires 'n' in 2..=3, not 4
+	let g = Pair { i32x2 { 1, 2 }, 3 };
+	let h: Pair![i32]!(2) = g;
+	let k: Grad2 = Grad { f32x2 { 1.0, 2.0 }, f32x2 { 3.0, 4.0 } };
+	let n = Shaped { f32x3 { 1.0, 2.0, 3.0 } }.v.z + Shaped { 4.0 }.v;
+	let o = Shaped { i32x2 { 1, 2 } }; // error: expected 'FloatingLike' for 'T' of 'Shaped' but found 'i32x2'
+	let m = Grad!(2) { f32x2 { 1.0, 2.0 }, f32x2 { 3.0, 4.0 } }.dx.y + k.dy.x + bounded(h.a as f32x2).b;
+	let x = 10;
+	let p: Box![i32] = Box { x, x };
+	let q = Box![[vector; 2]f32] { f32x2 { 1.0, 2.0 }, f32x2 { 3.0, 4.0 } };
+	let r = Box![Box![f32]] { Box { 1.0, 2.0 }, Box { 3.0, 4.0 } };
+	let s = ![vector; 2]b32 { true, false };
+}
+
+fn local_generic() {
+	struct Span(const n: u32) { high: [vector; n]f32, }
+}
+
+fn never(v: [vector; const N]f32) -> f32 {
+	const if N > 4 { // error: no instance takes this arm
+		return v.x;
+	}
+	return v.y;
+}
+
+fn unchecked(v: [vector; const N]f32) -> f32 {
+	const if N > 4 { // error: no instance takes this arm
+		const for x in v {}
+	}
+	return v.y;
+}
+
+fn narrowed(v: [vector; const N]f32) -> f32 {
+	const if N == 2 {
+		return v.z; // error: 'z' is out of range when 'N' is 2
+	}
+	return v.x;
+}
+
+fn otherwise(v: [vector; const N]f32) -> f32 requires N >= 3 {
+	const if N >= 3 {
+		return v.z;
+	} else { // error: no instance takes this arm
+		return v.x;
+	}
+}

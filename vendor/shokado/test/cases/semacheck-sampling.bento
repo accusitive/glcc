@@ -1,0 +1,59 @@
+// Errors in sampling calls.
+
+import std;
+
+[[operand(4)]] enum Wrong { A } // error: 'operand' does not go here
+
+struct Data {
+	[[storage(0)]] out: [array; _]f32x4,
+	[[texture(0)]] albedo: [sampled; 2]f32,
+	[[texture(1)]] ids: [sampled; 2]u32,
+	[[texture(2)]] ramp: [sampled; 1]f32,
+	[[texture(3)]] sky: [sampled; 6]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Data) {
+	let uv = f32x2 { 0.5, 0.5 };
+	let which = std::Component.G;
+	cs.out[0] = cs.albedo.sample(uv); // error: 'std::sample' cannot be called from a '.Compute' entry point // note: 'std::sample' without a 'Level' or 'Grad' needs derivatives, which only fragment shaders have // help: pass 'std::Level { 0.0 }' for a mip level, or 'std::Grad { dx, dy }' with derivatives of your own
+	cs.out[1] = cs.albedo.gather(uv, which); // error: expected a constant expression
+	cs.out[2] = cs.albedo.sample(uv, std::Level { 1.0 }, std::Clamp { 1.0 }); // error: no overload of 'sample' fits ([sampled; 2]f32, f32x2, std::Level, std::Clamp) here
+	cs.out[3] = cs.ids.sample(uv, std::Level { 0.0 }) as f32x4; // error: no overload of 'sample' fits ([sampled; 2]u32, f32x2, std::Level) here
+	cs.out[4] = cs.ramp.gather(0.5, .R); // error: no overload of 'gather' fits ([sampled; 1]f32, float literal, .R) here
+	let (a, b) = cs.albedo.lod(uv); // error: 'std::lod' cannot be called from a '.Compute' entry point // note: 'std::lod' needs derivatives, which only fragment shaders have
+	cs.out[5] = cs.albedo.sample(uv, std::Level { a + b }) + cs.ids.gather(uv, .B) as f32x4;
+	let shift = std::Offset { i32x2 { 1, 0 } };
+	let dir = f32x3 { 0.0, 0.0, 1.0 };
+	let grad = std::Grad { uv, uv };
+	cs.out[6] = cs.albedo.sample(uv, std::Level { 0.0 }, shift); // error: expected a constant expression
+	cs.out[7] = cs.sky.sample(dir, std::Level { 0.0 }, std::Offset { i32x3 { 1, 0, 0 } }); // error: no overload of 'sample' fits ([sampled; 6]f32, f32x3, std::Level, std::Offset![i32x3]) here
+	cs.out[8] = cs.albedo.sample(uv, std::Level { 0.0 }, grad); // error: no overload of 'sample' fits ([sampled; 2]f32, f32x2, std::Level, std::Grad![f32x2]) here
+	cs.out[9] = cs.sky.sample(dir, grad); // error: no overload of 'sample' fits ([sampled; 6]f32, f32x3, std::Grad![f32x2]) here
+	let (c, resident) = cs.ramp.sample(0.5, std::Level { 0.0 }); // error: no overload of 'sample' fits ([sampled; 1]f32, float literal, std::Level) here
+	cs.out[10] = cs.albedo.sample(uv, grad, std::Offset { i32x2 { 1, 0 } }, std::Clamp { 1.0 })
+		+ cs.sky.sample(dir, std::Grad { dir, dir });
+	cs.out[11] = cs.albedo.sample(uv, std::Bias { 1.0 }); // error: 'std::sample' cannot be called from a '.Compute' entry point // note: 'std::sample' without a 'Level' or 'Grad' needs derivatives, which only fragment shaders have // help: pass 'std::Level { 0.0 }' for a mip level, or 'std::Grad { dx, dy }' with derivatives of your own
+	cs.out[12] = shade(cs.albedo, uv); // error: 'shade' cannot be called from a '.Compute' entry point // note: 'shade' needs derivatives, which only fragment shaders have
+	cs.out[13] = f32x4 { std::dpdx(uv.x), 0.0, 0.0, 0.0 }; // error: 'std::dpdx' cannot be called from a '.Compute' entry point // note: 'std::dpdx' needs derivatives, which only fragment shaders have
+}
+
+fn shade(albedo: [sampled; 2]f32, uv: f32x2) -> f32x4 {
+	return albedo.sample(uv);
+}
+
+struct Paint {
+	[[texture(0)]] albedo: [sampled; 2]f32,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Paint) -> Pixel with (frag: std::Fragment) {
+	thread if frag.coord.x > 4.0 {
+		return { fs.albedo.sample(frag.coord.xy) }; // error: 'std::sample' cannot be called where threads diverge // note: 'std::sample' needs at least quadgroup uniformity for the derivatives it depends on
+	}
+	return { fs.albedo.sample(frag.coord.xy, std::Bias { 1.0 }) }; // error: 'std::sample' cannot be called where threads diverge // note: 'std::sample' needs at least quadgroup uniformity for the derivatives it depends on
+}

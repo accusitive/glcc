@@ -1,0 +1,31 @@
+import irlink;
+
+struct Mesh {
+	[[attribute(0)]] position: f32x4,
+}
+
+struct Clip {
+	[[position]] position: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn place(vs: Mesh) -> Clip {
+	return { vs.position * irlink::bump(vs.position.x) };
+}
+
+struct Surface {
+	[[location(0)]] uv: f32x2,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Surface) -> Pixel {
+	let x = 0.0;
+	thread if fs.uv.x > 0.5 {
+		x = irlink::bump(fs.uv.y);
+	}
+	return { f32x4 { x, 0.0, 0.0, 1.0 } };
+}

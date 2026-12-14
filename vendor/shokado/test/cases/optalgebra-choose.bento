@@ -1,0 +1,265 @@
+// Operations on literals are folded to literals. The helpers below are inlined with literal
+// arguments, then every 'yes_' function is folded to return true and every 'no_' function to
+// return false. Every 'choose_' function is folded to return 'c'. For 'k = c ? 3 : 7', the
+// comparison 'k == 3' is folded to 'c ? true : false' and then to 'c'.
+
+module literals;
+
+import std;
+
+fn eq[T: Numeric](a: T, b: T) -> b32 { return a == b; }
+fn ne[T: Numeric](a: T, b: T) -> b32 { return a != b; }
+fn lt[T: Numeric](a: T, b: T) -> b32 { return a < b; }
+fn le[T: Numeric](a: T, b: T) -> b32 { return a <= b; }
+fn gt[T: Numeric](a: T, b: T) -> b32 { return a > b; }
+fn ge[T: Numeric](a: T, b: T) -> b32 { return a >= b; }
+fn add[T: Numeric](a: T, b: T) -> T { return a + b; }
+fn sub[T: Numeric](a: T, b: T) -> T { return a - b; }
+fn mul[T: Numeric](a: T, b: T) -> T { return a * b; }
+fn div[T: Numeric](a: T, b: T) -> T { return a / b; }
+fn rem[T: Numeric](a: T, b: T) -> T { return a % b; }
+fn band[T: Integral](a: T, b: T) -> T { return a & b; }
+fn bor[T: Integral](a: T, b: T) -> T { return a | b; }
+fn bxor[T: Integral](a: T, b: T) -> T { return a ^ b; }
+fn shl[T: Integral](a: T, b: T) -> T { return a << b; }
+fn shr[T: Integral](a: T, b: T) -> T { return a >> b; }
+fn bnot[T: Integral](a: T) -> T { return ~a; }
+fn neg[T: Numeric](a: T) -> T { return -a; }
+fn pick[T: Numeric](c: b32, a: T, b: T) -> T { return c ? a : b; }
+fn beq(a: b32, b: b32) -> b32 { return a == b; }
+fn bne(a: b32, b: b32) -> b32 { return a != b; }
+fn land(a: b32, b: b32) -> b32 { return a && b; }
+fn lor(a: b32, b: b32) -> b32 { return a || b; }
+fn lnot(a: b32) -> b32 { return !a; }
+fn least_i32(a: i32, b: i32) -> i32 { return std::min(a, b); }
+fn most_i32(a: i32, b: i32) -> i32 { return std::max(a, b); }
+fn least_u32(a: u32, b: u32) -> u32 { return std::min(a, b); }
+fn most_u32(a: u32, b: u32) -> u32 { return std::max(a, b); }
+fn least_i64(a: i64, b: i64) -> i64 { return std::min(a, b); }
+fn most_i64(a: i64, b: i64) -> i64 { return std::max(a, b); }
+fn least_u64(a: u64, b: u64) -> u64 { return std::min(a, b); }
+fn most_u64(a: u64, b: u64) -> u64 { return std::max(a, b); }
+fn least_f32(a: f32, b: f32) -> f32 { return std::min(a, b); }
+fn most_f32(a: f32, b: f32) -> f32 { return std::max(a, b); }
+fn i32_to_f32(x: i32) -> f32 { return x as f32; }
+fn f32_to_i32(x: f32) -> i32 { return x as i32; }
+fn i32_to_u32(x: i32) -> u32 { return x as u32; }
+fn i32_to_i64(x: i32) -> i64 { return x as i64; }
+fn i64_to_i32(x: i64) -> i32 { return x as i32; }
+fn u32_to_f32(x: u32) -> f32 { return x as f32; }
+fn u32_to_u64(x: u32) -> u64 { return x as u64; }
+fn f32_to_u32(x: f32) -> u32 { return x as u32; }
+
+export fn no_eq_i32_less() -> b32 { return eq![i32](-5, 7); }
+export fn yes_eq_i32_equal() -> b32 { return eq![i32](-5, -5); }
+export fn no_eq_i32_greater() -> b32 { return eq![i32](7, -5); }
+export fn yes_ne_i32_less() -> b32 { return ne![i32](-5, 7); }
+export fn no_ne_i32_equal() -> b32 { return ne![i32](-5, -5); }
+export fn yes_ne_i32_greater() -> b32 { return ne![i32](7, -5); }
+export fn yes_lt_i32_less() -> b32 { return lt![i32](-5, 7); }
+export fn no_lt_i32_equal() -> b32 { return lt![i32](-5, -5); }
+export fn no_lt_i32_greater() -> b32 { return lt![i32](7, -5); }
+export fn yes_le_i32_less() -> b32 { return le![i32](-5, 7); }
+export fn yes_le_i32_equal() -> b32 { return le![i32](-5, -5); }
+export fn no_le_i32_greater() -> b32 { return le![i32](7, -5); }
+export fn no_gt_i32_less() -> b32 { return gt![i32](-5, 7); }
+export fn no_gt_i32_equal() -> b32 { return gt![i32](-5, -5); }
+export fn yes_gt_i32_greater() -> b32 { return gt![i32](7, -5); }
+export fn no_ge_i32_less() -> b32 { return ge![i32](-5, 7); }
+export fn yes_ge_i32_equal() -> b32 { return ge![i32](-5, -5); }
+export fn yes_ge_i32_greater() -> b32 { return ge![i32](7, -5); }
+export fn no_eq_u32_less() -> b32 { return eq![u32](3, 4294967291); }
+export fn yes_eq_u32_equal() -> b32 { return eq![u32](4294967291, 4294967291); }
+export fn no_eq_u32_greater() -> b32 { return eq![u32](4294967291, 3); }
+export fn yes_ne_u32_less() -> b32 { return ne![u32](3, 4294967291); }
+export fn no_ne_u32_equal() -> b32 { return ne![u32](4294967291, 4294967291); }
+export fn yes_ne_u32_greater() -> b32 { return ne![u32](4294967291, 3); }
+export fn yes_lt_u32_less() -> b32 { return lt![u32](3, 4294967291); }
+export fn no_lt_u32_equal() -> b32 { return lt![u32](4294967291, 4294967291); }
+export fn no_lt_u32_greater() -> b32 { return lt![u32](4294967291, 3); }
+export fn yes_le_u32_less() -> b32 { return le![u32](3, 4294967291); }
+export fn yes_le_u32_equal() -> b32 { return le![u32](4294967291, 4294967291); }
+export fn no_le_u32_greater() -> b32 { return le![u32](4294967291, 3); }
+export fn no_gt_u32_less() -> b32 { return gt![u32](3, 4294967291); }
+export fn no_gt_u32_equal() -> b32 { return gt![u32](4294967291, 4294967291); }
+export fn yes_gt_u32_greater() -> b32 { return gt![u32](4294967291, 3); }
+export fn no_ge_u32_less() -> b32 { return ge![u32](3, 4294967291); }
+export fn yes_ge_u32_equal() -> b32 { return ge![u32](4294967291, 4294967291); }
+export fn yes_ge_u32_greater() -> b32 { return ge![u32](4294967291, 3); }
+export fn no_eq_i64_less() -> b32 { return eq![i64](-5000000000, 7); }
+export fn yes_eq_i64_equal() -> b32 { return eq![i64](-5000000000, -5000000000); }
+export fn no_eq_i64_greater() -> b32 { return eq![i64](7, -5000000000); }
+export fn yes_ne_i64_less() -> b32 { return ne![i64](-5000000000, 7); }
+export fn no_ne_i64_equal() -> b32 { return ne![i64](-5000000000, -5000000000); }
+export fn yes_ne_i64_greater() -> b32 { return ne![i64](7, -5000000000); }
+export fn yes_lt_i64_less() -> b32 { return lt![i64](-5000000000, 7); }
+export fn no_lt_i64_equal() -> b32 { return lt![i64](-5000000000, -5000000000); }
+export fn no_lt_i64_greater() -> b32 { return lt![i64](7, -5000000000); }
+export fn yes_le_i64_less() -> b32 { return le![i64](-5000000000, 7); }
+export fn yes_le_i64_equal() -> b32 { return le![i64](-5000000000, -5000000000); }
+export fn no_le_i64_greater() -> b32 { return le![i64](7, -5000000000); }
+export fn no_gt_i64_less() -> b32 { return gt![i64](-5000000000, 7); }
+export fn no_gt_i64_equal() -> b32 { return gt![i64](-5000000000, -5000000000); }
+export fn yes_gt_i64_greater() -> b32 { return gt![i64](7, -5000000000); }
+export fn no_ge_i64_less() -> b32 { return ge![i64](-5000000000, 7); }
+export fn yes_ge_i64_equal() -> b32 { return ge![i64](-5000000000, -5000000000); }
+export fn yes_ge_i64_greater() -> b32 { return ge![i64](7, -5000000000); }
+export fn no_eq_u64_less() -> b32 { return eq![u64](3, 18446744073709551611); }
+export fn yes_eq_u64_equal() -> b32 { return eq![u64](18446744073709551611, 18446744073709551611); }
+export fn no_eq_u64_greater() -> b32 { return eq![u64](18446744073709551611, 3); }
+export fn yes_ne_u64_less() -> b32 { return ne![u64](3, 18446744073709551611); }
+export fn no_ne_u64_equal() -> b32 { return ne![u64](18446744073709551611, 18446744073709551611); }
+export fn yes_ne_u64_greater() -> b32 { return ne![u64](18446744073709551611, 3); }
+export fn yes_lt_u64_less() -> b32 { return lt![u64](3, 18446744073709551611); }
+export fn no_lt_u64_equal() -> b32 { return lt![u64](18446744073709551611, 18446744073709551611); }
+export fn no_lt_u64_greater() -> b32 { return lt![u64](18446744073709551611, 3); }
+export fn yes_le_u64_less() -> b32 { return le![u64](3, 18446744073709551611); }
+export fn yes_le_u64_equal() -> b32 { return le![u64](18446744073709551611, 18446744073709551611); }
+export fn no_le_u64_greater() -> b32 { return le![u64](18446744073709551611, 3); }
+export fn no_gt_u64_less() -> b32 { return gt![u64](3, 18446744073709551611); }
+export fn no_gt_u64_equal() -> b32 { return gt![u64](18446744073709551611, 18446744073709551611); }
+export fn yes_gt_u64_greater() -> b32 { return gt![u64](18446744073709551611, 3); }
+export fn no_ge_u64_less() -> b32 { return ge![u64](3, 18446744073709551611); }
+export fn yes_ge_u64_equal() -> b32 { return ge![u64](18446744073709551611, 18446744073709551611); }
+export fn yes_ge_u64_greater() -> b32 { return ge![u64](18446744073709551611, 3); }
+export fn no_eq_f32_less() -> b32 { return eq![f32](-1.5, 2.5); }
+export fn yes_eq_f32_equal() -> b32 { return eq![f32](-0.0, 0.0); }
+export fn no_eq_f32_greater() -> b32 { return eq![f32](2.5, -1.5); }
+export fn yes_ne_f32_less() -> b32 { return ne![f32](-1.5, 2.5); }
+export fn no_ne_f32_equal() -> b32 { return ne![f32](-0.0, 0.0); }
+export fn yes_ne_f32_greater() -> b32 { return ne![f32](2.5, -1.5); }
+export fn yes_lt_f32_less() -> b32 { return lt![f32](-1.5, 2.5); }
+export fn no_lt_f32_equal() -> b32 { return lt![f32](-0.0, 0.0); }
+export fn no_lt_f32_greater() -> b32 { return lt![f32](2.5, -1.5); }
+export fn yes_le_f32_less() -> b32 { return le![f32](-1.5, 2.5); }
+export fn yes_le_f32_equal() -> b32 { return le![f32](-0.0, 0.0); }
+export fn no_le_f32_greater() -> b32 { return le![f32](2.5, -1.5); }
+export fn no_gt_f32_less() -> b32 { return gt![f32](-1.5, 2.5); }
+export fn no_gt_f32_equal() -> b32 { return gt![f32](-0.0, 0.0); }
+export fn yes_gt_f32_greater() -> b32 { return gt![f32](2.5, -1.5); }
+export fn no_ge_f32_less() -> b32 { return ge![f32](-1.5, 2.5); }
+export fn yes_ge_f32_equal() -> b32 { return ge![f32](-0.0, 0.0); }
+export fn yes_ge_f32_greater() -> b32 { return ge![f32](2.5, -1.5); }
+
+export fn yes_beq_true_true() -> b32 { return beq(true, true); }
+export fn no_bne_true_true() -> b32 { return bne(true, true); }
+export fn no_beq_true_false() -> b32 { return beq(true, false); }
+export fn yes_bne_true_false() -> b32 { return bne(true, false); }
+export fn yes_beq_false_false() -> b32 { return beq(false, false); }
+export fn no_bne_false_false() -> b32 { return bne(false, false); }
+export fn no_land() -> b32 { return land(true, false); }
+export fn yes_lor() -> b32 { return lor(false, true); }
+export fn yes_lnot() -> b32 { return lnot(false); }
+
+export fn yes_add_i32() -> b32 { return add![i32](2147483647, 1) == -2147483648; }
+export fn yes_sub_i32() -> b32 { return sub![i32](-5, 3) == -8; }
+export fn yes_mul_i32() -> b32 { return mul![i32](-6, 7) == -42; }
+export fn yes_div_i32() -> b32 { return div![i32](-7, 2) == -3; }
+export fn yes_rem_i32() -> b32 { return rem![i32](-7, 2) == -1; }
+export fn yes_band_i32() -> b32 { return band![i32](12, 10) == 8; }
+export fn yes_bor_i32() -> b32 { return bor![i32](12, 10) == 14; }
+export fn yes_bxor_i32() -> b32 { return bxor![i32](12, 10) == 6; }
+export fn yes_shl_i32() -> b32 { return shl![i32](1, 31) == -2147483648; }
+export fn yes_shr_i32() -> b32 { return shr![i32](-8, 1) == -4; }
+export fn yes_bnot_i32() -> b32 { return bnot![i32](5) == -6; }
+export fn yes_least_i32() -> b32 { return least_i32(-5, 3) == -5; }
+export fn yes_most_i32() -> b32 { return most_i32(-5, 3) == 3; }
+export fn yes_neg_i32() -> b32 { return neg![i32](5) == -5; }
+export fn yes_pick_i32() -> b32 { return pick![i32](true, -5, 7) == -5; }
+export fn yes_skip_i32() -> b32 { return pick![i32](false, -5, 7) == 7; }
+export fn yes_add_u32() -> b32 { return add![u32](4294967295, 1) == 0; }
+export fn yes_sub_u32() -> b32 { return sub![u32](3, 5) == 4294967294; }
+export fn yes_mul_u32() -> b32 { return mul![u32](65536, 65536) == 0; }
+export fn yes_div_u32() -> b32 { return div![u32](4294967291, 2) == 2147483645; }
+export fn yes_rem_u32() -> b32 { return rem![u32](4294967291, 10) == 1; }
+export fn yes_band_u32() -> b32 { return band![u32](12, 10) == 8; }
+export fn yes_bor_u32() -> b32 { return bor![u32](12, 10) == 14; }
+export fn yes_bxor_u32() -> b32 { return bxor![u32](12, 10) == 6; }
+export fn yes_shl_u32() -> b32 { return shl![u32](1, 31) == 2147483648; }
+export fn yes_shr_u32() -> b32 { return shr![u32](4294967288, 1) == 2147483644; }
+export fn yes_bnot_u32() -> b32 { return bnot![u32](5) == 4294967290; }
+export fn yes_least_u32() -> b32 { return least_u32(3, 4294967291) == 3; }
+export fn yes_most_u32() -> b32 { return most_u32(3, 4294967291) == 4294967291; }
+export fn yes_pick_u32() -> b32 { return pick![u32](true, 3, 4294967291) == 3; }
+export fn yes_skip_u32() -> b32 { return pick![u32](false, 3, 4294967291) == 4294967291; }
+export fn yes_add_i64() -> b32 { return add![i64](9223372036854775807, 1) == -9223372036854775808; }
+export fn yes_sub_i64() -> b32 { return sub![i64](-5000000000, 3) == -5000000003; }
+export fn yes_mul_i64() -> b32 { return mul![i64](3000000000, 3) == 9000000000; }
+export fn yes_div_i64() -> b32 { return div![i64](-9000000001, 2) == -4500000000; }
+export fn yes_rem_i64() -> b32 { return rem![i64](-9000000001, 2) == -1; }
+export fn yes_band_i64() -> b32 { return band![i64](12, 10) == 8; }
+export fn yes_bor_i64() -> b32 { return bor![i64](12, 10) == 14; }
+export fn yes_bxor_i64() -> b32 { return bxor![i64](12, 10) == 6; }
+export fn yes_shl_i64() -> b32 { return shl![i64](1, 40) == 1099511627776; }
+export fn yes_shr_i64() -> b32 { return shr![i64](-8, 1) == -4; }
+export fn yes_bnot_i64() -> b32 { return bnot![i64](5) == -6; }
+export fn yes_least_i64() -> b32 { return least_i64(-5000000000, 3) == -5000000000; }
+export fn yes_most_i64() -> b32 { return most_i64(-5000000000, 3) == 3; }
+export fn yes_neg_i64() -> b32 { return neg![i64](5000000000) == -5000000000; }
+export fn yes_pick_i64() -> b32 { return pick![i64](true, -5000000000, 7) == -5000000000; }
+export fn yes_skip_i64() -> b32 { return pick![i64](false, -5000000000, 7) == 7; }
+export fn yes_add_u64() -> b32 { return add![u64](18446744073709551615, 1) == 0; }
+export fn yes_sub_u64() -> b32 { return sub![u64](3, 5) == 18446744073709551614; }
+export fn yes_mul_u64() -> b32 { return mul![u64](4294967296, 4294967296) == 0; }
+export fn yes_div_u64() -> b32 { return div![u64](18446744073709551611, 2) == 9223372036854775805; }
+export fn yes_rem_u64() -> b32 { return rem![u64](18446744073709551611, 10) == 1; }
+export fn yes_band_u64() -> b32 { return band![u64](12, 10) == 8; }
+export fn yes_bor_u64() -> b32 { return bor![u64](12, 10) == 14; }
+export fn yes_bxor_u64() -> b32 { return bxor![u64](12, 10) == 6; }
+export fn yes_shl_u64() -> b32 { return shl![u64](1, 63) == 9223372036854775808; }
+export fn yes_shr_u64() -> b32 { return shr![u64](18446744073709551608, 1) == 9223372036854775804; }
+export fn yes_bnot_u64() -> b32 { return bnot![u64](5) == 18446744073709551610; }
+export fn yes_least_u64() -> b32 { return least_u64(3, 18446744073709551611) == 3; }
+export fn yes_most_u64() -> b32 { return most_u64(3, 18446744073709551611) == 18446744073709551611; }
+export fn yes_pick_u64() -> b32 { return pick![u64](true, 3, 18446744073709551611) == 3; }
+export fn yes_skip_u64() -> b32 { return pick![u64](false, 3, 18446744073709551611) == 18446744073709551611; }
+export fn yes_add_f32() -> b32 { return add![f32](1.5, 2.25) == 3.75; }
+export fn yes_sub_f32() -> b32 { return sub![f32](1.5, 2.25) == -0.75; }
+export fn yes_mul_f32() -> b32 { return mul![f32](1.5, -2.0) == -3.0; }
+export fn yes_div_f32() -> b32 { return div![f32](7.0, 2.0) == 3.5; }
+export fn yes_rem_f32() -> b32 { return rem![f32](7.5, 2.0) == 1.5; }
+export fn yes_least_f32() -> b32 { return least_f32(-1.5, 2.5) == -1.5; }
+export fn yes_most_f32() -> b32 { return most_f32(-1.5, 2.5) == 2.5; }
+export fn yes_neg_f32() -> b32 { return neg![f32](1.5) == -1.5; }
+export fn yes_pick_f32() -> b32 { return pick![f32](true, -1.5, 2.5) == -1.5; }
+export fn yes_skip_f32() -> b32 { return pick![f32](false, -1.5, 2.5) == 2.5; }
+
+export fn yes_i32_to_f32() -> b32 { return i32_to_f32(-3) == -3.0; }
+export fn yes_f32_to_i32() -> b32 { return f32_to_i32(-3.75) == -3; }
+export fn yes_i32_to_u32() -> b32 { return i32_to_u32(-1) == 4294967295; }
+export fn yes_i32_to_i64() -> b32 { return i32_to_i64(-1) == -1; }
+export fn yes_i64_to_i32() -> b32 { return i64_to_i32(4294967297) == 1; }
+export fn yes_u32_to_f32() -> b32 { return u32_to_f32(16777217) == 16777216.0; }
+export fn yes_u32_to_u64() -> b32 { return u32_to_u64(4294967295) == 4294967295; }
+export fn yes_f32_to_u32() -> b32 { return f32_to_u32(3.75) == 3; }
+
+export fn choose_eq_i32(c: b32) -> b32 { let k: i32 = c ? 3 : 7; return k == 3; }
+export fn choose_ne_i32(c: b32) -> b32 { let k: i32 = c ? 7 : 3; return k != 3; }
+export fn choose_lt_i32(c: b32) -> b32 { let k: i32 = c ? -5 : 7; return k < 3; }
+export fn choose_le_i32(c: b32) -> b32 { let k: i32 = c ? 3 : 7; return k <= 3; }
+export fn choose_gt_i32(c: b32) -> b32 { let k: i32 = c ? 7 : -5; return k > 3; }
+export fn choose_ge_i32(c: b32) -> b32 { let k: i32 = c ? 3 : -5; return k >= 3; }
+export fn choose_eq_u32(c: b32) -> b32 { let k: u32 = c ? 7 : 4294967291; return k == 7; }
+export fn choose_ne_u32(c: b32) -> b32 { let k: u32 = c ? 4294967291 : 7; return k != 7; }
+export fn choose_lt_u32(c: b32) -> b32 { let k: u32 = c ? 3 : 4294967291; return k < 7; }
+export fn choose_le_u32(c: b32) -> b32 { let k: u32 = c ? 7 : 4294967291; return k <= 7; }
+export fn choose_gt_u32(c: b32) -> b32 { let k: u32 = c ? 4294967291 : 3; return k > 7; }
+export fn choose_ge_u32(c: b32) -> b32 { let k: u32 = c ? 7 : 3; return k >= 7; }
+export fn choose_eq_i64(c: b32) -> b32 { let k: i64 = c ? 3 : 7; return k == 3; }
+export fn choose_ne_i64(c: b32) -> b32 { let k: i64 = c ? 7 : 3; return k != 3; }
+export fn choose_lt_i64(c: b32) -> b32 { let k: i64 = c ? -5000000000 : 7; return k < 3; }
+export fn choose_le_i64(c: b32) -> b32 { let k: i64 = c ? 3 : 7; return k <= 3; }
+export fn choose_gt_i64(c: b32) -> b32 { let k: i64 = c ? 7 : -5000000000; return k > 3; }
+export fn choose_ge_i64(c: b32) -> b32 { let k: i64 = c ? 3 : -5000000000; return k >= 3; }
+export fn choose_eq_u64(c: b32) -> b32 { let k: u64 = c ? 7 : 18446744073709551611; return k == 7; }
+export fn choose_ne_u64(c: b32) -> b32 { let k: u64 = c ? 18446744073709551611 : 7; return k != 7; }
+export fn choose_lt_u64(c: b32) -> b32 { let k: u64 = c ? 3 : 18446744073709551611; return k < 7; }
+export fn choose_le_u64(c: b32) -> b32 { let k: u64 = c ? 7 : 18446744073709551611; return k <= 7; }
+export fn choose_gt_u64(c: b32) -> b32 { let k: u64 = c ? 18446744073709551611 : 3; return k > 7; }
+export fn choose_ge_u64(c: b32) -> b32 { let k: u64 = c ? 7 : 3; return k >= 7; }
+export fn choose_eq_f32(c: b32) -> b32 { let k: f32 = c ? 0.5 : 2.5; return k == 0.5; }
+export fn choose_ne_f32(c: b32) -> b32 { let k: f32 = c ? 2.5 : 0.5; return k != 0.5; }
+export fn choose_lt_f32(c: b32) -> b32 { let k: f32 = c ? -1.5 : 2.5; return k < 0.5; }
+export fn choose_le_f32(c: b32) -> b32 { let k: f32 = c ? 0.5 : 2.5; return k <= 0.5; }
+export fn choose_gt_f32(c: b32) -> b32 { let k: f32 = c ? 2.5 : -1.5; return k > 0.5; }
+export fn choose_ge_f32(c: b32) -> b32 { let k: f32 = c ? 0.5 : -1.5; return k >= 0.5; }

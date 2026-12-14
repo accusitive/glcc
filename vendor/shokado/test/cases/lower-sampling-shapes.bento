@@ -1,0 +1,35 @@
+// Explicit samples and gathers of layered textures, cubes, and layered cubes of 8 by 8 texels with
+// 4 levels. Each texel contains x, y, level, and one more than the layer or face. Face i / 24 of
+// the cubes and layer i / 24 % 4 of the layered texture are read in thread i.
+
+import std;
+
+const FACES = [array; 6]f32x3 {
+	f32x3 { 1.0, -0.4, 0.2 }, f32x3 { -1.0, 0.3, -0.55 }, f32x3 { 0.27, 1.0, -0.6 },
+	f32x3 { -0.7, -1.0, 0.45 }, f32x3 { 0.35, 0.55, 1.0 }, f32x3 { -0.15, -0.65, -1.0 },
+};
+
+struct Data {
+	[[storage(0)]] values:  [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+	[[texture(0)]] stack:   [layer; _][sampled; 2]f32,
+	[[texture(1)]] sky:     [sampled; 6]f32,
+	[[texture(2)]] skies:   [layer; 2][sampled; 6]f32,
+}
+
+[[stage(.Compute), workgroup_size(144)]]
+fn shapes(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let face = i / 24;
+	let dir = FACES[face];
+	let uv = f32x2 { face as f32 + 0.3, 5.6 } / 8.0;
+	let parts = [array; 6]f32x4 {
+		cs.sky.sample(dir, std::Level { 0.0 }),
+		cs.sky.sample(dir, std::Level { 1.0 }),
+		cs.skies[1].sample(dir, std::Level { 0.0 }),
+		cs.sky.gather(dir, .R),
+		cs.stack[face % 4].sample(uv, std::Level { 0.0 }),
+		cs.stack[face % 4].gather(uv, .G),
+	};
+	cs.results[i] = parts[(i % 24) / 4][i % 4];
+}

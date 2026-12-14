@@ -1,0 +1,44 @@
+// Method calls that fail to resolve or type check.
+
+import std;
+
+struct Data { [[storage(0)]] values: [array; _]f32 }
+
+fn bump(self: &thread f32, by: f32) {
+	*self += by;
+}
+
+fn twice(self: f32) -> f32 { return self * 2.0; }
+fn twice(self: &thread f32) -> f32 { return *self * 2.0; }
+fn take(self: &thread f32, b: &thread f32) { *self = *b; }
+fn flip(self: &thread f32x2) { *self = self.yx; }
+fn first[T: Floating](self: [vector; const N]T) -> T { return self.x; }
+fn plain(x: f32) -> f32 { return x; }
+fn make() -> f32 { return 1.0; }
+fn alone() -> f32 { return self; } // error: undeclared name 'self'
+
+[[stage(.Compute), workgroup_size(1)]]
+fn entry(self: Data) {} // error: an entry point cannot be a method
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Data) with (t: std::Dispatch) {
+	let x = 1.0;
+	let i = 1;
+	let v = f32x2 { 1.0, 2.0 };
+	x.bump(); // error: 'bump' requires 1 argument, not 0
+	x.bump(1.0, 2.0); // error: 'bump' requires 1 argument, not 2
+	make().bump(1.0); // error: 'bump' needs an assignable receiver, such as a variable or a field or element of one
+	x.bmup(1.0); // error: 'f32' has no method 'bmup'; did you mean 'bump'?
+	x.plain(); // error: 'f32' has no method 'plain'
+	i.bump(1.0); // error: expected '&thread f32' but found '&thread i32'
+	let y = x.twice(); // error: call to 'twice' is ambiguous for (f32) here
+	x.take(&x); // error: this reference may overlap another one given to the same call
+	v.xy.flip(); // error: 'flip' needs an assignable receiver, such as a variable or a field or element of one
+	cs.flip(); // error: an entry point parameter can't be used whole // help: access it field by field
+	t.flip(); // error: 'flip' needs an assignable receiver, such as a variable or a field or element of one
+	i.first(); // error: expected '[vector; const N]T' but found 'i32'
+	v.x.take(&v.y);
+	v.flip();
+	bump(&x, 1.0);
+	cs.values[0] = x + v.x + v.first() + first(v);
+}

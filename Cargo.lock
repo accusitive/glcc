@@ -535,6 +535,7 @@ dependencies = [
 name = "glcc_prism"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "glcc_frontend",
  "glcc_lower_mir",
  "glcc_mir",

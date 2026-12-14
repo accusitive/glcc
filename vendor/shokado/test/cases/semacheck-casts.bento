@@ -1,0 +1,12 @@
+// Literals cast with 'as' are converted from the number as written.
+
+fn big() -> u8 { return 100000000000000000000 as u8; } // error: 100000000000000000000 does not fit in 'u64'
+fn far() -> i32 { return 1e30 as i32; } // error: this float is out of range for an integer
+fn low() -> i64 { return -1e19 as i64; } // error: this float is out of range for an integer
+fn generic[N: Integral](x: N) -> N { return x + 1e20 as N; } // error: this float is out of range for an integer
+fn nan() -> u32 { return (0.0 / 0.0) as u32; } // error: this float is out of range for an integer
+fn quiet() -> u32 { [[math(.NoNaNs)]] { return (0.0 / 0.0) as u32; } }
+fn assigned() -> u8 { let x: u8 = 256; return x; } // error: 256 does not fit in 'u8'
+fn fine() -> u8 { return 256 as u8; }
+fn narrowed(v: f32x2) -> f32 { return v as f32; } // error: 'f32x2' cannot be cast to 'f32'
+fn widened(v: f32x2) -> f32x3 { return v as f32x3; } // error: 'f32x2' cannot be cast to 'f32x3'

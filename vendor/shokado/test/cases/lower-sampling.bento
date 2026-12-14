@@ -1,0 +1,43 @@
+// Explicit levels, gradients, offsets, and gathers of an 8 by 8 texture with 4 levels. x, y, and
+// level are stored in every texel. A quarter texel inside texel (2 * lane, lane) of level 0 is
+// sampled in each lane. Level 1 is selected by gradients of two texels. Since the texture is not
+// sparse, every texel is resident.
+
+import std;
+
+const AROUND = std::Offsets {
+	[array; 4]i32x2 { i32x2 { 0, 0 }, i32x2 { 0, 1 }, i32x2 { 1, 0 }, i32x2 { 0, 2 } }
+};
+
+struct Data {
+	[[storage(0)]] values:  [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+	[[texture(0)]] texels:  [sampled; 2]f32,
+}
+
+[[stage(.Compute), workgroup_size(48)]]
+fn sampling(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let lane = (i / 48) as f32;
+	let uv = f32x2 { 2.0 * lane + 0.75, lane + 0.75 } / 8.0;
+	let grad = std::Grad { f32x2 { 0.25, 0.0 }, f32x2 { 0.0, 0.25 } };
+	let (a, near) = cs.texels.sample(uv, std::Level { 0.0 });
+	let (b, around) = cs.texels.gather(uv, .G, AROUND);
+	let (c, clamped) = cs.texels.sample(uv, grad, std::Clamp { 2.0 });
+	let resident = near && around && clamped ? 1.0 : 0.0;
+	let parts = [array; 12]f32x4 {
+		cs.texels.sample(uv, std::Level { 0.0 }),
+		cs.texels.sample(uv, std::Level { 1.0 }),
+		cs.texels.sample(uv, std::Level { 3.0 }),
+		cs.texels.gather(uv, .R),
+		cs.texels.gather(uv, .G),
+		cs.texels.sample(uv, std::Level { 0.0 }, std::Offset { i32x2 { 1, 1 } }),
+		cs.texels.sample(uv, grad),
+		cs.texels.sample(uv, grad, std::Offset { i32x2 { 0, 1 } }),
+		cs.texels.sample(uv, grad, std::Clamp { 2.0 }),
+		cs.texels.gather(uv, .G, std::Offset { i32x2 { 0, 1 } }),
+		cs.texels.gather(uv, .G, AROUND),
+		f32x4 { a.x + b.y, c.z, resident, b.w },
+	};
+	cs.results[i] = parts[(i % 48) / 4][i % 4];
+}

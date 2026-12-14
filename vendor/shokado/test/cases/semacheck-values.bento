@@ -1,0 +1,32 @@
+fn scaled(const k: f32, x: f32) -> f32 { return x * k; }
+fn arrayed(const k: f32) -> f32 { let a: [array; k]f32; return 0.0; } // error: expected a count but found value 'k'
+fn bounded(const k: f32, x: f32) -> f32 requires k > 1 { return x; } // error: expected a count but found value 'k'
+fn spin(const turns: u32, x: f32) -> f32 { return x; }
+fn computed(const n: u32, x: f32) -> f32 { return spin(n * 2, x); } // error: a 'const' argument computed from value parameters is not supported yet
+fn sized(const n: u32) -> f32 { let y: [array; n]f32; return 0.0; } // error: 'n' must be in 1.. here, not 0.. // help: add 'requires n >= 1' // help: or wrap it in 'const if n >= 1'
+fn filled(const n: u32) -> [array; n]f32 requires n >= 1 { let y: [array; n]f32; return y; }
+fn summed(const n: u32, xs: [array; n]f32) -> f32 requires n >= 2 { return xs[1]; }
+fn early(xs: [array; n]f32, const n: u32) -> f32 { return 0.0; } // error: undeclared name 'n'
+fn listed(const n: u32) -> u32 requires n >= 1 { return n; }
+fn passed(const n: u32) -> u32 requires n >= 1 { return listed(n); }
+fn wide(const n: u32) -> u32 requires n >= 1 { return listed(n + 1); } // error: a 'const' argument computed from value parameters is not supported yet
+fn sum(xs: [array; const n]f32) -> f32 requires n >= 2 { return xs[0] + xs[1]; }
+fn dot(a: [vector; const n]f32, b: [vector; n]f32) -> f32 { return a[0] * b[0]; }
+fn last(xs: [array; const n]f32) -> f32 { return xs[n - 1]; }
+fn later(a: [array; n]f32, b: [array; const n]f32) -> f32 { return 0.0; } // error: undeclared name 'n'
+fn twice(a: [array; const n]f32, b: [array; const n]f32) -> f32 { return 0.0; } // error: 'n' is already declared in this scope
+fn shadowed(const n: u32, xs: [array; const n]f32) -> f32 { return 0.0; } // error: 'n' is already declared in this scope
+fn made() -> [array; const n]f32 { let r: [array; 2]f32; return r; } // error: only a count in the type of a parameter can be bound with 'const'
+fn local() -> f32 { let x: [array; const n]f32; return 0.0; } // error: only a count in the type of a parameter can be bound with 'const'
+fn typed(cb: fn([array; const n]f32) -> f32) -> f32 { return 0.0; } // error: only a count in the type of a parameter can be bound with 'const'
+fn dimmed(t: [texture; const d]f32) -> f32 { return 0.0; } // error: only a count in the type of a parameter can be bound with 'const'
+fn use() -> f32 {
+	let a = scaled(true, 1.0); // error: expected 'f32' but found a bool literal
+	let r = 2.0;
+	let b = spin(r as u32, 1.0); // error: expected a constant expression
+	let v = [array; 4]f32 { 1.0, 2.0, 3.0, 4.0 };
+	let w = [array; 1]f32 { 1.0 };
+	let c = dot(f32x3 { 1.0, 2.0, 3.0 }, f32x2 { 4.0, 5.0 }); // error: expected 'f32x3' but found 'f32x2'
+	let d = sum(w); // error: 'sum' requires 'n' in 2.., not 1
+	return scaled(0.5, r) + spin(2, r) + sum(v) + last(v);
+}

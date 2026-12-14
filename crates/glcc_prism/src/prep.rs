@@ -1,5 +1,5 @@
 //! MIR preparation: from the driver's optimized module to the SSA
-//! form the PrismIR builder consumes.
+//! form the shokado lowering consumes.
 //!
 //! Shader targets want fully promoted SSA — no allocas, no aggregate
 //! memory traffic — regardless of the `-O` level the driver ran, so
@@ -9,13 +9,12 @@
 //! Uniform and sampler globals stay as globals: they are resources,
 //! read through the interface, not memory the shader manages.
 //!
-//! The remaining profile assertions (`validate`) run here too: a
+//! The remaining profile assertions run here too: a
 //! prism module reaching this crate must not contain the operations
 //! no shader can say (EH, atomics, va_list, inline asm, indirect
 //! calls) — the frontend checker already rejected them at the source
 //! level, so surviving instances are lowering bugs, not diagnostics.
 
-use std::collections::HashMap;
 use std::format;
 
 use glcc_mir::ir::{InstKind, Module, Terminator};
@@ -23,7 +22,7 @@ use glcc_mir::passes::DomInfo;
 use glcc_mir::pass::{FunctionPass, ModulePass, PassManager};
 use glcc_mir::passes;
 
-/// Prepare a copy of `module` for PrismIR construction.
+/// Prepare a copy of `module` for shokado lowering.
 pub fn prepare(module: &Module) -> Result<Module, String> {
     let mut module = module.clone();
     prepare_in_place(&mut module)?;

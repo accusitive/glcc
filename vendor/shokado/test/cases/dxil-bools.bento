@@ -1,0 +1,44 @@
+// Bools of 16 and 32 bits in storage buffers as scalars, vectors, struct fields, and array
+// elements. In memory each is an integer of the same width, 1 for true and 0 for false. The result
+// of lane i is a weighted count of the facts true of i % 8.
+
+import std;
+
+[[layout(.Std430)]]
+struct Flags {
+	on:     b32,
+	lanes:  b32x3,
+	narrow: b16,
+	list:   [array; 2]b32,
+}
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+	[[storage(2)]] words:  [array; _]b32,
+	[[storage(3)]] flags:  [array; _]Flags,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn bools(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let x = i % 8;
+	cs.words[i] = x % 2 == 1;
+	cs.flags[i] = Flags {
+		x >= 4,
+		b32x3 { x == 1, x == 2, x == 3 },
+		(x % 3 == 0) as b16,
+		[array; 2]b32 { x < 2, x > 5 },
+	};
+	let word = cs.words[i];
+	let flags = cs.flags[i];
+	let sum: f32 = 0.0;
+	sum += word ? 1.0 : 0.0;
+	sum += flags.on ? 2.0 : 0.0;
+	sum += flags.lanes.x ? 4.0 : 0.0;
+	sum += flags.lanes.y ? 8.0 : 0.0;
+	sum += flags.lanes.z ? 16.0 : 0.0;
+	sum += flags.narrow ? 32.0 : 0.0;
+	sum += flags.list[0] ? 64.0 : 0.0;
+	sum += flags.list[1] ? 128.0 : 0.0;
+	cs.values[i] = sum;
+}

@@ -1,0 +1,84 @@
+// Functions as values: generic functions given every argument, functions with 'const' parameters
+// fixed by '!(...)' or passed whole, functions that need contexts, and 'const fn's. Results of
+// calls through a 'const fn' parameter are known for each instance.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn sized(f: const fn() -> u32) -> u32 { return f(); }
+
+fn tiered(f: const fn() -> u32) -> f32 {
+	const n = f();
+	const if n >= 16 {
+		return 2.0;
+	} else {
+		return 1.0;
+	}
+}
+
+fn apply(f: fn(f32) -> f32, x: f32) -> f32 { return f(x); }
+fn id[T: Any](x: T) -> T { return x; }
+fn scale[T: Numeric](const n: u32, x: T) -> T { return x * (n as T); }
+fn sizes[T: Any](x: T) -> u32 { return sized(std::size_of![T]); }
+
+fn offset(const by: f32, x: f32, const twice: b32) -> f32 {
+	const if twice {
+		return (x + by) * 2.0;
+	} else {
+		return x + by;
+	}
+}
+
+fn shifted(const by: f32) -> f32 { return apply(offset!(by, _, false), 1.0); }
+fn times[T: Numeric](const k: u32, x: T) -> T { return x * (k as T); }
+fn doubled(const n: u32) -> u32 { return n * 2; }
+fn cast[T: Numeric](const n: u32) -> T { return n as T; }
+fn spin(const n: u32, x: u32) -> u32 { return x * n + n; }
+fn twist(x: u32, const n: u32) -> u32 { return x - n; }
+fn whole(cb: fn(const u32, u32) -> u32, x: u32) -> u32 { return cb(2, x) + cb(3, x); }
+fn onward(cb: fn(const u32, u32) -> u32, x: u32) -> u32 { return whole(cb, x); }
+fn around(const k: u32, cb: fn(const u32, u32) -> u32, x: u32) -> u32 {
+	return cb(k, x) + cb(k + 1, x);
+}
+fn flip(cb: fn(u32, const u32) -> u32, x: u32) -> u32 { return cb(x, 1); }
+
+struct Gain { scale: f32, }
+
+fn gained(x: f32) -> f32 with (g: Gain) { return x * g.scale; }
+fn through(f: fn(f32) -> f32 with (Gain), x: f32) -> f32 with (g: Gain) { return f(x) + 1.0; }
+fn group(f: fn(f32) -> f32 with (std::WorkGroup), x: f32) -> f32 with (g: std::WorkGroup) {
+	return f(x);
+}
+fn sized(x: f32) -> f32 with (g: std::WorkGroup) { return x + g.size.x as f32; }
+fn grow[T: Numeric](x: T) -> T with (g: std::WorkGroup) { return x + g.size.x as T; }
+
+const VEC = std::size_of![f32x4];
+const TRIPLE = scale![f32]!(3, _);
+const LIFT = offset!(0.5, _, true);
+const SIX = doubled!(3);
+const SEVEN = cast![f32]!(7);
+const SPIN = spin;
+const GAINED: fn(f32) -> f32 with (Gain) = gained;
+
+[[stage(.Compute), workgroup_size(1)]]
+fn values(cs: Data) {
+	const e = VEC();
+	cs.values[0] = sized(std::size_of![f32x4]) as f32;
+	cs.values[1] = sized(std::align_of![f32x3]) as f32;
+	cs.values[2] = tiered(VEC) + tiered(std::size_of![u8]);
+	cs.values[3] = apply(id![f32], 5.0) + apply(TRIPLE, 2.0) + TRIPLE(1.0);
+	cs.values[4] = (sizes(1.0) + sizes(f32x2 { 0, 0 })) as f32;
+	cs.values[5] = e as f32;
+	cs.values[6] = apply(offset!(1.0, _, false), 2.0) + LIFT(1.0) + offset!(4.0, _, false)(1.0);
+	cs.values[7] = shifted(2.5) + apply(times![f32]!(3, _), 2.0);
+	cs.values[8] = SIX() as f32 + SEVEN() + cast![f32](1);
+	cs.values[9] = (whole(spin, 5) + onward(spin, 1)) as f32;
+	cs.values[10] = (around(4, spin, 2) + flip(twist, 9)) as f32;
+	cs.values[11] = (whole(SPIN, 1) + SPIN(7, 1)) as f32;
+	with Gain = { 3.0 };
+	cs.values[12] = through(gained, 2.0) + GAINED(1.0);
+	cs.values[13] = group(sized, 7.0) + grow(1.0);
+}

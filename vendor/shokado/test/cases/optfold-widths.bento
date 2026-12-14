@@ -1,0 +1,18 @@
+// 64-bit bit fields with 32-bit offsets and counts fold to their values.
+
+[[opcode(178)]] fn bfi(base: u64, insert: u64, offset: u32, count: u32) -> u64;
+[[opcode(179)]] fn ibfe(base: i64, offset: u32, count: u32) -> i64;
+[[opcode(180)]] fn ubfe(base: u64, offset: u32, count: u32) -> u64;
+
+struct Data {
+	[[storage(0)]] wide: [array; _]u64,
+	[[storage(1)]] signed: [array; _]i64,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Data) {
+	cs.wide[0] = ubfe(0xff00ff00ff00, 8, 8);
+	cs.wide[1] = ubfe(0x123456789abcdef0, 32, 16);
+	cs.wide[2] = bfi(0, 0xffff, 40, 8);
+	cs.signed[0] = ibfe(0x800000000000, 44, 4);
+}

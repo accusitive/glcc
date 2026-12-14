@@ -1,0 +1,23 @@
+// Since templates are optimized before instancing, it's possible for a PHI to join an empty value
+// if the value was optimized out, such as a constant parameter becoming a select.
+
+import std;
+using module std;
+
+fn scale(const M: i32) -> f32 {
+	let s = 0.0;
+	let c = 1.0;
+	for let i: i32 = 0; i < M; i += 1 {
+		s = c;
+	}
+	return sqrt(2.0) * (M < 0 ? s : c);
+}
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Data) with (t: std::Dispatch) {
+	cs.values[t.thread.id.x] = scale(0);
+}

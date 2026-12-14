@@ -1,0 +1,28 @@
+// You can declare a workgroup limit above the 32 KB of workgroup memory allowed in DXIL by
+// default. The limit is written to DXIL from Shader Model 6.10. An entry point is refused when the
+// DXIL layout of the workgroup memory is larger than the limit. The 64 bools in 'flags' are 64
+// bytes in Bento and 256 bytes in DXIL.
+
+import std;
+
+struct Data {
+	[[storage(0)]] out: [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(64), workgroup_limit(65536)]]
+fn large(cs: Data) with (group: std::WorkGroup) {
+	let big: workgroup [array; 10240]u32;
+	let i = group.thread.index;
+	big[i * 160] = i;
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	cs.out[i] = big[(i + 1) % 64 * 160];
+}
+
+[[stage(.Compute), workgroup_size(64), workgroup_limit(64)]]
+fn flags(cs: Data) with (group: std::WorkGroup) {
+	let seen: workgroup [array; 64]b8;
+	let i = group.thread.index;
+	seen[i] = (i % 2 == 0) as b8;
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	cs.out[i] = seen[(i + 1) % 64] ? 1 : 0;
+}

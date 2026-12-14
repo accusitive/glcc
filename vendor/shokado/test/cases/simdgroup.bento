@@ -1,0 +1,102 @@
+// Simdgroup and quad operations checked against the size and lane of each simdgroup. Expected
+// values are right for any size of at least 8 that divides the workgroup. Results are only tested
+// after every thread has been part of each operation. One of the 16 checks is written per thread: 1
+// for a check that passes, or a value that is the same at every size.
+
+import std;
+
+struct Data {
+	[[storage(0)]] input:   [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+}
+
+fn flag(x: b32) -> u32 {
+	return x ? 1 : 0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn lanes(cs: Data) with (t: std::Dispatch, group: std::WorkGroup, simd: std::SimdGroup) {
+	let one: u32 = 1;
+	let l = simd.lane;
+	let s = simd.size;
+	let even = l % 2 == 0;
+	let ballot = std::simdgroup_ballot(even);
+	let sum = std::simdgroup_add(one, .Reduce);
+	let inclusive = std::simdgroup_add(one, .Inclusive);
+	let exclusive = std::simdgroup_add(1.0, .Exclusive);
+	let clustered = std::simdgroup_add(one, .Reduce, 4);
+	let product = std::simdgroup_mul(2.0, .Inclusive);
+	let least = std::simdgroup_min(l + 7, .Reduce);
+	let most = std::simdgroup_max(l, .Reduce);
+	let earliest = std::simdgroup_min(5 - l as i32, .Exclusive);
+	let ored = std::simdgroup_or(one << (l % 8), .Reduce, 8);
+	let parity = std::simdgroup_xor(one, .Reduce);
+	let later = std::simdgroup_or(l == 2, .Inclusive);
+	let before = std::simdgroup_and(l != 0, .Exclusive);
+	let counted = std::simdgroup_ballot_count(ballot, .Reduce);
+	let below = std::simdgroup_ballot_count(ballot, .Exclusive);
+	let bit = std::simdgroup_ballot_bit(ballot, l);
+	let inverse = std::simdgroup_inverse_ballot(ballot);
+	let lsb = std::simdgroup_ballot_lsb(ballot);
+	let msb = std::simdgroup_ballot_msb(ballot);
+	let whole = std::simdgroup_all(l < s);
+	let three = std::simdgroup_any(l == 3);
+	let zero = std::simdgroup_all(l == 0);
+	let elected = std::simdgroup_elect();
+	let same = std::simdgroup_all_equal(5);
+	let differ = std::simdgroup_all_equal(i32x2 { 1, l as i32 });
+	let level = std::simdgroup_all_equal(2.5);
+	let mixed = std::simdgroup_all_equal(f32x2 { 1.0, l as f32 * 0.5 });
+	let agree = std::simdgroup_all_equal(true);
+	let split = std::simdgroup_all_equal(even);
+	let broadcast = std::simdgroup_broadcast(l * 10, 3);
+	let leader = std::simdgroup_broadcast_first(l + 20);
+	let next = std::simdgroup_shuffle(l * 2, (l + 1) % s);
+	let fixed = std::simdgroup_shuffle(l * 3, 5);
+	let ahead = (l * 2) @ ((l + 1) % s);
+	let pinned = (l * 3) @ 5;
+	let moved = l * 4;
+	moved @= 6;
+	let swapped = std::simdgroup_shuffle_xor(l, 1);
+	let up = std::simdgroup_shuffle_up(l, 1);
+	let down = std::simdgroup_shuffle_down(even, 1);
+	let paired = std::simdgroup_max(l as f32 * -1.5, .Reduce, 2);
+	let quad = std::quad_broadcast(l, 2);
+	let across = std::quad_swap(l, .Horizontal);
+	let over = std::quad_swap(l, .Vertical);
+	let corner = std::quad_swap(f32x2 { l as f32, 0.5 }, .Diagonal);
+	let eq = simd.eq_mask;
+	let ge = simd.ge_mask;
+	let le = simd.le_mask;
+	let masks = std::simdgroup_ballot_count(simd.lt_mask, .Reduce) == l
+		&& std::simdgroup_ballot_count(le, .Reduce) == l + 1 && std::simdgroup_ballot_msb(le) == l
+		&& std::simdgroup_ballot_count(eq, .Reduce) == 1 && std::simdgroup_ballot_lsb(eq) == l
+		&& std::simdgroup_ballot_count(ge, .Reduce) == s - l && std::simdgroup_ballot_lsb(ge) == l
+		&& std::simdgroup_ballot_msb(ge) == s - 1
+		&& std::simdgroup_ballot_count(simd.gt_mask, .Reduce) == s - l - 1;
+	let size = group.size;
+	let checks = [array; 16]u32 {
+		flag(sum == s),
+		flag(inclusive == l + 1),
+		flag(exclusive == l as f32),
+		clustered,
+		flag(product == std::ldexp(1.0, (l + 1) as i32)),
+		least,
+		flag(most == s - 1),
+		flag(l == 0 ? earliest == 2147483647 : earliest == 6 - l as i32),
+		ored,
+		flag(parity == s % 2 && later == (l >= 2) && before == (l < 2)),
+		flag(counted == s / 2 && below == (l + 1) / 2 && bit == even && inverse == even && lsb == 0
+			&& msb == s - 2 && masks && size.x == 64 && size.y == 1 && size.z == 1),
+		flag(whole && three && !zero && elected == (l == 0) && same && !differ && level && !mixed
+			&& agree && !split),
+		broadcast,
+		leader,
+		flag(next == (l + 1) % s * 2 && fixed == 15 && swapped == (l ^ 1) && (l == 0 || up == l - 1)
+			&& (l + 1 == s || down == !even) && paired == (l & 4294967294) as f32 * -1.5
+			&& ahead == next && pinned == 15 && moved == 24),
+		flag(quad == (l & 4294967292) + 2 && across == (l ^ 1) && over == (l ^ 2)
+			&& corner.x == (l ^ 3) as f32 && corner.y == 0.5),
+	};
+	cs.results[t.thread.id.x] = checks[group.thread.index % 16] as f32;
+}

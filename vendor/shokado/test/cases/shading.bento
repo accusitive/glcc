@@ -1,0 +1,15 @@
+// Features exported by a module and read where they are imported.
+
+module shading;
+
+export domain PassCount : u32 { 1..=4 }
+
+export feature Lighting {
+	Shadows: b32,
+	Cascades: b32 requires Shadows,
+	Passes: PassCount requires Passes == 1 || Shadows,
+}
+
+export fn lit(x: f32) -> f32 {
+	return Lighting.Shadows ? x : x * 0.5;
+}

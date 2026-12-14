@@ -1,0 +1,50 @@
+// Textures from a heap and textures loaded from buffers are one kind of value and are stored,
+// converted, returned, and chosen between alike. Slots are read as handles with 'as'.
+
+import std;
+
+struct Textures {
+	albedo: [array; 16][texture; 2]f32,
+}
+
+[[layout(.Std430)]]
+struct Decal {
+	texture: [texture; 2]f32,
+}
+
+[[layout(.Std430)]]
+struct Material {
+	albedo: u32,
+	filter: u32,
+	mask:   u32,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+struct Draw {
+	[[constant(0), heap]]               textures:  Textures,
+	[[storage(0)]]                      decals:    [array; _]Decal,
+	[[storage(1)]]                      materials: [array; _]Material,
+	[[storage(2)]]                      slots:     [array; _]u32,
+	[[location(0), interpolate(.Flat)]] which:     u32,
+	[[location(1)]]                     uv:        f32x2,
+}
+
+fn give(fs: &constant Textures) -> [texture; 2]f32 {
+	return fs.albedo[0];
+}
+
+[[stage(.Fragment)]]
+fn mixed(fs: Draw) -> Pixel {
+	let m = fs.materials[fs.which];
+	let albedo = m.albedo as [texture; 2]f32;
+	let mask = m.mask as [image; 2]f32;
+	fs.decals[0].texture = fs.textures.albedo[1];
+	fs.slots[fs.which] = fs.textures.albedo[2] as u32 + albedo as u32;
+	mask[0, 0] = f32x4 { 1, 0, 0, 1 };
+	let t = fs.which > 3 ? fs.textures.albedo[3] : fs.decals[0].texture;
+	let color = [sampled; 2]f32 { albedo, m.filter as sampler }.sample(fs.uv);
+	return { color + t[0, 0] + give(&fs.textures)[0, 0] };
+}

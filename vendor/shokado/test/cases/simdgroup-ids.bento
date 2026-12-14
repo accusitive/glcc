@@ -1,0 +1,29 @@
+// Simdgroups in a workgroup are expected to be numbered from zero with no gaps or repeats. Within a
+// simdgroup the same id is expected in every lane. Gaps and repeats are found by comparing each id
+// with the simdgroup count and by counting the lanes under each id in workgroup memory. 1 is
+// written for a thread when every check passes, whatever the simdgroup size.
+
+import std;
+
+struct Data {
+	[[storage(0)]] input:   [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+}
+
+fn counted(lanes: &workgroup [array; 64]u32, id: u32) -> u32 with (simd: std::SimdGroup) {
+	return id < simd.count ? lanes[id] : 0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn ids(cs: Data) with (t: std::Dispatch, group: std::WorkGroup, simd: std::SimdGroup) {
+	let lanes: workgroup [array; 64]u32;
+	let i = group.thread.index;
+	let id = simd.id % 64;
+	lanes[i] = 0;
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	std::atomic_add(&lanes[id], 1, .Workgroup, 0);
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	let active = std::simdgroup_ballot_count(std::simdgroup_ballot(true), .Reduce);
+	let own = counted(&lanes, id) == active && std::simdgroup_all_equal(id);
+	cs.results[t.thread.id.x] = own ? 1.0 : 0.0;
+}

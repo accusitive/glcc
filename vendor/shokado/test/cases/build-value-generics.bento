@@ -1,0 +1,81 @@
+// 'const' parameters of any type, passed like arguments and used in types, later parameters,
+// results, and calls, and counts bound by the types of parameters.
+
+enum Mode { Flat, Lit }
+
+struct Tint { scale: f32, bias: f32 }
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn scaled(const k: f32, x: f32) -> f32 { return x * k; }
+
+fn moded(const m: Mode) -> f32 {
+	const if m == Mode.Lit {
+		return 1.0;
+	} else {
+		return 0.0;
+	}
+}
+
+fn signed(const s: i32) -> f32 { return s as f32; }
+
+fn spin(const turns: u32, x: f32) -> f32 {
+	const twice = turns * 2;
+	const if turns > 2 {
+		return x * (twice as f32);
+	} else {
+		return x;
+	}
+}
+
+fn tinted(const t: Tint, x: f32) -> f32 { return x * t.scale + t.bias; }
+fn pass(const n: u32, x: f32) -> f32 { return spin(n, x) + spin(3, x); }
+fn again(const k: u32, x: f32) -> f32 { return spin(k, x); }
+fn counted(const n: u32) -> f32 { return n as f32; }
+fn scaled2(const k: i32, const n: u32) -> f32 requires n >= 2 { return (k * n as i32) as f32; }
+
+fn lanes(const n: u32, x: f32) -> [vector; n]f32 requires n >= 2 && n <= 4 {
+	let v: [vector; n]f32;
+	const for let i: u32 = 0; i < n; i += 1 {
+		v[i] = x + (i as f32);
+	}
+	return v;
+}
+
+fn added(const n: u32, v: [vector; n]f32) -> f32 requires n >= 2 && n <= 4 {
+	let s = 0.0;
+	const for let i: u32 = 0; i < n; i += 1 {
+		s += v[i];
+	}
+	return s;
+}
+
+fn dotted(a: [vector; const n]f32, b: [vector; n]f32) -> f32 {
+	let s = 0.0;
+	const for let i: u32 = 0; i < n; i += 1 {
+		s += a[i] * b[i];
+	}
+	return s;
+}
+
+fn relayed(const n: u32) -> f32 requires n >= 2 && n <= 4 {
+	return counted(n) + added(n, lanes(n, 1.0));
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn values(cs: Data) {
+	cs.values[0] = scaled(2.5, 2.0);
+	cs.values[1] = scaled(3, 1.0);
+	cs.values[2] = moded(Mode.Lit) + moded(Mode.Flat);
+	cs.values[3] = signed(-3);
+	cs.values[4] = spin(1, 2.0) + spin(4, 2.0);
+	cs.values[5] = tinted(Tint { 2.0, 0.5 }, 3.0);
+	cs.values[6] = pass(5, 1.0);
+	cs.values[7] = again(7, 1.0) + counted(0);
+	cs.values[8] = added(3, lanes(3, 1.0));
+	cs.values[9] = relayed(4);
+	cs.values[10] = dotted(f32x3 { 1.0, 2.0, 3.0 }, f32x3 { 4.0, 5.0, 6.0 });
+	cs.values[11] = scaled2(-3, 4);
+}

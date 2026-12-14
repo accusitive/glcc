@@ -1,0 +1,46 @@
+// Every interpolation with every place in a pixel it is interpolated at. A fragment shader is run
+// once for each sample when a value interpolated at each sample is read in it.
+
+import std;
+
+struct Mesh {
+	[[attribute(0)]] position: f32x4,
+}
+
+struct Varyings {
+	[[position]]                                            at:      f32x4,
+	[[location(0)]]                                         center:  f32x4,
+	[[location(1), interpolate(.Smooth, .Centroid)]]        inside:  f32x4,
+	[[location(2), interpolate(.Smooth, .Sample)]]          sampled: f32x4,
+	[[location(3), interpolate(.NoPerspective)]]            linear:  f32x2,
+	[[location(4), interpolate(.NoPerspective, .Centroid)]] edge:    f32x2,
+	[[location(5), interpolate(.NoPerspective, .Sample)]]   fine:    f32x2,
+	[[location(6)]]                                         id:      u32,
+}
+
+struct Surface {
+	[[location(0)]]                                         center:  f32x4,
+	[[location(1), interpolate(.Smooth, .Centroid)]]        inside:  f32x4,
+	[[location(2), interpolate(.Smooth, .Sample)]]          sampled: f32x4,
+	[[location(3), interpolate(.NoPerspective)]]            linear:  f32x2,
+	[[location(4), interpolate(.NoPerspective, .Centroid)]] edge:    f32x2,
+	[[location(5), interpolate(.NoPerspective, .Sample)]]   fine:    f32x2,
+	[[location(6)]]                                         id:      u32,
+}
+
+struct Shaded {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn project(vs: Mesh) -> Varyings {
+	let p = vs.position;
+	return { p, p, p * 2.0, p * 3.0, p.xy, p.zw, p.yx, 7 };
+}
+
+[[stage(.Fragment)]]
+fn shade(fs: Surface) -> Shaded {
+	let mixed = fs.center + fs.inside + fs.sampled;
+	let flat = f32x4 { fs.linear + fs.edge + fs.fine, fs.id as f32, 1.0 };
+	return { mixed * flat };
+}

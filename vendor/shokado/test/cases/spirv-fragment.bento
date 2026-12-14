@@ -1,0 +1,26 @@
+import std;
+using module std;
+
+struct Pixel {
+	[[location(0)]] color: f32x4,
+	[[location(1)]] packed: u32,
+}
+
+struct Shaded {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn main(fs: Pixel) -> Shaded with (simd: std::SimdGroup) {
+	let half = fs.color.xyz as f16x3;
+	let slope = dpdx(half) + dpdy(half) + fwidth(half);
+	let edge = fwidth(fs.color.w as f16);
+	let ramp = [array; 3]f32 { 1, 2, fs.color.x };
+	let past = (simd.lane as i32) * 0 + 5;
+	let before = (simd.size as i32) * 0 - 1;
+	let tint = unpack_unorm4x8(fs.packed) + f32x4 {
+		unpack_half2x16(fs.packed).x, ramp[past], fs.color[before], 0,
+	};
+	return { tint + f32x4 { slope.x as f32, slope.y as f32, slope.z as f32,
+		edge as f32 } };
+}

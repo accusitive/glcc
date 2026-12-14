@@ -1,0 +1,16 @@
+id = "bento"
+name = "Bento"
+version = "0.1.0"
+schema_version = 1
+authors = ["Shokado contributors"]
+description = "Bento syntax highlighting and bto-lsp language support."
+repository = "https://github.com/shokado/shokado"
+
+[grammars.bento]
+repository = "https://github.com/shokado/shokado.git"
+rev = "main"
+path = "editors/zed/tree-sitter-bento"
+
+[language_servers.bto-lsp]
+name = "Bento Language Server"
+languages = ["Bento"]

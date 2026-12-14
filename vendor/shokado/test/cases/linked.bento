@@ -1,0 +1,33 @@
+// Link test shader calling into the separately compiled test/cases/lib.bento.
+
+import std;
+import lib;
+using lib::Light;
+using module std;
+
+fn halved(x: f32) -> f32 { return x * 0.5; }
+
+fn through(f: fn(f32) -> f32, x: f32) -> f32 { return f(x); }
+
+struct Surface {
+	[[location(0)]] normal: f32x3,
+	[[location(1), interpolate(.Flat)]] step: u32,
+}
+
+struct Shaded {
+	[[color(0)]] color: lib::Color,
+}
+
+[[stage(.Fragment)]]
+fn main(fs: Surface) -> Shaded {
+	let light = Light { normalize(f32x3 { 1, 1, 0 }), f32x3 { 1, 0.5, 0 } };
+	light.dim(0.5);
+	let color = lib::shade(light, normalize(fs.normal), lib::Mode.Lit,
+		fs.step % 3) * light.toward(fs.normal);
+	let mixed = color.blend(f32x4 { 1, 1, 1, 1 }, 0.25);
+	let span = lib::Span { f32x2 { 0, 0 }, f32x2 { 1, 1 } };
+	let deep = lib::deepest(f32x2 { 0, 1 }) + lib::deepest(f32x3 { 0, 0, 1 })
+		+ lib::applied(halved, 2) + through(lib::ramped, 1) + lib::bytes(std::size_of![Light])
+		+ through(lib::halves![f32], 3) + lib::lifted(0.25, 1) + lib::weighted(0.5, 2);
+	return { mixed * lib::STRENGTH * span.width() + lib::RAMP[0] + lib::steps(3) + deep };
+}

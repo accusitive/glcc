@@ -1,0 +1,30 @@
+// On targets with a NonUniform decoration, only stored handles read through std::nuri are marked
+// non-uniform. Handles passed to a function are marked inside it.
+
+import std;
+
+[[layout(.Std430)]]
+struct Decal {
+	texture: [texture; 2]f32,
+	at:      i32x2,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+struct Draw {
+	[[storage(0)]]                      decals: [array; _]Decal,
+	[[location(0), interpolate(.Flat)]] which:  u32,
+}
+
+fn read(t: [texture; 2]f32, at: i32x2) -> f32x4 {
+	return t[...at];
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Draw) -> Pixel {
+	let decal = fs.decals[fs.which];
+	let marked = std::nuri(decal.texture);
+	return { marked[...decal.at] + decal.texture[...decal.at] + read(decal.texture, decal.at) };
+}

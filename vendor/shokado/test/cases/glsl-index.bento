@@ -1,0 +1,37 @@
+import std;
+
+[[layout(.Std430)]]
+struct Grid {
+	cells: [array; 4]f32,
+	basis: f32x4x4,
+}
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+	[[storage(1)]] grid: Grid,
+}
+
+fn row(cells: &storage [array; 4]f32, at: u32) -> f32 {
+	return cells[at];
+}
+
+fn bump(x: &thread f32) {
+	*x += 1.0;
+}
+
+[[stage(.Compute), workgroup_size(4)]]
+fn main(cs: Data) with (t: std::Dispatch) {
+	let far = (t.thread.id.x & 0) + 6;
+	let back = (t.thread.id.y & 0) - 2;
+	let near = [array; 3]f32 { 1, 2, cs.values[0] };
+	let lane = f32x4 { 1, 2, 3, cs.values[1] };
+	let kept = [array; 3]f32 { 4, 5, cs.values[2] };
+	let scratch: workgroup [array; 4]f32;
+	scratch[t.thread.id.x] = near[far] + lane[far] + lane[back];
+	near[far] = 7.0;
+	kept[t.thread.id.x] = near[1];
+	bump(&kept[far]);
+	cs.grid.cells[far] = scratch[far] + kept[far] + near[2];
+	cs.values[back] = cs.grid.basis[far].x + cs.grid.basis[1][far];
+	cs.values[3] = row(&cs.grid.cells, far);
+}

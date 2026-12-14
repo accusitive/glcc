@@ -1,0 +1,139 @@
+// Bindings of one entry point that would share a slot.
+
+struct Surface {
+	[[location(1)]] m: f32x3x3,
+	[[location(3)]] d: f32, // error: this binding overlaps the binding of 'm'
+	[[location(5)]] a: u64x4,
+	[[location(6)]] b: f32, // error: this binding overlaps the binding of 'a'
+	[[location(7)]] c: u64x2,
+	[[location(8)]] e: f32,
+}
+
+struct Shaded {
+	[[color(0)]] color: f32x4,
+	[[color(0)]] again: f32x4, // error: this binding overlaps the binding of 'color'
+	[[depth]] depth: f32,
+}
+
+[[stage(.Fragment)]]
+fn shade(fs: Surface) -> Shaded {
+	return { f32x4 { fs.m[1].x, fs.d, fs.b, fs.e }, f32x4 { fs.e, fs.e, fs.e, 1.0 }, 0.5 };
+}
+
+struct Buffers {
+	[[storage(0)]] values: [array; 4]f32,
+	[[constant(0)]] tint: f32x4,
+	[[image(0)]] canvas: [image; 2]f32,
+	[[storage(1)]] counts: [array; 4]u32,
+	[[storage(1)]] totals: [array; 4]u32, // error: this binding overlaps the binding of 'counts'
+	[[image(0)]] mask: [image; 2]f32, // error: this binding overlaps the binding of 'canvas'
+	[[texture(0)]] albedo: [texture; 2]f32,
+	[[sampler(0)]] nearest: sampler,
+	[[texture(0)]] normal: [sampled; 2]f32, // error: this binding overlaps the binding of 'albedo'
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn gather(cs: Buffers) {
+	cs.values[0] = cs.tint.x;
+	cs.counts[1] = cs.totals[0];
+	cs.canvas[0, 0] = cs.tint;
+}
+
+struct Mesh { [[attribute(0)]] position: f32x4, [[attribute(1)]] uv: f32x2, }
+struct Varyings { [[position]] position: f32x4, [[location(0)]] uv: f32x2, }
+
+[[stage(.Vertex)]]
+fn project(vs: Mesh) -> Varyings {
+	return { vs.position, vs.uv };
+}
+
+struct Twice {
+	[[position]] p: f32x4,
+	[[position]] q: f32x4, // error: this binding overlaps the binding of 'p'
+}
+
+[[stage(.Vertex)]]
+fn twice(vs: Mesh) -> Twice {
+	return { vs.position, vs.position };
+}
+
+struct Distances {
+	[[position]]      p:     f32x4,
+	[[clip_distance]] plane: f32x4, // error: expected '[array; 1..=8]f32' but found 'f32x4'
+	[[cull_distance]] many:  [array; 9]f32, // error: expected '[array; 1..=8]f32' but found '[array; 9]f32'
+}
+
+[[stage(.Vertex)]]
+fn distances() -> Distances {
+	let many = [array; 9]f32 { 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+	return { f32x4 { 0.0, 0.0, 0.0, 1.0 }, f32x4 { 1.0, 1.0, 1.0, 1.0 }, many };
+}
+
+struct Spilled {
+	[[position]]      p:    f32x4,
+	[[clip_distance]] clip: [array; 6]f32,
+	[[cull_distance]] cull: [array; 3]f32, // error: expected at most 8 clip and cull distances but found 9
+}
+
+[[stage(.Vertex)]]
+fn spilled() -> Spilled {
+	let clip = [array; 6]f32 { 1.0, 1.0, 1.0, 1.0, 1.0, 1.0 };
+	return { f32x4 { 0.0, 0.0, 0.0, 1.0 }, clip, [array; 3]f32 { 1.0, 1.0, 1.0 } };
+}
+
+struct Mixed { albedo: [texture; 2]f32, linear: sampler, }
+struct Looks { look: [sampled; 2]f32, }
+struct Tinted { albedo: [texture; 2]f32, tint: f32x4, }
+struct Filters { linear: sampler, nearest: sampler, }
+struct Images { canvas: [image; 2]f32, }
+
+struct Heaps {
+	[[constant(0), heap]] mixed: Mixed, // error: a heap struct can only contain resources or samplers
+	[[constant(1), heap]] looks: Looks, // error: sampled textures cannot be stored in a heap
+	[[constant(2), heap]] tinted: Tinted, // error: a heap struct can only contain resources or samplers
+	[[storage(0), heap]] stored: Filters, // error: only constant buffers can be heaps
+	[[constant(3), heap]] filters: Filters,
+	[[constant(3)]] clash: f32, // error: this binding overlaps the binding of 'filters'
+	[[constant(4), heap]] images: Images,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn heaps(cs: Heaps) {
+	cs.filters.linear = cs.filters.nearest; // error: cannot assign to a heap
+	cs.images.canvas[0, 0] = f32x4 { 1, 0, 0, 1 };
+}
+
+struct PlainInvariant {
+	[[invariant]] x: f32, // error: 'invariant' is only allowed on outputs of a '.Vertex' entry point
+}
+
+struct InvariantVertIn {
+	[[attribute(0), invariant]] p: f32x4, // error: 'invariant' is only allowed on outputs of a '.Vertex' entry point
+}
+
+struct InvariantVertOut {
+	[[position, invariant]]    p:  f32x4,
+	[[location(0), invariant]] uv: f32x2,
+}
+
+struct InvariantBadArg {
+	[[location(0), invariant(1)]] bad: f32, // error: 'invariant' is not a parameterized attribute
+}
+
+struct InvariantFragIn {
+	[[location(0), invariant]] uv: f32x2, // error: 'invariant' is only allowed on outputs of a '.Vertex' entry point
+}
+
+struct InvariantFragOut {
+	[[color(0), invariant]] c: f32x4, // error: 'invariant' is only allowed on outputs of a '.Vertex' entry point
+}
+
+[[stage(.Vertex)]]
+fn inv_vert(v: InvariantVertIn) -> InvariantVertOut {
+	return { v.p, v.p.xy };
+}
+
+[[stage(.Fragment)]]
+fn inv_frag(f: InvariantFragIn) -> InvariantFragOut {
+	return { f32x4 { f.uv, 0, 1 } };
+}

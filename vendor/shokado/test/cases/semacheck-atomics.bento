@@ -1,0 +1,31 @@
+// Atomics, texels of images, and the simdgroup builtins misused.
+
+module atomics;
+
+import std;
+
+fn total[M: Atomic](x: &M u32) -> u32 { return *x; } // error: a reference into an image can only be used by atomics
+fn clear[M: Atomic](x: &M u32) { *x = 0; } // error: a reference into an image can only be used by atomics
+fn bump[M: Atomic](x: &M u32) -> u32 { return std::atomic_add(x, 1, .Dispatch, 0); }
+fn pointer(x: &storage u32) -> &storage u32 { return x; } // error: functions cannot return references
+fn kind(f: fn(u32) -> &thread u32) {} // error: functions cannot return references
+
+struct Data {
+	[[storage(0)]] counts: [array; _]u32,
+	[[image(0)]] marks: [image; 2]u32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Data) {
+	let local: u32 = 1;
+	let texel = std::texel(cs.marks, i32x2 { 0, 0 });
+	let read = *texel; // error: a reference into an image can only be used by atomics
+	*texel = 2; // error: a reference into an image can only be used by atomics
+	*texel += 2; // error: a reference into an image can only be used by atomics
+	let held = &*texel;
+	let old = std::atomic_or(held, 1, .Dispatch, 0) + bump(texel) + bump(&cs.counts[0]);
+	std::atomic_add(&local, 1, .Workgroup, 0); // error: no overload of 'std::atomic_add' fits (&thread u32, integer literal, .Workgroup, integer literal) here
+	bump(&local); // error: expected 'Atomic' for 'M' of 'bump' but found 'thread'
+	std::simdgroup_add(1.0, .Reduce, local); // error: expected a constant expression
+	std::barrier(.Workgroup, .Workgroup, local); // error: expected a constant expression
+}

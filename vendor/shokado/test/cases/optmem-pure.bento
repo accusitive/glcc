@@ -1,0 +1,127 @@
+import std;
+using module std;
+
+struct Buffers {
+	[[storage(0)]] values: [array; _]f32,
+	[[constant(1)]] scale: f32x4,
+}
+
+fn square(x: f32) -> f32 {
+	return x * x;
+}
+
+fn peek(values: &storage [array; _]f32, at: u32) -> f32 {
+	return values[at];
+}
+
+fn widen(scale: &constant f32x4, x: f32) -> f32 {
+	return scale.x * x + scale.y;
+}
+
+fn poke(values: &storage [array; _]f32, at: u32) {
+	values[at] = 0.0;
+}
+
+fn spin(n: u32, x: f32) -> f32 {
+	let s = x;
+	for let i: u32 = 0; i < n; i += 1 {
+		s = s * 0.5 + 1.0;
+	}
+	return s;
+}
+
+fn nothing() {
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Buffers) with (th: std::Dispatch) {
+	let f = th.thread.id.x as f32;
+	let unused = square(f) + spin(th.thread.id.y, f);
+	nothing();
+	let a = square(f);
+	let b = square(f);
+	cs.values[0] = a + b;
+	let p = cs.values[2];
+	let s = square(p);
+	let q = cs.values[2];
+	cs.values[1] = p + q + s;
+	let r = cs.values[3];
+	let t = peek(&cs.values, 9);
+	let u = cs.values[3];
+	cs.values[10] = r + t + u;
+	cs.values[4] = 1.0;
+	let v = peek(&cs.values, 4);
+	cs.values[4] = v;
+	cs.values[5] = 1.0;
+	let w = square(f + 1.0);
+	cs.values[5] = w;
+	let k = cs.values[6];
+	if k > 0.0 {
+		if th.thread.id.z > 1 {
+			cs.values[11] = cs.values[6] + 1.0;
+		}
+		cs.values[7] = cs.values[6];
+	} else {
+		cs.values[12] = cs.values[6] * 2.0;
+	}
+	let x = cs.scale.x;
+	poke(&cs.values, 13);
+	let y = cs.scale.x + widen(&cs.scale, f);
+	poke(&cs.values, 14);
+	let z = widen(&cs.scale, f);
+	cs.values[15] = x + y + z;
+	let total = 0.0;
+	let idle = f;
+	for let i: u32 = 0; i < th.thread.id.y; i += 1 {
+		let m = 0.0;
+		if i > 2 {
+			m = 1.0;
+		}
+		total += f;
+	}
+	for let i: u32 = 0; i < th.thread.id.z; i += 1 {
+		if i > 3 {
+			idle += f * 2.0;
+		}
+	}
+	cs.values[8] = total;
+	let sum = 0.0;
+	for let i: u32 = 0; i < th.thread.id.x; i += 1 {
+		if i > 2 {
+			let lost = f * 2.0;
+		}
+		sum += f;
+	}
+	let twice = sum * 2.0;
+	let held = f;
+	for let i: u32 = 0; i < th.thread.id.y; i += 1 {
+		held = held * 0.5;
+		if held > 8.0 {
+			held = 8.0;
+		}
+	}
+}
+
+struct In {
+	[[location(0)]] v: f32,
+	[[constant(0)]] k: f32x4,
+}
+
+struct Out {
+	[[color(0)]] color: f32x4,
+}
+
+fn slope(x: f32) -> f32 {
+	return dpdx(x) + 1.0;
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: In) -> Out {
+	let a = slope(fs.v);
+	let b = 0.0;
+	if fs.k.x > 0.5 {
+		b = slope(fs.v);
+	}
+	let c = slope(fs.v);
+	return { f32x4 { a, b, c, fs.k.x } };
+}

@@ -1,0 +1,105 @@
+import std;
+
+struct Material {
+	albedo: f32x3,
+	roughness: f32,
+	metal: f32,
+	emission: f32x3,
+}
+
+struct Surface {
+	position: f32x3,
+	normal: f32x3,
+	tangent: f32x3,
+	uv: f32x2,
+	material: Material,
+	weights: [array; 4]f32,
+	basis: f32x3x3,
+	depth: f32,
+	layer: i32,
+	flags: u32,
+	coverage: f32,
+	shadow: f32,
+	ao: f32,
+	bounce: i32,
+}
+
+struct Joint { rotation: f32x4, offset: f32x3, scale: f32, }
+struct Limb { root: Joint, middle: Joint, tip: Joint, length: f32, }
+struct Body { left: Limb, right: Limb, spine: Joint, mass: f32, }
+
+struct Ray { origin: f32x3, direction: f32x3, tmin: f32, tmax: f32, depth: i32, mask: u32, }
+
+struct In {
+	[[location(0)]] uv: f32x2,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+fn shade(s: Surface) -> f32x4 {
+	let lit = s.material.albedo * s.ao * (1.0 - s.shadow) + s.material.emission;
+	return f32x4 { lit * s.coverage, s.weights[0] + s.weights[3] };
+}
+
+fn with_origin(r: Ray, o: f32x3) -> Ray { let q = r; q.origin = o; return q; }
+fn with_tmax(r: Ray, t: f32) -> Ray { let q = r; q.tmax = t; return q; }
+fn deeper(r: Ray) -> Ray { let q = r; q.depth += 1; q.mask <<= 1; return q; }
+
+[[stage(.Fragment)]]
+fn paint(fs: In) -> Pixel with (frag: std::Fragment) {
+	let s: Surface;
+	s.position = frag.coord.xyz;
+	s.normal = f32x3 { 0.0, 0.0, 1.0 };
+	s.tangent = f32x3 { 1.0, 0.0, 0.0 };
+	s.uv = fs.uv;
+	s.material = Material { f32x3 { 0.8, 0.7, 0.6 }, 0.5, 0.0, f32x3 { 0.0, 0.0, 0.0 } };
+	s.weights = { 0.25, 0.25, 0.25, 0.25 };
+	s.basis = f32x3x3 { 1, 0, 0, 0, 1, 0, 0, 0, 1 };
+	s.depth = frag.coord.z;
+	s.layer = 0;
+	s.flags = 0;
+	s.coverage = 1.0;
+	s.shadow = 0.0;
+	s.ao = 1.0;
+	s.bounce = 0;
+	thread for let i = 0; i < 4; i += 1 {
+		s.position += s.normal * 0.1;
+		s.material.roughness *= 0.9;
+		s.weights[i] += s.uv.x;
+		thread if s.position.z > 1.0 {
+			s.shadow += 0.25;
+			s.bounce += 1;
+			s.flags |= (1 as u32) << (i as u32);
+		} else {
+			s.ao *= 0.95;
+			s.material.emission.x += 0.1;
+		}
+		s.depth = s.position.z;
+	}
+	return { shade(s) };
+}
+
+[[stage(.Fragment)]]
+fn pose(fs: In) -> Pixel with (frag: std::Fragment) {
+	let j = Joint { f32x4 { 0, 0, 0, 1 }, f32x3 { 0, 0, 0 }, 1.0 };
+	let limb = Limb { j, j, j, 1.0 };
+	let b = Body { limb, limb, j, 70.0 };
+	thread for let i = 0; i < 3; i += 1 {
+		b.left.tip.offset.x += frag.coord.x;
+		b.right.middle.rotation.w *= 0.5;
+		b.spine.scale += 0.1;
+		b.left.length += b.right.length;
+	}
+	return { f32x4 { b.left.tip.offset, b.right.middle.rotation.w * b.spine.scale + b.left.length } };
+}
+
+[[stage(.Fragment)]]
+fn trace(fs: In) -> Pixel with (frag: std::Fragment) {
+	let r = Ray { f32x3 { 0, 0, 0 }, std::normalize(frag.coord.xyz), 0.001, 100.0, 0, 1 };
+	thread for let i = 0; i < 4; i += 1 {
+		r = deeper(with_tmax(with_origin(r, r.origin + r.direction), r.tmax * 0.5));
+	}
+	return { f32x4 { r.origin, r.tmax + r.depth as f32 + r.mask as f32 } };
+}

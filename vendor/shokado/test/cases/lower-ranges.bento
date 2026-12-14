@@ -1,0 +1,49 @@
+// member and rank in every form they are lowered to, for signed, unsigned, and float domains: a
+// mask within 32 values, ranges tested one by one, and tables searched for domains with more ranges
+// than SKD_LOWER_SEARCH. Results have one digit per domain, which is rank + 1 for a member or 0 for
+// a value outside it.
+
+import std;
+
+domain Small : u32 { 1, 5..=7, 10 }
+domain Few : i32 { -100, -50..=-45, 0, 1000..=1003 }
+domain Many : i32 { -90, -70, -50, -30, -10, 10, 30, 50..=52, 70, 90 }
+domain Wide : u32 { 0, 100, 200, 300, 400, 500, 600, 700, 800, 900, 1000 }
+domain Steps : f32 { 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25 }
+domain Marks : f32 { 0.25, 0.5, 1.0, 2.0 }
+
+[[opcode(221)]] fn member(x: Small) -> b32;
+[[opcode(221)]] fn member(x: Few) -> b32;
+[[opcode(221)]] fn member(x: Many) -> b32;
+[[opcode(221)]] fn member(x: Wide) -> b32;
+[[opcode(221)]] fn member(x: Steps) -> b32;
+[[opcode(221)]] fn member(x: Marks) -> b32;
+[[opcode(222)]] fn rank(x: Small) -> u32;
+[[opcode(222)]] fn rank(x: Few) -> u32;
+[[opcode(222)]] fn rank(x: Many) -> u32;
+[[opcode(222)]] fn rank(x: Wide) -> u32;
+[[opcode(222)]] fn rank(x: Steps) -> u32;
+[[opcode(222)]] fn rank(x: Marks) -> u32;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn digit(inside: b32, at: u32, place: u32) -> u32 {
+	return inside ? (at + 1) << (place * 4) : 0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn ranges(cs: Data) with (t: std::Dispatch) {
+	let i = cs.values[t.thread.id.x] as u32;
+	let small = (i % 12) as Small;
+	let few = ((i as i32) * 5 - 100) as Few;
+	let many = ((i as i32) * 10 - 100) as Many;
+	let wide = (i * 50) as Wide;
+	let steps = (i as f32 * 0.0625) as Steps;
+	let marks = (i as f32 * 0.25) as Marks;
+	let sum = digit(member(small), rank(small), 0) + digit(member(few), rank(few), 1)
+		+ digit(member(many), rank(many), 2) + digit(member(wide), rank(wide), 3)
+		+ digit(member(steps), rank(steps), 4) + digit(member(marks), rank(marks), 5);
+	cs.values[t.thread.id.x] = sum as f32;
+}

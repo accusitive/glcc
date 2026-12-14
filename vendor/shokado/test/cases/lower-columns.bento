@@ -1,0 +1,21 @@
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn columns(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let x = cs.values[i];
+	let a = f32x3x2 { f32x2 { x, 1.0 }, f32x2 { 2.0, x - 3.0 }, f32x2 { -x, 4.0 } };
+	let b = f32x3x2 { f32x2 { 1.0, x }, f32x2 { x + 2.0, -1.0 }, f32x2 { 0.5, 2.0 } };
+	let s = a + b - -a * 2.0 + 1.0;
+	let d = s / f32x3x2 { f32x2 { 2.0, 4.0 }, f32x2 { 8.0, 2.0 }, f32x2 { 4.0, 1.0 } } - a / 2.0;
+	let v = a * f32x3 { 1.0, x, 2.0 };
+	let w = f32x2 { x, 3.0 } * b;
+	let m = 0.5 * a * std::transpose(b);
+	let n = std::transpose(m - 1.0);
+	let e = d[0] + d[1] * 3.0 + d[2] * 5.0 + v * 7.0 + m[0] * 11.0 + n[1] * 13.0;
+	cs.values[i] = e.x + e.y * 17.0 + w.x + w.y * 19.0 + w.z * 23.0;
+}

@@ -1,0 +1,34 @@
+// Matrices as vertex attributes and as varyings between stages. In Metal they are passed one column
+// at a time.
+
+import std;
+
+struct Mesh {
+	[[attribute(0)]] position: f32x4,
+	[[attribute(1)]] model:    f32x4x4,
+}
+
+struct Surface {
+	[[location(0)]] basis:  f32x3x3,
+	[[location(3)]] weight: f32,
+}
+
+struct Varyings {
+	[[position]] position: f32x4,
+	...Surface,
+}
+
+[[stage(.Vertex)]]
+fn project(vs: Mesh) -> Varyings {
+	let p = vs.model * vs.position;
+	return { p, f32x3x3 { p.xyz, p.yzx, p.zxy }, p.w };
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn shade(fs: Surface) -> Pixel {
+	return { f32x4 { fs.basis * f32x3 { 1.0, 2.0, 3.0 }, fs.weight } };
+}

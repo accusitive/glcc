@@ -1,0 +1,57 @@
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+struct Pair {
+	a: f32,
+}
+
+enum Tone { Low, High }
+domain Wide : u64 { 0..=18446744073709551615 }
+
+fn scalar(x: f32) {
+	for v in x {} // error: 'f32' cannot be iterated
+}
+
+fn referred(r: &thread [array; 2]f32) -> f32 {
+	for v in r {
+		return v; // error: expected 'f32' but found '&thread f32' // help: add '*' to dereference
+	}
+	return 0.0;
+}
+
+fn unsized_ref(r: &storage [array; _]f32) {
+	for v in r {} // error: an unsized array cannot be iterated
+}
+
+fn typed() {
+	for p in Pair {} // error: 'Pair' cannot be iterated
+}
+
+fn open() {
+	for w in Wide {} // error: open domains cannot be iterated
+}
+
+fn scoped() -> u32 {
+	for v in ([array; 2]u32 { 1, 2 }) {}
+	return v; // error: undeclared name 'v'
+}
+
+fn typed_key() -> u32 {
+	let s: u32 = 0;
+	for t in Tone {
+		s += t; // error: '+=' cannot be used on 'u32' and 'Tone'
+	}
+	return s;
+}
+
+fn unrolled() {
+	const for t in Tone {
+		let a: [array; t as u32 + 1]f32; // error: 't' has no value here // note: 'const for' variables have no value until the loop is unrolled
+	}
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn unsized(cs: Data) {
+	for v in cs.values {} // error: an unsized array cannot be iterated
+}

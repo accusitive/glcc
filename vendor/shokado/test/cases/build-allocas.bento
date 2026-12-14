@@ -1,0 +1,46 @@
+// Allocas are left at the top of the body when a promoted local is declared before a local in
+// memory, also when no edit lands in the first block of the body, or when a struct argument is
+// split into fields.
+
+struct Part {
+	value: f32,
+}
+
+struct Data {
+	[[storage(0)]] f: [array; _]f32,
+	[[storage(1)]] u: [array; _]u32,
+}
+
+fn promoted(n: u32) -> u32 {
+	if n > 2 {
+		let x: u32 = 5;
+	}
+	let a = [array; 2]u32 { 1, 2 };
+	a[n & 1] = 3;
+	return a[0];
+}
+
+fn blocked(n: u32) -> u32 {
+	{
+	}
+	if n > 2 {
+		let x: u32 = 5;
+	}
+	let a = [array; 2]u32 { 1, 2 };
+	a[n & 1] = 3;
+	return a[0];
+}
+
+[[inline(false)]]
+fn split(p: Part, i: u32) -> f32 {
+	let a = [array; 2]f32 { 1.0, p.value };
+	a[i & 1] = 1.0;
+	return a[0];
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(d: Data) {
+	d.u[0] = promoted(d.u[1]);
+	d.u[2] = blocked(d.u[3]);
+	d.f[1] = split(Part { d.f[0] }, 3);
+}

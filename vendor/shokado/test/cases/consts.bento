@@ -1,0 +1,41 @@
+// Module imported by test/cases/chain.bento for the const fn import test. Generic and plain const
+// fns of both modules are run at compile time by test/cases/semacheck-const-import.bento.
+
+module consts;
+
+export struct Pair {
+	low: u32,
+	high: u32,
+}
+
+export const fn doubled(n: u32) -> u32 {
+	return n * 2;
+}
+
+export const fn divided(a: u32, b: u32) -> u32 {
+	return a / b;
+}
+
+export const fn spread(n: u32) -> Pair {
+	return Pair { n, n + 1 };
+}
+
+const fn halved(n: u32) -> u32 {
+	return n / 2;
+}
+
+export const fn tripled[T: Numeric](x: T) -> T {
+	return x + x + x;
+}
+
+export const fn halves[T: Numeric](x: T) -> u32 {
+	return halved(x as u32);
+}
+
+export const fn applied(f: const fn(u32) -> u32, x: u32) -> u32 {
+	return f(x) + 1;
+}
+
+export const fn second[T: Any](x: T, y: T) -> T {
+	return y;
+}

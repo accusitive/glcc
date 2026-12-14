@@ -1,0 +1,4 @@
+{
+  "grammars": [{ "name": "bento", "scope": "source.bento", "path": ".", "file-types": ["bento"] }],
+  "metadata": { "version": "0.1.0", "license": "MIT" }
+}

@@ -1,0 +1,112 @@
+// Structs used as contexts in 'with' clauses.
+
+import std;
+
+struct Surface { [[location(0)]] uv: f32x2, }
+struct Shaded { [[color(0)]] color: f32x4, }
+struct Blit { [[image(0)]] dst: [image; 2]f32, }
+struct Placed { [[position]] at: f32x4, } // error: 'position' cannot be an input of a '.Fragment' entry point
+
+struct Counts {
+	[[context(17)]] groups: u32x3,
+	inner: struct {
+		[[context(15)]] index: u32,
+	},
+}
+
+struct Broken {
+	[[context(99)]] depth: f32, // error: unknown context parameter 99
+	[[context(13)]] wrong: f32, // error: expected 'u32x3' but found 'f32'
+}
+
+struct Thread {
+	[[context(13)]] id: u32x3,
+}
+
+struct Grid {
+	thread: Thread,
+	group: struct {
+		[[context(16)]] id: u32x3,
+		inner: struct {
+			[[context(15)]] index: u32,
+		},
+	},
+}
+
+struct Nested {
+	inner: struct { x: f32, },
+}
+
+struct Templated[T: Any] {
+	inner: struct { x: T, }, // error: generic structs have no structs written in place
+}
+
+struct Bound { [[storage(0)]] values: [array; _]f32, }
+struct Generic[T: Any] { x: T, }
+
+fn unknown() with (x: Nowhere) {} // error: undeclared type 'Nowhere'
+fn twice() with (t: std::Dispatch, u: std::Dispatch) {} // error: 'std::Dispatch' is already in this 'with' clause
+fn shaped() with (t: [array; 4]f32) {} // error: expected a struct but found '[array; 4]f32'
+fn bound() with (b: Bound) {} // error: a struct with bindings is only an entry point's parameter or result
+fn generic() -> f32 with (g: Generic![f32]) { return g.x; }
+
+fn global() -> u32x3 with (t: std::Dispatch) {
+	return t.thread.id;
+}
+
+fn whole() -> u32 with (group: std::WorkGroup) {
+	let copy = group;
+	let inner = group.thread;
+	group.id = u32x3 { 1, 2, 3 }; // error: this cannot be assigned to
+	return group.thread.index;
+}
+
+fn mine() -> u32 with (counts: Counts) {
+	return counts.inner.index;
+}
+
+fn named() -> u32x3 with (grid: Grid) {
+	let inner = grid.thread;
+	return grid.thread.id + grid.group.id + u32x3 { grid.group.inner.index, 0, 0 };
+}
+
+fn data(t: Thread, n: Nested) -> f32 {
+	let x: struct { y: f32, }; // error: only field types can be structs written in place
+	return t.id.x as f32 + n.inner.x;
+}
+
+fn plain() with (t: Thread) {}
+
+fn bare() -> u32x3 {
+	return global(); // error: 'global' needs the context 'std::Dispatch' in the 'with' clause of 'bare'
+}
+
+fn ids() -> u32 with (simd: std::SimdGroup) {
+	return simd.id;
+}
+
+[[stage(.Fragment)]]
+fn lit(fs: Surface) -> Shaded with (t: std::Dispatch) { // error: '.Fragment' entry points have no 'std::Dispatch'
+	return { f32x4 { fs.uv, 0.0, 1.0 } };
+}
+
+[[stage(.Fragment)]]
+fn lanes(fs: Surface) -> Shaded with (simd: std::SimdGroup) {
+	let lane = simd.lane as f32;
+	let id = simd.count; // error: 'std::SimdGroup.count' cannot be read in a '.Fragment' entry point // note: 'std::SimdGroup.count' is only allowed in compute shaders
+	let other = ids(); // error: 'ids' cannot be called from a '.Fragment' entry point // note: 'ids' is only allowed in compute shaders
+	let g = global(); // error: 'global' needs the context 'std::Dispatch' // note: '.Fragment' entry points do not have it
+	return { f32x4 { fs.uv, lane, 1.0 } };
+}
+
+[[stage(.Fragment)]]
+fn placed(fs: Placed) -> Shaded {
+	return { fs.at };
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn fill(cs: Blit) {
+	let at = global().xy + ids() + mine() + named().xy;
+	let helper = std::is_helper_lane(); // error: 'std::is_helper_lane' cannot be called from a '.Compute' entry point // note: 'std::is_helper_lane' is only allowed in fragment shaders
+	cs.dst[...at] = f32x4 { 1.0, 0.0, 0.0, 1.0 };
+}

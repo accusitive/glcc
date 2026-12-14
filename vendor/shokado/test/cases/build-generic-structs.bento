@@ -1,0 +1,45 @@
+// Generic structs built by inference, with explicit arguments, from an expected type, and inside a
+// generic function, then read back through the fields. Counts are 'const' parameters after the name
+// and are given with '!(...)'.
+
+struct Grad(const n: u32) {
+	dx: [vector; n]f32,
+	dy: [vector; n]f32,
+}
+
+struct Box[T: Numeric] { value: T, count: u32 }
+
+struct Lanes(const n: u32) requires n >= 3 { v: [vector; n]f32 }
+
+struct Empty(const n: u32) {}
+
+fn hollow(e: Empty!(4)) -> f32 {
+	return 1.0;
+}
+
+fn sum(g: Grad!(2)) -> f32 {
+	return g.dx.x + g.dy.y;
+}
+
+fn first(v: [vector; const N]f32) -> f32 {
+	let g = Grad { v, v + v };
+	return g.dx[0] + g.dy[N - 1];
+}
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn generic(cs: Data) {
+	let a = Grad { f32x2 { 1.0, 2.0 }, f32x2 { 3.0, 4.0 } };
+	let b = Grad!(3) { f32x3 { 1.0, 2.0, 3.0 }, f32x3 { 4.0, 5.0, 6.0 } };
+	let c: Grad!(2) = { f32x2 { 5.0, 6.0 }, f32x2 { 7.0, 8.0 } };
+	let d = Box { 1.5, 2 };
+	let e = Box![i32] { -3, 4 };
+	let f = Lanes { f32x4 { 1.0, 2.0, 3.0, 4.0 } };
+	cs.values[0] = sum(a) + sum(c);
+	cs.values[1] = b.dy.z;
+	cs.values[2] = d.value + (e.value as f32) + (d.count + e.count) as f32;
+	cs.values[3] = f.v.w + first(f32x4 { 1.0, 2.0, 3.0, 4.0 });
+}

@@ -1,0 +1,33 @@
+// BTO(name, text, subjects, stage, least, most, first, rest)
+#ifndef BTO
+#define BTO(...)
+#endif
+
+BTO(STAGE,            "stage",            BTO_AST_ON_ENTRY,                                                      NONE,     1, 1,                 STAGE,       NONE)
+BTO(WORKGROUP_SIZE,   "workgroup_size",   BTO_AST_ON_ENTRY,                                                      COMPUTE,  1, 3,                 SIZE,        SIZE)
+BTO(WORKGROUP_LIMIT,  "workgroup_limit",  BTO_AST_ON_ENTRY,                                                      COMPUTE,  1, 1,                 SIZE,        NONE)
+BTO(EARLY_DEPTH_TEST, "early_depth_test", BTO_AST_ON_ENTRY,                                                      FRAGMENT, 0, 0,                 NONE,        NONE)
+BTO(EXPORT,           "export",           BTO_AST_ON_FN | BTO_AST_ON_ENTRY | BTO_AST_ON_TYPE | BTO_AST_ON_CONST, NONE,     0, 0,                 NONE,        NONE)
+BTO(OPCODE,           "opcode",           BTO_AST_ON_FN,                                                         NONE,     1, 1,                 OPCODE,      NONE)
+BTO(INTRINSIC,        "intrinsic",        BTO_AST_ON_FN,                                                         NONE,     1, 1,                 INTRINSIC,   NONE)
+BTO(CONST,            "const",            BTO_AST_ON_FN,                                                         NONE,     0, 0,                 NONE,        NONE)
+BTO(OPERAND,          "operand",          BTO_AST_ON_STRUCT,                                                     NONE,     1, 1,                 OPERAND,     NONE)
+BTO(LAYOUT,           "layout",           BTO_AST_ON_STRUCT,                                                     NONE,     1, 1,                 LAYOUT,      NONE)
+BTO(INTERPOLATE,      "interpolate",      BTO_AST_ON_FIELD,                                                      NONE,     1, 2,                 INTERPOLATE, SAMPLING)
+BTO(INVARIANT,        "invariant",        BTO_AST_ON_FIELD,                                                      NONE,     0, 0,                 NONE,        NONE)
+BTO(FORMAT,           "format",           BTO_AST_ON_FIELD,                                                      NONE,     1, 2,                 CHANNELS,    ENCODING)
+BTO(MATH,             "math",             BTO_AST_ON_FN | BTO_AST_ON_ENTRY | BTO_AST_ON_BLOCK,                   NONE,     0, SKD_IR_FAST_COUNT, MATH,        MATH)
+BTO(INLINE,           "inline",           BTO_AST_ON_FN,                                                         NONE,     1, 1,                 B32,         NONE)
+BTO(HEAP,             "heap",             BTO_AST_ON_FIELD,                                                      NONE,     0, 0,                 NONE,        NONE)
+BTO(ATTRIBUTE,        "attribute",        BTO_AST_ON_FIELD,                                                      NONE,     1, 1,                 U32,         NONE)
+BTO(CONTEXT,          "context",          BTO_AST_ON_FIELD,                                                      NONE,     1, 1,                 U32,         NONE)
+BTO(LOCATION,         "location",         BTO_AST_ON_FIELD,                                                      NONE,     1, 1,                 U32,         NONE)
+BTO(COLOR,            "color",            BTO_AST_ON_FIELD,                                                      NONE,     1, 2,                 U32,         INDEX)
+BTO(STORAGE,          "storage",          BTO_AST_ON_FIELD,                                                      NONE,     1, 1,                 U32,         NONE)
+BTO(CONSTANT,         "constant",         BTO_AST_ON_FIELD,                                                      NONE,     1, 1,                 U32,         NONE)
+BTO(IMMEDIATE,        "immediate",        BTO_AST_ON_FIELD,                                                      NONE,     1, 1,                 U32,         NONE)
+BTO(IMAGE,            "image",            BTO_AST_ON_FIELD,                                                      NONE,     1, 1,                 U32,         NONE)
+BTO(TEXTURE,          "texture",          BTO_AST_ON_FIELD,                                                      NONE,     1, 1,                 U32,         NONE)
+BTO(SAMPLER,          "sampler",          BTO_AST_ON_FIELD,                                                      NONE,     1, 1,                 U32,         NONE)
+
+#undef BTO

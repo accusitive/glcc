@@ -1,0 +1,54 @@
+// Misuse of memory spaces as generic parameters in signatures, bodies, and calls.
+
+module spaces;
+
+[[layout(.Std140)]]
+struct Particle { position: f32x3, speed: f32 }
+
+fn read[M: Readable](x: &M f32) -> f32 { return *x; }
+fn write[M: Writable](x: &M f32) { *x = 1.0; }
+fn pair[M: Writable](a: &M f32, b: &M f32) {}
+fn take(x: &storage f32) {}
+fn anything[T: Any](x: T) {}
+fn height[M: Readable](self: &M Particle) -> f32 { return self.position.y; }
+fn fall[M: Writable](self: &M Particle) { self.position.y -= self.speed; }
+
+fn store[M: Readable](x: &M f32) { *x = 1.0; } // error: Readable memory cannot be written to
+fn field[M: Readable](p: &M Particle) { p.speed = 1.0; } // error: Readable memory cannot be written to
+fn typed[T: Floating](x: &T f32) {} // error: expected a memory space but found type 'T: Floating'
+fn counted(const n: u32, x: &n f32) {} // error: expected a memory space but found count 'n'
+fn typo(x: &storge f32) {} // error: unknown memory space 'storge'; did you mean 'storage'?
+fn stranger(x: &Somewhere f32) {} // error: unknown memory space 'Somewhere'
+fn missing(x: &f32) {} // error: expected a memory space after '&' but found identifier 'f32'
+fn local[M: Readable](x: &M f32) { let y: M; } // error: expected a type but found memory space 'M: Readable'
+fn value[M: Readable](x: &M f32) { let y = M; } // error: expected a value but found memory space 'M: Readable'
+fn length[M: Readable](x: &M [array; M]f32) {} // error: expected a count but found memory space 'M: Readable'
+fn unsized[M: Readable](x: &M [array; _]f32) {} // error: an unsized array can only be a '[[storage(n)]]' parameter, behind '&storage', or the last field of a heap struct
+fn clause[M: Readable](x: &M f32) requires M > 1 {} // error: expected a count but found memory space 'M: Readable'
+fn widen[M: Readable](x: &M f32) { write(x); } // error: expected 'Writable' for 'M' of 'write' but found 'M: Readable'
+fn narrow[M: Writable](x: &M f32) -> f32 { return read(x); }
+fn concrete[M: Readable](x: &M f32) { take(x); } // error: expected '&storage f32' but found '&M f32'
+fn shift[M: Writable](p: &M Particle) { write(&p.speed); fall(p); }
+fn rebound[M: Readable](x: &M f32) -> f32 { let r: &M f32 = &*x; return *r + read(r); }
+
+struct Data {
+	[[storage(0)]] out: [array; _]f32,
+	[[constant(1)]] fixed: [array; 4]f32,
+	[[constant(2)]] particles: [array; 4]Particle,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Data) {
+	let local = 1.0;
+	write(&cs.fixed[0]); // error: expected 'Writable' for 'M' of 'write' but found 'constant'
+	write![constant](&cs.out[0]); // error: expected 'Writable' for 'M' of 'write' but found 'constant'
+	write![f32](&cs.out[0]); // error: expected 'Writable' for 'M' of 'write' but found 'f32'
+	anything![storage](1); // error: expected 'Any' for 'T' of 'anything' but found 'storage'
+	pair(&local, &cs.out[0]); // error: expected '&thread f32' but found '&storage f32' // note: a reference to storage memory cannot be used as one to thread memory // help: copy the value into a 'let' and refer to that
+	let r = read![thread](&cs.out[0]); // error: expected '&thread f32' but found '&storage f32' // note: a reference to storage memory cannot be used as one to thread memory // help: copy the value into a 'let' and refer to that
+	let s = read![storage, storage](&cs.out[0]); // error: 'read' has 1 generic parameter, not 2
+	cs.particles[0].fall(); // error: expected 'Writable' for 'M' of 'fall' but found 'constant'
+	let h = cs.particles[0].height() + read(&cs.fixed[1]);
+	write![storage](&cs.out[0]);
+	pair(&cs.out[0], &cs.out[1]);
+}

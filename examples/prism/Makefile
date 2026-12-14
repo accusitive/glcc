@@ -1,26 +1,31 @@
-# Prism shader examples: compile each C shader to the shader IR's
-# canonical ISA text and to a SPIR-V module with
-# `glcc -fprism --emit-isa|--emit-spirv`. There is no executable to
-# run; `make show` prints the ISA text. Prefers the repo's build tree;
-# falls back to an installed glcc.
+# Prism shader examples: compile each C shader to shokado IR text
+# (.sll), the shokado bytecode image (.sbc), and a SPIR-V module
+# with `glcc -fprism --emit-shokado|--emit-sbc|--emit-spirv`. There
+# is no executable to run; `make show` prints the shokado IR.
+# Prefers the repo's build tree; falls back to an installed glcc.
 GLCC ?= $(firstword $(wildcard ../../target/debug/glcc) glcc)
 
 SHADERS := vs frag rings
-ISA := $(SHADERS:%=build/%.isa)
+SLL := $(SHADERS:%=build/%.sll)
+SBC := $(SHADERS:%=build/%.sbc)
 SPV := $(SHADERS:%=build/%.spv)
 
-all: $(ISA) $(SPV)
+all: $(SLL) $(SBC) $(SPV)
 
-build/%.isa: %.c
+build/%.sll: %.c
 	mkdir -p $(dir $@)
-	$(GLCC) -fprism -O1 --emit-isa $< -o $@
+	$(GLCC) -fprism -O1 --emit-shokado $< -o $@
+
+build/%.sbc: %.c
+	mkdir -p $(dir $@)
+	$(GLCC) -fprism -O1 --emit-sbc $< -o $@
 
 build/%.spv: %.c
 	mkdir -p $(dir $@)
 	$(GLCC) -fprism -O1 --emit-spirv $< -o $@
 
-show: $(ISA)
-	@for f in $(ISA); do echo "== $$f =="; cat "$$f"; echo; done
+show: $(SLL)
+	@for f in $(SLL); do echo "== $$f =="; cat "$$f"; echo; done
 
 # Optional: run the Khronos validator over the modules when installed.
 check: $(SPV)

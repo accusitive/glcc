@@ -1,0 +1,87 @@
+import std;
+
+enum Tone { Warm, Cool, Dark }
+
+struct Ramp {
+	scale: f32,
+	steps: [array; 4]f32x2,
+}
+
+const VECS = [array; 3]f32x4 {
+	f32x4 { 1, 2, 3, 4 }, f32x4 { 5, 6, 7, 8 }, f32x4 { 9, 10, 11, 12 }
+};
+const GRID = [array; 2][array; 3]i32 { [array; 3]i32 { 1, 2, 3 }, [array; 3]i32 { 4, 5, 6 } };
+const RAMP = Ramp {
+	2.0,
+	[array; 4]f32x2 { f32x2 { 0, 1 }, f32x2 { 1, 2 }, f32x2 { 2, 3 }, f32x2 { 3, 4 } }
+};
+const TINTS = [table; Tone]f32 { 0.25, 0.5, 0.75 };
+const AXIS = f32x4 { 0.1, 0.2, 0.3, 0.4 };
+
+struct Surface {
+	[[location(0), interpolate(.Flat)]] n: i32,
+	[[location(1)]] basis: f32x3x3,
+	[[location(4)]] weight: f32,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+	[[color(1)]] glow: f32x4,
+}
+
+fn bend(x: f32) -> f32 {
+	thread if x < 0.0 {
+		return -x;
+	}
+	return x * 2.0;
+}
+
+fn soften(x: f32, v: f32x3) -> f32 {
+	return std::smoothstep(0.0, 1.0, x) + std::clamp(std::length(v), 0.0, 1.0);
+}
+
+[[stage(.Fragment), early_depth_test]]
+fn paint(fs: Surface) -> Pixel {
+	let i = fs.n % 3;
+	let j = fs.n % 2;
+	let tone = Tone.Dark;
+	if fs.n > 4 {
+		tone = .Warm;
+	}
+	let a = VECS[i];
+	let b = VECS[i].z + VECS[1].w + VECS[i].yx.x;
+	let c = GRID[j][i] + GRID[1][i] + GRID[j][2];
+	let d = RAMP.steps[i].y + RAMP.scale;
+	let e = TINTS[tone] + TINTS[.Cool];
+	let f = AXIS[i] + fs.basis[i].y + bend(fs.weight) + soften(fs.weight, fs.basis[0]);
+	const for let k = 0; k < 2; k += 1 {
+		a.x += VECS[k].x;
+	}
+	let span: [array; 260]f32;
+	let wide = [array; 261]f32 { fs.weight, ...span };
+	let total = wide[i];
+	const for let t: u32 = 0; t < 2; t += 1 {
+		let spread = [array; 261]f32 { t as f32, ...span };
+		total += spread[i];
+	}
+	thread for let k = 0; k < fs.n; k += 1 {
+		total += VECS[k % 3][k % 4];
+	}
+	return { a + f32x4 { b, c as f32, d, e + f + total }, a };
+}
+
+struct Job {
+	[[storage(0)]] dst: [array; 4]f32,
+	[[constant(0)]] k: f32x4,
+	[[storage(1)]] sum: f32x2,
+}
+
+fn synced() {
+	std::barrier(.Workgroup, .Workgroup, std::WORKGROUP_MEMORY | std::ACQUIRE_RELEASE);
+}
+
+[[stage(.Compute), workgroup_size(4)]]
+fn fill(cs: Job) with (t: std::Dispatch) {
+	cs.dst[t.thread.id.x] = AXIS[t.thread.id.x] * cs.k.x;
+	cs.sum = cs.k.xy;
+}

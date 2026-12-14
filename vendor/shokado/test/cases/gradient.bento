@@ -1,0 +1,55 @@
+// Gradient drawn by raster and by compute with nothing but arithmetic that every API can run.
+
+import std;
+
+fn shade(pixel: f32x2, resolution: f32x2, seconds: f32) -> f32x4 {
+	let uv = pixel / resolution;
+	let c = uv.x * uv.y + seconds;
+	return { uv.x, uv.y, c * c, 1.0 };
+}
+
+[[layout(.Std140)]]
+struct Frame {
+	resolution: f32x2,
+	time: f32,
+}
+
+struct March {
+	[[constant(0)]] frame: Frame,
+	[[image(0)]] target: [image; 2]f32,
+}
+
+// One pixel per thread, rows from the top down.
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn march(cs: March) with (t: std::Dispatch) {
+	let size = cs.frame.resolution;
+	let at = t.thread.id.xy;
+	thread if at.x as f32 >= size.x || at.y as f32 >= size.y {
+		return;
+	}
+	cs.target[...at] = shade(at as f32x2 + 0.5, size, cs.frame.time);
+}
+
+struct Covered {
+	[[position]] position: f32x4,
+}
+
+// One triangle over the screen, made from the vertex index alone.
+[[stage(.Vertex)]]
+fn cover() -> Covered with (vert: std::Vertex) {
+	let uv = i32x2 { (vert.index << 1) & 2, vert.index & 2 } as f32x2;
+	return { f32x4 { uv * 2.0 - 1.0, 0.0, 1.0 } };
+}
+
+struct Paint {
+	[[constant(0)]] frame: Frame,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Paint) -> Painted with (frag: std::Fragment) {
+	return { shade(frag.coord.xy, fs.frame.resolution, fs.frame.time) };
+}

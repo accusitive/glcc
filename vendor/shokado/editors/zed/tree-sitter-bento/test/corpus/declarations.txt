@@ -1,0 +1,71 @@
+==================
+Attributed kernel with a nested comment and an indexed range
+==================
+import std;
+/* outer /* inner */ outer */
+[[stage(.Compute)]] fn kernel(s: Scene) with (t: std::Dispatch) {
+    let a = s.boxes[0..=3];
+}
+---
+
+(source_file
+  (module_declaration
+    (identifier))
+  (block_comment
+    (block_comment))
+  (attributes
+    (attribute
+      (identifier)
+      (parentheses
+        (identifier))))
+  (function_declaration
+    (identifier)
+    (parentheses
+      (identifier)
+      (identifier))
+    (keyword)
+    (parentheses
+      (identifier)
+      (identifier))
+    (block
+      (keyword)
+      (identifier)
+      (identifier)
+      (identifier)
+      (brackets
+        (number)
+        (operator)
+        (number)))))
+
+==================
+Named fields, a nested struct, and an unnamed spread
+==================
+struct Scene {
+    ...Base,
+    [[storage(0)]] boxes: [array; 2]Box,
+    thread: struct { id: u32 },
+}
+---
+
+(source_file
+  (aggregate_declaration
+    name: (identifier)
+    (block
+      (identifier)
+      (field_declaration
+        (attributes
+          (attribute
+            name: (identifier)
+            (parentheses
+              (number))))
+        name: (identifier)
+        (brackets
+          (identifier)
+          (number))
+        (identifier))
+      (field_declaration
+        name: (identifier)
+        (block
+          (field_declaration
+            name: (identifier)
+            (identifier)))))))

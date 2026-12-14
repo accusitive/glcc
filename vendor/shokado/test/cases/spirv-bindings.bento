@@ -1,0 +1,39 @@
+// Bindings of every kind, each numbered from 0, collapsed into the descriptor
+// sets of buffers, textures, and samplers.
+
+import std;
+
+[[layout(.Std140)]]
+struct Frame {
+	scale: f32,
+}
+
+struct Every {
+	[[constant(0)]] frame: Frame,
+	[[constant(1)]] tint: f32x4,
+	[[storage(0)]] values: [array; _]f32,
+	[[storage(1)]] totals: [array; _]f32,
+	[[texture(0)]] albedo: [sampled; 2]f32,
+	[[texture(1)]] normal: [texture; 2]f32,
+	[[image(0)]] canvas: [image; 2]f32,
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn every(cs: Every) with (t: std::Dispatch) {
+	let at = t.thread.id.xy;
+	let texel = cs.albedo[...at as i32x2] + cs.normal[...at as i32x2];
+	cs.values[t.thread.id.x] = cs.totals[t.thread.id.y] * cs.frame.scale;
+	cs.canvas[...at] = texel * cs.tint;
+}
+
+struct Joined {
+	[[storage(0)]] values: [array; _]f32,
+	[[texture(0)]] albedo: [texture; 2]f32,
+	[[sampler(0)]] nearest: sampler,
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn joined(cs: Joined) with (t: std::Dispatch) {
+	let albedo = [sampled; 2]f32 { cs.albedo, cs.nearest };
+	cs.values[t.thread.id.x] = albedo[...t.thread.id.xy as i32x2].x;
+}

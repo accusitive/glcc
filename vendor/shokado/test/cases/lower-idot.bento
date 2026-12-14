@@ -1,0 +1,20 @@
+// Integer dot products are native in SPIR-V 1.6 for Vulkan and lowered to a multiply and a sum of
+// the lanes for every other target.
+
+import std;
+
+[[opcode(148)]] fn idot(a: i32x3, b: i32x3) -> i32;
+[[opcode(148)]] fn udot(a: u32x4, b: u32x4) -> u32;
+
+struct Dots {
+	[[storage(0)]] signed:   [array; _]i32x3,
+	[[storage(1)]] unsigned: [array; _]u32x4,
+	[[storage(2)]] out:      [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn dots(cs: Dots) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let s = idot(cs.signed[i], cs.signed[i + 1]);
+	cs.out[i] = s as u32 + udot(cs.unsigned[i], cs.unsigned[i + 1]);
+}

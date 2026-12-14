@@ -1,0 +1,92 @@
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn counted(n: u32) -> u32 {
+	let sum: u32 = 0;
+	for let k: u32 = 0; k < n; k += 1 {
+		if k == 3 {
+			continue;
+		}
+		if k * k > 40 {
+			break;
+		}
+		sum += k;
+	}
+	return sum;
+}
+
+fn collatz(n: u32) -> u32 {
+	let x = n;
+	let steps: u32 = 0;
+	for x > 1 && steps < 50 {
+		x = x % 2 == 0 ? x / 2 : 3 * x + 1;
+		steps += 1;
+	}
+	return steps;
+}
+
+fn nested(n: u32) -> u32 {
+	let t: u32 = 0;
+	for let a: u32 = 0; a < n % 5; a += 1 {
+		for let b: u32 = 0; b < a; b += 1 {
+			if a + b == 3 {
+				continue;
+			}
+			t += a * b + 1;
+		}
+	}
+	return t;
+}
+
+fn search(n: u32) -> u32 {
+	let found: u32 = 99;
+	for let k: u32 = 0; k < 10; k += 1 {
+		if k == n {
+			found = k * 2;
+			break;
+		}
+	}
+	return found;
+}
+
+fn scaled(n: u32) -> u32 {
+	let s: u32 = 0;
+	for let k: u32 = 0; k * 3 + 1 < n * 2; k += 1 {
+		s += k + 1;
+	}
+	return s;
+}
+
+fn once(n: u32) -> u32 {
+	let r: u32 = 5;
+	for let k: u32 = 1; k < n; k += 1 {
+		r = k + n;
+		break;
+	}
+	return r;
+}
+
+[[stage(.Compute), workgroup_size(16)]]
+fn main(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let n = cs.values[i] as u32 % 16;
+	let kind = i / 16;
+	let r: u32 = 0;
+	if kind == 0 {
+		r = counted(n);
+	} else if kind == 1 {
+		r = collatz(n);
+	} else if kind == 2 {
+		r = nested(n);
+	} else if kind == 3 {
+		r = search(n);
+	} else if kind == 4 {
+		r = scaled(n);
+	} else {
+		r = once(n);
+	}
+	cs.values[i] = r as f32;
+}

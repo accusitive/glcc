@@ -1,0 +1,45 @@
+// Compile-time sizes and alignments in storage memory and element counts from the intrinsics of
+// std. Handles have the size of a handle stored for implicit bindless.
+
+import std;
+
+struct Light {
+	position: f32x3,
+	power: f32,
+	tint: f16x2,
+}
+
+struct Material {
+	albedo: [sampled; 2]f32,
+	normal: [texture; 2]f32,
+	scale: f32,
+}
+
+struct Data {
+	[[storage(0)]] values:  [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+}
+
+const SIZES = [array; 16]u32 {
+	std::size_of![f32x3](), std::align_of![f32x3](), std::size_of![Light](), std::align_of![Light](),
+	std::size_of![[array; 4]Light](), std::size_of![f32x3x3](), std::size_of![u8](),
+	std::align_of![f16x2](), std::size_of![[sampled; 2]f32](), std::align_of![[sampled; 2]f32](),
+	std::size_of![[texture; 6]f32](), std::size_of![[image; 2]u32](), std::size_of![sampler](),
+	std::align_of![sampler](), std::size_of![Material](), std::align_of![Material](),
+};
+
+fn stride[T: Any](i: u32) -> u32 {
+	const size = std::size_of![T]();
+	return i * size + std::align_of![[array; 2]T]() + std::count_of![T]();
+}
+
+[[stage(.Compute), workgroup_size(32)]]
+fn layouts(cs: Data) with (t: std::Dispatch) {
+	let scratch: [array; std::size_of![u64]()]f32;
+	let i = t.thread.id.x;
+	let row = std::size_of![[array; 4]u32]();
+	scratch[7] = SIZES[i % row] as f32;
+	let light = stride![Light](i - row);
+	let vector = stride![f32x3](i - row);
+	cs.results[i] = i < row ? scratch[7] : (i % 2 == 0 ? light : vector) as f32;
+}

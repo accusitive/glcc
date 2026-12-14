@@ -1,0 +1,25 @@
+// Splatting vector-by-scalar ops must not rewrite to a unary op (fneg, ineg, bnot, fcanonicalize)
+// with a scalar operand and a vector result.
+
+import std;
+
+struct Data {
+	[[storage(0)]] fs: [array; _]f32x2,
+	[[storage(1)]] is: [array; _]i32x2,
+	[[storage(2)]] us: [array; _]u32x2,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(d: Data) {
+	let s = d.fs[0].x;
+	let i = d.is[0].x;
+	let u = d.us[0].x;
+	d.fs[1] = f32x2 { -1.0, -1.0 } * s;
+	d.fs[2] = s * f32x2 { -1.0, -1.0 };
+	d.fs[3] = s / f32x2 { -1.0, -1.0 };
+	d.fs[4] = f32x2 { -0.0, -0.0 } + s;
+	d.fs[5] = std::normalize(f32x2 { -1.0, -1.0 });
+	d.is[1] = i32x2 { -1, -1 } * i;
+	d.is[2] = i32x2 { 0, 0 } - i;
+	d.us[1] = u32x2 { 0xffffffff, 0xffffffff } ^ u;
+}

@@ -1,0 +1,17 @@
+// Constant shift amounts and divisors made with '&', '|', and '^' from negative values are checked
+// at the value they compute. Values that may be negative are bounded by a positive constant they are
+// masked with.
+
+fn masked(x: i32) -> i32 { return x << ((-1 as i32) & 31); }
+fn divided(x: i32) -> i32 { return x / ((-1 as i32) & 3) + x / ((-1 as i32) | 0); }
+fn flipped(x: i32) -> i32 { return x >> ((-32 as i32) ^ -1); }
+fn wider(x: i32) -> i32 { return x << ((-1 as i32) & 63); } // error: the shift amount must be in 0..<32
+fn emptied(x: i32) -> i32 { return x % ((-1 as i32) & 0); } // error: this expression permits a division or remainder by zero
+
+fn stepped(x: i32) -> i32 {
+	let s = x;
+	const for let k: u32 = 0; k < 3; k += 1 {
+		s += 5 / (((k as i32) & 1073741823) | 1);
+	}
+	return s;
+}

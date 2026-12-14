@@ -1,0 +1,57 @@
+// Bools of 8, 16, and 32 bits through storage, a struct, logic, conversions, conditions, and
+// generics bounded by Boolean. The result of lane i is a sum of weights for the facts true of i %
+// 8.
+
+import std;
+
+[[layout(.Std430)]]
+struct Flags {
+	a: b8,
+	b: b16,
+	c: b32,
+	d: b8,
+}
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+	[[storage(2)]] bytes: [array; _]b8,
+	[[storage(3)]] shorts: [array; _]b16,
+	[[storage(4)]] flags: [array; _]Flags,
+}
+
+fn either[T: Boolean](a: T, b: T) -> T {
+	return a || b;
+}
+
+fn flip[T: Boolean](a: T) -> T {
+	return !a;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn bools(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let x = i % 8;
+	let odd = (x % 2 == 1) as b8;
+	let big = (x >= 4) as b16;
+	cs.bytes[i] = odd;
+	cs.shorts[i] = big;
+	cs.flags[i] = Flags { odd && true, flip(big), either(x == 3, x == 6), !odd };
+	let back = cs.bytes[i];
+	let wide = cs.shorts[i];
+	let flags = cs.flags[i];
+	let both = back && wide as b8;
+	let some = either(back as b16, wide);
+	let sum: f32 = 0.0;
+	if (both) {
+		sum += 1.0;
+	}
+	if (some) {
+		sum += 2.0;
+	}
+	sum += flags.a ? 4.0 : 0.0;
+	sum += flags.b ? 8.0 : 0.0;
+	sum += flags.c ? 16.0 : 0.0;
+	sum += flags.d == false ? 0.0 : 32.0;
+	sum += (wide as f32) * 64.0;
+	cs.values[i] = sum;
+}

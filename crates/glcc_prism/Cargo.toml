@@ -3,10 +3,14 @@ name = "glcc_prism"
 version = "0.1.0"
 edition = "2024"
 
-# The prism shader language backend: builds PrismIR (the shared
-# DX9-class shader IR) from glcc_mir and lowers it to SPIR-V, RSX
-# (PS3), and Xenos (Xbox 360) program text. No Cranelift, no glasm,
-# no object output: shaders are not linked.
+# The prism shader language backend: lowers the optimized MIR of a
+# prism shader to shokado IR (vendor/shokado, compiled by build.rs
+# through native/shokado_shim.c) and renders shokado's own output
+# forms: IR text (.sll), the bytecode image (.sbc), and SPIR-V via
+# shokado's SPIR-V generator.
+
+[build-dependencies]
+cc = "1"
 
 [dev-dependencies]
 glcc_lower_mir = { path = "../glcc_lower_mir" }

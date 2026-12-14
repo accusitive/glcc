@@ -1,0 +1,32 @@
+// Feature fields read alone in inlined functions are narrowed into loads through accesses and are
+// still compile-time values for 'const if'.
+
+enum Mode { Low, Mid, High }
+
+feature F {
+	On:    b32,
+	Level: Mode,
+}
+
+fn pick(x: f32) -> f32 {
+	const if F.On {
+		return x * 2.0;
+	}
+	return x;
+}
+
+fn level(x: f32) -> f32 {
+	const if F.Level == .High {
+		return x + 1.0;
+	}
+	return x;
+}
+
+struct Out {
+	[[storage(0)]] out: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Out) {
+	cs.out[0] = pick(cs.out[1]) + level(cs.out[2]);
+}

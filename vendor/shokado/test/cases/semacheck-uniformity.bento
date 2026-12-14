@@ -1,0 +1,63 @@
+// Uniformity qualifiers checked against what each operation needs, through calls at any depth.
+// Operations over the active lanes are allowed anywhere. Reading a chosen lane requires simdgroup
+// uniformity. Barriers require the uniformity of the execution scope given to them.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn voted(x: f32) -> b32 {
+	return std::simdgroup_any(x > 2.0);
+}
+
+fn swapped(x: f32) -> f32 {
+	return std::simdgroup_shuffle(x, 3);
+}
+
+fn read(x: f32, lane: u32) -> f32 {
+	return x + x @ (lane ^ 1);
+}
+
+fn misread(m: f32x2x2, v: f32x2, lane: u32) -> f32x2 {
+	let a = m @ lane; // error: '@' cannot be used on 'f32x2x2'
+	let b = v @ 1.5; // error: expected 'u32' but found a float literal
+	let c = v @ v; // error: expected 'u32' but found 'f32x2'
+	return v @ lane;
+}
+
+fn synced() {
+	std::barrier(.Workgroup, .Workgroup, std::WORKGROUP_MEMORY | std::ACQUIRE_RELEASE);
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn run(cs: Data) with (t: std::Dispatch) {
+	let x = cs.values[t.thread.id.x];
+	let y = 0.0;
+	thread if x > 1.0 {
+		y += std::simdgroup_add(x, .Reduce);
+		y += voted(x) ? 1.0 : 0.0;
+		y += std::simdgroup_broadcast_first(x);
+		y += std::simdgroup_shuffle(x, 3); // error: 'std::simdgroup_shuffle' cannot be called where threads diverge // note: 'std::simdgroup_shuffle' needs at least simdgroup uniformity
+		y += swapped(x); // error: 'swapped' cannot be called where threads diverge // note: 'swapped' needs at least simdgroup uniformity
+		y += x @ 3; // error: '@' cannot be used where threads diverge // note: '@' needs at least simdgroup uniformity
+		y @= 1; // error: '@=' cannot be used where threads diverge // note: '@=' needs at least simdgroup uniformity
+		y += read(x, 0); // error: 'read' cannot be called where threads diverge // note: 'read' needs at least simdgroup uniformity
+	}
+	if x > 2.0 {
+		y += swapped(x);
+		std::barrier(.Workgroup, .Workgroup, std::WORKGROUP_MEMORY | std::ACQUIRE_RELEASE); // error: 'std::barrier' cannot be called where simdgroups diverge // note: 'std::barrier' needs at least workgroup uniformity
+		synced(); // error: 'synced' cannot be called where simdgroups diverge // note: 'synced' needs at least workgroup uniformity
+	}
+	workgroup if x > 3.0 {
+		synced();
+	}
+	for let i: u32 = 0; i < 2; i += 1 {
+		synced(); // error: 'synced' cannot be called where simdgroups diverge // note: 'synced' needs at least workgroup uniformity
+	}
+	workgroup for let i: u32 = 0; i < 2; i += 1 {
+		synced();
+	}
+	cs.values[0] = y;
+}

@@ -1,0 +1,114 @@
+// 64-bit bit scans, bit counts, bit reversals, extended arithmetic, and trinary min/max/med, plus
+// 8- and 16-bit bit scans and extended arithmetic. Validated across GLSL, SPIR-V, DXIL, and AIR.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(24)]]
+fn wide(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let k = cs.values[1] as u64; // 1 on default test input
+	let zero: u64 = 0;
+	let one: u64 = k;
+	let hi1: u64 = k << 32;
+	let top: u64 = k << 63;
+	let ones: u64 = zero - one;
+	let mix: u64 = 0x123456789abcdef0 * k;
+	let szero: i64 = 0;
+	let sneg1: i64 = -1 * (k as i64);
+	let sneg2: i64 = -2 * (k as i64);
+	let smin: i64 = (k << 63) as i64;
+	let smax: i64 = (ones >> 1) as i64;
+
+	let (s0, c0) = std::add_carry(ones, one);
+	let (s1, c1) = std::add_carry(hi1, hi1);
+	let (d0, b0) = std::sub_borrow(zero, one);
+	let (d1, b1) = std::sub_borrow(hi1, one);
+	let (ulo0, uhi0) = std::mul_extended(ones, ones);
+	let (ulo1, uhi1) = std::mul_extended(hi1 | 3, hi1 | 5);
+	let (slo0, shi0) = std::mul_extended(smin, smin);
+	let (slo1, shi1) = std::mul_extended(sneg1, 5 as i64 * (k as i64));
+	let (slo2, shi2) = std::mul_extended(sneg2, sneg2);
+
+	let results = [array; 24]i32 {
+		std::find_lsb(zero) as i32,
+		std::find_lsb(one) as i32,
+		std::find_lsb(hi1) as i32,
+		std::find_lsb(top) as i32,
+		std::find_msb(zero) as i32,
+		std::find_msb(one) as i32,
+		std::find_msb(hi1) as i32,
+		std::find_msb(top) as i32,
+		std::find_msb(szero) as i32,
+		std::find_msb(sneg1) as i32,
+		std::find_msb(sneg2) as i32,
+		std::find_msb(smin) as i32,
+		std::leading_zeros(zero) as i32 + std::leading_zeros(hi1) as i32 * 100 + std::leading_zeros(top) as i32 * 10000,
+		std::trailing_zeros(zero) as i32 + std::trailing_zeros(hi1) as i32 * 100 + std::trailing_zeros(top) as i32 * 10000,
+		std::bit_count(zero) as i32 + std::bit_count(mix) as i32 * 100 + std::bit_count(ones) as i32 * 10000,
+		(std::bitfield_reverse(one) == top) as i32 + (std::bitfield_reverse(top) == one) as i32 * 2 + (std::bitfield_reverse(hi1) == (k << 31)) as i32 * 4 + (std::bitfield_reverse(mix) == 0x0f7b3d591e6a2c48) as i32 * 8,
+		(s0 == 0) as i32 + (c0 as i32) * 2 + (s1 == (k << 33)) as i32 * 4 + (c1 as i32) * 8,
+		(d0 == ones) as i32 + (b0 as i32) * 2 + (d1 == 0xffffffff) as i32 * 4 + (b1 as i32) * 8,
+		(ulo0 == 1) as i32 + (uhi0 == ones - 1) as i32 * 2,
+		(ulo1 == ((8 as u64) << 32 | 15)) as i32 + (uhi1 == 1) as i32 * 2,
+		(slo0 == 0) as i32 + (shi0 == (1 as i64 << 62)) as i32 * 2,
+		(slo1 == -5) as i32 + (shi1 == -1) as i32 * 2 + (slo2 == 4) as i32 * 4 + (shi2 == 0) as i32 * 8,
+		(std::min3(smin, szero, smax) == smin) as i32 + (std::max3(smin, szero, smax) == smax) as i32 * 2 + (std::median3(smin, szero, smax) == szero) as i32 * 4,
+		(std::min3(zero, hi1, ones) == zero) as i32 + (std::max3(zero, hi1, ones) == ones) as i32 * 2 + (std::median3(zero, hi1, ones) == hi1) as i32 * 4,
+	};
+	cs.values[i] = results[i] as f32;
+}
+
+[[stage(.Compute), workgroup_size(16)]]
+fn narrow(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let k = cs.values[1] as u32;
+	let u8_0 = 0 as u8;
+	let u8_max = (0xff * k) as u8;
+	let i8_min = (0x80 * k) as u8 as i8;
+	let i8_neg2 = (-2 * (k as i32)) as i8;
+	let u16_0 = 0 as u16;
+	let u16_max = (0xffff * k) as u16;
+	let i16_min = (0x8000 * k) as u16 as i16;
+	let i16_neg2 = (-2 * (k as i32)) as i16;
+
+	let (a8s, a8c) = std::add_carry(u8_max, 1 as u8);
+	let (s8d, s8b) = std::sub_borrow(u8_0, 1 as u8);
+	let (u8lo, u8hi) = std::mul_extended(u8_max, u8_max);
+	let (i8lo, i8hi) = std::mul_extended(i8_min, i8_min);
+	let (a16s, a16c) = std::add_carry(u16_max, 1 as u16);
+	let (s16d, s16b) = std::sub_borrow(u16_0, 1 as u16);
+	let (u16lo, u16hi) = std::mul_extended(u16_max, u16_max);
+	let (i16lo, i16hi) = std::mul_extended(i16_min, i16_min);
+
+	let results = [array; 16]i32 {
+		std::find_lsb(u8_0) as i8 as i32,
+		std::find_lsb(i8_min) as i32,
+		std::find_msb(u8_0) as i8 as i32,
+		std::find_msb(u8_max) as i32,
+		std::find_msb(i8_min) as i32,
+		std::find_msb(i8_neg2) as i32,
+		std::find_lsb(u16_0) as i16 as i32,
+		std::find_lsb(i16_min) as i32,
+		std::find_msb(u16_0) as i16 as i32,
+		std::find_msb(u16_max) as i32,
+		std::find_msb(i16_min) as i32,
+		std::find_msb(i16_neg2) as i32,
+		a8s as i32 + (a8c as i32) * 10 + (s8d as i32) * 100 + (s8b as i32) * 100000,
+		u8lo as i32 + (u8hi as i32) * 100 + (i8lo as i32) * 100000 + (i8hi as i32) * 100000,
+		a16s as i32 + (a16c as i32) * 10 + (s16d as i32) * 100,
+		u16lo as i32 + (u16hi as i32) * 10 + (i16lo as i32) + (i16hi as i32) + (s16b as i32),
+	};
+	cs.values[i] = results[i] as f32;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn negate(cs: Data) {
+	let x = cs.values[0];
+	[[math(.Reassoc)]] {
+		cs.values[1] = -(-(x * 5.0));
+	}
+}

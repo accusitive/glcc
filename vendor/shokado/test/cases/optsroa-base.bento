@@ -1,0 +1,15 @@
+module sroabase;
+
+struct P { a: f32, b: f32, }
+struct Q { p: P, c: f32, }
+
+export fn modify(p: P, x: f32) -> f32 {
+	let q = p;
+	q.b = x;
+	return p.b + q.b * 10.0;
+}
+
+export fn nest(p: P, x: f32) -> f32 {
+	let q = Q { p, x };
+	return q.p.b + p.a;
+}

@@ -1,0 +1,36 @@
+// The workgroup memory declared in an entry point and in the functions called from it must fit the
+// workgroup limit of the entry point. Each declaration is counted once however many times the
+// function it is declared in is called.
+
+import std;
+
+struct Data {
+	[[storage(0)]] out: [array; _]u32,
+}
+
+fn shared(i: u32) -> u32 with (group: std::WorkGroup) {
+	let table: workgroup [array; 1024]u32;
+	table[i] = i;
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	return table[(i + 1) % 64];
+}
+
+fn twice(i: u32) -> u32 with (group: std::WorkGroup) {
+	return shared(i) + shared(i + 1);
+}
+
+[[stage(.Compute), workgroup_size(64), workgroup_limit(4096)]]
+fn fits(cs: Data) with (group: std::WorkGroup) {
+	cs.out[group.thread.index] = twice(group.thread.index);
+}
+
+[[stage(.Compute), workgroup_size(64), workgroup_limit(4100)]] // error: workgroup memory used by 'over' is 4104 bytes and larger than the limit of 4100
+fn over(cs: Data) with (group: std::WorkGroup) {
+	let more: workgroup [array; 2]u32;
+	more[0] = 1;
+	cs.out[group.thread.index] = twice(group.thread.index) + more[0];
+}
+
+[[stage(.Fragment), workgroup_limit(16)]] // error: 'workgroup_limit' is only allowed on a '.Compute' entry point
+fn paint() {
+}

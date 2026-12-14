@@ -1,0 +1,23 @@
+module nan;
+import std;
+
+[[opcode(206)]] fn widen(x: u32) -> f32;
+[[opcode(206)]] fn bits(x: f32) -> u32;
+
+export fn strict(x: f32) -> f32x4 {
+	let n = widen(2143289344);
+	return f32x4 { std::floor(n), std::sqrt(-4.0), 1.0 % 0.0, n + x };
+}
+
+export fn loose(x: f32) -> f32x4 {
+	[[math(.NoNaNs)]] {
+		let n = widen(2143289344);
+		return f32x4 { std::floor(n), std::sqrt(-4.0), 1.0 % 0.0, n + 2.0 };
+	}
+}
+
+export fn cast() -> u32 {
+	[[math(.NoNaNs)]] {
+		return bits(widen(2143289344)) + (widen(2143289344) as u32);
+	}
+}

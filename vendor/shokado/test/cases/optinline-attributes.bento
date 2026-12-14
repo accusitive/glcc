@@ -1,0 +1,42 @@
+// Fast-math flags on blocks and functions, and inlining forced on or off.
+
+fn sum(a: f32, b: f32, c: f32) -> f32 {
+	let x = a + b;
+	[[math(.Reassoc, .NoNaNs)]] {
+		let y = x + c;
+		x = y * 2.0;
+	}
+	{
+		x = x + 1.0;
+	}
+	return x;
+}
+
+[[math(.Contract)]]
+fn fused(a: f32, b: f32) -> f32 {
+	return a * b + a;
+}
+
+[[inline(false)]]
+fn kept(a: f32) -> f32 {
+	return a * 3.0;
+}
+
+[[inline(true)]]
+fn forced(a: f32) -> f32 {
+	return kept(a) + 1.0;
+}
+
+struct Surface {
+	[[location(0)]] v: f32,
+}
+
+struct Shaded {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn main(fs: Surface) -> Shaded {
+	let r = sum(fs.v, 1.0, 2.0) + fused(fs.v, 2.0) + forced(fs.v);
+	return { f32x4 { r, r, r, 1.0 } };
+}

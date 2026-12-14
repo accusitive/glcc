@@ -2,61 +2,64 @@
 //! samplers — built from the validated [`Sema`](glcc_frontend::sema::Sema).
 //!
 //! Entry points take and return interface structs whose leaves carry
-//! `[[prism::semantic(NAME)]]`; inputs flatten to one `v`-register per
-//! leaf and outputs to one `o`-slot per leaf, both in declaration
-//! order. Uniforms get two layout tables computed from one leaf walk:
-//! c-register packing for the ISA targets (a vector leaf takes a
-//! whole c-register, scalars pack four per register, declaration order
-//! decides, one global cursor across all uniforms) and std140 offsets
-//! for SPIR-V's UBO form. Samplers get binding slots in declaration
-//! order.
+//! `[[prism::semantic(NAME)]]`; inputs flatten to one leaf per
+//! semantic in declaration order and outputs likewise. Semantics map
+//! to shokado bindings ([`leaf_input_binding`] /
+//! [`leaf_output_binding`]): vertex inputs are attributes numbered in
+//! declaration order, varyings are locations from the shared
+//! semantic table, `POSITION` outputs are the position builtin,
+//! fragment `COLORn` outputs are color bindings, and a fragment
+//! `POSITION` input is the frag-coord context parameter.
+//!
+//! Uniforms and samplers are file-scope globals by name; their
+//! shokado types come from the prepared MIR globals at lowering
+//! time (shokado owns std140 layout for constant bindings).
+//! Samplers get binding slots in declaration order.
 
 use std::format;
 use std::string::{String, ToString};
-use std::vec;
+use std::vec::Vec;
 
 use glcc_frontend::lexer::Interner;
-use glcc_frontend::parse::{ArrayBound, PrismStage, Ty};
-use glcc_frontend::sema::{BindingKind, Sema, StructId};
+use glcc_frontend::parse::{PrismStage, Ty};
+use glcc_frontend::sema::{BindingKind, DeclId, Sema, StructId};
 
-use crate::ir::{RegTy, Scalar, Stage};
+use crate::sys::Binding;
 
-/// One flattened interface leaf: a scalar or vector with its hardware
-/// binding. Inputs occupy one `v`-register each (the index in
-/// [`Interface::inputs`]); outputs are written by [`crate::ir::Stmt::Exit`]
-/// in [`Interface::outputs`] order.
+/// One scalar kind an interface leaf can carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scalar {
+    F32,
+    Int { bits: u8 },
+}
+
+impl Scalar {
+    pub fn i32() -> Scalar {
+        Scalar::Int { bits: 32 }
+    }
+}
+
+/// Leaf register type: scalar or 2/3/4-lane vector.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegTy {
+    Scalar(Scalar),
+    Vector { elem: Scalar, lanes: u8 },
+}
+
+/// One flattened interface leaf.
 #[derive(Debug, Clone)]
 pub struct InterfaceLeaf {
     pub semantic: String,
     pub ty: RegTy,
+    /// Fragment `POSITION` inputs ride the frag-coord context
+    /// parameter instead of a regular signature parameter.
+    pub context: bool,
 }
 
-/// A host-set uniform object with its two layout tables. `creg` is
-/// the first c-register the object occupies; leaves carry each
-/// readable piece's member path, register type, absolute c-register,
-/// and first lane; std140 offsets are relative to the object's own
-/// base (each uniform is its own UBO for SPIR-V).
+/// A host-set uniform object (a file-scope `[[prism::uniform]]`).
 #[derive(Debug, Clone)]
 pub struct UniformVar {
     pub name: String,
-    pub creg: u8,
-    pub leaves: Vec<UniformLeaf>,
-    pub std140_size: u32,
-}
-
-/// One readable piece of a uniform object.
-#[derive(Debug, Clone)]
-pub struct UniformLeaf {
-    /// Member indices (and array element indices) from the object root.
-    pub path: Vec<u32>,
-    pub ty: RegTy,
-    /// Absolute c-register.
-    pub creg: u8,
-    /// First lane of the register the leaf occupies (scalars pack
-    /// four per register).
-    pub lane: u8,
-    /// std140 byte offset within the object.
-    pub std140_offset: u32,
 }
 
 /// A host-bound combined texture+sampler.
@@ -76,44 +79,41 @@ pub struct Interface {
     pub samplers: Vec<SamplerVar>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Vertex,
+    Fragment,
+}
+
+impl Stage {
+    pub fn shokado_name(self) -> &'static str {
+        match self {
+            Stage::Vertex => "Vertex",
+            Stage::Fragment => "Fragment",
+        }
+    }
+}
+
 impl Interface {
-    /// The uniform object a MIR global name refers to, if any.
     pub fn uniform_by_name(&self, name: &str) -> Option<u32> {
         self.uniforms.iter().position(|u| u.name == name).map(|i| i as u32)
     }
 
-    /// The sampler a MIR global name refers to, if any.
     pub fn sampler_by_name(&self, name: &str) -> Option<u32> {
         self.samplers.iter().position(|s| s.name == name).map(|i| i as u32)
-    }
-
-    /// The uniform leaf at `path` within uniform `object`, for mapping
-    /// field reads.
-    pub fn uniform_leaf(&self, object: u32, path: &[u32]) -> Option<&UniformLeaf> {
-        let uniform = &self.uniforms[object as usize];
-        uniform.leaves.iter().find(|leaf| leaf.path == path)
-    }
-
-    /// The c-register a uniform leaf reads (its own, or the object's
-    /// base plus the leaf offset — leaves store absolute registers, so
-    /// the leaf's own).
-    pub fn uniform_creg(&self, object: u32, path: &[u32]) -> Option<(u8, u8)> {
-        let leaf = self.uniform_leaf(object, path)?;
-        Some((leaf.creg, leaf.lane))
     }
 }
 
 /// Build the interface of the (single) entry point of a validated
-/// prism translation unit. The checker guarantees: at least one
-/// defined entry point with external linkage, interface structs whose
-/// leaves all carry semantics, no pointers, and file-scope samplers.
+/// prism translation unit.
 pub fn build(sema: &Sema, interner: &Interner) -> Result<Interface, String> {
     let (name, stage, param_tys, ret_ty) = find_entry(sema, interner)?;
+    let stage = match stage {
+        PrismStage::Vertex => Stage::Vertex,
+        PrismStage::Fragment => Stage::Fragment,
+    };
     let mut interface = Interface {
-        stage: match stage {
-            PrismStage::Vertex => Stage::Vertex,
-            PrismStage::Fragment => Stage::Fragment,
-        },
+        stage,
         entry: name,
         inputs: Vec::new(),
         outputs: Vec::new(),
@@ -124,8 +124,15 @@ pub fn build(sema: &Sema, interner: &Interner) -> Result<Interface, String> {
         flatten_interface(sema, interner, param, &mut interface.inputs)?;
     }
     flatten_interface(sema, interner, &ret_ty, &mut interface.outputs)?;
+    for leaf in &mut interface.inputs {
+        leaf.context = stage == Stage::Fragment && is_position_semantic(&leaf.semantic);
+        if leaf.context
+            && !matches!(leaf.ty, RegTy::Vector { elem: Scalar::F32, lanes: 4 })
+        {
+            return Err("prism: fragment input POSITION must be a float4".to_string());
+        }
+    }
     collect_resources(sema, interner, &mut interface)?;
-    pack_uniform_cregs(&mut interface.uniforms);
     Ok(interface)
 }
 
@@ -165,10 +172,6 @@ fn name_of(sema: &Sema, interner: &Interner, decl: u32) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-/// Flatten an interface struct into its semantic leaves. `void` (a
-/// no-input parameter list or a bare `return`) contributes nothing;
-/// anything else must be an interface struct — the checker enforced
-/// this, so a violation here is a bug, not a diagnostic.
 fn flatten_interface(sema: &Sema, interner: &Interner, ty: &Ty, out: &mut Vec<InterfaceLeaf>) -> Result<(), String> {
     match ty.unqualified() {
         Ty::Void => Ok(()),
@@ -191,6 +194,7 @@ fn flatten_struct(sema: &Sema, interner: &Interner, id: StructId, out: &mut Vec<
                 out.push(InterfaceLeaf {
                     semantic,
                     ty: interface_reg_ty(&member.ty)?,
+                    context: false,
                 });
             }
         }
@@ -198,8 +202,6 @@ fn flatten_struct(sema: &Sema, interner: &Interner, id: StructId, out: &mut Vec<
     Ok(())
 }
 
-/// Register type of an interface leaf (scalar or 2/3/4-lane vector of
-/// float or ≤32-bit integer).
 fn interface_reg_ty(ty: &Ty) -> Result<RegTy, String> {
     if let Ty::Vector { elem, len } = ty.unqualified() {
         if *len < 2 || *len > 4 {
@@ -213,7 +215,6 @@ fn interface_reg_ty(ty: &Ty) -> Result<RegTy, String> {
     Ok(RegTy::Scalar(leaf_scalar(ty)?))
 }
 
-/// Scalar kind of an interface leaf.
 fn leaf_scalar(ty: &Ty) -> Result<Scalar, String> {
     Ok(match ty.unqualified() {
         Ty::Float => Scalar::F32,
@@ -227,42 +228,20 @@ fn leaf_scalar(ty: &Ty) -> Result<Scalar, String> {
     })
 }
 
-/// File-scope objects: uniforms (`[[prism::uniform]]`) and samplers
-/// (`sampler2D`), in declaration order.
 fn collect_resources(sema: &Sema, interner: &Interner, interface: &mut Interface) -> Result<(), String> {
     for (index, binding) in sema.decls.iter().enumerate() {
-        let attrs = match sema.prism_attrs.get(&glcc_frontend::sema::DeclId(index as u32)) {
+        let attrs = match sema.prism_attrs.get(&DeclId(index as u32)) {
             Some(attrs) => *attrs,
             None => continue,
         };
-        let _id = index;
-        if attrs.stage.is_some() {
-            continue;
-        }
-        if !attrs.uniform {
+        if attrs.stage.is_some() || !attrs.uniform {
             continue;
         }
         if binding.kind != BindingKind::Var {
             return Err("[[prism::uniform]] must mark a file-scope object".to_string());
         }
-        let name = name_of(sema, interner, index as u32);
-        let ty = binding.ty.unqualified().clone();
-        let mut leaves = Vec::new();
-        let mut std140_offset = 0u32;
-        collect_uniform_leaves(sema, &ty, &mut Vec::new(), &mut std140_offset, &mut leaves)?;
-        if leaves.is_empty() {
-            return Err(format!("uniform '{name}' has no readable leaves"));
-        }
-        interface.uniforms.push(UniformVar {
-            name,
-            creg: 0,
-            std140_size: round16(std140_offset),
-            leaves,
-        });
+        interface.uniforms.push(UniformVar { name: name_of(sema, interner, index as u32) });
     }
-    // Samplers live only at file scope (the checker rejects block
-    // scopes), where a bare declaration is a tentative definition;
-    // sampler-typed parameters of prototypes have neither flag.
     for decl in sema.decls.iter() {
         if decl.kind != BindingKind::Var || !(decl.tentative || decl.defined) {
             continue;
@@ -279,122 +258,90 @@ fn collect_resources(sema: &Sema, interner: &Interner, interface: &mut Interface
     Ok(())
 }
 
-/// Flatten a uniform object into readable leaves (scalars, vectors)
-/// with member paths and std140 offsets, advancing `offset` past the
-/// whole object. c-register packing happens afterwards over the flat
-/// leaf list.
-fn collect_uniform_leaves(sema: &Sema, ty: &Ty, path: &mut Vec<u32>, offset: &mut u32, out: &mut Vec<UniformLeaf>) -> Result<(), String> {
-    match ty.unqualified() {
-        Ty::Struct(id) => {
-            let def = &sema.structs[id.0 as usize];
-            for (index, member) in def.members.iter().enumerate() {
-                *offset = (*offset).next_multiple_of(16);
-                path.push(index as u32);
-                collect_uniform_leaves(sema, &member.ty, path, offset, out)?;
-                path.pop();
-            }
-            *offset = round16(*offset);
-            Ok(())
-        }
-        Ty::Array { elem, bound, .. } => {
-            let len = match bound {
-                Some(ArrayBound::Fixed(n)) => *n,
-                _ => return Err("uniform arrays need a constant bound".to_string()),
-            };
-            let stride = round16(std140_size(elem));
-            for index in 0..len {
-                path.push(index as u32);
-                let saved = *offset;
-                collect_uniform_leaves(sema, elem, path, offset, out)?;
-                *offset = saved + stride;
-                path.pop();
-            }
-            Ok(())
-        }
-        ty => {
-            *offset = (*offset).next_multiple_of(std140_align(ty));
-            out.push(UniformLeaf {
-                path: path.clone(),
-                ty: interface_reg_ty(ty)?,
-                creg: 0,
-                lane: 0,
-                std140_offset: *offset,
-            });
-            *offset += std140_size(ty);
-            Ok(())
-        }
-    }
+/// Split a semantic into its upper-cased name and trailing number
+/// (`TEXCOORD12` → `("TEXCOORD", 12)`).
+pub fn parse_semantic(semantic: &str) -> (String, u32) {
+    let trimmed = semantic.trim();
+    let split = trimmed.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let (name, digits) = trimmed.split_at(split);
+    (name.to_ascii_uppercase(), digits.parse().unwrap_or(0))
 }
 
-/// std140 alignment of a leaf type.
-fn std140_align(ty: &Ty) -> u32 {
-    match ty.unqualified() {
-        Ty::Vector { elem, len } => match (**elem).unqualified() {
-            Ty::Float | Ty::Bool | Ty::Int | Ty::UnsignedInt if *len == 2 => 8,
-            _ => 16,
-        },
-        _ => 4,
-    }
+pub fn is_position_semantic(semantic: &str) -> bool {
+    matches!(parse_semantic(semantic).0.as_str(), "POSITION" | "VPOS" | "SV_POSITION")
 }
 
-/// Assign absolute c-registers to every uniform leaf, one global
-/// cursor in declaration order: a vector leaf takes a whole register,
-/// scalars pack four per register.
-fn pack_uniform_cregs(uniforms: &mut [UniformVar]) {
-    let mut next_reg = 0u8;
-    let mut scalar_reg = 0u8;
-    let mut scalar_slot = 4u8;
-    for uniform in uniforms.iter_mut() {
-        let mut first_reg = None;
-        for leaf in &mut uniform.leaves {
-            let (reg, lane) = if leaf.ty.lanes() > 1 {
-                let reg = next_reg;
-                next_reg += 1;
-                scalar_slot = 4;
-                (reg, 0)
-            } else {
-                if scalar_slot == 4 {
-                    scalar_reg = next_reg;
-                    next_reg += 1;
-                    scalar_slot = 0;
+fn varying_location(semantic: &str) -> Result<u32, String> {
+    let (name, index) = parse_semantic(semantic);
+    let location = match name.as_str() {
+        "TEXCOORD" if index < 8 => index,
+        "COLOR" if index < 8 => 8 + index,
+        "NORMAL" => 16,
+        "TANGENT" => 17,
+        "BINORMAL" => 18,
+        "BLENDWEIGHT" => 19,
+        "BLENDINDICES" => 20,
+        "PSIZE" => 21,
+        "FOG" => 22,
+        "DEPTH" => 23,
+        _ => {
+            return Err(format!(
+                "prism: unsupported varying semantic '{semantic}' (known: TEXCOORDn, COLORn, NORMAL, TANGENT, BINORMAL, BLENDWEIGHT, BLENDINDICES, PSIZE, FOG, DEPTH)"
+            ));
+        }
+    };
+    Ok(location)
+}
+
+/// Shokado binding of one regular (non-context) input leaf.
+pub fn leaf_input_binding(stage: Stage, index: u32, leaf: &InterfaceLeaf) -> Result<Binding, String> {
+    Ok(match stage {
+        // Vertex attributes are laid out by declaration order: the
+        // host's input layout is order-based, as in HLSL.
+        Stage::Vertex => Binding::kind("attribute", index),
+        Stage::Fragment => Binding::kind("location", varying_location(&leaf.semantic)?).flat_if_int(leaf),
+    })
+}
+
+/// Shokado binding of one output leaf.
+pub fn leaf_output_binding(stage: Stage, leaf: &InterfaceLeaf) -> Result<Binding, String> {
+    let (name, index) = parse_semantic(&leaf.semantic);
+    Ok(match stage {
+        Stage::Vertex => match name.as_str() {
+            "POSITION" | "SV_POSITION" => {
+                if !matches!(leaf.ty, RegTy::Vector { elem: Scalar::F32, lanes: 4 }) {
+                    return Err("prism: vertex output POSITION must be a float4".to_string());
                 }
-                let slot = scalar_slot;
-                scalar_slot += 1;
-                (scalar_reg, slot)
-            };
-            first_reg.get_or_insert(reg);
-            leaf.creg = reg;
-            leaf.lane = lane;
-        }
-        uniform.creg = first_reg.unwrap_or(0);
-    }
-}
-
-/// std140 size/alignment of a type (GLSL rules: vec3 aligns to 16 and
-/// strides 16 in arrays, arrays round their element stride to 16,
-/// structs align to 16 and round their size).
-pub fn std140_size(ty: &Ty) -> u32 {
-    match ty.unqualified() {
-        Ty::Vector { elem, len } => match (**elem).unqualified() {
-            Ty::Float | Ty::Bool | Ty::Int | Ty::UnsignedInt => match len {
-                2 => 8,
-                3 => 12,
-                _ => 16,
-            },
-            _ => 16,
+                Binding::builtin("position")
+            }
+            _ => Binding::kind("location", varying_location(&leaf.semantic)?).flat_if_int(leaf),
         },
-        Ty::Array { elem, bound, .. } => {
-            let stride = round16(std140_size(elem));
-            let count = match bound {
-                Some(ArrayBound::Fixed(n)) => *n,
-                _ => 1,
-            };
-            stride * count.max(1) as u32
-        }
-        _ => 4,
-    }
+        Stage::Fragment => match name.as_str() {
+            "COLOR" if index < 8 => Binding::kind("color", index),
+            "SV_TARGET" if index < 8 => Binding::kind("color", index),
+            "DEPTH" if matches!(leaf.ty, RegTy::Scalar(Scalar::F32)) => Binding::builtin("depth"),
+            _ => {
+                return Err(format!(
+                    "prism: fragment output semantic '{}' is not COLORn or DEPTH",
+                    leaf.semantic
+                ));
+            }
+        },
+    })
 }
 
-fn round16(size: u32) -> u32 {
-    size.div_ceil(16) * 16
+trait FlatIfInt {
+    fn flat_if_int(self, leaf: &InterfaceLeaf) -> Binding;
+}
+
+impl FlatIfInt for Binding {
+    fn flat_if_int(self, leaf: &InterfaceLeaf) -> Binding {
+        // Non-float varyings are flat by default in shokado's model.
+        match leaf.ty {
+            RegTy::Scalar(Scalar::Int { .. }) | RegTy::Vector { elem: Scalar::Int { .. }, .. } => {
+                self.flat()
+            }
+            _ => self,
+        }
+    }
 }

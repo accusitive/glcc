@@ -1,0 +1,135 @@
+import std;
+
+struct In {
+	[[texture(0)]] albedo: [sampled; 2]f32,
+	[[texture(1)]] volume: [sampled; 3]u32,
+	[[texture(2)]] ramp: [sampled; 1]i32,
+	[[image(0)]] faces: [image; 6]f32,
+	[[texture(3)]] sky: [sampled; 6]f32,
+}
+
+struct Plain {
+	[[texture(0)]] albedo: [sampled; 2]f32,
+	[[texture(1)]] volume: [sampled; 3]u32,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+fn read(t: [sampled; 2]f32, at: i32x2) -> f32x4 {
+	return t[...at] * 2.0;
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: In) -> Pixel with (frag: std::Fragment) {
+	let at = frag.coord.xy as i32x2;
+	let v = fs.volume[at.x, at.y, 1];
+	let r = fs.ramp[at.x];
+	let f = fs.faces[at.x, at.y, 2];
+	return { read(fs.albedo, at) + v as f32x4 + r as f32x4 + f };
+}
+
+[[stage(.Fragment)]]
+fn simple(fs: Plain) -> Pixel with (frag: std::Fragment) {
+	let at = frag.coord.xy as i32x2;
+	return { read(fs.albedo, at) + fs.volume[at.x, at.y, 0] as f32x4 };
+}
+
+struct Layers {
+	[[texture(0)]] albedo: [layer; _][sampled; 2]f32,
+	[[texture(1)]] masks: [layer; 4][sampled; 2]u32,
+	[[texture(2)]] ramps: [layer; _][sampled; 1]i32,
+	[[image(0)]] faces: [layer; 2][image; 6]f32,
+}
+
+[[stage(.Fragment)]]
+fn layers(fs: Layers) -> Pixel with (frag: std::Fragment) {
+	let at = frag.coord.xy as i32x2;
+	let base = fs.albedo[0];
+	let a = read(fs.albedo[at.x as u32 & 3], at) + read(base, at);
+	let m = fs.masks[3][at.x, at.y];
+	let r = fs.ramps[at.y][at.x];
+	let f = fs.faces[1][at.x, at.y, 4];
+	return { a + m as f32x4 + r as f32x4 + f };
+}
+
+struct Stack {
+	[[image(0)]] layers: [layer; _][image; 2]f32,
+	[[image(1)]] cubes: [layer; _][image; 6]f32,
+}
+
+fn clear(target: [image; 2]f32, at: u32x2) {
+	target[...at] = f32x4 { 0.0, 0.0, 0.0, 1.0 };
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn stack(cs: Stack) with (t: std::Dispatch) {
+	let at = t.thread.id.xy;
+	clear(cs.layers[t.thread.id.z], at);
+	cs.layers[0][...at] = cs.cubes[t.thread.id.z][at.x, at.y, 5];
+	cs.cubes[2][at.x, at.y, 1] = cs.layers[1][...at];
+	let near = t.thread.id.z > 2 ? cs.layers[1] : cs.layers[3];
+	near[...at] = f32x4 { 0.0, 0.0, 0.0, 1.0 };
+}
+
+struct Resolve {
+	[[texture(0)]] color: [texture; 2][array; 4]f32,
+	[[texture(1)]] ids: [layer; _][texture; 2][array; _]u32,
+}
+
+struct Single {
+	[[texture(0)]] color: [texture; 2][array; 4]f32,
+}
+
+fn average(t: [texture; 2][array; 4]f32, at: i32x2) -> f32x4 {
+	let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	const for let i = 0; i < 4; i += 1 {
+		sum += t[...at][i];
+	}
+	return sum * 0.25;
+}
+
+[[stage(.Fragment)]]
+fn resolve(fs: Resolve) -> Pixel with (frag: std::Fragment) {
+	let at = frag.coord.xy as i32x2;
+	let id = fs.ids[2][at.x, at.y][at.x as u32 & 1];
+	return { average(fs.color, at) + id as f32x4 };
+}
+
+[[stage(.Fragment)]]
+fn single(fs: Single) -> Pixel with (frag: std::Fragment) {
+	let at = frag.coord.xy as i32x2;
+	return { average(fs.color, at) + fs.color[...at][at.y & 3] };
+}
+
+struct Targets {
+	[[image(0)]] depth: [image; 2][array; _]f32,
+	[[image(1)]] stack: [layer; 2][image; 2][array; 8]u32,
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn copy(cs: Targets) with (t: std::Dispatch) {
+	let at = t.thread.id.xy;
+	let s = t.thread.id.z & 7;
+	cs.stack[1][...at][s] = cs.stack[0][...at][s];
+	cs.depth[...at][0] = cs.depth[...at][1] + f32x4 { 1.0, 0.0, 0.0, 0.0 };
+	cs.depth[...at][s].x = 0.5;
+}
+
+struct Fetch {
+	[[texture(0)]] albedo: [texture; 2]f32,
+	[[texture(1)]] masks: [layer; 4][texture; 2]u32,
+	[[texture(2)]] lut: [texture; 3]f32,
+}
+
+fn texel(t: [texture; 2]f32, at: i32x2, level: u32) -> f32x4 {
+	return t[...at] + t[...at, level];
+}
+
+[[stage(.Fragment)]]
+fn fetch(fs: Fetch) -> Pixel with (frag: std::Fragment) {
+	let at = frag.coord.xy as i32x2;
+	let m = fs.masks[at.y as u32 & 3][...at, 1];
+	return { texel(fs.albedo, at, 2) + m as f32x4 + fs.lut[at.x, at.y, 0, 3] };
+}

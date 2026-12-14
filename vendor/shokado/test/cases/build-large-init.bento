@@ -1,0 +1,52 @@
+// Sequences over SKD_VALUE_LIMIT (128 bytes) are built in memory with loops instead of large
+// constructs or chains of inserts and extracts, regardless of element count.
+
+module largeinit;
+
+struct Holder {
+	data: [array; 40]f32,
+	tail: f32,
+}
+
+const fn check_loops(x: f32, m: f32x4x4) -> f32 {
+	let a = [array; 33]f32 { 0..<32 = x, 32 = 5.0 };
+	let b = [array; 35]f32 { 1.0, ...a, 2.0 };
+	let mats = [array; 3]f32x4x4 { 0..<3 = m };
+	let h = Holder { { 0..=39 = x }, 7.0 };
+	h.data[0] = 9.0;
+	let sum = 0.0;
+	for v in a {
+		sum += v;
+	}
+	return sum + b[0] + b[33] + b[34] + mats[2][0].x + h.data[0] + h.data[39] + h.tail;
+}
+
+const VALUE = check_loops(2.0, f32x4x4 { 3, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1 });
+
+export fn small_f32(x: f32) -> f32 {
+	let a = [array; 32]f32 { 0..<32 = x };
+	return a[0] + a[31];
+}
+
+export fn large_f32(x: f32) -> f32 {
+	let a = [array; 33]f32 { 0..<33 = x };
+	return a[0] + a[32];
+}
+
+export fn small_mat(m: f32x4x4) -> f32 {
+	let a = [array; 2]f32x4x4 { 0..<2 = m };
+	return a[1][0].x;
+}
+
+export fn large_mat(m: f32x4x4) -> f32 {
+	let a = [array; 3]f32x4x4 { 0..<3 = m };
+	return a[2][0].x;
+}
+
+export fn huge(x: u32) -> u32 {
+	let a: [array; 1000000]u32 = { 0..=999999 = x };
+	a[0] = 1;
+	return a[0] + a[500000] + a[999999];
+}
+
+export fn checked() -> f32 { return VALUE; }

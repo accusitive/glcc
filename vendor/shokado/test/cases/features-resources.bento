@@ -1,0 +1,359 @@
+// Features read at compile time around everything that can be passed to a function. A function
+// given a resource is cloned for each call. Constant ifs and fors on features are left in the clone
+// until the features are given, as they are in any other function. A constant for is left whole
+// when anything in it is decided by a feature.
+
+import std;
+
+enum Model { Lambert, Phong, Toon }
+domain Count : u32 { 1..=4 }
+
+feature Q {
+	Fast: b8,
+	Shade: Model,
+	Taps: Count,
+}
+
+const fn twice(x: u32) -> u32 {
+	return x * 2;
+}
+
+struct Data {
+	[[storage(0)]] out: [array; _]u32,
+	[[storage(1)]] buf: [array; _]u32,
+	[[image(0)]] img: [image; 2]f32,
+	[[texture(1)]] tex: [texture; 2]f32,
+	[[constant(2)]] k: u32,
+}
+
+struct Sampled {
+	[[storage(0)]] out: [array; _]u32,
+	[[texture(1)]] tex: [texture; 2]f32,
+	[[sampler(0)]] smp: sampler,
+}
+
+fn scalar(x: u32) -> u32 {
+	const if Q.Fast {
+		return x + 1;
+	}
+	return x;
+}
+
+fn buffer(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if Q.Fast {
+		return b[i];
+	}
+	return 7;
+}
+
+fn image(m: [image; 2]f32, at: i32x2) -> u32 {
+	const if Q.Fast {
+		return m[...at].x as u32;
+	}
+	return 7;
+}
+
+fn texture(x: [texture; 2]f32, at: i32x2) -> u32 {
+	const if Q.Fast {
+		return x[...at].x as u32;
+	}
+	return 7;
+}
+
+fn sampled(x: [sampled; 2]f32, uv: f32x2) -> u32 {
+	const if Q.Fast {
+		return x.sample(uv, std::Level { 0.0 }).x as u32;
+	}
+	return 7;
+}
+
+fn joined(x: [texture; 2]f32, s: sampler, uv: f32x2) -> u32 {
+	const if Q.Fast {
+		return [sampled; 2]f32 { x, s }.sample(uv, std::Level { 0.0 }).x as u32;
+	}
+	return 7;
+}
+
+fn shared(w: &workgroup [array; 64]u32, i: u32) -> u32 {
+	const if Q.Fast {
+		return w[i];
+	}
+	return 7;
+}
+
+fn workgroup_read(i: u32) -> u32 with (group: std::WorkGroup) {
+	let w: workgroup [array; 64]u32;
+	w[i % 64] = i;
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	return shared(&w, i % 64);
+}
+
+fn uniform(k: &constant u32, i: u32) -> u32 {
+	const if Q.Fast {
+		return *k + i;
+	}
+	return 7;
+}
+
+fn shade(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if Q.Shade == .Toon {
+		return b[i];
+	} else const if Q.Fast {
+		return 3;
+	} else {
+		return 4;
+	}
+}
+
+fn nested(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if Q.Fast {
+		const if Q.Taps as u32 > 2 {
+			return b[i];
+		}
+		return 1;
+	}
+	return 7;
+}
+
+fn inner(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if Q.Fast {
+		return b[i];
+	}
+	return 7;
+}
+
+fn outer(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if !Q.Fast {
+		return 1;
+	}
+	return inner(b, i);
+}
+
+fn taps(b: &storage [array; _]u32, i: u32) -> u32 {
+	let s: u32 = 0;
+	const for let k: u32 = 0; k < Q.Taps as u32; k += 1 {
+		s += b[i + k];
+	}
+	return s;
+}
+
+fn plain_taps(x: u32) -> u32 {
+	let s: u32 = 0;
+	const for let k: u32 = 0; k < Q.Taps as u32; k += 1 {
+		s += x + k;
+	}
+	return s;
+}
+
+fn known_taps(b: &storage [array; _]u32, i: u32) -> u32 {
+	let s: u32 = 0;
+	const for let k: u32 = 0; k < 3; k += 1 {
+		const if Q.Fast {
+			s += b[i + k];
+		}
+	}
+	return s;
+}
+
+fn stepped(b: &storage [array; _]u32, i: u32) -> u32 {
+	let s: u32 = 0;
+	const for let k: u32 = 0; k < 8; k += Q.Taps as u32 {
+		s += b[i + k];
+	}
+	return s;
+}
+
+fn grid(b: &storage [array; _]u32, i: u32) -> u32 {
+	let s: u32 = 0;
+	const for let k: u32 = 0; k < Q.Taps as u32; k += 1 {
+		const for let j: u32 = 0; j < 2; j += 1 {
+			s += b[i + k + j];
+		}
+	}
+	return s;
+}
+
+fn tested(b: &storage [array; _]u32, i: u32) -> u32 {
+	let s: u32 = 0;
+	const for let k: u32 = 0; k < 4; k += 1 {
+		const if k < Q.Taps as u32 {
+			s += b[i + k];
+		}
+	}
+	return s;
+}
+
+fn indexed(b: &storage [array; _]u32, i: u32) -> u32 {
+	let a: [array; 4]u32 = { 1, 2, 3, 4 };
+	let s: u32 = 0;
+	const for let k: u32 = 0; k < Q.Taps as u32; k += 1 {
+		s += a[k];
+	}
+	return s + b[i];
+}
+
+fn picked(b: &storage [array; _]u32, i: u32) -> u32 {
+	let a: [array; 4]u32 = { 1, 2, 3, 4 };
+	const if Q.Fast {
+		return a[Q.Taps as u32 - 1] + b[i];
+	}
+	return a[0];
+}
+
+fn doubled(b: &storage [array; _]u32, i: u32) -> u32 {
+	let s: u32 = 0;
+	const for let k: u32 = 0; k < twice(Q.Taps as u32); k += 1 {
+		s += b[i + k];
+	}
+	return s;
+}
+
+fn bounded(b: &storage [array; _]u32, i: u32) -> u32 {
+	let s: u32 = 0;
+	for let k: u32 = 0; k < Q.Taps as u32; k += 1 {
+		s += b[i + k];
+	}
+	return s;
+}
+
+fn early(b: &storage [array; _]u32, i: u32) -> u32 {
+	let s: u32 = 0;
+	const if Q.Fast {
+		for let k: u32 = 0; k < 4; k += 1 {
+			if k == i {
+				break;
+			}
+			s += b[k];
+		}
+	}
+	return s;
+}
+
+fn repeated(b: &storage [array; _]u32, i: u32) -> u32 {
+	let s: u32 = 0;
+	for let k: u32 = 0; k < i; k += 1 {
+		const if Q.Fast {
+			s += b[k];
+		}
+	}
+	return s;
+}
+
+fn chosen(b: &storage [array; _]u32, i: u32) -> u32 {
+	return Q.Fast ? b[i] : 7;
+}
+
+fn ternary(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if (Q.Fast ? Q.Taps as u32 : 1) > 2 {
+		return b[i];
+	}
+	return 7;
+}
+
+fn selected(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if Q.Fast {
+		return i > 3 ? b[i] : Q.Taps as u32;
+	}
+	return 7;
+}
+
+fn sized(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if std::size_of![f32x3]() == 4 * (Q.Taps as u32) {
+		return b[i];
+	}
+	return 7;
+}
+
+fn sized_arm(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if Q.Fast {
+		return b[i] + std::size_of![f32x3]();
+	}
+	return 7;
+}
+
+fn folded(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if twice(Q.Taps as u32) > 4 {
+		return b[i];
+	}
+	return 7;
+}
+
+fn plain_folded(x: u32) -> u32 {
+	const if twice(Q.Taps as u32) > 4 {
+		return x;
+	}
+	return 7;
+}
+
+fn passed(b: &storage [array; _]u32, i: u32, n: u32) -> u32 {
+	const if Q.Fast {
+		return b[i] + n;
+	}
+	return n;
+}
+
+fn times(const n: u32, x: u32) -> u32 {
+	return x * n;
+}
+
+fn generic_call(b: &storage [array; _]u32, i: u32) -> u32 {
+	const if Q.Fast {
+		return times(3, b[i]);
+	}
+	return 7;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Data) with (t: std::Dispatch, group: std::WorkGroup) {
+	let i = t.thread.id.x;
+	let at = i32x2 { i as i32, 0 };
+	let o = i * 40;
+	let r: u32 = 7;
+	const if Q.Fast {
+		r = cs.buf[i];
+	}
+	let s: u32 = 0;
+	const for let k: u32 = 0; k < Q.Taps as u32; k += 1 {
+		s += cs.buf[i + k];
+	}
+	cs.out[o] = r;
+	cs.out[o + 1] = s;
+	cs.out[o + 2] = scalar(i);
+	cs.out[o + 3] = buffer(&cs.buf, i);
+	cs.out[o + 4] = image(cs.img, at);
+	cs.out[o + 5] = texture(cs.tex, at);
+	cs.out[o + 6] = workgroup_read(i);
+	cs.out[o + 7] = uniform(&cs.k, i);
+	cs.out[o + 8] = shade(&cs.buf, i);
+	cs.out[o + 9] = nested(&cs.buf, i);
+	cs.out[o + 10] = outer(&cs.buf, i);
+	cs.out[o + 11] = taps(&cs.buf, i);
+	cs.out[o + 12] = plain_taps(i);
+	cs.out[o + 13] = known_taps(&cs.buf, i);
+	cs.out[o + 14] = stepped(&cs.buf, i);
+	cs.out[o + 15] = grid(&cs.buf, i);
+	cs.out[o + 16] = tested(&cs.buf, i);
+	cs.out[o + 17] = indexed(&cs.buf, i);
+	cs.out[o + 18] = picked(&cs.buf, i);
+	cs.out[o + 19] = doubled(&cs.buf, i);
+	cs.out[o + 20] = bounded(&cs.buf, i);
+	cs.out[o + 21] = early(&cs.buf, i);
+	cs.out[o + 22] = repeated(&cs.buf, i);
+	cs.out[o + 23] = chosen(&cs.buf, i);
+	cs.out[o + 24] = ternary(&cs.buf, i);
+	cs.out[o + 25] = selected(&cs.buf, i);
+	cs.out[o + 26] = sized(&cs.buf, i);
+	cs.out[o + 27] = sized_arm(&cs.buf, i);
+	cs.out[o + 28] = folded(&cs.buf, i);
+	cs.out[o + 29] = plain_folded(i);
+	cs.out[o + 30] = passed(&cs.buf, i, Q.Taps as u32);
+	cs.out[o + 31] = generic_call(&cs.buf, i);
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn filtered(cs: Sampled) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let uv = f32x2 { 0.5, 0.5 };
+	cs.out[i * 2] = sampled([sampled; 2]f32 { cs.tex, cs.smp }, uv);
+	cs.out[i * 2 + 1] = joined(cs.tex, cs.smp, uv);
+}

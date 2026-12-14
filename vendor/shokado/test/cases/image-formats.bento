@@ -1,0 +1,77 @@
+// Storage image format attributes: core formats, extended formats, RGB10A2 disambiguated by
+// scalar type, explicit unformatted format(.NONE), read-write, and image atomics.
+
+import std;
+
+struct Core {
+	[[image(0), format(.RGBA, .F16)]]    src:    [image; 2]f32,
+	[[image(1), format(.RGBA, .UNORM8)]] dst:    [image; 2]f32,
+	[[image(2), format(.RGBA, .SNORM8)]] signed: [image; 2]f32,
+	[[image(3), format(.RGBA, .I32)]]    ints:   [image; 2]i32,
+	[[image(4), format(.RGBA, .U8)]]     uints:  [image; 2]u32,
+	[[image(5), format(.R, .F32)]]       accum:  [image; 2]f32,
+	[[image(6), format(.R, .U32)]]       marks:  [image; 2]u32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn core(cs: Core) with (t: std::Dispatch) {
+	let at = t.thread.id.xy as i32x2;
+	let v = cs.src[...at] + cs.signed[...at];
+	let iv = cs.ints[...at];
+	let uv = cs.uints[...at];
+	let a = cs.accum[...at];
+	cs.accum[...at] = a + v;
+	cs.dst[...at] = v + iv as f32x4 + uv as f32x4;
+	std::atomic_add(std::texel(cs.marks, at), 1, .Dispatch, 0);
+}
+
+struct Extended {
+	[[image(0), format(.RG, .F16)]]      rg:     [image; 2]f32,
+	[[image(1), format(.R, .UNORM16)]]   r16:    [image; 2]f32,
+	[[image(2), format(.RGBA, .SNORM16)]] sn16:  [image; 2]f32,
+	[[image(3), format(.R11G11B10)]]     hdr:    [image; 2]f32,
+	[[image(4), format(.RGB10A2)]]       norm10: [image; 2]f32,
+	[[image(5), format(.RGB10A2)]]       uint10: [image; 2]u32,
+	[[image(6), format(.RG, .I16)]]      rgi16:  [image; 2]i32,
+	[[image(7), format(.R, .U8)]]        ru8:    [image; 2]u32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn extended(cs: Extended) with (t: std::Dispatch) {
+	let at = t.thread.id.xy as i32x2;
+	let v = cs.rg[...at] + cs.r16[...at] + cs.sn16[...at] + cs.norm10[...at];
+	let u = cs.uint10[...at] + cs.ru8[...at];
+	let s = cs.rgi16[...at];
+	cs.hdr[...at] = v + u as f32x4 + s as f32x4;
+}
+
+struct Unformatted {
+	[[image(0), format(.NONE)]] src: [image; 2]f32,
+	[[image(1), format(.NONE)]] dst: [image; 2]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn unformatted(cs: Unformatted) with (t: std::Dispatch) {
+	let at = t.thread.id.xy as i32x2;
+	cs.dst[...at] = cs.src[...at] * 2.0;
+}
+
+struct ReadWrite {
+	[[image(0), format(.RGBA, .F16)]] canvas: [image; 2]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn rw_rgba(cs: ReadWrite) with (t: std::Dispatch) {
+	let at = t.thread.id.xy as i32x2;
+	cs.canvas[...at] = cs.canvas[...at] + f32x4 { 1.0, 0.0, 0.0, 0.0 };
+}
+
+struct BadAtomic {
+	[[image(0), format(.RGBA, .U32)]] marks: [image; 2]u32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn bad_atomic(cs: BadAtomic) with (t: std::Dispatch) {
+	let at = t.thread.id.xy as i32x2;
+	std::atomic_add(std::texel(cs.marks, at), 1, .Dispatch, 0);
+}

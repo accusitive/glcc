@@ -1,0 +1,90 @@
+// Integer builtins at 16 bits and a half dot product. Where a target has no narrow forms, they are
+// computed at 32 bits. In lane i, builtin i / 4 is applied to inputs i % 4.
+
+import std;
+
+const A = [array; 4]u32 { 0x7fffff00, 0x80000010, 0x00bc614e, 0xffffffff };
+const B = [array; 4]u32 { 0x00000200, 0x7fffffff, 0xfedcba98, 0x00000001 };
+const C = [array; 4]u32 { 0x00000005, 0xffffffff, 0x00ff00ff, 0x80000000 };
+const X = [array; 4]f32 { 0.3, -1.5, 3.0, 0.7 };
+const Y = [array; 4]f32 { 0.55, 2.0, -0.125, 0.85 };
+const Z = [array; 4]f32 { 1.0, 0.45, 8.0, -2.0 };
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn wide(x: u16) -> f32 {
+	return x as f32;
+}
+
+fn wide(x: u8) -> f32 {
+	return x as f32;
+}
+
+fn wides(x: i16) -> f32 {
+	return x as f32;
+}
+
+fn wides(x: i8) -> f32 {
+	return x as f32;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn narrow(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let a = A[i % 4];
+	let b = B[i % 4];
+	let c = C[i % 4];
+	let sa = a as i32;
+	let sb = b as i32;
+	let sc = c as i32;
+	let au16 = a as u16;
+	let bu16 = b as u16;
+	let cu16 = c as u16;
+	let ai16 = sa as i16;
+	let bi16 = sb as i16;
+	let ci16 = sc as i16;
+	let x = X[i % 4];
+	let y = Y[i % 4];
+	let z = Z[i % 4];
+	let dot = std::dot2_add(f16x2 { x as f16, y as f16 }, f16x2 { z as f16, 0.5 }, x);
+	let results = [array; 35]f32 {
+		wide(std::add_sat(au16, bu16)),
+		wide(std::sub_sat(au16, bu16)),
+		wide(std::mad_sat(au16, bu16, cu16)),
+		wide(std::abs_diff(au16, bu16)),
+		wide(std::hadd(au16, bu16)),
+		wide(std::rhadd(au16, bu16)),
+		wide(std::mul_hi(au16, bu16)),
+		wide(std::mad_hi(au16, bu16, cu16)),
+		wide(std::mad(au16, bu16, cu16)),
+		wide(std::bit_count(au16)),
+		wide(std::bitfield_reverse(au16)),
+		wide(std::leading_zeros(bu16)),
+		wide(std::trailing_zeros(cu16)),
+		wide(std::rotate(au16, bu16)),
+		wide(std::min3(au16, bu16, cu16)),
+		wide(std::max3(au16, bu16, cu16)),
+		wide(std::median3(au16, bu16, cu16)),
+		wides(std::add_sat(ai16, bi16)),
+		wides(std::sub_sat(ai16, bi16)),
+		wides(std::mad_sat(ai16, bi16, ci16)),
+		wide(std::abs_diff(ai16, bi16)),
+		wides(std::hadd(ai16, bi16)),
+		wides(std::rhadd(ai16, bi16)),
+		wides(std::mul_hi(ai16, bi16)),
+		wides(std::mad_hi(ai16, bi16, ci16)),
+		wides(std::mad(ai16, bi16, ci16)),
+		wides(std::bit_count(ai16)),
+		wides(std::bitfield_reverse(ai16)),
+		wides(std::leading_zeros(bi16)),
+		wides(std::trailing_zeros(ci16)),
+		wides(std::rotate(ai16, bi16)),
+		wides(std::min3(ai16, bi16, ci16)),
+		wides(std::max3(ai16, bi16, ci16)),
+		wides(std::median3(ai16, bi16, ci16)),
+		std::floor(dot * 10.0 + 0.5)
+	};
+	cs.values[i] = results[i / 4 % 35];
+}

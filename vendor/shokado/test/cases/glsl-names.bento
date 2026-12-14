@@ -1,0 +1,124 @@
+struct gl_Names {
+	int: f32,
+	int_f: f32,
+	int_f0: f32,
+	gl_x: f32,
+	glx_x: f32,
+	GL_ES: f32,
+	a__b: f32,
+	a_x_b: f32,
+	y_: f32,
+	vec3: f32,
+	mat2x3: f32,
+	sampler2D: f32,
+	float16_t: f32,
+	texture2D: f32,
+	length: f32,
+	min: f32,
+}
+
+fn gl_helper(x: f32) -> f32 {
+	return x;
+}
+
+fn glx_helper(x: f32) -> f32 {
+	return x;
+}
+
+fn a__b(x: f32) -> f32 {
+	return x;
+}
+
+fn a_x_b(x: f32) -> f32 {
+	return x;
+}
+
+fn y_(x: f32) -> f32 {
+	return x;
+}
+
+fn uvec2(x: f32) -> f32 {
+	return x;
+}
+
+fn mat3(x: f32) -> f32 {
+	return x;
+}
+
+fn image2D(x: f32) -> f32 {
+	return x;
+}
+
+fn float16_t(x: f32) -> f32 {
+	return x;
+}
+
+fn floatBitsToInt(x: f32) -> f32 {
+	return x;
+}
+
+fn imageLoad(x: f32) -> f32 {
+	return x;
+}
+
+fn average(x: f32) -> f32 {
+	return x;
+}
+
+fn subgroupAdd(x: f32) -> f32 {
+	return x;
+}
+
+fn r1(x: f32) -> f32 {
+	return x;
+}
+
+fn in_0(x: f32) -> f32 {
+	return x;
+}
+
+fn main(x: f32) -> f32 {
+	return x;
+}
+
+fn aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa(x: f32) -> f32 {
+	return x;
+}
+
+struct Surface {
+	[[location(0)]] v: f32,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn shade(fs: Surface) -> Pixel {
+	let n = gl_Names {
+		fs.v, fs.v, fs.v, fs.v, fs.v, fs.v, fs.v, fs.v,
+		fs.v, fs.v, fs.v, fs.v, fs.v, fs.v, fs.v, fs.v,
+	};
+	let a = n.int + n.int_f + n.int_f0 + n.gl_x
+		+ n.glx_x + n.GL_ES + n.a__b + n.a_x_b
+		+ n.y_ + n.vec3 + n.mat2x3 + n.sampler2D
+		+ n.float16_t + n.texture2D + n.length + n.min;
+	let b = gl_helper(fs.v);
+	b += glx_helper(b);
+	b += a__b(b);
+	b += a_x_b(b);
+	b += y_(b);
+	b += uvec2(b);
+	b += mat3(b);
+	b += image2D(b);
+	b += float16_t(b);
+	b += floatBitsToInt(b);
+	b += imageLoad(b);
+	b += average(b);
+	b += subgroupAdd(b);
+	b += r1(b);
+	b += in_0(b);
+	b += main(b);
+	b += aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa(b);
+	return { f32x4 { a, b, 0, 1 } };
+}

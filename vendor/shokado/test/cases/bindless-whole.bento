@@ -1,0 +1,39 @@
+// Whole heap structs chosen between, stored in variables, and joined after branches, and heap
+// structs ending in an array without a length. Each is compiled to arithmetic on starting slots.
+
+struct Group {
+	a: [texture; 2]f32,
+	b: [texture; 2]f32,
+}
+
+struct Groups {
+	groups: [array; 8]Group,
+}
+
+struct Materials {
+	normals: [array; 4][texture; 2]f32,
+	albedo:  [array; _][texture; 2]f32,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+struct Draw {
+	[[constant(0), heap]]               near:      Groups,
+	[[constant(1), heap]]               far:       Groups,
+	[[constant(2), heap]]               materials: Materials,
+	[[location(0), interpolate(.Flat)]] which:     u32,
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Draw) -> Pixel {
+	let chosen = fs.which > 2 ? fs.near : fs.far;
+	let kept = fs.near;
+	let group = fs.far.groups[0];
+	if fs.which > 5 {
+		group = fs.near.groups[fs.which];
+	}
+	let x = chosen.groups[fs.which].a[0, 0] + kept.groups[3].b[0, 0] + group.a[1, 1];
+	return { x + fs.materials.albedo[fs.which][0, 0] + fs.materials.normals[2][0, 0] };
+}

@@ -1,0 +1,99 @@
+// Handles stored in buffers, read back, copied, chosen between, converted,
+// and passed to functions.
+
+[[layout(.Std430)]]
+struct Material {
+	albedo: [sampled; 2]f32,
+	mask: [image; 2]f32,
+	layers: [layer; 4][texture; 2]u32,
+	tint: f32x4,
+}
+
+[[layout(.Std430)]]
+struct Surface {
+	albedo: [sampled; 2]f32,
+	ramp: [texture; 1]f32,
+	tint: f32x4,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+struct Shade {
+	[[storage(0)]] materials: [array; _]Material,
+	[[location(0), interpolate(.Flat)]] index: u32,
+	[[texture(0)]] fallback: [sampled; 2]f32,
+}
+
+fn read(t: [sampled; 2]f32, at: i32x2) -> f32x4 {
+	return t[...at];
+}
+
+[[stage(.Fragment)]]
+fn shade(fs: Shade) -> Pixel {
+	let material = fs.materials[fs.index];
+	let at = i32x2 { 1, 2 };
+	let pick = fs.index > 3 ? material.albedo : fs.materials[0].albedo;
+	let bits = material.albedo as u32x4;
+	fs.materials[1].albedo = bits as [sampled; 2]f32;
+	let m = material.mask[...at] + read(pick, at) + read(fs.fallback, at);
+	let l = material.layers[fs.index & 3][...at];
+	return { m * material.tint + l as f32x4 };
+}
+
+struct Fetch {
+	[[storage(0)]] surfaces: [array; _]Surface,
+	[[location(0), interpolate(.Flat)]] index: u32,
+}
+
+[[stage(.Fragment)]]
+fn fetch(fs: Fetch) -> Pixel {
+	let surface = fs.surfaces[fs.index];
+	let next = fs.surfaces[fs.index + 1];
+	let at = i32x2 { 1, 2 };
+	let pick = fs.index > 3 ? surface.albedo : next.albedo;
+	let bits = surface.ramp as u64;
+	fs.surfaces[0].ramp = bits as [texture; 1]f32;
+	return { read(pick, at) + surface.ramp[at.x] * surface.tint };
+}
+
+struct Bound {
+	[[storage(0)]] surfaces: [array; _]Surface,
+	[[texture(0)]] albedo: [sampled; 2]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn bound(cs: Bound) {
+	cs.surfaces[0].albedo = cs.albedo;
+}
+
+[[layout(.Std430)]]
+struct Parts {
+	plain: [texture; 2]f32,
+	nearest: sampler,
+}
+
+struct Join {
+	[[storage(0)]] parts: [array; _]Parts,
+	[[storage(1)]] joined: [array; _][sampled; 2]f32,
+	[[location(0), interpolate(.Flat)]] index: u32,
+}
+
+[[stage(.Fragment)]]
+fn join(fs: Join) -> Pixel {
+	let parts = fs.parts[fs.index];
+	let sampled = [sampled; 2]f32 { parts.plain, parts.nearest };
+	fs.joined[fs.index] = sampled;
+	return { read(sampled, i32x2 { 1, 2 }) };
+}
+
+struct Stamp {
+	[[storage(0)]] slots: [array; _]u64,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn stamp(cs: Stamp) {
+	let filter = cs.slots[1] as sampler;
+	cs.slots[0] = filter as u64;
+}

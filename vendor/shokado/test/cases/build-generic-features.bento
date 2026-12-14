@@ -1,0 +1,24 @@
+// Constant ifs and fors in generic functions cannot depend on features yet. Each arm is checked
+// under the condition for it and is valid only in the instances where the condition can be true.
+
+import std;
+
+feature Q {
+	Fast: b8,
+}
+
+struct Data {
+	[[storage(0)]] out: [array; _]u32,
+}
+
+fn pick[T: Any](a: T, c: T) -> T {
+	const if Q.Fast { // error: a constant if or for in a generic function cannot depend on a feature yet
+		return a;
+	}
+	return c;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Data) with (t: std::Dispatch) {
+	cs.out[t.thread.id.x] = pick(t.thread.id.x, 7);
+}

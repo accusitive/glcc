@@ -1,0 +1,41 @@
+enum Model { Lambert, Phong, Toon }
+domain PassCount : u32 { 1..=4 }
+
+feature Lighting {
+	Shadows: b32,
+	Cascades: b32 requires Shadows,
+	Specular: b16 requires !Cascades || Quality.Passes == 2,
+}
+
+feature Quality {
+	Shading: Model,
+	Passes: PassCount requires Passes == 1 || Lighting.Shadows,
+	Scale: f32, // error: expected a bool, an enum, or a domain but found 'f32'
+	Blend: b32 requires Shading, // error: expected 'b32' but found 'Model'
+	Fade: b8 requires Missing, // error: undeclared name 'Missing'
+}
+
+feature Sized[T: Any] { // error: a feature has no parameters
+	Used: b32,
+}
+
+feature Placed { // error: a feature has no bindings
+	[[location(0)]] At: b32,
+}
+
+struct Plain {
+	value: f32 requires true, // error: a 'requires' clause cannot go here
+}
+
+fn shadowed(l: Lighting) -> b32 { // error: expected a type but found feature 'Lighting'
+	return Lighting.Shadows && Lighting.Cascades;
+}
+
+fn copies() -> b32 {
+	let whole = Quality; // error: expected a value but found feature 'Quality'
+	return Lighting.Shadows;
+}
+
+fn assigns() {
+	Lighting.Shadows = true; // error: this cannot be assigned to
+}

@@ -1,0 +1,51 @@
+// Implicit levels from the derivatives of a fragment shader, identical in every API. With uv over
+// the whole picture the level would be -5. Levels 0 to 3 are selected down the picture by a bias of
+// 5 plus the band of 64 rows.
+
+import std;
+
+[[layout(.Std140)]]
+struct Frame {
+	resolution: f32x2,
+	time: f32,
+}
+
+struct Covered {
+	[[position]] position: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn cover() -> Covered with (vert: std::Vertex) {
+	let uv = i32x2 { (vert.index << 1) & 2, vert.index & 2 } as f32x2;
+	return { f32x4 { uv * 2.0 - 1.0, 0.0, 1.0 } };
+}
+
+struct Paint {
+	[[constant(0)]] frame: Frame,
+	[[texture(0)]] albedo: [sampled; 2]f32,
+	[[texture(1)]] stack: [layer; _][sampled; 2]f32,
+	[[texture(2)]] sky: [sampled; 6]f32,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Paint) -> Painted with (frag: std::Fragment) {
+	let uv = frag.coord.xy / fs.frame.resolution;
+	let band = std::floor(frag.coord.y / 64.0);
+	let a = fs.albedo.sample(uv);
+	let b = fs.albedo.sample(uv, std::Bias { 5.0 + band });
+	let c = fs.albedo.sample(uv, std::Bias { 6.0 }, std::Offset { i32x2 { 1, 0 } }, std::Clamp { 2.0 });
+	let (d, resident) = fs.albedo.sample(uv, std::Bias { 5.0 + band });
+	let (level, unclamped) = fs.albedo.lod(uv);
+	let e = fs.stack[band as u32].sample(uv, std::Bias { 5.0 });
+	let f = fs.sky.sample(f32x3 { uv * 2.0 - 1.0, 1.0 }, std::Bias { 5.0 });
+	return { f32x4 {
+		(a.x + b.x + c.x) / 24.0,
+		(b.z + c.z + d.z + level - unclamped) / 16.0,
+		(e.w + f.w + f.x) / 16.0,
+		resident ? 1.0 : 0.0,
+	} };
+}

@@ -1,0 +1,621 @@
+module std;
+
+[[intrinsic(1)]] export const fn size_of[T: Any]() -> u32;
+[[intrinsic(2)]] export const fn align_of[T: Any]() -> u32;
+[[intrinsic(3)]] export const fn count_of[T: Any]() -> u32;
+
+export struct Dispatch {
+	thread: struct {
+		[[context(13)]] id: u32x3,
+	},
+}
+
+export struct WorkGroup {
+	[[context(17)]] count: u32x3,
+	[[context(18)]] size:  u32x3,
+	[[context(16)]] id:    u32x3,
+	thread: struct {
+		[[context(14)]] id:    u32x3,
+		[[context(15)]] index: u32,
+	},
+}
+
+export struct SimdGroup {
+	[[context(22)]] count:   u32,
+	[[context(20)]] size:    u32,
+	[[context(21)]] id:      u32,
+	[[context(19)]] lane:    u32,
+	[[context(23)]] eq_mask: u32x4,
+	[[context(24)]] ge_mask: u32x4,
+	[[context(25)]] gt_mask: u32x4,
+	[[context(26)]] le_mask: u32x4,
+	[[context(27)]] lt_mask: u32x4,
+}
+
+export struct Vertex {
+	[[context(0)]] index:         i32,
+	[[context(1)]] instance:      i32,
+	[[context(2)]] base_vertex:   i32,
+	[[context(3)]] base_instance: i32,
+}
+
+export struct Fragment {
+	[[context(6)]]  coord:        f32x4,
+	[[context(7)]]  front_facing: b32,
+	[[context(8)]]  point_coord:  f32x2,
+	[[context(9)]]  primitive_id: i32,
+	[[context(10)]] viewport_id:  i32,
+	[[context(11)]] sample_id:    i32,
+	[[context(12)]] sample_mask:  u32,
+}
+
+[[opcode(63)]] export fn round[T: FloatingLike](x: T) -> T;
+[[opcode(59)]] export fn trunc[T: FloatingLike](x: T) -> T;
+
+[[opcode(56)]] export fn abs[T: FloatingLike](x: T) -> T;
+[[opcode(60)]] export fn abs[T: SignedLike](x: T) -> T;
+[[opcode(57)]] export fn sign[T: FloatingLike](x: T) -> T;
+[[opcode(66)]] export fn sign[T: SignedLike](x: T) -> T;
+
+[[opcode(58)]] export fn floor[T: FloatingLike](x: T) -> T;
+[[opcode(64)]] export fn ceil[T: FloatingLike](x: T) -> T;
+[[opcode(65)]] export fn fract[T: FloatingLike](x: T) -> T;
+[[opcode(67)]] export fn radians[T: FloatingLike](x: T) -> T;
+[[opcode(68)]] export fn degrees[T: FloatingLike](x: T) -> T;
+
+[[opcode(69)]] export fn sin[T: FloatingLike](x: T) -> T;
+[[opcode(70)]] export fn cos[T: FloatingLike](x: T) -> T;
+[[opcode(71)]] export fn tan[T: FloatingLike](x: T) -> T;
+[[opcode(72)]] export fn asin[T: FloatingLike](x: T) -> T;
+[[opcode(73)]] export fn acos[T: FloatingLike](x: T) -> T;
+[[opcode(74)]] export fn atan[T: FloatingLike](x: T) -> T;
+[[opcode(75)]] export fn sinh[T: FloatingLike](x: T) -> T;
+[[opcode(76)]] export fn cosh[T: FloatingLike](x: T) -> T;
+[[opcode(77)]] export fn tanh[T: FloatingLike](x: T) -> T;
+[[opcode(78)]] export fn asinh[T: FloatingLike](x: T) -> T;
+[[opcode(79)]] export fn acosh[T: FloatingLike](x: T) -> T;
+[[opcode(80)]] export fn atanh[T: FloatingLike](x: T) -> T;
+[[opcode(81)]] export fn atan[T: FloatingLike](y: T, x: T) -> T;
+[[opcode(82)]] export fn sin_pi[T: FloatingLike](x: T) -> T;
+[[opcode(83)]] export fn cos_pi[T: FloatingLike](x: T) -> T;
+[[opcode(84)]] export fn tan_pi[T: FloatingLike](x: T) -> T;
+[[opcode(85)]] export fn sin_cos[T: FloatingLike](x: T) -> (T, T);
+
+[[opcode(86)]] export fn pow[T: FloatingLike](x: T, y: T) -> T;
+[[opcode(87)]] export fn exp[T: FloatingLike](x: T) -> T;
+[[opcode(88)]] export fn log[T: FloatingLike](x: T) -> T;
+[[opcode(89)]] export fn exp2[T: FloatingLike](x: T) -> T;
+[[opcode(90)]] export fn log2[T: FloatingLike](x: T) -> T;
+[[opcode(91)]] export fn exp10[T: FloatingLike](x: T) -> T;
+[[opcode(92)]] export fn log10[T: FloatingLike](x: T) -> T;
+[[opcode(93)]] export fn sqrt[T: FloatingLike](x: T) -> T;
+[[opcode(94)]] export fn inverse_sqrt[T: FloatingLike](x: T) -> T;
+
+[[opcode(112)]] export fn determinant[T: Floating](m: [matrix; const N][vector; N]T) -> T;
+[[opcode(113)]] export fn inverse[T: Floating](m: [matrix; const N][vector; N]T) -> [matrix; N][vector; N]T;
+
+[[opcode(43)]] export fn min[T: FloatingLike](x: T, y: T) -> T;
+[[opcode(41)]] export fn min[T: SignedLike](x: T, y: T) -> T;
+[[opcode(42)]] export fn min[T: UnsignedLike](x: T, y: T) -> T;
+[[opcode(46)]] export fn max[T: FloatingLike](x: T, y: T) -> T;
+[[opcode(44)]] export fn max[T: SignedLike](x: T, y: T) -> T;
+[[opcode(45)]] export fn max[T: UnsignedLike](x: T, y: T) -> T;
+[[opcode(95)]] export fn clamp[T: FloatingLike](x: T, low: T, high: T) -> T;
+[[opcode(97)]] export fn clamp[T: SignedLike](x: T, low: T, high: T) -> T;
+[[opcode(96)]] export fn clamp[T: UnsignedLike](x: T, low: T, high: T) -> T;
+[[opcode(98)]] export fn saturate[T: FloatingLike](x: T) -> T;
+[[opcode(49)]] export fn min3[T: FloatingLike](x: T, y: T, z: T) -> T;
+[[opcode(47)]] export fn min3[T: SignedLike](x: T, y: T, z: T) -> T;
+[[opcode(48)]] export fn min3[T: UnsignedLike](x: T, y: T, z: T) -> T;
+[[opcode(52)]] export fn max3[T: FloatingLike](x: T, y: T, z: T) -> T;
+[[opcode(50)]] export fn max3[T: SignedLike](x: T, y: T, z: T) -> T;
+[[opcode(51)]] export fn max3[T: UnsignedLike](x: T, y: T, z: T) -> T;
+[[opcode(55)]] export fn median3[T: FloatingLike](x: T, y: T, z: T) -> T;
+[[opcode(53)]] export fn median3[T: SignedLike](x: T, y: T, z: T) -> T;
+[[opcode(54)]] export fn median3[T: UnsignedLike](x: T, y: T, z: T) -> T;
+
+[[opcode(99)]] export fn mix[T: FloatingLike](x: T, y: T, a: T) -> T;
+[[opcode(100)]] export fn step[T: FloatingLike](edge: T, x: T) -> T;
+[[opcode(101)]] export fn smoothstep[T: FloatingLike](low: T, high: T, x: T) -> T;
+[[opcode(62)]] export fn fma[T: FloatingLike](a: T, b: T, c: T) -> T;
+[[opcode(104)]] export fn ldexp[T: Floating](x: T, exponent: i32) -> T;
+[[opcode(104)]] export fn ldexp[T: Floating](x: [vector; const N]T, exponent: [vector; N]i32) -> [vector; N]T;
+[[opcode(102)]] export fn modf[T: FloatingLike](x: T) -> (T, T);
+[[opcode(103)]] export fn frexp[T: Floating](x: T) -> (T, i32);
+[[opcode(103)]] export fn frexp[T: Floating](x: [vector; const N]T) -> ([vector; N]T, [vector; N]i32);
+[[opcode(105)]] export fn next_after[T: FloatingLike](x: T, y: T) -> T;
+[[opcode(227)]] export fn ilogb[T: Floating](x: T) -> i32;
+[[opcode(227)]] export fn ilogb[T: Floating](x: [vector; const N]T) -> [vector; N]i32;
+
+[[opcode(121)]] export fn pack_snorm4x8(v: f32x4) -> u32;
+[[opcode(122)]] export fn pack_unorm4x8(v: f32x4) -> u32;
+[[opcode(123)]] export fn pack_snorm2x16(v: f32x2) -> u32;
+[[opcode(124)]] export fn pack_unorm2x16(v: f32x2) -> u32;
+[[opcode(125)]] export fn pack_half2x16(v: f32x2) -> u32;
+[[opcode(128)]] export fn unpack_snorm2x16(p: u32) -> f32x2;
+[[opcode(129)]] export fn unpack_unorm2x16(p: u32) -> f32x2;
+[[opcode(130)]] export fn unpack_half2x16(p: u32) -> f32x2;
+[[opcode(126)]] export fn unpack_snorm4x8(p: u32) -> f32x4;
+[[opcode(127)]] export fn unpack_unorm4x8(p: u32) -> f32x4;
+[[opcode(131)]] export fn pack_unorm10a2(v: f32x4) -> u32;
+[[opcode(132)]] export fn pack_snorm10a2(v: f32x4) -> u32;
+[[opcode(133)]] export fn pack_unorm565(v: f32x3) -> u32;
+[[opcode(134)]] export fn pack_srgb4x8(v: f32x4) -> u32;
+[[opcode(135)]] export fn unpack_unorm10a2(p: u32) -> f32x4;
+[[opcode(136)]] export fn unpack_snorm10a2(p: u32) -> f32x4;
+[[opcode(137)]] export fn unpack_unorm565(p: u32) -> f32x3;
+[[opcode(138)]] export fn unpack_srgb4x8(p: u32) -> f32x4;
+[[opcode(139)]] export fn pack_u8(v: u32x4) -> u32;
+[[opcode(139)]] export fn pack_s8(v: i32x4) -> u32;
+[[opcode(140)]] export fn pack_clamp_u8(v: i32x4) -> u32;
+[[opcode(141)]] export fn pack_clamp_s8(v: i32x4) -> u32;
+[[opcode(142)]] export fn unpack_u8(p: u32) -> u32x4;
+[[opcode(143)]] export fn unpack_s8(p: u32) -> i32x4;
+[[opcode(144)]] export fn pack_half(x: f32) -> u32;
+[[opcode(144)]] export fn pack_half(x: [vector; const N]f32) -> [vector; N]u32;
+[[opcode(145)]] export fn unpack_half(p: u32) -> f32;
+[[opcode(145)]] export fn unpack_half(p: [vector; const N]u32) -> [vector; N]f32;
+
+[[opcode(106)]] export fn length[T: Floating](x: T) -> T;
+[[opcode(106)]] export fn length[T: Floating](x: [vector; const N]T) -> T;
+[[opcode(107)]] export fn distance[T: Floating](a: T, b: T) -> T;
+[[opcode(107)]] export fn distance[T: Floating](a: [vector; const N]T, b: [vector; N]T) -> T;
+[[opcode(154)]] export fn cross(a: f16x3, b: f16x3) -> f16x3;
+[[opcode(154)]] export fn cross(a: f32x3, b: f32x3) -> f32x3;
+[[opcode(108)]] export fn normalize[T: FloatingLike](x: T) -> T;
+[[opcode(109)]] export fn face_forward[T: FloatingLike](n: T, i: T, reference: T) -> T;
+[[opcode(110)]] export fn reflect[T: FloatingLike](i: T, n: T) -> T;
+[[opcode(111)]] export fn refract[T: Floating](i: T, n: T, eta: T) -> T;
+[[opcode(111)]] export fn refract[T: Floating](i: [vector; const N]T, n: [vector; N]T, eta: T) -> [vector; N]T;
+
+[[opcode(114)]] export fn find_lsb[T: IntegralLike](x: T) -> T;
+[[opcode(115)]] export fn find_msb[T: SignedLike](x: T) -> T;
+[[opcode(116)]] export fn find_msb[T: UnsignedLike](x: T) -> T;
+[[opcode(117)]] export fn bit_count[T: IntegralLike](x: T) -> T;
+[[opcode(118)]] export fn bitfield_reverse[T: IntegralLike](x: T) -> T;
+[[opcode(178)]] export fn bitfield_insert[T: Integral](base: T, insert: T, offset: u32, count: u32) -> T;
+[[opcode(178)]] export fn bitfield_insert[T: Integral](base: [vector; const N]T, insert: [vector; N]T, offset: u32, count: u32) -> [vector; N]T;
+[[opcode(179)]] export fn bitfield_extract[T: Signed](x: T, offset: u32, count: u32) -> T;
+[[opcode(179)]] export fn bitfield_extract[T: Signed](x: [vector; const N]T, offset: u32, count: u32) -> [vector; N]T;
+[[opcode(180)]] export fn bitfield_extract[T: Unsigned](x: T, offset: u32, count: u32) -> T;
+[[opcode(180)]] export fn bitfield_extract[T: Unsigned](x: [vector; const N]T, offset: u32, count: u32) -> [vector; N]T;
+[[opcode(119)]] export fn leading_zeros[T: IntegralLike](x: T) -> T;
+[[opcode(120)]] export fn trailing_zeros[T: IntegralLike](x: T) -> T;
+[[opcode(177)]] export fn rotate[T: IntegralLike](x: T, by: T) -> T;
+[[opcode(14)]] export fn add_carry[T: UnsignedLike](x: T, y: T) -> (T, T);
+[[opcode(15)]] export fn sub_borrow[T: UnsignedLike](x: T, y: T) -> (T, T);
+[[opcode(16)]] export fn mul_extended[T: SignedLike](x: T, y: T) -> (T, T);
+[[opcode(17)]] export fn mul_extended[T: UnsignedLike](x: T, y: T) -> (T, T);
+[[opcode(18)]] export fn add_sat[T: SignedLike](x: T, y: T) -> T;
+[[opcode(19)]] export fn add_sat[T: UnsignedLike](x: T, y: T) -> T;
+[[opcode(20)]] export fn sub_sat[T: SignedLike](x: T, y: T) -> T;
+[[opcode(21)]] export fn sub_sat[T: UnsignedLike](x: T, y: T) -> T;
+[[opcode(22)]] export fn mad_sat[T: SignedLike](a: T, b: T, c: T) -> T;
+[[opcode(23)]] export fn mad_sat[T: UnsignedLike](a: T, b: T, c: T) -> T;
+[[opcode(25)]] export fn abs_diff[T: UnsignedLike](x: T, y: T) -> T;
+[[opcode(24)]] export fn abs_diff(x: i8, y: i8) -> u8;
+[[opcode(24)]] export fn abs_diff(x: [vector; const N]i8, y: [vector; N]i8) -> [vector; N]u8;
+[[opcode(24)]] export fn abs_diff(x: i16, y: i16) -> u16;
+[[opcode(24)]] export fn abs_diff(x: [vector; const N]i16, y: [vector; N]i16) -> [vector; N]u16;
+[[opcode(24)]] export fn abs_diff(x: i32, y: i32) -> u32;
+[[opcode(24)]] export fn abs_diff(x: [vector; const N]i32, y: [vector; N]i32) -> [vector; N]u32;
+[[opcode(24)]] export fn abs_diff(x: i64, y: i64) -> u64;
+[[opcode(24)]] export fn abs_diff(x: [vector; const N]i64, y: [vector; N]i64) -> [vector; N]u64;
+[[opcode(26)]] export fn hadd[T: SignedLike](x: T, y: T) -> T;
+[[opcode(27)]] export fn hadd[T: UnsignedLike](x: T, y: T) -> T;
+[[opcode(28)]] export fn rhadd[T: SignedLike](x: T, y: T) -> T;
+[[opcode(29)]] export fn rhadd[T: UnsignedLike](x: T, y: T) -> T;
+[[opcode(30)]] export fn mul_hi[T: SignedLike](x: T, y: T) -> T;
+[[opcode(31)]] export fn mul_hi[T: UnsignedLike](x: T, y: T) -> T;
+[[opcode(32)]] export fn mad_hi[T: SignedLike](a: T, b: T, c: T) -> T;
+[[opcode(33)]] export fn mad_hi[T: UnsignedLike](a: T, b: T, c: T) -> T;
+[[opcode(34)]] export fn mul24(x: i32, y: i32) -> i32;
+[[opcode(34)]] export fn mul24(x: [vector; const N]i32, y: [vector; N]i32) -> [vector; N]i32;
+[[opcode(35)]] export fn mul24(x: u32, y: u32) -> u32;
+[[opcode(35)]] export fn mul24(x: [vector; const N]u32, y: [vector; N]u32) -> [vector; N]u32;
+[[opcode(36)]] export fn mad24(a: i32, b: i32, c: i32) -> i32;
+[[opcode(36)]] export fn mad24(a: [vector; const N]i32, b: [vector; N]i32, c: [vector; N]i32) -> [vector; N]i32;
+[[opcode(37)]] export fn mad24(a: u32, b: u32, c: u32) -> u32;
+[[opcode(37)]] export fn mad24(a: [vector; const N]u32, b: [vector; N]u32, c: [vector; N]u32) -> [vector; N]u32;
+[[opcode(38)]] export fn mad[T: IntegralLike](a: T, b: T, c: T) -> T;
+
+[[opcode(149)]] export fn dot[T: Floating](a: [vector; const N]T, b: [vector; N]T) -> T;
+[[opcode(148)]] export fn dot[T: Integral](a: [vector; const N]T, b: [vector; N]T) -> T;
+[[opcode(150)]] export fn dot4_add_i8(a: u32, b: u32, acc: i32) -> i32;
+[[opcode(151)]] export fn dot4_add_u8(a: u32, b: u32, acc: u32) -> u32;
+[[opcode(152)]] export fn dot2_add(a: f16x2, b: f16x2, acc: f32) -> f32;
+[[opcode(153)]] export fn msad(reference: u32, source: u32, accumulator: u32) -> u32;
+[[opcode(166)]] export fn is_nan[T: Floating](x: T) -> b32;
+[[opcode(166)]] export fn is_nan[T: Floating](x: [vector; const N]T) -> [vector; N]b32;
+[[opcode(167)]] export fn is_inf[T: Floating](x: T) -> b32;
+[[opcode(167)]] export fn is_inf[T: Floating](x: [vector; const N]T) -> [vector; N]b32;
+[[opcode(168)]] export fn is_finite[T: Floating](x: T) -> b32;
+[[opcode(168)]] export fn is_finite[T: Floating](x: [vector; const N]T) -> [vector; N]b32;
+[[opcode(169)]] export fn is_normal[T: Floating](x: T) -> b32;
+[[opcode(169)]] export fn is_normal[T: Floating](x: [vector; const N]T) -> [vector; N]b32;
+[[opcode(199)]] export fn and(x: [vector; const N]b32, y: [vector; N]b32) -> [vector; N]b32;
+[[opcode(200)]] export fn or(x: [vector; const N]b32, y: [vector; N]b32) -> [vector; N]b32;
+[[opcode(204)]] export fn select[T: Numeric](condition: b32, yes: T, no: T) -> T;
+[[opcode(204)]] export fn select[T: Numeric](condition: [vector; const N]b32, yes: [vector; N]T, no: [vector; N]T) -> [vector; N]T;
+[[opcode(204)]] export fn select(condition: [vector; const N]b32, yes: [vector; N]b32, no: [vector; N]b32) -> [vector; N]b32;
+[[opcode(206)]] export fn float_bits_to_int(x: f32) -> i32;
+[[opcode(206)]] export fn float_bits_to_int(x: [vector; const N]f32) -> [vector; N]i32;
+[[opcode(206)]] export fn float_bits_to_uint(x: f32) -> u32;
+[[opcode(206)]] export fn float_bits_to_uint(x: [vector; const N]f32) -> [vector; N]u32;
+[[opcode(206)]] export fn int_bits_to_float(x: i32) -> f32;
+[[opcode(206)]] export fn int_bits_to_float(x: [vector; const N]i32) -> [vector; N]f32;
+[[opcode(206)]] export fn uint_bits_to_float(x: u32) -> f32;
+[[opcode(206)]] export fn uint_bits_to_float(x: [vector; const N]u32) -> [vector; N]f32;
+[[opcode(156)]] export fn transpose[T: Floating](m: [matrix; const C][vector; const R]T) -> [matrix; R][vector; C]T;
+[[opcode(157)]] export fn dpdx[T: FloatingLike](x: T) -> T;
+[[opcode(158)]] export fn dpdy[T: FloatingLike](x: T) -> T;
+[[opcode(165)]] export fn fwidth[T: FloatingLike](x: T) -> T;
+[[opcode(159)]] export fn dpdx_fine[T: FloatingLike](x: T) -> T;
+[[opcode(160)]] export fn dpdy_fine[T: FloatingLike](x: T) -> T;
+[[opcode(161)]] export fn dpdx_coarse[T: FloatingLike](x: T) -> T;
+[[opcode(162)]] export fn dpdy_coarse[T: FloatingLike](x: T) -> T;
+[[opcode(163)]] export fn fwidth_fine[T: FloatingLike](x: T) -> T;
+[[opcode(164)]] export fn fwidth_coarse[T: FloatingLike](x: T) -> T;
+
+[[operand(1)]] export struct Bias { by: f32 }
+[[operand(2)]] export struct Level { at: f32 }
+[[operand(4)]] export struct Grad[T: FloatingLike] { dx: T, dy: T }
+[[operand(8)]] export struct Offset[T: SignedLike] { by: T }
+[[operand(32)]] export struct Offsets { by: [array; 4]i32x2 }
+[[operand(128)]] export struct Clamp { min: f32 }
+export enum Component { R, G, B, A }
+
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32) -> [vector; 4]T;
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, const offset: Offset![i32]) -> [vector; 4]T;
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, clamp: Clamp) -> [vector; 4]T;
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, const offset: Offset![i32], clamp: Clamp) -> [vector; 4]T;
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, bias: Bias) -> [vector; 4]T;
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, bias: Bias, const offset: Offset![i32]) -> [vector; 4]T;
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, bias: Bias, clamp: Clamp) -> [vector; 4]T;
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, bias: Bias, const offset: Offset![i32], clamp: Clamp) -> [vector; 4]T;
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, level: Level) -> [vector; 4]T;
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, level: Level, const offset: Offset![i32]) -> [vector; 4]T;
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, grad: Grad![f32]) -> [vector; 4]T;
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, grad: Grad![f32], const offset: Offset![i32]) -> [vector; 4]T;
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, grad: Grad![f32], clamp: Clamp) -> [vector; 4]T;
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 1]T, at: f32, grad: Grad![f32], const offset: Offset![i32], clamp: Clamp) -> [vector; 4]T;
+[[opcode(226)]] export fn lod[T: Numeric](self: [sampled; 1]T, at: f32) -> (f32, f32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, const offset: Offset![i32x2]) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, const offset: Offset![i32x2]) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, clamp: Clamp) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, const offset: Offset![i32x2], clamp: Clamp) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, const offset: Offset![i32x2], clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, bias: Bias) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, bias: Bias) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, bias: Bias, const offset: Offset![i32x2]) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, bias: Bias, const offset: Offset![i32x2]) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, bias: Bias, clamp: Clamp) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, bias: Bias, clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, bias: Bias, const offset: Offset![i32x2], clamp: Clamp) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, bias: Bias, const offset: Offset![i32x2], clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, level: Level) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, level: Level) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, level: Level, const offset: Offset![i32x2]) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, level: Level, const offset: Offset![i32x2]) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, grad: Grad![f32x2]) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, grad: Grad![f32x2]) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, grad: Grad![f32x2], const offset: Offset![i32x2]) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, grad: Grad![f32x2], const offset: Offset![i32x2]) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, grad: Grad![f32x2], clamp: Clamp) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, grad: Grad![f32x2], clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, grad: Grad![f32x2], const offset: Offset![i32x2], clamp: Clamp) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 2]T, at: f32x2, grad: Grad![f32x2], const offset: Offset![i32x2], clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(225)]] export fn gather[T: Numeric](self: [sampled; 2]T, at: f32x2, const component: Component) -> [vector; 4]T;
+[[opcode(230)]] export fn gather[T: Numeric](self: [sampled; 2]T, at: f32x2, const component: Component) -> ([vector; 4]T, b32);
+[[opcode(225)]] export fn gather[T: Numeric](self: [sampled; 2]T, at: f32x2, const component: Component, const offset: Offset![i32x2]) -> [vector; 4]T;
+[[opcode(230)]] export fn gather[T: Numeric](self: [sampled; 2]T, at: f32x2, const component: Component, const offset: Offset![i32x2]) -> ([vector; 4]T, b32);
+[[opcode(225)]] export fn gather[T: Numeric](self: [sampled; 2]T, at: f32x2, const component: Component, const offsets: Offsets) -> [vector; 4]T;
+[[opcode(230)]] export fn gather[T: Numeric](self: [sampled; 2]T, at: f32x2, const component: Component, const offsets: Offsets) -> ([vector; 4]T, b32);
+[[opcode(226)]] export fn lod[T: Numeric](self: [sampled; 2]T, at: f32x2) -> (f32, f32);
+[[opcode(231)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32) -> (f32, b32);
+[[opcode(231)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, const offset: Offset![i32x2]) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, const offset: Offset![i32x2]) -> (f32, b32);
+[[opcode(231)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, clamp: Clamp) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, clamp: Clamp) -> (f32, b32);
+[[opcode(231)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, const offset: Offset![i32x2], clamp: Clamp) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, const offset: Offset![i32x2], clamp: Clamp) -> (f32, b32);
+[[opcode(231)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, bias: Bias) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, bias: Bias) -> (f32, b32);
+[[opcode(231)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, bias: Bias, const offset: Offset![i32x2]) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, bias: Bias, const offset: Offset![i32x2]) -> (f32, b32);
+[[opcode(231)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, bias: Bias, clamp: Clamp) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, bias: Bias, clamp: Clamp) -> (f32, b32);
+[[opcode(231)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, bias: Bias, const offset: Offset![i32x2], clamp: Clamp) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, bias: Bias, const offset: Offset![i32x2], clamp: Clamp) -> (f32, b32);
+[[opcode(232)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, level: Level) -> f32;
+[[opcode(235)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, level: Level) -> (f32, b32);
+[[opcode(232)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, level: Level, const offset: Offset![i32x2]) -> f32;
+[[opcode(235)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, level: Level, const offset: Offset![i32x2]) -> (f32, b32);
+[[opcode(232)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, grad: Grad![f32x2]) -> f32;
+[[opcode(235)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, grad: Grad![f32x2]) -> (f32, b32);
+[[opcode(232)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, grad: Grad![f32x2], const offset: Offset![i32x2]) -> f32;
+[[opcode(235)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, grad: Grad![f32x2], const offset: Offset![i32x2]) -> (f32, b32);
+[[opcode(232)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, grad: Grad![f32x2], clamp: Clamp) -> f32;
+[[opcode(235)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, grad: Grad![f32x2], clamp: Clamp) -> (f32, b32);
+[[opcode(232)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, grad: Grad![f32x2], const offset: Offset![i32x2], clamp: Clamp) -> f32;
+[[opcode(235)]] export fn compare(self: [sampled; 2]f32, at: f32x2, reference: f32, grad: Grad![f32x2], const offset: Offset![i32x2], clamp: Clamp) -> (f32, b32);
+[[opcode(233)]] export fn gather(self: [sampled; 2]f32, at: f32x2, reference: f32) -> f32x4;
+[[opcode(236)]] export fn gather(self: [sampled; 2]f32, at: f32x2, reference: f32) -> (f32x4, b32);
+[[opcode(233)]] export fn gather(self: [sampled; 2]f32, at: f32x2, reference: f32, const offset: Offset![i32x2]) -> f32x4;
+[[opcode(236)]] export fn gather(self: [sampled; 2]f32, at: f32x2, reference: f32, const offset: Offset![i32x2]) -> (f32x4, b32);
+[[opcode(233)]] export fn gather(self: [sampled; 2]f32, at: f32x2, reference: f32, const offsets: Offsets) -> f32x4;
+[[opcode(236)]] export fn gather(self: [sampled; 2]f32, at: f32x2, reference: f32, const offsets: Offsets) -> (f32x4, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, const offset: Offset![i32x3]) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, const offset: Offset![i32x3]) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, clamp: Clamp) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, const offset: Offset![i32x3], clamp: Clamp) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, const offset: Offset![i32x3], clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, bias: Bias) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, bias: Bias) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, bias: Bias, const offset: Offset![i32x3]) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, bias: Bias, const offset: Offset![i32x3]) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, bias: Bias, clamp: Clamp) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, bias: Bias, clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, bias: Bias, const offset: Offset![i32x3], clamp: Clamp) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, bias: Bias, const offset: Offset![i32x3], clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, level: Level) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, level: Level) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, level: Level, const offset: Offset![i32x3]) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, level: Level, const offset: Offset![i32x3]) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, grad: Grad![f32x3]) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, grad: Grad![f32x3]) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, grad: Grad![f32x3], const offset: Offset![i32x3]) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, grad: Grad![f32x3], const offset: Offset![i32x3]) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, grad: Grad![f32x3], clamp: Clamp) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, grad: Grad![f32x3], clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, grad: Grad![f32x3], const offset: Offset![i32x3], clamp: Clamp) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 3]T, at: f32x3, grad: Grad![f32x3], const offset: Offset![i32x3], clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(226)]] export fn lod[T: Numeric](self: [sampled; 3]T, at: f32x3) -> (f32, f32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, clamp: Clamp) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, bias: Bias) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, bias: Bias) -> ([vector; 4]T, b32);
+[[opcode(223)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, bias: Bias, clamp: Clamp) -> [vector; 4]T;
+[[opcode(228)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, bias: Bias, clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, level: Level) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, level: Level) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, grad: Grad![f32x3]) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, grad: Grad![f32x3]) -> ([vector; 4]T, b32);
+[[opcode(224)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, grad: Grad![f32x3], clamp: Clamp) -> [vector; 4]T;
+[[opcode(229)]] export fn sample[T: Floating](self: [sampled; 6]T, at: f32x3, grad: Grad![f32x3], clamp: Clamp) -> ([vector; 4]T, b32);
+[[opcode(225)]] export fn gather[T: Numeric](self: [sampled; 6]T, at: f32x3, const component: Component) -> [vector; 4]T;
+[[opcode(230)]] export fn gather[T: Numeric](self: [sampled; 6]T, at: f32x3, const component: Component) -> ([vector; 4]T, b32);
+[[opcode(226)]] export fn lod[T: Numeric](self: [sampled; 6]T, at: f32x3) -> (f32, f32);
+[[opcode(231)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32) -> (f32, b32);
+[[opcode(231)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, clamp: Clamp) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, clamp: Clamp) -> (f32, b32);
+[[opcode(231)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, bias: Bias) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, bias: Bias) -> (f32, b32);
+[[opcode(231)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, bias: Bias, clamp: Clamp) -> f32;
+[[opcode(234)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, bias: Bias, clamp: Clamp) -> (f32, b32);
+[[opcode(232)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, level: Level) -> f32;
+[[opcode(235)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, level: Level) -> (f32, b32);
+[[opcode(232)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, grad: Grad![f32x3]) -> f32;
+[[opcode(235)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, grad: Grad![f32x3]) -> (f32, b32);
+[[opcode(232)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, grad: Grad![f32x3], clamp: Clamp) -> f32;
+[[opcode(235)]] export fn compare(self: [sampled; 6]f32, at: f32x3, reference: f32, grad: Grad![f32x3], clamp: Clamp) -> (f32, b32);
+[[opcode(233)]] export fn gather(self: [sampled; 6]f32, at: f32x3, reference: f32) -> f32x4;
+[[opcode(236)]] export fn gather(self: [sampled; 6]f32, at: f32x3, reference: f32) -> (f32x4, b32);
+
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [texture; 1]T) -> u32;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [texture; 1]T, level: u32) -> u32;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][texture; 1]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][texture; 1]T, level: u32) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][texture; 1]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][texture; 1]T, level: u32) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [texture; 2]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [texture; 2]T, level: u32) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][texture; 2]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][texture; 2]T, level: u32) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][texture; 2]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][texture; 2]T, level: u32) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [texture; 3]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [texture; 3]T, level: u32) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [texture; 6]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [texture; 6]T, level: u32) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][texture; 6]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][texture; 6]T, level: u32) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][texture; 6]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][texture; 6]T, level: u32) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [texture; 2][array; const S]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [texture; 2][array; _]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][texture; 2][array; const S]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][texture; 2][array; _]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][texture; 2][array; const S]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][texture; 2][array; _]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [image; 1]T) -> u32;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][image; 1]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][image; 1]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [image; 2]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][image; 2]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][image; 2]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [image; 3]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [image; 6]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][image; 6]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][image; 6]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [image; 2][array; const S]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [image; 2][array; _]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][image; 2][array; const S]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][image; 2][array; _]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][image; 2][array; const S]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][image; 2][array; _]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [sampled; 1]T) -> u32;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [sampled; 1]T, level: u32) -> u32;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][sampled; 1]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][sampled; 1]T, level: u32) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][sampled; 1]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][sampled; 1]T, level: u32) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [sampled; 2]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [sampled; 2]T, level: u32) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][sampled; 2]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][sampled; 2]T, level: u32) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][sampled; 2]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][sampled; 2]T, level: u32) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [sampled; 3]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [sampled; 3]T, level: u32) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [sampled; 6]T) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [sampled; 6]T, level: u32) -> u32x2;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][sampled; 6]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; const K][sampled; 6]T, level: u32) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][sampled; 6]T) -> u32x3;
+[[opcode(237)]] export fn dimensions[T: Numeric](self: [layer; _][sampled; 6]T, level: u32) -> u32x3;
+[[opcode(238)]] export fn levels[T: Numeric](self: [texture; 1]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; const K][texture; 1]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; _][texture; 1]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [texture; 2]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; const K][texture; 2]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; _][texture; 2]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [texture; 3]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [texture; 6]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; const K][texture; 6]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; _][texture; 6]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [sampled; 1]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; const K][sampled; 1]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; _][sampled; 1]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [sampled; 2]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; const K][sampled; 2]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; _][sampled; 2]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [sampled; 3]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [sampled; 6]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; const K][sampled; 6]T) -> u32;
+[[opcode(238)]] export fn levels[T: Numeric](self: [layer; _][sampled; 6]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [texture; 2][array; const S]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [texture; 2][array; _]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [layer; const K][texture; 2][array; const S]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [layer; const K][texture; 2][array; _]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [layer; _][texture; 2][array; const S]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [layer; _][texture; 2][array; _]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [image; 2][array; const S]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [image; 2][array; _]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [layer; const K][image; 2][array; const S]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [layer; const K][image; 2][array; _]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [layer; _][image; 2][array; const S]T) -> u32;
+[[opcode(239)]] export fn samples[T: Numeric](self: [layer; _][image; 2][array; _]T) -> u32;
+
+export enum Scope { Simdgroup = 2, Workgroup = 1, Dispatch = 0 }
+export enum Scan { Reduce, Inclusive, Exclusive }
+export enum Direction { Horizontal, Vertical, Diagonal }
+
+export const ACQUIRE: u32 = 0x2;
+export const RELEASE: u32 = 0x4;
+export const ACQUIRE_RELEASE: u32 = 0x8;
+export const STORAGE_MEMORY: u32 = 0x40;
+export const WORKGROUP_MEMORY: u32 = 0x100;
+export const IMAGE_MEMORY: u32 = 0x800;
+
+[[opcode(241)]] export fn barrier(const execution: Scope, const memory: Scope, const semantics: u32);
+[[opcode(242)]] export fn fence(const memory: Scope, const semantics: u32);
+[[opcode(297)]] export fn nuri[T: Any](x: T) -> T;
+[[opcode(298)]] export fn is_helper_lane() -> b32;
+
+[[opcode(243)]] export fn texel[T: Numeric](self: [image; 1]T, at: i32) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [layer; const K][image; 1]T, at: i32x2) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [layer; _][image; 1]T, at: i32x2) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [image; 2]T, at: i32x2) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [layer; const K][image; 2]T, at: i32x3) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [layer; _][image; 2]T, at: i32x3) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [image; 3]T, at: i32x3) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [image; 6]T, at: i32x3) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [layer; const K][image; 6]T, at: i32x3) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [layer; _][image; 6]T, at: i32x3) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [image; 2][array; const S]T, at: i32x2, sample: i32) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [image; 2][array; _]T, at: i32x2, sample: i32) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [layer; const K][image; 2][array; const S]T, at: i32x3, sample: i32) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [layer; const K][image; 2][array; _]T, at: i32x3, sample: i32) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [layer; _][image; 2][array; const S]T, at: i32x3, sample: i32) -> &image T;
+[[opcode(243)]] export fn texel[T: Numeric](self: [layer; _][image; 2][array; _]T, at: i32x3, sample: i32) -> &image T;
+
+[[opcode(244)]] export fn atomic_load[T: Numeric, M: Atomic](p: &M T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(245)]] export fn atomic_store[T: Numeric, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32);
+[[opcode(246)]] export fn atomic_exchange[T: Numeric, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(247)]] export fn atomic_compare_exchange[T: Numeric, M: Atomic](p: &M T, compare: T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(248)]] export fn atomic_add[T: Integral, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(257)]] export fn atomic_add[T: Floating, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(249)]] export fn atomic_sub[T: Integral, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(250)]] export fn atomic_min[T: Signed, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(251)]] export fn atomic_min[T: Unsigned, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(258)]] export fn atomic_min[T: Floating, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(252)]] export fn atomic_max[T: Signed, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(253)]] export fn atomic_max[T: Unsigned, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(259)]] export fn atomic_max[T: Floating, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(254)]] export fn atomic_and[T: Integral, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(255)]] export fn atomic_or[T: Integral, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+[[opcode(256)]] export fn atomic_xor[T: Integral, M: Atomic](p: &M T, value: T, const scope: Scope, const semantics: u32) -> T;
+
+[[opcode(260)]] export fn simdgroup_elect() -> b32;
+[[opcode(261)]] export fn simdgroup_all(x: b32) -> b32;
+[[opcode(262)]] export fn simdgroup_any(x: b32) -> b32;
+[[opcode(263)]] export fn simdgroup_all_equal[T: IntegralLike](x: T) -> b32;
+[[opcode(264)]] export fn simdgroup_all_equal[T: FloatingLike](x: T) -> b32;
+[[opcode(265)]] export fn simdgroup_all_equal[T: BooleanLike](x: T) -> b32;
+[[opcode(266)]] export fn simdgroup_ballot(x: b32) -> u32x4;
+[[opcode(267)]] export fn simdgroup_inverse_ballot(ballot: u32x4) -> b32;
+[[opcode(268)]] export fn simdgroup_ballot_bit(ballot: u32x4, lane: u32) -> b32;
+[[opcode(269)]] export fn simdgroup_ballot_count(ballot: u32x4, const mode: Scan) -> u32;
+[[opcode(270)]] export fn simdgroup_ballot_lsb(ballot: u32x4) -> u32;
+[[opcode(271)]] export fn simdgroup_ballot_msb(ballot: u32x4) -> u32;
+[[opcode(272)]] export fn simdgroup_broadcast[T: NumericLike](x: T, lane: u32) -> T;
+[[opcode(272)]] export fn simdgroup_broadcast[T: BooleanLike](x: T, lane: u32) -> T;
+[[opcode(273)]] export fn simdgroup_broadcast_first[T: NumericLike](x: T) -> T;
+[[opcode(273)]] export fn simdgroup_broadcast_first[T: BooleanLike](x: T) -> T;
+[[opcode(274)]] export fn simdgroup_shuffle[T: NumericLike](x: T, lane: u32) -> T;
+[[opcode(274)]] export fn simdgroup_shuffle[T: BooleanLike](x: T, lane: u32) -> T;
+[[opcode(275)]] export fn simdgroup_shuffle_xor[T: NumericLike](x: T, mask: u32) -> T;
+[[opcode(275)]] export fn simdgroup_shuffle_xor[T: BooleanLike](x: T, mask: u32) -> T;
+[[opcode(276)]] export fn simdgroup_shuffle_up[T: NumericLike](x: T, delta: u32) -> T;
+[[opcode(276)]] export fn simdgroup_shuffle_up[T: BooleanLike](x: T, delta: u32) -> T;
+[[opcode(277)]] export fn simdgroup_shuffle_down[T: NumericLike](x: T, delta: u32) -> T;
+[[opcode(277)]] export fn simdgroup_shuffle_down[T: BooleanLike](x: T, delta: u32) -> T;
+[[opcode(278)]] export fn simdgroup_rotate[T: NumericLike](x: T, delta: u32) -> T;
+[[opcode(278)]] export fn simdgroup_rotate[T: BooleanLike](x: T, delta: u32) -> T;
+[[opcode(279)]] export fn simdgroup_add[T: IntegralLike](x: T, const mode: Scan) -> T;
+[[opcode(279)]] export fn simdgroup_add[T: IntegralLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(280)]] export fn simdgroup_add[T: FloatingLike](x: T, const mode: Scan) -> T;
+[[opcode(280)]] export fn simdgroup_add[T: FloatingLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(281)]] export fn simdgroup_mul[T: IntegralLike](x: T, const mode: Scan) -> T;
+[[opcode(281)]] export fn simdgroup_mul[T: IntegralLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(282)]] export fn simdgroup_mul[T: FloatingLike](x: T, const mode: Scan) -> T;
+[[opcode(282)]] export fn simdgroup_mul[T: FloatingLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(283)]] export fn simdgroup_min[T: SignedLike](x: T, const mode: Scan) -> T;
+[[opcode(283)]] export fn simdgroup_min[T: SignedLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(284)]] export fn simdgroup_min[T: UnsignedLike](x: T, const mode: Scan) -> T;
+[[opcode(284)]] export fn simdgroup_min[T: UnsignedLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(285)]] export fn simdgroup_min[T: FloatingLike](x: T, const mode: Scan) -> T;
+[[opcode(285)]] export fn simdgroup_min[T: FloatingLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(286)]] export fn simdgroup_max[T: SignedLike](x: T, const mode: Scan) -> T;
+[[opcode(286)]] export fn simdgroup_max[T: SignedLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(287)]] export fn simdgroup_max[T: UnsignedLike](x: T, const mode: Scan) -> T;
+[[opcode(287)]] export fn simdgroup_max[T: UnsignedLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(288)]] export fn simdgroup_max[T: FloatingLike](x: T, const mode: Scan) -> T;
+[[opcode(288)]] export fn simdgroup_max[T: FloatingLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(289)]] export fn simdgroup_and[T: IntegralLike](x: T, const mode: Scan) -> T;
+[[opcode(289)]] export fn simdgroup_and[T: IntegralLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(292)]] export fn simdgroup_and[T: BooleanLike](x: T, const mode: Scan) -> T;
+[[opcode(292)]] export fn simdgroup_and[T: BooleanLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(290)]] export fn simdgroup_or[T: IntegralLike](x: T, const mode: Scan) -> T;
+[[opcode(290)]] export fn simdgroup_or[T: IntegralLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(293)]] export fn simdgroup_or[T: BooleanLike](x: T, const mode: Scan) -> T;
+[[opcode(293)]] export fn simdgroup_or[T: BooleanLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(291)]] export fn simdgroup_xor[T: IntegralLike](x: T, const mode: Scan) -> T;
+[[opcode(291)]] export fn simdgroup_xor[T: IntegralLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(294)]] export fn simdgroup_xor[T: BooleanLike](x: T, const mode: Scan) -> T;
+[[opcode(294)]] export fn simdgroup_xor[T: BooleanLike](x: T, const mode: Scan, const size: u32) -> T;
+[[opcode(295)]] export fn quad_broadcast[T: NumericLike](x: T, lane: u32) -> T;
+[[opcode(295)]] export fn quad_broadcast[T: BooleanLike](x: T, lane: u32) -> T;
+[[opcode(296)]] export fn quad_swap[T: NumericLike](x: T, const direction: Direction) -> T;
+[[opcode(296)]] export fn quad_swap[T: BooleanLike](x: T, const direction: Direction) -> T;

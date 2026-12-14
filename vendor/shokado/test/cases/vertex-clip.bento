@@ -1,0 +1,36 @@
+// Clip and cull distances, the point size, and the viewport index written by the vertex shader, and
+// the primitive and the viewport read by the fragment shader. The fullscreen triangle is clipped at
+// u = 0.25 and v = 0.75 by the clip distances. Since the cull distance is negative at only two
+// corners, nothing is culled.
+
+import std;
+
+struct Clipped {
+	[[position]]      position: f32x4,
+	[[point_size]]    size:     f32,
+	[[clip_distance]] clip:     [array; 2]f32,
+	[[cull_distance]] cull:     [array; 1]f32,
+	[[viewport_id]]   viewport: i32,
+	[[location(0)]]   uv:       f32x2,
+}
+
+[[stage(.Vertex)]]
+fn cover() -> Clipped with (vert: std::Vertex) {
+	let uv = i32x2 { (vert.index << 1) & 2, vert.index & 2 } as f32x2;
+	let clip = [array; 2]f32 { uv.x - 0.25, 0.75 - uv.y };
+	return { f32x4 { uv * 2.0 - 1.0, 0.0, 1.0 }, 1.0, clip, [array; 1]f32 { uv.x - 0.5 }, 0, uv };
+}
+
+struct Surface {
+	[[location(0)]] uv: f32x2,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Surface) -> Painted with (frag: std::Fragment) {
+	let index = (frag.primitive_id + frag.viewport_id) as f32;
+	return { f32x4 { fs.uv, index + 0.5, 1.0 } };
+}

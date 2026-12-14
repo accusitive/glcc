@@ -1,0 +1,89 @@
+// Contexts with data fields given by 'with' statements to the calls after them in a block, and
+// contexts in function types.
+
+module statements;
+
+import std;
+
+struct View {
+	scale: f32,
+}
+
+struct Plain { x: f32, }
+struct Out { [[storage(0)]] o: [array; _]f32, }
+
+fn scaled(x: f32) -> f32 with (v: View) {
+	return x * v.scale;
+}
+
+fn passed(x: f32) -> f32 with (v: View) {
+	return scaled(x);
+}
+
+fn missing(x: f32) -> f32 {
+	return scaled(x); // error: 'scaled' needs the context 'View' in the 'with' clause of 'missing'
+}
+
+fn local(x: f32) -> f32 {
+	with View = { 2.0 };
+	return scaled(x);
+}
+
+fn apply(f: fn(f32) -> f32) -> f32 {
+	return f(1.0);
+}
+
+fn valued() -> f32 {
+	return apply(scaled); // error: expected 'fn(f32) -> f32' but found 'fn(f32) -> f32 with (View)'
+}
+
+fn viewed(f: fn(f32) -> f32 with (View)) -> f32 with (v: View) {
+	return f(1.0);
+}
+
+fn named(f: fn(f32) -> f32 with (v: View)) -> f32 {
+	return f(1.0); // error: 'f' needs the context 'View' in the 'with' clause of 'named'
+}
+
+fn bare(x: f32) -> f32 { return x; }
+
+fn unviewed() -> f32 with (v: View) {
+	return viewed(scaled) + viewed(bare); // error: expected 'fn(f32) -> f32 with (View)' but found 'fn(f32) -> f32'
+}
+
+fn twice_viewed(f: fn(f32) -> f32 with (View, View)) {} // error: 'View' is already in this 'with' clause
+fn scalar_viewed(f: fn(f32) -> f32 with (f32)) {} // error: expected a struct but found 'f32'
+fn compiled(f: const fn() -> u32 with (View)) {} // error: a 'const fn' can't have a 'with' clause
+fn broken(f: fn(f32) -> f32 with (View, +)) {} // error: expected a type but found '+'
+
+export fn shared(x: f32) -> f32 with (v: View) {
+	return x;
+}
+
+fn generic[T: Any](x: T) -> T with (v: View) {
+	return x;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn given(cs: Out) with (v: View) { // error: an entry point can't receive the context 'View' // help: give it with a 'with' statement in the body
+	cs.o[0] = 0.0;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Out) {
+	with std::Dispatch = { { u32x3 { 0, 0, 0 } } }; // error: the fields of 'std::Dispatch' come only from the stage
+	with Plain = { 1.0 };
+	with f32x2 = { 1.0, 2.0 }; // error: expected a struct but found 'f32x2'
+	with Out = { }; // error: a struct with bindings is only an entry point's parameter or result
+	cs.o[0] = scaled(1.0); // error: 'scaled' needs the context 'View' // help: give it with a 'with' statement before the call
+	{
+		with View = { 2.0 };
+		cs.o[1] = scaled(1.0) + passed(2.0) + local(3.0);
+	}
+	cs.o[2] = scaled(3.0); // error: 'scaled' needs the context 'View' // help: give it with a 'with' statement before the call
+	{
+		// A 'with' whose value failed still gives its context.
+		with View = 1.0; // error: expected 'View' but found a float literal
+		cs.o[3] = scaled(4.0);
+	}
+}

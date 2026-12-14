@@ -1,0 +1,85 @@
+// Float builtins from HLSL, GLSL, and Metal, lowered where a target has no instruction for them.
+// Lane i is builtin i / 4 applied to inputs i % 4. Inexact results are rounded to a fixed number of
+// places and packed words are truncated to 24 bits.
+
+import std;
+
+const X = [array; 4]f32 { 0.31, -1.5, 3.0, 0.73 };
+const Y = [array; 4]f32 { 0.56, 2.0, -0.125, 0.86 };
+const Z = [array; 4]f32 { 1.1, 0.45, 8.0, -2.0 };
+const P = [array; 4]u32 { 0x12345678, 0xc0ffee11, 0x80000001, 0x7f00ff80 };
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn fold(r: u32) -> f32 {
+	return ((r ^ (r >> 24)) & 0xffffff) as f32;
+}
+
+fn one(b: b32) -> f32 {
+	return b ? 1.0 : 0.0;
+}
+
+fn round(x: f32, scale: f32) -> f32 {
+	return std::floor(x * scale + 0.5);
+}
+
+fn weigh(v: f32x4) -> f32 {
+	return v.x + v.y * 3.0 + v.z * 7.0 + v.w * 11.0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn reals(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let x = X[i % 4];
+	let y = Y[i % 4];
+	let z = Z[i % 4];
+	let p = P[i % 4];
+	let v = f32x4 { x, y, z * 0.1, 0.8 };
+	let (sine, cosine) = std::sin_cos(y);
+	let results = [array; 41]f32 {
+		std::saturate(x),
+		fold(std::float_bits_to_uint(std::next_after(x, y))),
+		fold(std::float_bits_to_uint(std::next_after(z - z, y))),
+		std::min3(x, y, z),
+		std::max3(x, y, z),
+		std::median3(x, y, z),
+		std::ilogb(x * 1000.0) as f32,
+		round(std::log10(std::abs(z) * 37.0), 1000.0),
+		round(std::exp10(y), 1000.0),
+		round(std::sin_pi(x), 1000.0),
+		round(std::cos_pi(x), 1000.0),
+		round(std::tan_pi(z / 9.0), 1000.0),
+		round(sine, 1000.0),
+		round(cosine, 1000.0),
+		fold(std::pack_unorm10a2(v)),
+		fold(std::pack_snorm10a2(v)),
+		std::pack_unorm565(v.xyz) as f32,
+		fold(std::pack_srgb4x8(v)),
+		round(weigh(std::unpack_unorm10a2(p)), 10000.0),
+		round(weigh(std::unpack_snorm10a2(p)), 10000.0),
+		round(weigh(f32x4 { ...std::unpack_unorm565(p), 0.0 }), 10000.0),
+		round(weigh(std::unpack_srgb4x8(p)), 100.0),
+		std::pack_half(x) as f32,
+		std::unpack_half((p & 0x3bff) | 0x0400),
+		fold(std::pack_snorm4x8(v)),
+		fold(std::pack_unorm4x8(v)),
+		fold(std::pack_snorm2x16(v.xy)),
+		fold(std::pack_unorm2x16(v.xy)),
+		round(weigh(std::unpack_snorm4x8(p)), 10000.0),
+		round(weigh(std::unpack_unorm4x8(p)), 10000.0),
+		round(weigh(f32x4 { ...std::unpack_snorm2x16(p), 0.0, 0.0 }), 10000.0),
+		round(weigh(f32x4 { ...std::unpack_unorm2x16(p), 0.0, 0.0 }), 10000.0),
+		fold(std::pack_half2x16(v.xy)),
+		round(weigh(f32x4 { ...std::unpack_half2x16((p & 0x3bff3bff) | 0x04000400), 0.0, 0.0 }), 1000.0),
+		round(std::log(std::abs(z) * 3.0), 1000.0),
+		round(std::atan(y, x), 1000.0),
+		round(std::atan(-y, x), 1000.0),
+		round(std::atan(y, z - z), 1000.0),
+		round(std::asinh(x), 1000.0),
+		round(std::acosh(std::abs(z) + 1.0), 1000.0),
+		round(std::atanh(x * 0.3), 1000.0)
+	};
+	cs.values[i] = results[i / 4 % 41];
+}

@@ -1,0 +1,99 @@
+// Operations on bits that are never read, bypassed by demanded bits. Each const fn is run on the VM
+// at compile time with constant arguments and on the GPU with the same arguments read from the
+// buffer. Results of the two must agree.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+const fn exponent(x: f32) -> u32 {
+	let a = std::float_bits_to_uint(x);
+	let b = std::uint_bits_to_float(a ^ 0x80000000);
+	let c = std::float_bits_to_uint(-b);
+	return (c & 0x7fffffff) >> 23;
+}
+
+const fn halves(a: u32, b: u32) -> u32 {
+	return ((a | b << 16) & 0xffff) + ((a + (b << 20)) & 0xff) + (((a & 0xffff) | b << 24) >> 16);
+}
+
+const fn signs(a: i32) -> i32 {
+	return ((a ^ 0x40000000) >> 31) + ((a | 0x7f) >> 8);
+}
+
+const fn fields(a: u32, b: u32) -> u32 {
+	return (std::bitfield_insert(a, b, 8, 8) & 0xff) + (std::bitfield_insert(a, b, 0, 12) & 0xfff)
+	     + std::bitfield_extract(a ^ 0xff, 8, 8) + std::bitfield_extract(a | 0xffff0000, 0, 16);
+}
+
+const fn extracts(a: i32) -> i32 {
+	return std::bitfield_extract(a | 0x7f, 8, 8) + (std::bitfield_extract(a | 0x1000, 8, 8) >> 7)
+	     + (std::bitfield_extract(a, 0, 8) & 0x7f);
+}
+
+const fn compares(a: u32, s: i32) -> u32 {
+	return ((a | 7) < 8) as u32 + (((s ^ 0x7fffffff) < 0) as u32) * 2
+	     + (((s & -2147483648) > -1) as u32) * 4 + (((a | 0x3f) <= 255) as u32) * 8
+	     + ((16 > (a | 0xf)) as u32) * 16 + (((s | 63) >= 64) as u32) * 32;
+}
+
+const fn mixes(a: u32, n: u32) -> u32 {
+	return (((a | 0xff000000) * 0x100) & 0xffff) + (std::rotate(a | 0xff00, 8) & 0xff00)
+	     + (std::bitfield_reverse(a | 0xff) & 0xff) + (((a | 0xff000000) << n) & 0xff);
+}
+
+const fn fused(a: i32, b: i32, c: i32) -> i32 {
+	return std::mad(a | 0x7f000000, b, c) & 0xffff;
+}
+
+const fn lanes(a: u32, b: u32, x: f32) -> u32 {
+	let v = u32x4 { a, b | 0xff, a, b };
+	let f = std::float_bits_to_uint(-std::abs(f32x4 { x, x * 2.0, x * 4.0, x * 8.0 }));
+	return ((v.zyx.y >> 8) & 0xffff) + ((f.w >> 23) & 0xff);
+}
+
+const EXPONENT = exponent(-6.25);
+const HALVES = halves(121331071, 396306);
+const SIGNS = signs(-9000027);
+const FIELDS = fields(121331071, 396306);
+const EXTRACTS = extracts(-9000027);
+const SMALL = compares(3, -9000027);
+const BIG = compares(121331071, 9000027);
+const MIXES = mixes(121331071, 1);
+const FUSED = fused(-9000027, 3, 11);
+const LANES = lanes(121331071, 396306, -6.25);
+
+[[stage(.Compute), workgroup_size(1)]]
+fn reads(cs: Data) with (t: std::Dispatch) {
+	if t.thread.id.x != 0 {
+		return;
+	}
+	let x = cs.values[5] * -1.25;
+	let a = cs.values[7] as u32 * 0x01010101 + 0x00345678;
+	let b = cs.values[3] as u32 * 0x00020406;
+	let s = cs.values[9] as i32 * -1000003;
+	let small = cs.values[3] as u32;
+	let n = cs.values[1] as u32;
+	cs.values[0] = EXPONENT as f32;
+	cs.values[1] = exponent(x) as f32;
+	cs.values[2] = HALVES as f32;
+	cs.values[3] = halves(a, b) as f32;
+	cs.values[4] = SIGNS as f32;
+	cs.values[5] = signs(s) as f32;
+	cs.values[6] = FIELDS as f32;
+	cs.values[7] = fields(a, b) as f32;
+	cs.values[8] = EXTRACTS as f32;
+	cs.values[9] = extracts(s) as f32;
+	cs.values[10] = SMALL as f32;
+	cs.values[11] = compares(small, s) as f32;
+	cs.values[12] = BIG as f32;
+	cs.values[13] = compares(a, -s) as f32;
+	cs.values[14] = MIXES as f32;
+	cs.values[15] = mixes(a, n) as f32;
+	cs.values[16] = FUSED as f32;
+	cs.values[17] = fused(s, small as i32, 11) as f32;
+	cs.values[18] = LANES as f32;
+	cs.values[19] = lanes(a, b, x) as f32;
+}

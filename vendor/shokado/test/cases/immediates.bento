@@ -1,0 +1,77 @@
+// Immediates at byte offsets, in one block for the module: push constants in Vulkan, root
+// constants in Direct3D 12, and constant buffer 0 in Metal and OpenGL, before the other constant
+// buffers. A stage declares only the immediates it reads. Textures in immediates and constant
+// buffers are handles, as in any other buffer.
+
+import std;
+
+[[layout(.Std140)]]
+struct Light {
+	direction: f32x3,
+	power:     f32,
+}
+
+struct Draw {
+	[[attribute(0)]] position:  f32x4,
+	[[immediate(0)]] transform: f32x4x4,
+	[[constant(0)]]  scale:     f32x4,
+}
+
+struct Placed {
+	[[position]] at: f32x4,
+}
+
+struct Lit {
+	[[immediate(64)]] tint:  f32x4,
+	[[immediate(80)]] light: Light,
+	[[immediate(96)]] count: u32,
+	[[storage(0)]]    out:   [array; _]f32,
+}
+
+struct Shaded {
+	[[color(0)]] color: f32x4,
+}
+
+struct Textured {
+	[[immediate(112)]] albedo: [sampled; 2]f32,
+	[[constant(1)]]    mask:   [sampled; 2]f32,
+	[[location(0)]]    uv:     f32x2,
+}
+
+struct Stamp {
+	[[immediate(128)]] target: [image; 2]f32,
+}
+
+struct Work {
+	[[immediate(96)]] count: u32,
+	[[storage(0)]]    out:   [array; _]f32,
+}
+
+[[stage(.Vertex)]]
+fn project(vs: Draw) -> Placed {
+	return { vs.transform * vs.position * vs.scale.x };
+}
+
+[[stage(.Fragment)]]
+fn shade(fs: Lit) -> Shaded {
+	let lit = fs.tint * fs.light.power;
+	return { lit + f32x4 { fs.light.direction, fs.out[fs.count] } };
+}
+
+[[stage(.Fragment)]]
+fn textured(fs: Textured) -> Shaded {
+	return { fs.albedo.sample(fs.uv) * fs.mask.sample(fs.uv) };
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn stamp(cs: Stamp) with (t: std::Dispatch) {
+	cs.target[t.thread.id.x, t.thread.id.y] = f32x4 { 0.0, 0.0, 0.0, 1.0 };
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn fill(cs: Work) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	if i < cs.count {
+		cs.out[i] = i as f32;
+	}
+}

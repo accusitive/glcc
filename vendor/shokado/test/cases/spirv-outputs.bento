@@ -1,0 +1,52 @@
+// Entry points with as many outputs as SPIR-V is generated for and with one more.
+
+const z = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+
+struct Fits {
+	[[position]]     pos: f32x4,
+	[[location(0)]]  v0:  f32x4,
+	[[location(1)]]  v1:  f32x4,
+	[[location(2)]]  v2:  f32x4,
+	[[location(3)]]  v3:  f32x4,
+	[[location(4)]]  v4:  f32x4,
+	[[location(5)]]  v5:  f32x4,
+	[[location(6)]]  v6:  f32x4,
+	[[location(7)]]  v7:  f32x4,
+	[[location(8)]]  v8:  f32x4,
+	[[location(9)]]  v9:  f32x4,
+	[[location(10)]] v10: f32x4,
+	[[location(11)]] v11: f32x4,
+	[[location(12)]] v12: f32x4,
+	[[location(13)]] v13: f32x4,
+	[[location(14)]] v14: f32x4,
+}
+
+struct Over {
+	[[position]]     pos: f32x4,
+	[[location(0)]]  v0:  f32x4,
+	[[location(1)]]  v1:  f32x4,
+	[[location(2)]]  v2:  f32x4,
+	[[location(3)]]  v3:  f32x4,
+	[[location(4)]]  v4:  f32x4,
+	[[location(5)]]  v5:  f32x4,
+	[[location(6)]]  v6:  f32x4,
+	[[location(7)]]  v7:  f32x4,
+	[[location(8)]]  v8:  f32x4,
+	[[location(9)]]  v9:  f32x4,
+	[[location(10)]] v10: f32x4,
+	[[location(11)]] v11: f32x4,
+	[[location(12)]] v12: f32x4,
+	[[location(13)]] v13: f32x4,
+	[[location(14)]] v14: f32x4,
+	[[location(15)]] v15: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn fits() -> Fits {
+	return { z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z };
+}
+
+[[stage(.Vertex)]]
+fn over() -> Over {
+	return { z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z };
+}

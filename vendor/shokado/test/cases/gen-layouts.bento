@@ -1,0 +1,95 @@
+// Buffers laid out by each rule for the targets that support it. OpenGL has std140 constant buffers
+// and std140 or std430 storage buffers. Other layouts require a device feature in Vulkan. Constant
+// buffers are read by 16-byte rows in DXIL.
+
+import std;
+
+[[layout(.Std140)]]
+struct Uniform {
+	color: f32x4,
+	scale: f32,
+}
+
+[[layout(.Std430)]]
+struct Standard {
+	weights: [array; 4]f32,
+	count:   u32,
+}
+
+[[layout(.Scalar)]]
+struct Tight {
+	scale:  f32,
+	offset: f32x3,
+	next:   f32x2,
+}
+
+[[layout(.Scalar)]]
+struct Across {
+	scale:  f32,
+	bias:   f32,
+	offset: f32x3,
+}
+
+struct Out {
+	[[storage(0)]] out: [array; _]f32,
+}
+
+struct Uniforms {
+	[[storage(0)]]  out:     [array; _]f32,
+	[[constant(1)]] uniform: Uniform,
+}
+
+struct Standards {
+	[[storage(0)]]  out:      [array; _]f32,
+	[[constant(1)]] standard: Standard,
+}
+
+struct Tights {
+	[[storage(0)]]  out:   [array; _]f32,
+	[[constant(1)]] tight: Tight,
+}
+
+struct Acrosses {
+	[[storage(0)]]  out:    [array; _]f32,
+	[[constant(1)]] across: Across,
+}
+
+struct Bares {
+	[[storage(0)]]  out:     [array; _]f32,
+	[[constant(1)]] weights: [array; 4]f32,
+}
+
+struct Stored {
+	[[storage(0)]] out:   [array; _]f32,
+	[[storage(1)]] tight: [array; _]Tight,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn std140(cs: Uniforms) {
+	cs.out[0] = cs.uniform.color.y * cs.uniform.scale;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn std430(cs: Standards) {
+	cs.out[0] = cs.standard.weights[1] + cs.standard.count as f32;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn scalar(cs: Tights) {
+	cs.out[0] = cs.tight.scale + cs.tight.offset.z + cs.tight.next.x;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn across(cs: Acrosses) {
+	cs.out[0] = cs.across.offset.y + cs.across.bias;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn bare(cs: Bares) {
+	cs.out[0] = cs.weights[2];
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn stored(cs: Stored) {
+	cs.out[0] = cs.tight[0].offset.y;
+}

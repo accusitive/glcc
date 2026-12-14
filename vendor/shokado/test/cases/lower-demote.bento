@@ -1,0 +1,63 @@
+import std;
+using module std;
+
+[[layout(.Std140)]]
+struct Frame {
+	resolution: f32x2,
+	time:       f32,
+}
+
+struct Covered {
+	[[position]] position: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn cover() -> Covered with (vert: std::Vertex) {
+	let uv = i32x2 { (vert.index << 1) & 2, vert.index & 2 } as f32x2;
+	return { f32x4 { uv * 2.0 - 1.0, 0.0, 1.0 } };
+}
+
+struct Paint {
+	[[constant(0)]] frame:    Frame,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[inline(false)]]
+fn right(x: u32) {
+	thread if (x & 1) == 1 {
+		demote;
+	}
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Paint) -> Painted with (frag: std::Fragment) {
+	let x = frag.coord.x;
+	let column = x as u32;
+	right(column);
+	let slope = dpdx(x * x);
+	thread if ((column >> 1) & 7) == 7 {
+		kill;
+	}
+	return { f32x4 { slope / (fs.frame.resolution.x * 2.0), 0.0, 0.0, 1.0 } };
+}
+
+struct March {
+	[[constant(0)]] frame:  Frame,
+	[[image(0)]]    target: [image; 2]f32,
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn march(cs: March) with (t: std::Dispatch) {
+	let size = cs.frame.resolution;
+	let at = t.thread.id.xy;
+	thread if at.x as f32 >= size.x || at.y as f32 >= size.y {
+		return;
+	}
+	let quad = at.x >> 1;
+	let lit = (at.x & 1) == 0 && (quad & 7) != 7;
+	let red = (quad * 4 + 2) as f32 / (size.x * 2.0);
+	cs.target[...at] = lit ? f32x4 { red, 0.0, 0.0, 1.0 } : f32x4 { 0.0, 0.0, 0.0, 0.0 };
+}

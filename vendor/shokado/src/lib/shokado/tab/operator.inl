@@ -1,0 +1,32 @@
+// SKD(name, text, bools, sints, uints, floats, enums, matrices)
+#ifndef SKD
+#define SKD(...)
+#endif
+
+SKD(NONE,   "",    0, 0, 0, 0, 0, 0)
+SKD(ADD,    "+",   0, 1, 1, 1, 0, 1)
+SKD(SUB,    "-",   0, 1, 1, 1, 0, 1)
+SKD(MUL,    "*",   0, 1, 1, 1, 0, 1)
+SKD(DIV,    "/",   0, 1, 1, 1, 0, 1)
+SKD(MOD,    "%",   0, 1, 1, 1, 0, 0)
+SKD(POW,    "**",  0, 1, 1, 1, 0, 1)
+SKD(BAND,   "&",   0, 1, 1, 0, 0, 0)
+SKD(BOR,    "|",   0, 1, 1, 0, 0, 0)
+SKD(BXOR,   "^",   0, 1, 1, 0, 0, 0)
+SKD(BNOT,   "~",   0, 1, 1, 0, 0, 0)
+SKD(LSHIFT, "<<",  0, 1, 1, 0, 0, 0)
+SKD(RSHIFT, ">>",  0, 1, 1, 0, 0, 0)
+SKD(LAND,   "&&",  1, 0, 0, 0, 0, 0)
+SKD(LOR,    "||",  1, 0, 0, 0, 0, 0)
+SKD(LNOT,   "!",   1, 0, 0, 0, 0, 0)
+SKD(EQ,     "==",  1, 1, 1, 1, 1, 0)
+SKD(NE,     "!=",  1, 1, 1, 1, 1, 0)
+SKD(LT,     "<",   0, 1, 1, 1, 0, 0)
+SKD(LEQ,    "<=",  0, 1, 1, 1, 0, 0)
+SKD(GT,     ">",   0, 1, 1, 1, 0, 0)
+SKD(GEQ,    ">=",  0, 1, 1, 1, 0, 0)
+SKD(ANY,    "any", 1, 0, 0, 0, 0, 0)
+SKD(ALL,    "all", 1, 0, 0, 0, 0, 0)
+SKD(AT,     "@",   1, 1, 1, 1, 0, 0)
+
+#undef SKD

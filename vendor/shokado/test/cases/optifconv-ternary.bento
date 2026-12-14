@@ -1,0 +1,44 @@
+import std;
+
+struct In {
+	[[location(0)]] a: f32x3,
+	[[location(1)]] b: f32x3,
+	[[location(2)]] s: f32,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+const PICK = true ? 3 : 4;
+const BOTH = all f32x2 { 1.0, 2.0 } < f32x2 { 3.0, 4.0 };
+
+[[stage(.Fragment)]]
+fn paint(fs: In) -> Pixel {
+	let x = fs.s < 0.0 ? -fs.s : fs.s * 2.0;
+	let v = any fs.a < fs.b && all fs.a != fs.b ? fs.a : fs.b;
+	let w = fs.s > 1.0 ? 0.0 : fs.s > 0.5 ? 0.5 : 1.0;
+	let k = !any fs.a > fs.b;
+	return { f32x4 { v * x, w + (k ? 1.0 : 0.0) + PICK as f32 + (BOTH ? 1.0 : 0.0) } };
+}
+
+struct Job {
+	[[storage(0)]] values: [array; _]f32,
+	[[storage(1)]] out: [array; 4]i32,
+	[[constant(0)]] n: u32,
+}
+
+fn bump(job: &storage [array; 4]i32) -> i32 {
+	job[0] += 1;
+	return job[0];
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Job) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let a = i < cs.n ? cs.values[i] : 0.0;
+	let b = i != 0 ? 100 / (i as i32) : 7;
+	let c = i > 3 ? bump(&cs.out) : 0;
+	let d = i > 1 ? cs.out[2] + 1 : 2;
+	cs.out[1] = (a as i32) + b + c + d;
+}

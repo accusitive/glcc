@@ -1,0 +1,36 @@
+// Saturating 64-bit arithmetic is held at the limit of its own end. The constants are worked out at
+// compile time, where the VM lowers mad_sat, and a wrong one is a shift amount out of range.
+
+import std;
+
+const fn added(a: i64, b: i64) -> i64 {
+	return std::add_sat(a, b);
+}
+
+const fn taken(a: i64, b: i64) -> i64 {
+	return std::sub_sat(a, b);
+}
+
+const fn scaled(a: i64, b: i64, c: i64) -> i64 {
+	return std::mad_sat(a, b, c);
+}
+
+const MAX: i64 = 9223372036854775807 as i64;
+const MIN: i64 = -MAX - 1;
+const A: u32 = added(MAX, 1 as i64) == MAX ? 1 : 40;
+const B: u32 = added(-MAX, -5 as i64) == MIN ? 2 : 41;
+const C: u32 = taken(-MAX, 5 as i64) == MIN ? 3 : 42;
+const D: u32 = scaled(4611686018427387904 as i64, 4 as i64, 0 as i64) == MAX ? 4 : 43;
+const E: u32 = scaled(-4611686018427387904 as i64, 4 as i64, -1 as i64) == MIN ? 5 : 44;
+
+struct Data {
+	[[storage(0)]] v: [array; _]i64,
+	[[storage(1)]] u: [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(d: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	d.v[i] = std::add_sat(d.v[i], d.v[i + 1]) + std::mad_sat(d.v[i], d.v[i + 2], d.v[i + 3]);
+	d.u[i] = (d.u[i] << A) + (d.u[i] << B) + (d.u[i] << C) + (d.u[i] << D) + (d.u[i] << E);
+}

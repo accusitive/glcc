@@ -1,0 +1,557 @@
+// single line comments
+/* block comments
+   span lines */
+/* and they /* nest */ properly */
+
+import std;
+using module std;
+
+type T = i32;
+type Color = f32x4;
+type Palette = [array; 16]Color;
+type Weights = [table; Axis]f32;
+type Grid = [array; 4][table; Axis][array; 2]i32;
+type Sized = [array; COUNT * 2]f16;
+type Index = u32;
+
+enum Axis { X, Y, Z }
+enum Flags {
+	NONE = 0,
+	SHADOW = 1 << 0,
+	REFLECT = 1 << 1,
+	BOTH = SHADOW_BIT | REFLECT_BIT,
+}
+enum Code { A = BASE, B, C = BASE * 10, D, }
+enum Empty {}
+enum Small : u8 { First = 1, Second, Last = 255 }
+enum Far : i64 { Low = -9000000000, High = 9000000000 }
+enum Top : u64 { Most = 18446744073709551615 }
+enum Mask {
+	OLD = 1,
+	NEW = 2,
+}
+
+[[layout(.Std140)]]
+struct Falloff {
+	value: f32,
+}
+
+[[layout(.Std140)]]
+struct Light {
+	position: f32x3,
+	color: Color,
+	falloff: [table; Axis]Falloff,
+}
+struct Unit {}
+struct Corner {
+	position: f32x3,
+	id: u32,
+	normal: f16x3,
+}
+[[layout(.Std430)]]
+struct Pair { first: f32, second: f32, }
+struct Triple { ...Pair, third: f32, }
+
+const COUNT = LATER - 1;
+const LATER: u32 = 5;
+const BASE = 10;
+const SHADOW_BIT = 1;
+const REFLECT_BIT = 2;
+const HEX = 0xff_ff;
+const BINARY = 0b1010_1010;
+const OCTAL = 0o777;
+const LARGE: u64 = 18_000_000_000_000_000_000;
+const NEG: i8 = -128;
+const MASK: u8 = ~0 as u8 >> 4;
+const SCALE: f16 = 0.5;
+const SCIENCE = 1.5e-3;
+const TRUTH = COUNT > 3 && !(MASK == 0) || false;
+const PICK: Axis = .Y;
+const FIRST = Axis.Z;
+const ORDER = Axis.Y as i32 + 1;
+const LAST = Small.Last as u32 + Far.High as u32 + Top.Most as u32;
+const POWER = 2 ** 3 ** 2;
+const VECTOR = f32x4 { 1, 2, 3, 4 };
+const MATRIX = f32x4x4 { 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 5, 0, 1, 1, 1, 1 };
+const PRODUCT = (VECTOR * MATRIX)[2] as u32;
+const FIBONACCI = (f32x2x2 { 1, 1, 1, 0 } ** 10)[0].x;
+const TABLE = [array; 3]i32 { 7, 8, 9 };
+const DOUBLED = [array; 6]i32 { ...TABLE, ...TABLE };
+const RAMP = [array; 299]f32 {
+	0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+	16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+	32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+	48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
+	64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79,
+	80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95,
+	96, 97, 98, 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111,
+	112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 127,
+	128, 129, 130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143,
+	144, 145, 146, 147, 148, 149, 150, 151, 152, 153, 154, 155, 156, 157, 158, 159,
+	160, 161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
+	176, 177, 178, 179, 180, 181, 182, 183, 184, 185, 186, 187, 188, 189, 190, 191,
+	192, 193, 194, 195, 196, 197, 198, 199, 200, 201, 202, 203, 204, 205, 206, 207,
+	208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219, 220, 221, 222, 223,
+	224, 225, 226, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239,
+	240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 254, 255,
+	256, 257, 258, 259, 260, 261, 262, 263, 264, 265, 266, 267, 268, 269, 270, 271,
+	272, 273, 274, 275, 276, 277, 278, 279, 280, 281, 282, 283, 284, 285, 286, 287,
+	288, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298,
+};
+const POINT = Pair { 1.0, SCALE as f32 };
+const SWIZZLED = VECTOR.wzyx.x01y;
+const COMPARED = VECTOR < f32x4 { 2, 2, 2, 2 };
+
+[[opcode(93)]] fn root(x: f32) -> f32;
+[[opcode(69)]] fn wave[F: Floating](x: [vector; const N]F) -> [vector; N]F;
+
+fn make() -> f32 { return 1.0; }
+fn make() -> u32 { return 7; }
+fn make() -> (f32, u32) { return 2.0, 8; }
+fn scale(v: f32x3, by: f32) -> f32x3 { return v * by; }
+fn scale(v: f32x3, by: u8) -> f32x3 { return v * by as f32; }
+fn scale(v: [vector; 3]f32, by: [matrix; 3][vector; 3]f32) -> [vector; 2]f32 {
+	let same: [matrix; 3]f32x3 = by;
+	return (same * v + [vector; 3]f32 { 1, 0, 0 }).xy;
+}
+fn nothing() {}
+fn unit() -> () {}
+fn forward() -> () { return nothing(); }
+fn pair(a: T, b: T) -> (T, T) { return a, b; }
+fn swap(p: Pair) -> (f32, f32) { return p.second, p.first; }
+fn spread(p: Pair) -> (f32, f32) { return ...p; }
+fn widen(p: Pair) -> Triple { return Triple { ...p, p.first + p.second }; }
+fn relay() -> (f32, f32) { return swap(POINT); }
+fn three(a: f32, b: f32, c: f32) -> f32 { return a + b + c; }
+fn total[E: Numeric](xs: [array; const N]E) -> E {
+	let sum: E = 0;
+	for let i: u32 = 0; i < N; i += 1 {
+		sum += xs[i];
+	}
+	return sum;
+}
+fn blend[F: Floating](a: [vector; const N]F, b: [vector; N]F, t: F) -> [vector; N]F {
+	return wave(a + (b - a) * t);
+}
+fn peak[F: Floating](v: [vector; const N]F) -> F { return total([array; 2]F { v.x, std::abs(v.y) }); }
+fn twice[E: Numeric](x: E) -> E { return x + x; }
+fn sized(const n: u32) -> u32 { return n * 2; }
+fn unit[E: Numeric]() -> E { return 1 as E; }
+
+fn statements(lights: [array; 4]Light, axis: Axis) -> Light {
+	let inferred = 1;
+	let typed: f32 = 2;
+	let declared: T;
+	let (a, b) = pair(inferred, 3);
+	let (c: T, d) = pair(a, (b));
+	let half: f32 = make();
+	let count: u32 = make();
+	let (f, u) = make();
+	let (g, ...) = pair(a, b);
+	let {spot, tone, _} = lights[0];
+	let [_, [gx, gy], ...] = [array; 3]f32x2 { { 1, 2 }, { 3, 4 }, { 5, 6 } };
+	let packed: u32 = <count:8, _:8, 3:16>;
+	let <low:8, _:8, high:16> = packed;
+	const LOCAL: u32 = 3;
+	let sized: [array; LOCAL]f16 = { SCALE, 0.25, 1 };
+	struct Inner { axis: Axis, flag: b32, }
+	enum Side { LEFT, RIGHT }
+	type Corners = [table; Side]f32x2;
+	let corners: Corners = { { 0, 0 }, f32x2 { 1, 1 } };
+	let inner = Inner { Axis.Z, true };
+	let side: Side = .RIGHT;
+	inner.axis = axis;
+	declared = c + d;
+	typed += half;
+	typed -= 1;
+	typed *= 2;
+	typed /= 4;
+	typed **= 2;
+	declared %= 3;
+	declared &= 0xf;
+	declared |= 1;
+	declared ^= 2;
+	declared <<= 1;
+	declared >>= 1;
+	inner.flag &&= false;
+	inner.flag ||= true;
+	nothing();
+	unit();
+	{
+		let shadowed = 1.5;
+		let inferred = true;
+		{
+			nothing();
+		}
+	}
+	let weights: Weights = { 1.0, half, 0.5 };
+	weights[inner.axis] = 2.0;
+	lights[1].color = lights[0].color.bgra;
+	lights[2].falloff[axis].value += weights[.X];
+	let grid: Grid = {
+		{ { 1, 2 }, { 3, 4 }, { 5, 6 } },
+		{ { 1, 2 }, { 3, 4 }, { 5, 6 } },
+		{ { 1, 2 }, { 3, 4 }, { 5, 6 } },
+		{ { 1, 2 }, { 3, 4 }, { 5, 6 } },
+	};
+	let unit3 = scale(f32x3 { 1, 2, 3 }, f);
+	let large = scale(unit3, 300);
+	return Light { unit3, Color { unit3, 1 }, { { weights[.X] }, { weights[.Y] }, { weights[.Z] } } };
+}
+
+fn expressions(v: f32x4, n: f32x3, m: f32x4x4, t: f32x3x4, x: f32, i: i32,
+	k: u32, flag: b32) -> f32x4 {
+	let sum = x + 1 - 2 * x / 4;
+	let signs = f32x3 { 1, -1, 1 } * sin(-1);
+	let modulo = i % 3;
+	let bits = (k & 0xff) | (k ^ 1) << 2 >> 1;
+	let precedence = i & 1 == 1;
+	let negated = -x;
+	let inverted = ~i;
+	let negation = !flag;
+	let casted = i as f32 + k as f32 + flag as f32;
+	let power = x ** 2 + -x ** 3;
+	let compare = x < 1.0 || x <= 2.0 && x > 0.0 && x >= -1.0;
+	let equal = i == 2 && i != 3;
+	let row = v * m;
+	let column = m * v;
+	let squared = m * m;
+	let cubed = m ** 3;
+	let tall = t * n;
+	let wide = v * t;
+	let broadcast = v * 2.0 + 1 - v / 3;
+	let mask = v < column;
+	let hit = any(mask) && all(v == v) && !any(v != v);
+	let swizzle = v.xyz.zyx.x0y1;
+	let colors = v.rgba.bgr;
+	let element = v[2] + m[1].y + t[0][3];
+	let lit = max(dot(normalize(n), f32x3 { 0, 1, 0 }), 0.0);
+	let mixed = mix(v, column, 0.5 * v);
+	let picked = min(1, 2) + std::max(i, 3);
+	let roots = sqrt(2) + root(4.0);
+	let flipped = transpose(t);
+	let reflected = reflect(n, normalize(n));
+	let clamped = clamp(v, f32x4 { 0, 0, 0, 0 }, f32x4 { 1, 1, 1, 1 });
+	let derivative = dpdx(x) + fwidth(x);
+	let total = three(...swap(POINT), 3.0);
+	let components = three(...n);
+	let fields = Pair { ...relay() };
+	let joined = f32x4 { ...n.xy, ...f32x2 { x, 1 } };
+	let arrays = [array; 5]i32 { ...TABLE, ...pair(1, 2) };
+	let half_precision: f16 = 0.1;
+	let promoted: f32 = 3;
+	let byte = 300 as u8;
+	let grouped = ((x + 1) * (x - 1));
+	let as = 2;
+	let cast = as as f32 * 2.0;
+	let constant_index = DOUBLED[PRODUCT as i32 % 6] + TABLE[2];
+	let constant_math = FIBONACCI + SWIZZLED.w + POINT.second;
+	let constant_mask = COMPARED.x && TRUTH;
+	let filled = [array; 300]f32 { x, ...RAMP };
+	let ramp = filled[i] + RAMP[k] + RAMP[2];
+	return clip(column + v ** 2, roots);
+}
+
+fn control(n: i32, v: f32x4, axis: Axis) -> f32 {
+	let total = 0.0;
+	if n < 0 {
+		kill;
+	}
+	let scale = 0.0;
+	const if ORDER > 1 {
+		scale = 2.0;
+	} else const if ORDER == 1 {
+		scale = 1.0;
+	}
+	const if ORDER > 10 {
+		let never: [array; ORDER as u32 + 1]f32;
+	}
+	const for let lane = 0; lane < 4; lane += 1 {
+		const for let twice = 0; twice < 2; twice += 1 {
+			total += scale * v[lane] + twice as f32;
+		}
+		if total > 100.0 {
+			total = 100.0;
+		}
+	}
+	const for let each = Axis.X; each != Axis.Z; each = .Z {
+		if axis == each {
+			total -= 1;
+		}
+	}
+	if let half = n / 2; half > 10 {
+		total = half as f32;
+	} else if const LIMIT = 4; n > LIMIT {
+		total = LIMIT as f32 + half as f32;
+	} else if (n == 0) {
+		total = 1.0;
+	} else {
+		total -= 1;
+	}
+	for let i = 0; i < n; i += 1 {
+		if i % 2 == 0 {
+			continue;
+		}
+		total += i as f32;
+	}
+	let k = 0;
+	for k < 8 {
+		k += 1;
+		for {
+			if any(v > (Color { 1, 1, 1, 1 })) {
+				break;
+			}
+			total *= 0.5;
+			break;
+		}
+	}
+	for k = 0; ; k <<= 1 {
+		if k > 64 {
+			break;
+		}
+	}
+	for ; ; f(k) {
+		break;
+	}
+	for {
+		if n > 3 {
+			return total;
+		}
+		if axis == .Z {
+			kill;
+		}
+		return -total;
+	}
+}
+
+fn f(k: i32) {}
+
+fn ends(n: i32) -> i32 {
+	if n > 0 {
+		return 1;
+	} else if n < 0 {
+		return -1;
+	} else {
+		kill;
+	}
+}
+
+fn halt(x: f32) -> f32 {
+	let y = x;
+	if x > 0.0 {
+		if true {
+			kill;
+		}
+		y = 2.0;
+	}
+	return y;
+}
+
+fn stall(x: f32) -> f32 {
+	let y = x;
+	for {
+		if true {
+			kill;
+		} else {
+			y = 2.0;
+			break;
+		}
+	}
+	return y;
+}
+
+fn steady(n: i32, y: f32) -> f32 {
+	let x = y;
+	for let i = 0; i < n; i += 1 {
+		if 1 < 2 {
+			x += 1.0;
+		} else {
+			x *= 3.0;
+		}
+	}
+	return x;
+}
+
+fn die() -> f32 {
+	kill;
+}
+
+fn clip(v: f32x4, w: f32) -> f32x4 {
+	return v / w;
+}
+
+fn bump(p: &thread f32, by: f32) {
+	*p += by;
+}
+
+fn trade(a: &thread f32, b: &thread f32) {
+	let t = *a;
+	*a = *b;
+	*b = t;
+}
+
+fn tint(light: &thread Light, axis: Axis) {
+	light.color.a *= 0.5;
+	light.falloff[axis].value = 1.0;
+}
+
+fn references(lights: [array; 4]Light, v: f32x4, i: i32) -> f32x4 {
+	let w = v;
+	trade(&w.x, &w.y);
+	bump(&w.z, 2.0);
+	let slot: &thread f32 = &w[i & 3];
+	*slot += 1.0;
+	let first = &lights[0];
+	let {at, ...} = &lights[2];
+	let [wx, wy, ...] = &w;
+	trade(wx, wy);
+	bump(&at.x, *wy);
+	tint(first, .Z);
+	tint(&lights[1], .X);
+	bump(&first.color.r, first.falloff[.Y].value);
+	return w + lights[0].color;
+}
+
+fn accumulate(sums: &storage [array; _]f32, at: u32, by: f32) {
+	sums[at] += by;
+}
+
+fn reduce(scratch: &workgroup [array; 8]f32, at: u32) -> f32 {
+	scratch[at] += scratch[at + 1];
+	let first: &workgroup f32 = &scratch[0];
+	return *first;
+}
+
+fn brighten(canvas: [image; 2]f32, at: u32x2) {
+	let same = canvas;
+	same[...at].g += 0.5;
+}
+
+struct Handles {
+	albedo: [sampled; 2]f32,
+	mask: [image; 2]f32,
+}
+
+fn unpack(stored: Handles, at: i32x2) -> f32x4 {
+	let back = stored.albedo as u32x4 as [sampled; 2]f32;
+	let bits = stored.mask as u64;
+	return back[...at] + (bits as [image; 2]f32)[...at];
+}
+
+fn fetch(layers: [layer; 4][texture; 2]f32, nearest: sampler, at: i32x2) -> f32x4 {
+	let first = [sampled; 2]f32 { layers[0], nearest };
+	let every = [layer; 4][sampled; 2]f32 { layers, nearest };
+	return first[...at] + every[3][...at];
+}
+
+struct Gather {
+	[[storage(0)]] values: [array; _]f32,
+	[[storage(ORDER as u32 - 1)]] totals: Pair,
+	[[image(0)]] canvas: [image; 2]f32,
+	[[image(1)]] marks: [image; 1]u32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn gather(cs: Gather) with (t: std::Dispatch, simd: std::SimdGroup) {
+	accumulate(&cs.values, 3, cs.totals.first);
+	cs.values[0] = cs.values[1] * cs.totals.second;
+	cs.totals.first += cs.values[2];
+	let whole = cs.totals;
+	let view: &storage [array; _]f32 = &cs.values;
+	view[4] = whole.second;
+	let partial: workgroup [array; 8]f32;
+	partial[t.thread.id.x & 7] = cs.values[3];
+	workgroup for let i = 0; i < 2; i += 1 {
+		simdgroup if cs.totals.first > 0.0 {
+			cs.values[6 + i] = cs.totals.first;
+		} else if cs.totals.second > 0.0 {
+			cs.values[6 + i] = cs.totals.second;
+		}
+	}
+	cs.values[5] = reduce(&partial, 2);
+	cs.values[t.thread.id.x] += (simd.lane % simd.size) as f32;
+	let texel = cs.canvas[t.thread.id.x, 0];
+	cs.canvas[...t.thread.id.xy] = texel * 2.0;
+	brighten(cs.canvas, t.thread.id.xy);
+	cs.marks[t.thread.id.x] = u32x4 { t.thread.id, 1 };
+	let mixed = blend(t.thread.id.xy as f32x2, f32x2 { 1.0, 2.0 }, 0.5);
+	cs.values[8] = total([array; 3]f32 { 1.0, cs.values[9], peak(mixed) })
+	             + peak(blend![f32](texel, texel * 2.0, 0.25));
+	cs.marks[1] = u32x4 { total([array; 2]u32 { simd.lane, 3 }), twice(2) as u32, 0, 0 };
+	cs.marks[2] = u32x4 { sized(4), sized(7), unit![u32](), unit![f32]() as u32 };
+}
+
+struct Mesh {
+	[[attribute(0)]] position: f32x3,
+	[[attribute(1)]] uv: f32x2,
+	[[constant(0)]] transform: f32x4x4,
+}
+
+struct Passed {
+	[[location(0)]] uv: f32x2,
+	[[location(1)]] id: u32,
+	[[location(2), interpolate(.NoPerspective)]] shade: f32,
+}
+
+struct Varyings {
+	[[position, interpolate(.Smooth)]] position: f32x4,
+	...Passed,
+}
+
+[[stage(.Vertex)]]
+fn project(vs: Mesh) -> Varyings with (vert: std::Vertex) {
+	let at = vs.transform * vs.position.xyz1;
+	return { at, vs.uv, vert.index as u32, at.w };
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+	[[depth]] depth: f32,
+}
+
+struct Lit {
+	...Passed,
+	[[constant(0)]] tint: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn tint(fs: Lit) -> Pixel with (frag: std::Fragment) {
+	thread if fs.id == 7 || !frag.front_facing {
+		kill;
+	}
+	let depth = halt(frag.coord.z) + steady(fs.id as i32, fs.shade);
+	thread if fs.id == 9 {
+		depth += stall(fs.shade) + die();
+	}
+	return { f32x4 { ...fs.uv, frag.coord.z, fs.shade } * fs.tint, depth };
+}
+
+struct Surface {
+	[[constant(0)]] lights: [array; 4]Light,
+	[[location(0)]] normal: f32x3,
+	[[location(1)]] position: f32x4,
+}
+
+struct Shaded {
+	[[color(0)]] color: Color,
+}
+
+[[stage(.Fragment), early_depth_test]]
+fn shade(fs: Surface) -> Shaded {
+	let light = statements(fs.lights, .Y);
+	let picked = statements(fs.lights, PICK);
+	let flow = control(ORDER + ends(3), fs.position,
+		light.color.a as i32 as Axis);
+	let moved = references(fs.lights, fs.position, ORDER);
+	let x = 10;
+	const for let i = 0; i < 10; i += 1 {
+		x += 1;
+	}
+	let y = 10;
+	{
+		return { expressions(fs.position, fs.normal, f32x4x4 {
+			1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+		}, f32x3x4 { 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0 }, light.color.a,
+			ORDER, LATER, TRUTH) * light.color };
+	}
+}

@@ -1,0 +1,37 @@
+// Domains are sets of numbers that support only equality. Literals convert to a domain only when
+// the value is in it.
+
+domain Tap : i32 { -2..=2 }
+domain Bits : u64 { 0.. }
+domain Flags : b32 { 0 } // error: a domain can only be of integer or floating-point type
+domain None {} // error: a domain must have at least one value
+domain Hollow { 3..<3 } // error: ranges cannot be empty
+domain Falling { 5..=1 } // error: ranges cannot be inverted
+domain Smooth { 0.0..=1.0 } // error: a domain of floats lists single values
+domain Small : u8 { 300 } // error: 300 does not fit in 'u8'
+domain Picked { .LOW..=3 } // error: cannot tell which enum 'LOW' belongs to here
+domain Truth { true } // error: a domain can only be of integer or floating-point type
+
+fn outside() -> Tap { return 3; } // error: 3 is not a value of 'Tap'
+fn below() -> Tap { return -3; } // error: -3 is not a value of 'Tap'
+fn inside() -> Tap { return -2; }
+fn sum(a: Tap, b: Tap) -> Tap { return a + b; } // error: '+' cannot be used on 'Tap' and 'Tap'
+fn order(a: Tap, b: Tap) -> b32 { return a < b; } // error: '<' cannot be used on 'Tap' and 'Tap'
+fn equal(a: Tap) -> b32 { return a == 2; }
+fn plain(a: Tap) -> i32 { let x: i32 = a; return x; } // error: expected 'i32' but found 'Tap'
+fn number(a: Tap) -> f32 { return a as f32; }
+fn wide(a: [table; Bits]f32) -> f32 { return 0.0; } // error: tables cannot be keyed by open domains
+fn key(a: [table; Tap]f32) -> f32 { return a[5]; } // error: 5 is not a value of 'Tap'
+
+const LOW = -1;
+const HIGH = 2;
+domain Named { LOW..=HIGH, 7 }
+fn named() -> Named { return 7; }
+const TYPED: Tap = HIGH; // error: expected 'Tap' but found 'i32'
+const OUTSIDE = (HIGH * 2) as Tap; // error: 4 is not a value of 'Tap'
+const INSIDE = HIGH as Tap;
+domain Unsigned : u32 { LOW } // error: expected 'u32' but found 'i32'
+const SIGNED = [array; 2]i32 { 1, 2 };
+domain Spread : u32 { ...SIGNED } // error: expected 'u32' but found 'i32'
+const FLAGS = [array; 2]b32 { true, false };
+domain Truths { ...FLAGS } // error: a domain can only be of integer or floating-point type

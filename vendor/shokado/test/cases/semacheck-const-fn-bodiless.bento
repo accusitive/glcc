@@ -1,0 +1,18 @@
+// A 'const fn' with no body is not evaluated, called directly or from another 'const fn'.
+
+const fn once(x: u32) -> u32; // error: 'const fn' 'once' has no body and no intrinsic
+const fn twice[T: Numeric](x: T) -> T; // error: 'const fn' 'twice' has no body and no intrinsic
+
+const fn uses(n: u32) -> u32 {
+	return once(n) + twice(n);
+}
+
+const ONE = once(1);
+const SIX = twice![u32](3);
+const SEVEN = uses(3);
+
+fn sized() {
+	let a: [array; ONE]u32;
+	let b: [array; SIX]u32;
+	let c: [array; SEVEN]u32;
+}

@@ -1,0 +1,35 @@
+// Attributes, varyings, and colors with gaps between their locations.
+
+struct Attributes {
+	[[attribute(0)]] a: f32x4,
+	[[attribute(2)]] b: f32x4,
+}
+
+struct Varyings {
+	[[position]]    position: f32x4,
+	[[location(3)]] tint:     f32x4,
+}
+
+[[stage(.Vertex)]]
+fn spaced(vs: Attributes) -> Varyings {
+	return { vs.a, vs.b };
+}
+
+struct Second {
+	[[color(1)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn colored() -> Second {
+	return { f32x4 { 1.0, 0.0, 0.0, 1.0 } };
+}
+
+struct Split {
+	[[color(0)]] base:  f32x4,
+	[[color(2)]] glow:  f32x4,
+}
+
+[[stage(.Fragment)]]
+fn split() -> Split {
+	return { f32x4 { 1.0, 0.0, 0.0, 1.0 }, f32x4 { 0.0, 1.0, 0.0, 1.0 } };
+}

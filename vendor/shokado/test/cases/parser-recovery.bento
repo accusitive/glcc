@@ -1,0 +1,56 @@
+struct Varyings {
+	[[position]] position: f32x4 // error: expected ',' or '}' but found '['
+	[[location(0)]] color: f32x3,
+}
+
+struct Pair { x: f32; y: f32 } // error: expected ',' or '}' but found ';'
+
+enum Side { Left Right, Up } // error: expected ',' or '}' but found identifier 'Right'
+
+fn blend(x: f32, y: f32) -> f32 {
+	return x + y;
+}
+
+fn shade(x: f32) -> f32 {
+	let v = f32x3 { 1.0, 2.0 3.0 }; // error: expected ',' or '}' but found float '3.0'
+	let w = blend(1.0, 2.0 // error: expected ',' or ')' but found 'let'
+	let z = 3.0 // error: expected ';' but found 'return'
+	return z // error: expected ',' or ';' but found '}'
+}
+
+fn mix(a: f32 b: f32) -> f32 { // error: expected ',' or ')' but found identifier 'b'
+	return a + b;
+}
+
+fn short(t: [4]f32) -> f32 { // error: expected 'array', 'table', 'layer', 'vector', 'matrix', 'image', 'sampled', or 'texture' but found integer '4'
+	return 1.0;
+}
+
+fn old(t: [enum; Side]f32) -> f32 { // error: expected 'array', 'table', 'layer', 'vector', 'matrix', 'image', 'sampled', or 'texture' but found 'enum'
+	return 1.0;
+}
+
+[[export]] fn old() {} // error: 'export' is a keyword, written after the attributes
+
+[[const]] fn older() {} // error: 'const' is a keyword, written as 'const fn'
+
+[[stage(.Compute)]] [[workgroup_size(1)]] fn twice() {} // error: attributes go in a single [[...]]
+
+export [[stage(.Compute), workgroup_size(1)]] fn late() {} // error: attributes go before 'export'
+
+[[]] fn empty() {} // error: expected an attribute name but found ']'
+
+fn pick() -> u32 {
+	let v = [array; 2]u32 { 1, 2 };
+	return v[[array; 2]u32 { 0, 1 }[1]];
+}
+
+fn spaced(g: Grad! [2]) -> f32 { return 1.0; } // error: expected ',' or ')' but found '!' // error: undeclared type 'Grad'
+
+fn after(x: f32, self: f32) -> f32 { return x; } // error: 'self' can only be the first parameter
+
+fn named() {
+	let self = 2.0; // error: expected a variable name but found 'self'
+}
+
+const PICKED: fn(i32 $) -> i32 = bump; // error: expected ',' or ')' but found '$'

@@ -1,0 +1,17 @@
+// Samplers in immediates, beside the textures and images they are joined with. OpenGL has no
+// separate samplers.
+
+import std;
+
+struct Blit {
+	[[immediate(0)]]  target: [image; 2]f32,
+	[[immediate(8)]]  source: [texture; 2]f32,
+	[[immediate(16)]] filter: sampler,
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn blit(cs: Blit) with (t: std::Dispatch) {
+	let at = t.thread.id.xy;
+	let uv = f32x2 { at.x as f32, at.y as f32 } / 64.0;
+	cs.target[at.x, at.y] = [sampled; 2]f32 { cs.source, cs.filter }.sample(uv, std::Level { 0.0 });
+}

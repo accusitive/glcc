@@ -1,0 +1,97 @@
+import std;
+
+[[layout(.Std140)]]
+struct Frame {
+	resolution: f32x2,
+	time:       f32,
+}
+
+struct Covered {
+	[[position]] position: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn cover() -> Covered with (vert: std::Vertex) {
+	let uv = i32x2 { (vert.index << 1) & 2, vert.index & 2 } as f32x2;
+	return { f32x4 { uv * 2.0 - 1.0, 0.0, 1.0 } };
+}
+
+struct Paint {
+	[[constant(0)]] frame:    Frame,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[inline(false)]]
+fn stripe(quad: u32) -> f32 {
+	for let i: u32 = 0; i < 8; i += 1 {
+		thread if i == 7 && (quad & 7) == 7 {
+			kill;
+		}
+	}
+	return 0.5;
+}
+
+[[inline(false)]]
+fn both(quad: u32) -> f32 {
+	let red = stripe(quad);
+	thread if (quad & 7) == 3 {
+		kill;
+	}
+	return red;
+}
+
+[[inline(false)]]
+fn lit(quad: u32) -> f32 {
+	let red = both(quad);
+	thread if (quad & 7) == 5 {
+		kill;
+	}
+	return red;
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Paint) -> Painted with (frag: std::Fragment) {
+	let column = frag.coord.x as u32;
+	thread if (column & 1) == 1 {
+		demote;
+	}
+	let red = lit(column >> 1);
+	thread if (column >> 3) == 12 {
+		kill;
+	}
+	return { f32x4 { red, 0.25, 0.0, 1.0 } };
+}
+
+[[inline(false)]]
+fn pair(quad: u32) -> (f32, f32) {
+	thread if (quad & 7) == 3 {
+		kill;
+	}
+	return 0.5, 0.25;
+}
+
+[[stage(.Fragment)]]
+fn tuples(fs: Paint) -> Painted with (frag: std::Fragment) {
+	let (red, green) = pair(frag.coord.x as u32);
+	return { f32x4 { red, green, 0.0, 1.0 } };
+}
+
+struct March {
+	[[constant(0)]] frame:  Frame,
+	[[image(0)]]    target: [image; 2]f32,
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn march(cs: March) with (t: std::Dispatch) {
+	let size = cs.frame.resolution;
+	let at = t.thread.id.xy;
+	thread if at.x as f32 >= size.x || at.y as f32 >= size.y {
+		return;
+	}
+	let band = (at.x >> 1) & 7;
+	let lit = (at.x & 1) == 0 && band != 7 && band != 3 && band != 5 && (at.x >> 3) != 12;
+	cs.target[...at] = lit ? f32x4 { 0.5, 0.25, 0.0, 1.0 } : f32x4 { 0.0, 0.0, 0.0, 0.0 };
+}

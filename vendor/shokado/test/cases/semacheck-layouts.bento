@@ -1,0 +1,68 @@
+// Misused struct layouts.
+
+import std;
+
+[[layout(.Std140)]]
+struct Row {
+	value: f32,
+}
+
+[[layout(.Std430)]]
+struct Packed {
+	value: f32,
+}
+
+[[layout(.Std140)]]
+struct Padded {
+	weights: [array; 4]f32, // error: '.Std140' pads each element of '[array; 4]f32' to 16 bytes // help: use an array of a struct with '[[layout(.Std140)]]'
+	columns: f32x2x2, // error: '.Std140' pads each column of 'f32x2x2' to 16 bytes // help: use an array of a struct with '[[layout(.Std140)]]'
+	rows: [array; 4]Row,
+	inner: Packed, // error: expected a '.Std140' struct but found 'Packed' // help: give 'Packed' '[[layout(.Std140)]]'
+	nested: [array; 2]Packed, // error: expected a '.Std140' struct but found 'Packed' // help: give 'Packed' '[[layout(.Std140)]]'
+	wide: f32x4x4,
+	lanes: [array; 2]f32x4,
+}
+
+[[layout(.Scalar)]]
+struct Tight {
+	a: f32,
+	b: f32x3,
+	c: [array; 3]f32x3,
+}
+
+struct Plain {
+	value: f32,
+}
+
+[[layout(.Std140)]]
+struct Box[T: Any] {
+	value: T,
+}
+
+struct Boxes {
+	[[constant(0)]] padded: Box![[array; 4]f32], // error: '.Std140' pads each element of '[array; 4]f32' to 16 bytes // help: use an array of a struct with '[[layout(.Std140)]]'
+	[[constant(1)]] wide:   Box![f32x4],
+}
+
+[[layout(.Std430)]] // error: a struct with bindings has no layout
+struct Bound {
+	[[storage(0)]] out: [array; _]f32,
+}
+
+[[layout(.Std430)]]
+struct Counts {
+	[[context(17)]] groups: u32x3,
+}
+
+struct Draw {
+	[[storage(0)]] plain: [array; _]Plain, // error: 'Plain' has no layout // help: give 'Plain' a layout, as in '[[layout(.Std430)]]'
+	[[constant(0)]] lone: Plain, // error: 'Plain' has no layout // help: give 'Plain' a layout, as in '[[layout(.Std140)]]'
+	[[constant(1)]] row: Row,
+	[[storage(1)]] tight: [array; _]Tight,
+	[[storage(2)]] floats: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(cs: Draw) {
+	cs.floats[0] = cs.row.value + cs.tight[0].b.y;
+}

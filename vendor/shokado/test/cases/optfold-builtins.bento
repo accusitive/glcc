@@ -1,0 +1,103 @@
+import std;
+
+[[opcode(178)]] fn bfi(base: u32, insert: u32, offset: u32, count: u32) -> u32;
+[[opcode(179)]] fn ibfe(base: i32, offset: u32, count: u32) -> i32;
+[[opcode(180)]] fn ubfe(base: u32, offset: u32, count: u32) -> u32;
+[[opcode(168)]] fn is_finite(x: f32) -> b32;
+[[opcode(169)]] fn is_normal(x: f32) -> b32;
+[[opcode(206)]] fn as_bits(x: f32) -> u32;
+[[opcode(206)]] fn from_bits(x: u32) -> f32;
+[[opcode(206)]] fn as_ibits(x: f32) -> i32;
+
+struct Data {
+	[[storage(0)]] input: [array; _]f32,
+	[[storage(1)]] output: [array; _]f32,
+}
+
+fn bit(b: b32) -> f32 {
+	return b ? 1.0 : 0.0;
+}
+
+fn case(k: u32, z: f32) -> f32 {
+	let i = z as i32;
+	let u = z as u32;
+	let m = f32x2x2 { 1.0 + z, 2.0, 3.0, 4.0 };
+	let v = f32x4 { 1.0 + z, 2.0, 3.0, 4.0 };
+	let s = v.wzx;
+	let t = std::transpose(m);
+	let r: f32 = 0.0;
+	if k == 0 {
+		r = std::ceil(1.25 + z);
+	} else if k == 1 {
+		r = std::ceil(-1.5 + z);
+	} else if k == 2 {
+		r = std::round(2.75 + z);
+	} else if k == 3 {
+		r = std::round(-2.25 + z);
+	} else if k == 4 {
+		r = std::round(2.5 + z);
+	} else if k == 5 {
+		r = std::round(3.5 + z);
+	} else if k == 6 {
+		r = std::round(-2.5 + z);
+	} else if k == 7 {
+		r = std::fract(2.75 + z);
+	} else if k == 8 {
+		r = std::fract(-1.25 + z);
+	} else if k == 9 {
+		r = std::sign(-7 + i) as f32;
+	} else if k == 10 {
+		r = std::find_lsb(12 + u) as f32;
+	} else if k == 11 {
+		r = std::find_lsb(u) as i32 as f32;
+	} else if k == 12 {
+		r = std::find_msb(-1 + i) as f32;
+	} else if k == 13 {
+		r = std::find_msb(-8 + i) as f32;
+	} else if k == 14 {
+		r = std::find_msb(256 + i) as f32;
+	} else if k == 15 {
+		r = bit(std::is_nan(1.5 + z)) + 2.0 * bit(std::is_inf(-3.0 + z));
+	} else if k == 16 {
+		r = bit(is_finite(2.0 + z)) + 2.0 * bit(is_normal(0.5 + z));
+	} else if k == 17 {
+		r = std::ldexp(1.5 + z, 3 + i);
+	} else if k == 18 {
+		r = std::ldexp(-3.0 + z, -2 + i);
+	} else if k == 19 {
+		r = t[0][1] + 10.0 * t[1][0];
+	} else if k == 20 {
+		r = s.x + 10.0 * s.y + 100.0 * s.z;
+	} else if k == 21 {
+		r = ubfe(240 + u, 4, 4) as f32;
+	} else if k == 22 {
+		r = ibfe(240 + i, 4, 4) as f32;
+	} else if k == 23 {
+		r = bfi(u, 5 + u, 8, 4) as f32;
+	} else if k == 24 {
+		r = as_bits(1.0 + z) as f32;
+	} else if k == 25 {
+		r = from_bits(1073741824 + u);
+	} else if k == 26 {
+		r = as_ibits(-2.0 * (1.0 + z)) as f32;
+	} else if k == 27 {
+		r = bit(std::abs(i - 2147483647 - 1) == -2147483647 - 1);
+	} else {
+		[[math(.NoSignedZeros)]] {
+			r = std::sign(-0.0 * (1.0 + z)) + std::min(-0.0 * (1.0 + z), 0.0);
+		}
+	}
+	return r;
+}
+
+[[inline(false)]]
+fn run(k: u32, z: f32) -> f32 {
+	return case(k, z);
+}
+
+[[stage(.Compute), workgroup_size(16)]]
+fn main(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let k = i / 2;
+	cs.output[i] = i % 2 == 0 ? case(k, 0.0) : run(k, cs.input[0]);
+}

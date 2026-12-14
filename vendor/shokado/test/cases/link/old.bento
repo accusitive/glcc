@@ -1,0 +1,5 @@
+module irlink;
+
+export fn bump(x: f32) -> f32 {
+	return x * 2.0;
+}

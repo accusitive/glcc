@@ -1,0 +1,6 @@
+module irlink;
+import std;
+
+export fn bump(x: f32) -> f32 {
+	return std::dpdx(x);
+}

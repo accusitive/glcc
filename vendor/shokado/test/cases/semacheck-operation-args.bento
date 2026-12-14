@@ -1,0 +1,23 @@
+// Invalid constant arguments of barriers, atomics, and simdgroup operations: execution scopes,
+// memory orders without memory to order, orders not allowed for an operation, and cluster sizes
+// that aren't powers of two.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn run(cs: Data) with (t: std::Dispatch) {
+	let counter: workgroup u32;
+	let x = cs.values[t.thread.id.x];
+	std::barrier(.Workgroup, .Workgroup, std::WORKGROUP_MEMORY); // error: invalid constant argument to 'std::barrier'
+	std::barrier(.Dispatch, .Workgroup, 0); // error: invalid constant argument to 'std::barrier'
+	std::barrier(.Workgroup, .Workgroup, std::WORKGROUP_MEMORY | std::ACQUIRE_RELEASE);
+	let a = std::atomic_load(&counter, .Workgroup, std::RELEASE | std::WORKGROUP_MEMORY); // error: invalid constant argument to 'std::atomic_load'
+	let b = std::atomic_load(&counter, .Workgroup, std::ACQUIRE | std::WORKGROUP_MEMORY);
+	let c = std::simdgroup_add(x, .Inclusive, 3); // error: invalid constant argument to 'std::simdgroup_add'
+	let d = std::simdgroup_add(x, .Inclusive, 4);
+	cs.values[0] = (a + b) as f32 + c + d;
+}

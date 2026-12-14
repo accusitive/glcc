@@ -1,0 +1,48 @@
+import std;
+
+const fn later() -> u32 { return 1; }
+[[intrinsic(1)]] fn plain[T: Any]() -> u32; // error: only a 'const fn' can be an intrinsic
+[[intrinsic(1)]] const fn shaped(x: f32) -> u32; // error: the intrinsic 'size_of' is a 'const fn[T: Any]() -> u32'
+[[intrinsic(7)]] const fn missing[T: Any]() -> u32; // error: 7 is not a value of 'Intrinsic'
+const fn bare() -> u32; // error: 'const fn' 'bare' has no body and no intrinsic
+[[opcode(63)]] const fn rounded(x: f32) -> f32; // error: a 'const fn' can't have an opcode
+
+struct Data { [[storage(0)]] values: [array; _]f32 }
+enum Tone { Warm, Cool, Dark }
+struct Pair { a: f32, b: f32 }
+
+fn apply(cb: fn() -> u32) -> u32 { return cb(); }
+fn barely() -> u32 { return bare(); }
+
+fn generic[T: Any](x: T) -> u32 {
+	const n = std::size_of![T]();
+	const m = n * 2 + std::align_of![T]();
+	let a: [array; std::size_of![T]()]f32; // error: 'std::size_of' of 'T: Any' is only known for each instance
+	let b: [array; n]f32; // error: 'n' is only known for each instance
+	const if m > 8 {
+		return 1;
+	}
+	return n + m;
+}
+
+fn uses() -> u32 {
+	const a = std::size_of![f32x3]();
+	let b = std::size_of![f32x3]();
+	const c = std::size_of(); // error: cannot infer 'T' of 'std::size_of'
+	const d = std::size_of![Data](); // error: expected 'Any' for 'T' of 'std::size_of' but found 'Data'
+	const e = std::size_of![[array; _]f32](); // error: an unsized array can only be a '[[storage(n)]]' parameter, behind '&storage', or the last field of a heap struct
+	const f = std::align_of![sampler]();
+	let g = apply(std::size_of); // error: 'std::size_of' is generic and can't be a value
+	return a + b + f;
+}
+
+fn counted() -> f32 {
+	let v = [array; 1]f32 { 0.0 };
+	let a = v[std::count_of![f32x3]()]; // error: index 3 is out of range
+	let b = v[std::count_of![f32x4x2]()]; // error: index 4 is out of range
+	let c = v[std::count_of![[array; 5]f32]()]; // error: index 5 is out of range
+	let d = v[std::count_of![[table; Tone]f32]() + 3]; // error: index 6 is out of range
+	let e = v[std::count_of![Pair]() + 7]; // error: index 7 is out of range
+	let f = v[std::count_of![f32]() + 8]; // error: index 8 is out of range
+	return a + b + c + d + e + f;
+}

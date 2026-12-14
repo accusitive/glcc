@@ -1,0 +1,14 @@
+// 'const for' loops known for each instance that are still running at the instancing limit are an
+// error when the instance is made.
+
+fn stalled(const n: u32) -> f32 {
+	let sum: f32 = 0.0;
+	const for let i: u32 = 0; i < n; i += 0 { // error: this constant for loop runs too many times
+		sum += 1.0;
+	}
+	return sum;
+}
+
+fn sums() -> f32 {
+	return stalled(3);
+}

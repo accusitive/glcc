@@ -1,0 +1,45 @@
+// Loads and stores through different constant access paths never alias. Everything under a dynamic
+// index or a store to a whole value is treated as aliased.
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+	[[storage(1)]] pairs: [array; _]f32x2,
+	[[constant(2)]] at: u32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn apart(cs: Data) {
+	cs.values[0] = 55.0;
+	cs.values[1] = 2.0;
+	cs.pairs[0].y = 3.0;
+	cs.values[2] = cs.values[0] + cs.pairs[0].y;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn dynamic(cs: Data) {
+	cs.values[0] = 55.0;
+	cs.values[cs.at] = 2.0;
+	cs.values[2] = cs.values[0] + 1.0;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn whole(cs: Data) {
+	cs.pairs[0].x = 1.0;
+	cs.pairs[0] = f32x2 { 4.0, 5.0 };
+	cs.values[0] = cs.pairs[0].x;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn dead(cs: Data) {
+	cs.values[0] = 1.0;
+	cs.values[1] = cs.values[2];
+	cs.values[0] = 2.0;
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn live(cs: Data) {
+	cs.pairs[0].x = 1.0;
+	let p = cs.pairs[0];
+	cs.values[1] = p.x + p.y;
+	cs.pairs[0].x = 2.0;
+}

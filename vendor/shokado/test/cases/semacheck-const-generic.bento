@@ -1,0 +1,57 @@
+// Generic const fns, const fns with const fn parameters, and const parameters. All are evaluated on
+// the VM at compile time, called directly or from another const fn.
+
+const fn twice[T: Numeric](x: T) -> T {
+	return x + x;
+}
+
+const fn nested[T: Numeric](x: T) -> T {
+	return twice(x) + twice(x);
+}
+
+const fn uses(n: u32) -> u32 {
+	return twice(n) + 1;
+}
+
+const fn apply(f: const fn(u32) -> u32, x: u32) -> u32 {
+	return f(x);
+}
+
+const fn inc(n: u32) -> u32 {
+	return n + 1;
+}
+
+const fn wrap(x: u32) -> u32 {
+	return apply(inc, x);
+}
+
+const fn scaled(const k: u32, n: u32) -> u32 {
+	return k * n;
+}
+
+const fn parted[T: Numeric](x: T, by: T) -> T {
+	return x / by; // error: division by zero
+}
+
+const SIX = twice![u32](3);
+const SEVEN = uses(3);
+const FOUR = apply(inc, 3);
+const EIGHT = wrap(7);
+const TEN = scaled(2, 5);
+const TWELVE = nested![u32](3);
+const BAD = parted![u32](1, 0); // note: called from here
+
+fn sized() {
+	let a: [array; SIX]u32;
+	let b: [array; SEVEN]u32;
+	let c: [array; FOUR]u32;
+	let d: [array; EIGHT]u32;
+	let e: [array; TEN]u32;
+	let f: [array; TWELVE]u32;
+	a[6] = 1; // error: index 6 is out of range
+	b[7] = 1; // error: index 7 is out of range
+	c[4] = 1; // error: index 4 is out of range
+	d[8] = 1; // error: index 8 is out of range
+	e[10] = 1; // error: index 10 is out of range
+	f[12] = 1; // error: index 12 is out of range
+}

@@ -1,0 +1,51 @@
+// Invalid comparisons.
+
+import std;
+
+struct Data {
+	[[storage(0)]] out:    [array; _]f32,
+	[[texture(0)]] depth:  [texture; 2]f32,
+	[[texture(1)]] shadow: [sampled; 2]f32,
+	[[texture(2)]] ids:    [sampled; 2]u32,
+	[[texture(3)]] ramp:   [sampled; 1]f32,
+	[[texture(4)]] volume: [sampled; 3]f32,
+	[[texture(5)]] stack:  [layer; 4][sampled; 2]f32,
+	[[texture(6)]] sky:    [sampled; 6]f32,
+	[[sampler(0)]] less:   sampler,
+	[[sampler(1)]] near:   sampler,
+	[[sampler(2)]] both:   sampler,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Data) {
+	let uv = f32x2 { 0.5, 0.5 };
+	let level = std::Level { 0.0 };
+	let shadows = [sampled; 2]f32 { cs.depth, cs.less };
+	let texels = [sampled; 2]f32 { cs.depth, cs.near };
+	let one = [sampled; 2]f32 { cs.depth, cs.both };
+	cs.out[0] = shadows.compare(uv, 0.5, level) + texels.sample(uv, level).x;
+	cs.out[1] = shadows.compare(uv, 0.5); // error: 'std::compare' cannot be called from a '.Compute' entry point // note: 'std::compare' without a 'Level' or 'Grad' needs derivatives, which only fragment shaders have // help: pass 'std::Level { 0.0 }' for a mip level, or 'std::Grad { dx, dy }' with derivatives of your own
+	cs.out[2] = cs.ids.compare(uv, 0.5, level); // error: no overload of 'compare' fits ([sampled; 2]u32, f32x2, float literal, std::Level) here
+	cs.out[3] = cs.ramp.compare(0.5, 0.5, level); // error: no overload of 'compare' fits ([sampled; 1]f32, float literal, float literal, std::Level) here
+	cs.out[4] = cs.volume.compare(f32x3 { 0.5, 0.5, 0.5 }, 0.5, level); // error: no overload of 'compare' fits ([sampled; 3]f32, f32x3, float literal, std::Level) here
+	cs.out[5] = cs.sky.gather(f32x3 { 0.0, 0.0, 1.0 }, 0.5, std::Offset { i32x2 { 1, 0 } }).x; // error: no overload of 'gather' fits ([sampled; 6]f32, f32x3, float literal, std::Offset![i32x2]) here
+	cs.out[6] = one.sample(uv, level).x + one.compare(uv, 0.5, level); // error: a sampler can't both sample and compare // note: it samples here // help: give the comparisons a sampler of their own
+	cs.out[7] = cs.shadow.compare(uv, 0.5, level) + cs.shadow.gather(uv, .R).x; // error: a sampler can't both sample and compare // note: it compares here // help: give the comparisons a sampler of their own
+	cs.out[8] = cs.stack[0].compare(uv, 0.5, level) + cs.stack[1].sample(uv, level).x; // error: a sampler can't both sample and compare // note: it compares here // help: give the comparisons a sampler of their own
+	cs.out[9] = pcf(texels, uv); // error: a sampler can't both sample and compare // help: give the comparisons a sampler of their own
+	cs.out[10] = pcf(shadows, uv) + pcf([sampled; 2]f32 { cs.depth, cs.less }, uv);
+	cs.out[11] = cs.less.sample_with(cs.depth, uv); // error: a sampler can't both sample and compare // help: give the comparisons a sampler of their own
+	cs.out[12] = mixed(cs.shadow, uv);
+}
+
+fn pcf(t: [sampled; 2]f32, uv: f32x2) -> f32 {
+	return t.compare(uv, 0.5, std::Level { 0.0 });
+}
+
+fn sample_with(self: sampler, depth: [texture; 2]f32, uv: f32x2) -> f32 {
+	return [sampled; 2]f32 { depth, self }.sample(uv, std::Level { 0.0 }).x;
+}
+
+fn mixed(t: [sampled; 2]f32, uv: f32x2) -> f32 {
+	return t.compare(uv, 0.5, std::Level { 0.0 }) + t.sample(uv, std::Level { 0.0 }).x; // error: a sampler can't both sample and compare // note: it compares here // help: give the comparisons a sampler of their own
+}

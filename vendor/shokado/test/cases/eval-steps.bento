@@ -1,0 +1,22 @@
+// Compile-time step budget is shared across calls rather than reset per call.
+
+const fn spin(n: u32) -> u32 {
+	let a: u32 = 0;
+	for let i: u32 = 0; i < n; i += 1 {
+		a += i;
+	}
+	return a;
+}
+
+fn sum(const n: u32) -> u32 {
+	let s: u32 = 0;
+	const for let i: u32 = 0; i < n; i += 1 {
+		const X: u32 = spin(20 + i);
+		s += X;
+	}
+	return s;
+}
+
+fn main() -> u32 {
+	return sum(20);
+}

@@ -1,0 +1,158 @@
+import std;
+using module std;
+
+const KERNEL = [array; 3]f32 { 0.25, 0.5, 0.25 };
+const AXES = [array; 2]f32x3 { f32x3 { 1.0, 2.0, 3.0 }, f32x3 { 4.0, 5.0, 6.0 } };
+
+struct Surface {
+	[[location(0)]] v: f32,
+	[[location(1), interpolate(.Flat)]] n: i32,
+}
+
+struct Shaded {
+	[[color(0)]] color: f32x4,
+}
+
+fn once(x: f32) -> f32 {
+	let y = x;
+	let z = 1.0;
+	for {
+		y = y * 2.0;
+		z = z + y;
+		break;
+	}
+	return y + z;
+}
+
+fn never(x: f32, n: i32) -> f32 {
+	for {
+		if n > 3 {
+			return x;
+		}
+		return -x;
+	}
+}
+
+fn nested(x: f32, n: i32) -> f32 {
+	let y = x;
+	for {
+		for {
+			y = y + 1.0;
+			break;
+		}
+		if n > 2 {
+			y = y * 3.0;
+		}
+		break;
+	}
+	return y;
+}
+
+fn dropped(x: f32, n: i32) -> f32 {
+	let y = x;
+	for {
+		y = y + 1.0;
+		if false {
+			continue;
+		}
+		break;
+	}
+	return y;
+}
+
+fn early(x: f32, n: i32) -> f32 {
+	let y = x;
+	for {
+		if n > 1 {
+			break;
+		}
+		y = y * 2.0;
+		break;
+	}
+	return y;
+}
+
+fn spins(x: f32, n: i32) -> f32 {
+	let y = x;
+	for let i = 0; i < n; i += 1 {
+		y = y * 0.5;
+	}
+	return y;
+}
+
+fn inner(x: f32, n: i32) -> f32 {
+	let y = x;
+	for let i = 0; i < n; i += 1 {
+		for {
+			y = y * 0.5 + i as f32;
+			break;
+		}
+	}
+	return y;
+}
+
+fn stale(x: f32, n: i32) -> f32 {
+	let y = x;
+	for {
+		if false {
+			y = 0.0;
+			break;
+		}
+		y = y - 1.0;
+		break;
+	}
+	return y;
+}
+
+fn taken(x: f32) -> f32 {
+	let y = x;
+	if true {
+		for {
+			y = y * 4.0;
+			break;
+		}
+	}
+	return y;
+}
+
+fn pick(x: f32, c: b32) -> f32 {
+	let y = 1.0;
+	if c {
+		y = x;
+	}
+	return y;
+}
+
+fn bail(x: f32, n: i32) -> f32 {
+	let y = x;
+	if n > 5 {
+		y = 2.0;
+		return y;
+	}
+	return y;
+}
+
+fn roots() -> f32 {
+	return sqrt(2.0) + sqrt(4.0) + sqrt(0.0) + sqrt(-1.0)
+		+ sqrt(f32x2 { 9.0, 2.25 }).y;
+}
+
+fn pinch(x: f32, low: f32, high: f32) -> f32 {
+	return clamp(x, low, high);
+}
+
+fn bounds() -> f32 {
+	let i = clamp(i32x2 { -4, 9 }, i32x2 { 0, 0 }, i32x2 { 5, 5 });
+	let u = clamp(7 as u32, 2 as u32, 4 as u32);
+	return clamp(5.0, 0.0, 3.0) + pinch(2.0, 3.0, 1.0) + (i.x + i.y) as f32
+		+ u as f32;
+}
+
+[[stage(.Fragment)]]
+fn main(fs: Surface) -> Shaded {
+	let a = once(fs.v) + never(fs.v, fs.n) + nested(fs.v, fs.n);
+	let b = dropped(fs.v, fs.n) + early(fs.v, fs.n) + spins(fs.v, fs.n);
+	let c = pick(fs.v, fs.n > 2) + bail(fs.v, fs.n) + roots()
+		+ inner(fs.v, fs.n) + stale(fs.v, fs.n) + taken(fs.v) + bounds();
+	return { f32x4 { a, b, c, KERNEL[1] + AXES[1].y } };
+}

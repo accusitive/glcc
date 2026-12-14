@@ -1,0 +1,20 @@
+// With contraction allowed, a multiply that only feeds a subtraction can be fused into an fma by
+// negating whichever side is subtracted, and negating a multiply by a constant just negates the
+// constant instead.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64), math(.Contract)]]
+fn contract(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x * 3;
+	let a = cs.values[i];
+	let b = cs.values[i + 1];
+	let c = cs.values[i + 2];
+	cs.values[i] = a * b - c;
+	cs.values[i + 1] = c - a * c;
+	cs.values[i + 2] = -(b * 2.0);
+}

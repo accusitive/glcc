@@ -1,0 +1,17 @@
+// Block copies charge steps by size so large copies cannot bypass the step limit.
+
+const fn churn(n: u32) -> u32 {
+	let a: [array; 4096]u32;
+	let b: [array; 4096]u32;
+	for let i: u32 = 0; i < n; i += 1 {
+		a[i & 7] = i;
+		b = a;
+	}
+	return b[3];
+}
+
+const C: u32 = churn(4);
+
+fn main() -> u32 {
+	return C;
+}

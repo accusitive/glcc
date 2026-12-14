@@ -1,0 +1,22 @@
+struct In {
+	[[attribute(0)]] a: f32x4,
+	[[attribute(1)]] b: f32x4,
+	[[attribute(2)]] k: i32,
+}
+
+struct Out {
+	[[position, invariant]]      position: f32x4,
+	[[clip_distance, invariant]] clip:     [array; 2]f32,
+	[[location(0), invariant]]   uv:       f32x2,
+	[[location(1), invariant]]   id:       i32,
+	[[location(2)]]              loose:    f32x2,
+}
+
+[[stage(.Vertex), math(.Reassoc, .Contract, .Transform)]]
+fn project(v: In) -> Out {
+	let pos = v.a * v.b + v.a;
+	let uv = v.a.xy * v.b.xy + v.a.xy;
+	let loose = v.a.zw * v.b.zw + v.a.zw;
+	let clip = [array; 2]f32 { pos.x + 1.0, pos.y + 1.0 };
+	return { pos, clip, uv, v.k + 1, loose };
+}

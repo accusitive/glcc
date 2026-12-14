@@ -1,0 +1,74 @@
+// Link test module whose exports are imported by test/cases/linked.bento.
+
+module lib;
+
+import std;
+
+export struct Light {
+	direction: f32x3,
+	color: f32x3,
+}
+
+export enum Mode { Flat, Lit }
+
+export struct Span(const n: u32) requires n >= 2 {
+	low: [vector; n]f32,
+	high: [vector; n]f32,
+}
+
+export fn width(self: Span!(2)) -> f32 {
+	return self.high.x - self.low.x;
+}
+
+export type Color = f32x4;
+
+export const STRENGTH: f32 = 0.5;
+
+export const RAMP = [array; 3]f32 { 0.25, 0.5, 1.0 };
+
+fn facing(light: Light, normal: f32x3) -> f32 {
+	return std::clamp(std::dot(normal, light.direction), 0.0, 1.0);
+}
+
+export fn toward(self: Light, normal: f32x3) -> f32 {
+	return facing(self, normal);
+}
+
+export fn dim(self: &thread Light, by: f32) {
+	self.color *= by;
+}
+
+fn ease[T: Floating](t: T) -> T { return t * t * (3.0 - 2.0 * t); }
+
+export fn blend[T: Floating](self: [vector; const N]T, b: [vector; N]T, t: T) -> [vector; N]T {
+	return self + (b - self) * ease(t);
+}
+
+fn scaled(n: f32) -> f32 { return STRENGTH * n; }
+
+export fn steps(const n: u32) -> f32 { return scaled(n as f32); }
+
+export fn applied(f: fn(f32) -> f32, x: f32) -> f32 { return f(scaled(x)); }
+
+export fn ramped(step: f32) -> f32 { return step * 0.25; }
+
+export fn bytes(f: const fn() -> u32) -> f32 { return f() as f32; }
+
+export fn halves[T: Floating](x: T) -> T { return x * 0.5; }
+
+export fn lifted(const k: f32, x: f32) -> f32 { return x + k; }
+
+export fn weighted(const w: f32, x: f32) -> f32 { return x * w; }
+
+export fn deepest(v: [vector; const N]f32) -> f32 {
+	const if N >= 3 {
+		return v.z;
+	} else {
+		return v.y;
+	}
+}
+
+export fn shade(light: Light, normal: f32x3, mode: Mode, step: u32) -> Color {
+	let amount = facing(light, normal) * STRENGTH + RAMP[step];
+	return Color { ...light.color * amount, 1.0 };
+}

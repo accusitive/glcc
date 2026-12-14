@@ -1,0 +1,56 @@
+// Methods with self passed by reference and by value, generic or not, called on locals, buffer
+// elements, whole buffers, values built in place, and an empty struct.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values:  [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+}
+
+[[inline(false)]]
+fn bump(self: &thread f32, by: f32) {
+	*self += by;
+}
+
+[[inline(false)]]
+fn twice(self: &thread f32) {
+	self.bump(*self);
+}
+
+fn scale(self: &storage f32, by: f32) {
+	*self *= by;
+}
+
+fn sum[T: Numeric](self: [vector; const N]T) -> T {
+	let total = self.x;
+	for let i: u32 = 1; i < N; i += 1 {
+		total += self[i];
+	}
+	return total;
+}
+
+fn at(self: &storage [array; _]f32, i: u32) -> f32 {
+	return self[i];
+}
+
+struct Unit {}
+
+[[inline(false)]]
+fn zero(self: Unit) -> f32 {
+	return 0.0;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn methods(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let v = cs.values[i];
+	v.bump(1.0);
+	v.twice();
+	bump(&v, 0.5);
+	cs.results[i] = cs.values[i];
+	cs.results[i].scale(3.0);
+	let w = f32x2 { v, cs.results[i] }.sum();
+	let unit: Unit;
+	cs.results[i] = w + cs.values.at(i) + unit.zero();
+}

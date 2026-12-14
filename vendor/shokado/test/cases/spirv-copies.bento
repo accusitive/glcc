@@ -1,0 +1,33 @@
+// Copies of a struct between a constant buffer, a local, and storage buffers. Since every buffer
+// stores the struct in one layout, copies between buffers are a load and a store. Structs passed to
+// a function have no layout. From SPIR-V 1.4, converting between the two is one OpCopyLogical each
+// way.
+
+import std;
+
+[[layout(.Std140)]]
+struct Light {
+	position: f32x3,
+	color:    f32x3,
+	range:    f32,
+	weights:  f32x4,
+}
+
+struct Lights {
+	[[constant(0)]] sun:   Light,
+	[[storage(0)]]  out:   [array; _]Light,
+	[[storage(1)]]  saved: [array; _]Light,
+}
+
+fn brighter(light: Light) -> Light {
+	let made = light;
+	made.range *= 2.0;
+	return made;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn copy(cs: Lights) with (t: std::Dispatch) {
+	let local = cs.sun;
+	cs.out[t.thread.id.x] = local;
+	cs.saved[t.thread.id.x] = brighter(cs.out[0]);
+}

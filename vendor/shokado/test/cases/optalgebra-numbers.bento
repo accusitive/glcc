@@ -1,0 +1,22 @@
+// Without fast math, negated float comparisons are flipped when neither side can be NaN: a literal,
+// a conversion from an integer, or a select between two such literals. Since values loaded from
+// memory may be NaN, comparisons of them are left as written.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+	[[storage(1)]] marks: [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn numbers(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let n = i as f32;
+	let x = cs.values[i];
+	let a = !(n < 2.5);
+	let b = !(x < 2.5);
+	let c = !((cs.marks[i] > 3 ? 1.0 : 0.0) <= n);
+	let one: u32 = 1;
+	cs.marks[i] = (a ? one : 0) + (b ? one << 1 : 0) + (c ? one << 2 : 0);
+}

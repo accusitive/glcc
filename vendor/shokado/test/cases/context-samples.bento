@@ -1,0 +1,32 @@
+// Sample IDs, coverage in and out, centroid interpolation, and helper lanes, with and without a
+// demote before the query.
+
+import std;
+
+struct Surface {
+	[[location(0), interpolate(.Smooth, .Centroid)]] uv:    f32x2,
+	[[location(1)]]                                  shade: f32,
+}
+
+struct Pixel {
+	[[color(0)]]    color: f32x4,
+	[[sample_mask]] mask:  u32,
+}
+
+[[stage(.Fragment)]]
+fn shade(fs: Surface) -> Pixel with (f: std::Fragment) {
+	let helper = std::is_helper_lane() ? 1.0 : 0.0;
+	return { f32x4 { fs.uv, f.sample_id as f32, helper }, f.sample_mask & 5 };
+}
+
+fn faded(x: f32) -> f32 {
+	return std::is_helper_lane() ? 0.0 : x;
+}
+
+[[stage(.Fragment)]]
+fn fade(fs: Surface) -> Pixel with (f: std::Fragment) {
+	if fs.shade > 0.5 {
+		demote;
+	}
+	return { f32x4 { faded(fs.shade), 0.0, 0.0, 1.0 }, f.sample_mask };
+}

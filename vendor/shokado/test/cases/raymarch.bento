@@ -1,0 +1,666 @@
+// Port of Inigo Quilez's "Raymarching - Primitives", https://www.shadertoy.com/view/Xds3zN,
+// as a compute entry point that writes an image and a vertex and fragment entry point that draw it
+// over the screen.
+//
+// The MIT License
+// Copyright © 2013 Inigo Quilez
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to
+// deal in the Software without restriction, including without limitation the
+// rights to use, copy, modify, merge, publish, distribute, sublicense, and/or
+// sell copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions: The above
+// copyright notice and this permission notice shall be included in all copies
+// or substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS",
+// WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+// TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+// NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+// LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+// CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+// SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+import std;
+using module std;
+
+// Samples per side of a pixel.
+const AA = 1;
+
+fn splat2(x: f32) -> f32x2 { return { x, x }; }
+fn splat3(x: f32) -> f32x3 { return { x, x, x }; }
+
+fn dot2[T: Floating](v: [vector; const N]T) -> T { return dot(v, v); }
+fn ndot(a: f32x2, b: f32x2) -> f32 { return a.x * b.x - a.y * b.y; }
+
+fn sd_plane(p: f32x3) -> f32 {
+	return p.y;
+}
+
+fn sd_sphere(p: f32x3, s: f32) -> f32 {
+	return length(p) - s;
+}
+
+fn sd_box(p: f32x3, b: f32x3) -> f32 {
+	let d = abs(p) - b;
+	return min(max(d.x, max(d.y, d.z)), 0.0) + length(max(d, splat3(0)));
+}
+
+fn sd_bounding_box(p: f32x3, b: f32x3, e: f32) -> f32 {
+	p = abs(p) - b;
+	let q = abs(p + e) - e;
+	let zero = splat3(0);
+	return min(min(
+		length(max(f32x3 { p.x, q.y, q.z }, zero))
+			+ min(max(p.x, max(q.y, q.z)), 0.0),
+		length(max(f32x3 { q.x, p.y, q.z }, zero))
+			+ min(max(q.x, max(p.y, q.z)), 0.0)),
+		length(max(f32x3 { q.x, q.y, p.z }, zero))
+			+ min(max(q.x, max(q.y, p.z)), 0.0));
+}
+
+// Approximated.
+fn sd_ellipsoid(p: f32x3, r: f32x3) -> f32 {
+	let k0 = length(p / r);
+	let k1 = length(p / (r * r));
+	return k0 * (k0 - 1.0) / k1;
+}
+
+fn sd_torus(p: f32x3, t: f32x2) -> f32 {
+	return length(f32x2 { length(p.xz) - t.x, p.y }) - t.y;
+}
+
+fn sd_capped_torus(p: f32x3, sc: f32x2, ra: f32, rb: f32) -> f32 {
+	p.x = abs(p.x);
+	let k = length(p.xy);
+	thread if sc.y * p.x > sc.x * p.y {
+		k = dot(p.xy, sc);
+	}
+	return sqrt(dot(p, p) + ra * ra - 2.0 * ra * k) - rb;
+}
+
+fn sd_hex_prism(p: f32x3, h: f32x2) -> f32 {
+	const K = f32x3 { -0.8660254, 0.5, 0.57735 };
+	p = abs(p);
+	p.xy -= 2.0 * min(dot(K.xy, p.xy), 0.0) * K.xy;
+	let d = f32x2 {
+		length(p.xy - f32x2 { clamp(p.x, -K.z * h.x, K.z * h.x), h.x })
+			* sign(p.y - h.x),
+		p.z - h.y,
+	};
+	return min(max(d.x, d.y), 0.0) + length(max(d, splat2(0)));
+}
+
+fn sd_octogon_prism(p: f32x3, r: f32, h: f32) -> f32 {
+	// sqrt(2 + sqrt(2)) / 2, sqrt(2 - sqrt(2)) / 2 and sqrt(2) - 1.
+	const K = f32x3 { -0.9238795325, 0.3826834323, 0.4142135623 };
+	p = abs(p);
+	p.xy -= 2.0 * min(dot(f32x2 { K.x, K.y }, p.xy), 0.0) * f32x2 { K.x, K.y };
+	p.xy -= 2.0 * min(dot(f32x2 { -K.x, K.y }, p.xy), 0.0)
+		* f32x2 { -K.x, K.y };
+	p.xy -= f32x2 { clamp(p.x, -K.z * r, K.z * r), r };
+	let d = f32x2 { length(p.xy) * sign(p.y), p.z - h };
+	return min(max(d.x, d.y), 0.0) + length(max(d, splat2(0)));
+}
+
+fn sd_capsule(p: f32x3, a: f32x3, b: f32x3, r: f32) -> f32 {
+	let pa = p - a;
+	let ba = b - a;
+	let h = clamp(dot(pa, ba) / dot(ba, ba), 0.0, 1.0);
+	return length(pa - ba * h) - r;
+}
+
+fn sd_round_cone(p: f32x3, r1: f32, r2: f32, h: f32) -> f32 {
+	let q = f32x2 { length(p.xz), p.y };
+	let b = (r1 - r2) / h;
+	let a = sqrt(1.0 - b * b);
+	let k = dot(q, f32x2 { -b, a });
+	thread if k < 0.0 {
+		return length(q) - r1;
+	}
+	thread if k > a * h {
+		return length(q - f32x2 { 0, h }) - r2;
+	}
+	return dot(q, f32x2 { a, b }) - r1;
+}
+
+fn sd_round_cone(p: f32x3, a: f32x3, b: f32x3, r1: f32, r2: f32) -> f32 {
+	// What depends only on the primitive.
+	let ba = b - a;
+	let l2 = dot(ba, ba);
+	let rr = r1 - r2;
+	let a2 = l2 - rr * rr;
+	let il2 = 1.0 / l2;
+
+	// What depends on the point.
+	let pa = p - a;
+	let y = dot(pa, ba);
+	let z = y - l2;
+	let x2 = dot2(pa * l2 - ba * y);
+	let y2 = y * y * l2;
+	let z2 = z * z * l2;
+
+	// A single square root.
+	let k = sign(rr) * rr * rr * x2;
+	thread if sign(z) * a2 * z2 > k {
+		return sqrt(x2 + z2) * il2 - r2;
+	}
+	thread if sign(y) * a2 * y2 < k {
+		return sqrt(x2 + y2) * il2 - r1;
+	}
+	return (sqrt(x2 * a2 * il2) + y * rr) * il2 - r1;
+}
+
+fn sd_tri_prism(p: f32x3, h: f32x2) -> f32 {
+	let k = sqrt(3.0);
+	h.x *= 0.5 * k;
+	p.xy /= h.x;
+	p.x = abs(p.x) - 1.0;
+	p.y = p.y + 1.0 / k;
+	thread if p.x + k * p.y > 0.0 {
+		p.xy = f32x2 { p.x - k * p.y, -k * p.x - p.y } / 2.0;
+	}
+	p.x -= clamp(p.x, -2.0, 0.0);
+	let d1 = length(p.xy) * sign(-p.y) * h.x;
+	let d2 = abs(p.z) - h.y;
+	return length(max(f32x2 { d1, d2 }, splat2(0))) + min(max(d1, d2), 0.0);
+}
+
+// Vertical.
+fn sd_cylinder(p: f32x3, h: f32x2) -> f32 {
+	let d = abs(f32x2 { length(p.xz), p.y }) - h;
+	return min(max(d.x, d.y), 0.0) + length(max(d, splat2(0)));
+}
+
+// Any orientation.
+fn sd_cylinder(p: f32x3, a: f32x3, b: f32x3, r: f32) -> f32 {
+	let pa = p - a;
+	let ba = b - a;
+	let baba = dot(ba, ba);
+	let paba = dot(pa, ba);
+	let x = length(pa * baba - ba * paba) - r * baba;
+	let y = abs(paba - baba * 0.5) - baba * 0.5;
+	let x2 = x * x;
+	let y2 = y * y * baba;
+	let d = 0.0;
+	thread if max(x, y) < 0.0 {
+		d = -min(x2, y2);
+	} else {
+		thread if x > 0.0 {
+			d = x2;
+		}
+		thread if y > 0.0 {
+			d += y2;
+		}
+	}
+	return sign(d) * sqrt(abs(d)) / baba;
+}
+
+// Vertical.
+fn sd_cone(p: f32x3, c: f32x2, h: f32) -> f32 {
+	let q = h * f32x2 { c.x, -c.y } / c.y;
+	let w = f32x2 { length(p.xz), p.y };
+	let a = w - q * clamp(dot(w, q) / dot(q, q), 0.0, 1.0);
+	let b = w - q * f32x2 { clamp(w.x / q.x, 0.0, 1.0), 1.0 };
+	let k = sign(q.y);
+	let d = min(dot(a, a), dot(b, b));
+	let s = max(k * (w.x * q.y - w.y * q.x), k * (w.y - q.y));
+	return sqrt(d) * sign(s);
+}
+
+fn sd_capped_cone(p: f32x3, h: f32, r1: f32, r2: f32) -> f32 {
+	let q = f32x2 { length(p.xz), p.y };
+	let k1 = f32x2 { r2, h };
+	let k2 = f32x2 { r2 - r1, 2.0 * h };
+	let r = r2;
+	thread if q.y < 0.0 {
+		r = r1;
+	}
+	let ca = f32x2 { q.x - min(q.x, r), abs(q.y) - h };
+	let cb = q - k1 + k2 * clamp(dot(k1 - q, k2) / dot2(k2), 0.0, 1.0);
+	let s = 1.0;
+	thread if cb.x < 0.0 && ca.y < 0.0 {
+		s = -1.0;
+	}
+	return s * sqrt(min(dot2(ca), dot2(cb)));
+}
+
+fn sd_capped_cone(p: f32x3, a: f32x3, b: f32x3, ra: f32, rb: f32) -> f32 {
+	let rba = rb - ra;
+	let baba = dot(b - a, b - a);
+	let papa = dot(p - a, p - a);
+	let paba = dot(p - a, b - a) / baba;
+	let x = sqrt(papa - paba * paba * baba);
+	let r = rb;
+	thread if paba < 0.5 {
+		r = ra;
+	}
+	let cax = max(0.0, x - r);
+	let cay = abs(paba - 0.5) - 0.5;
+	let k = rba * rba + baba;
+	let f = clamp((rba * (x - ra) + paba * baba) / k, 0.0, 1.0);
+	let cbx = x - ra - f * rba;
+	let cby = paba - f;
+	let s = 1.0;
+	thread if cbx < 0.0 && cay < 0.0 {
+		s = -1.0;
+	}
+	return s * sqrt(min(cax * cax + cay * cay * baba,
+		cbx * cbx + cby * cby * baba));
+}
+
+// c is the sine and cosine of the angle of the cone.
+fn sd_solid_angle(pos: f32x3, c: f32x2, ra: f32) -> f32 {
+	let p = f32x2 { length(pos.xz), pos.y };
+	let l = length(p) - ra;
+	let m = length(p - c * clamp(dot(p, c), 0.0, ra));
+	return max(l, m * sign(c.y * p.x - c.x * p.y));
+}
+
+fn sd_octahedron(p: f32x3, s: f32) -> f32 {
+	p = abs(p);
+	let m = p.x + p.y + p.z - s;
+	let q: f32x3;
+	thread if 3.0 * p.x < m {
+		q = p.xyz;
+	} else if 3.0 * p.y < m {
+		q = p.yzx;
+	} else if 3.0 * p.z < m {
+		q = p.zxy;
+	} else {
+		return m * 0.57735027;
+	}
+	let k = clamp(0.5 * (q.z - q.y + s), 0.0, s);
+	return length(f32x3 { q.x, q.y - s + k, q.z - k });
+}
+
+fn sd_pyramid(p: f32x3, h: f32) -> f32 {
+	let m2 = h * h + 0.25;
+
+	// Symmetry.
+	p.xz = abs(p.xz);
+	thread if p.z > p.x {
+		p.xz = p.zx;
+	}
+	p.xz -= 0.5;
+
+	// Project into the plane of the face, in 2D.
+	let q = f32x3 { p.z, h * p.y - 0.5 * p.x, h * p.x + 0.5 * p.y };
+	let s = max(-q.x, 0.0);
+	let t = clamp((q.y - 0.5 * p.z) / (m2 + 0.25), 0.0, 1.0);
+	let a = m2 * (q.x + s) * (q.x + s) + q.y * q.y;
+	let b = m2 * (q.x + 0.5 * t) * (q.x + 0.5 * t)
+		+ (q.y - m2 * t) * (q.y - m2 * t);
+	let d2 = min(a, b);
+	thread if min(q.y, -q.x * m2 - q.y * 0.5) > 0.0 {
+		d2 = 0.0;
+	}
+
+	// Recover 3D and scale, and add the sign.
+	return sqrt((d2 + q.z * q.z) / m2) * sign(max(q.z, -p.y));
+}
+
+// la and lb are the semi axes, h the height, and ra the corner.
+fn sd_rhombus(p: f32x3, la: f32, lb: f32, h: f32, ra: f32) -> f32 {
+	p = abs(p);
+	let b = f32x2 { la, lb };
+	let f = clamp(ndot(b, b - 2.0 * p.xz) / dot(b, b), -1.0, 1.0);
+	let q = f32x2 {
+		length(p.xz - 0.5 * b * f32x2 { 1.0 - f, 1.0 + f })
+			* sign(p.x * b.y + p.z * b.x - b.x * b.y) - ra,
+		p.y - h,
+	};
+	return min(max(q.x, q.y), 0.0) + length(max(q, splat2(0)));
+}
+
+fn op_u(d1: f32x2, d2: f32x2) -> f32x2 {
+	thread if d1.x < d2.x {
+		return d1;
+	}
+	return d2;
+}
+
+// Distance to the nearest primitive and the material of it.
+fn map(pos: f32x3) -> f32x2 {
+	let res = f32x2 { 1e10, 0.0 };
+	res = op_u(res, f32x2 {
+		sd_sphere(pos - f32x3 { -2.0, 0.25, 0.0 }, 0.25), 26.9 });
+
+	thread if sd_box(pos - f32x3 { 0.0, 0.3, -1.0 },
+		f32x3 { 0.35, 0.3, 2.5 }) < res.x
+	{
+		res = op_u(res, f32x2 { sd_bounding_box(pos - f32x3 { 0.0, 0.25, 0.0 },
+			f32x3 { 0.3, 0.25, 0.2 }, 0.025), 16.9 });
+		res = op_u(res, f32x2 { sd_torus((pos - f32x3 { 0.0, 0.30, 1.0 }).xzy,
+			f32x2 { 0.25, 0.05 }), 25.0 });
+		res = op_u(res, f32x2 { sd_cone(pos - f32x3 { 0.0, 0.45, -1.0 },
+			f32x2 { 0.6, 0.8 }, 0.45), 55.0 });
+		res = op_u(res, f32x2 { sd_capped_cone(pos - f32x3 { 0.0, 0.25, -2.0 },
+			0.25, 0.25, 0.1), 13.67 });
+		res = op_u(res, f32x2 { sd_solid_angle(pos - f32x3 { 0.0, 0.00, -3.0 },
+			f32x2 { 3, 4 } / 5.0, 0.4), 49.13 });
+	}
+
+	thread if sd_box(pos - f32x3 { 1.0, 0.3, -1.0 },
+		f32x3 { 0.35, 0.3, 2.5 }) < res.x
+	{
+		res = op_u(res, f32x2 { sd_capped_torus(
+			(pos - f32x3 { 1.0, 0.30, 1.0 }) * f32x3 { 1, -1, 1 },
+			f32x2 { 0.866025, -0.5 }, 0.25, 0.05), 8.5 });
+		res = op_u(res, f32x2 { sd_box(pos - f32x3 { 1.0, 0.25, 0.0 },
+			f32x3 { 0.3, 0.25, 0.1 }), 3.0 });
+		res = op_u(res, f32x2 { sd_capsule(pos - f32x3 { 1.0, 0.00, -1.0 },
+			f32x3 { -0.1, 0.1, -0.1 }, f32x3 { 0.2, 0.4, 0.2 }, 0.1), 31.9 });
+		res = op_u(res, f32x2 { sd_cylinder(pos - f32x3 { 1.0, 0.25, -2.0 },
+			f32x2 { 0.15, 0.25 }), 8.0 });
+		res = op_u(res, f32x2 { sd_hex_prism(pos - f32x3 { 1.0, 0.2, -3.0 },
+			f32x2 { 0.2, 0.05 }), 18.4 });
+	}
+
+	thread if sd_box(pos - f32x3 { -1.0, 0.35, -1.0 },
+		f32x3 { 0.35, 0.35, 2.5 }) < res.x
+	{
+		res = op_u(res, f32x2 { sd_pyramid(pos - f32x3 { -1.0, -0.6, -3.0 },
+			1.0), 13.56 });
+		res = op_u(res, f32x2 { sd_octahedron(pos - f32x3 { -1.0, 0.15, -2.0 },
+			0.35), 23.56 });
+		res = op_u(res, f32x2 { sd_tri_prism(pos - f32x3 { -1.0, 0.15, -1.0 },
+			f32x2 { 0.3, 0.05 }), 43.5 });
+		res = op_u(res, f32x2 { sd_ellipsoid(pos - f32x3 { -1.0, 0.25, 0.0 },
+			f32x3 { 0.2, 0.25, 0.05 }), 43.17 });
+		res = op_u(res, f32x2 { sd_rhombus(
+			(pos - f32x3 { -1.0, 0.34, 1.0 }).xzy, 0.15, 0.25, 0.04, 0.08),
+			17.0 });
+	}
+
+	thread if sd_box(pos - f32x3 { 2.0, 0.3, -1.0 },
+		f32x3 { 0.35, 0.3, 2.5 }) < res.x
+	{
+		res = op_u(res, f32x2 { sd_octogon_prism(
+			pos - f32x3 { 2.0, 0.2, -3.0 }, 0.2, 0.05), 51.8 });
+		res = op_u(res, f32x2 { sd_cylinder(pos - f32x3 { 2.0, 0.15, -2.0 },
+			f32x3 { 0.1, -0.1, 0.0 }, f32x3 { -0.2, 0.35, 0.1 }, 0.08), 31.2 });
+		res = op_u(res, f32x2 { sd_capped_cone(pos - f32x3 { 2.0, 0.10, -1.0 },
+			f32x3 { 0.1, 0.0, 0.0 }, f32x3 { -0.2, 0.40, 0.1 }, 0.15, 0.05),
+			46.1 });
+		res = op_u(res, f32x2 { sd_round_cone(pos - f32x3 { 2.0, 0.15, 0.0 },
+			f32x3 { 0.1, 0.0, 0.0 }, f32x3 { -0.1, 0.35, 0.1 }, 0.15, 0.05),
+			51.7 });
+		res = op_u(res, f32x2 { sd_round_cone(pos - f32x3 { 2.0, 0.20, 1.0 },
+			0.2, 0.1, 0.3), 37.0 });
+	}
+
+	return res;
+}
+
+// https://iquilezles.org/articles/boxfunctions
+fn i_box(ro: f32x3, rd: f32x3, rad: f32x3) -> f32x2 {
+	let m = 1.0 / rd;
+	let n = m * ro;
+	let k = abs(m) * rad;
+	let t1 = -n - k;
+	let t2 = -n + k;
+	return { max(max(t1.x, t1.y), t1.z), min(min(t2.x, t2.y), t2.z) };
+}
+
+fn raycast(ro: f32x3, rd: f32x3) -> f32x2 {
+	let res = f32x2 { -1.0, -1.0 };
+	let tmin = 1.0;
+	let tmax = 20.0;
+
+	// Trace the plane of the floor.
+	let tp1 = (0.0 - ro.y) / rd.y;
+	thread if tp1 > 0.0 {
+		tmax = min(tmax, tp1);
+		res = f32x2 { tp1, 1.0 };
+	}
+
+	// March the primitives.
+	let tb = i_box(ro - f32x3 { 0.0, 0.4, -0.5 }, rd, f32x3 { 2.5, 0.41, 3.0 });
+	thread if tb.x < tb.y && tb.y > 0.0 && tb.x < tmax {
+		tmin = max(tb.x, tmin);
+		tmax = min(tb.y, tmax);
+		let t = tmin;
+		thread for let i = 0; i < 70 && t < tmax; i += 1 {
+			let h = map(ro + rd * t);
+			thread if abs(h.x) < 0.0001 * t {
+				res = f32x2 { t, h.y };
+				break;
+			}
+			t += h.x;
+		}
+	}
+	return res;
+}
+
+// https://iquilezles.org/articles/rmshadows
+fn calc_softshadow(ro: f32x3, rd: f32x3, mint: f32, tmax: f32) -> f32 {
+	// Bounding volume.
+	let tp = (0.8 - ro.y) / rd.y;
+	thread if tp > 0.0 {
+		tmax = min(tmax, tp);
+	}
+	let res = 1.0;
+	let t = mint;
+	for let i = 0; i < 24; i += 1 {
+		let h = map(ro + rd * t).x;
+		let s = clamp(8.0 * h / t, 0.0, 1.0);
+		res = min(res, s * s * (3.0 - 2.0 * s));
+		t += clamp(h, 0.02, 0.2);
+		thread if res < 0.004 || t > tmax {
+			break;
+		}
+	}
+	return clamp(res, 0.0, 1.0);
+}
+
+// https://iquilezles.org/articles/normalsSDF
+fn calc_normal(pos: f32x3) -> f32x3 {
+	let n = splat3(0);
+	for let i = 0; i < 4; i += 1 {
+		let e = 0.5773 * (2.0 * i32x3 {
+			((i + 3) >> 1) & 1, (i >> 1) & 1, i & 1,
+		} as f32x3 - 1.0);
+		n += e * map(pos + 0.0005 * e).x;
+	}
+	return normalize(n);
+}
+
+fn calc_ao(pos: f32x3, nor: f32x3) -> f32 {
+	let occ = 0.0;
+	let sca = 1.0;
+	for let i = 0; i < 5; i += 1 {
+		let h = 0.01 + 0.12 * i as f32 / 4.0;
+		let d = map(pos + h * nor).x;
+		occ += (h - d) * sca;
+		sca *= 0.95;
+		thread if occ > 0.35 {
+			break;
+		}
+	}
+	return clamp(1.0 - 3.0 * occ, 0.0, 1.0) * (0.5 + 0.5 * nor.y);
+}
+
+// https://iquilezles.org/articles/checkerfiltering
+fn checkers_grad_box(p: f32x2, dpdx: f32x2, dpdy: f32x2) -> f32 {
+	// Kernel of the filter.
+	let w = abs(dpdx) + abs(dpdy) + 0.001;
+	// Analytical integral of the kernel, a box filter.
+	let i = 2.0 * (abs(fract((p - 0.5 * w) * 0.5) - 0.5)
+		- abs(fract((p + 0.5 * w) * 0.5) - 0.5)) / w;
+	// The xor pattern.
+	return 0.5 - 0.5 * i.x * i.y;
+}
+
+fn render(ro: f32x3, rd: f32x3, rdx: f32x3, rdy: f32x3) -> f32x3 {
+	// The background.
+	let col = f32x3 { 0.7, 0.7, 0.9 } - max(rd.y, 0.0) * 0.3;
+
+	// Cast into the scene.
+	let res = raycast(ro, rd);
+	let t = res.x;
+	let m = res.y;
+	thread if m > -0.5 {
+		let pos = ro + t * rd;
+		let nor = f32x3 { 0.0, 1.0, 0.0 };
+		thread if m >= 1.5 {
+			nor = calc_normal(pos);
+		}
+		let ref = reflect(rd, nor);
+
+		// The material.
+		col = 0.2 + 0.2 * sin(m * 2.0 + f32x3 { 0.0, 1.0, 2.0 });
+		let ks = 1.0;
+		thread if m < 1.5 {
+			// Project the footprint of the pixel into the plane.
+			let dpdx = ro.y * (rd / rd.y - rdx / rdx.y);
+			let dpdy = ro.y * (rd / rd.y - rdy / rdy.y);
+			let f = checkers_grad_box(3.0 * pos.xz, 3.0 * dpdx.xz, 3.0 * dpdy.xz);
+			col = 0.15 + f * splat3(0.05);
+			ks = 0.4;
+		}
+
+		// Lighting.
+		let occ = calc_ao(pos, nor);
+		let lin = splat3(0);
+
+		// The sun.
+		{
+			let lig = normalize(f32x3 { -0.5, 0.4, -0.6 });
+			let hal = normalize(lig - rd);
+			let dif = clamp(dot(nor, lig), 0.0, 1.0);
+			dif *= calc_softshadow(pos, lig, 0.02, 2.5);
+			let spe = pow(clamp(dot(nor, hal), 0.0, 1.0), 16.0);
+			spe *= dif;
+			spe *= 0.04 + 0.96 * pow(clamp(1.0 - dot(hal, lig), 0.0, 1.0), 5.0);
+			lin += col * 2.20 * dif * f32x3 { 1.30, 1.00, 0.70 };
+			lin += 5.00 * spe * f32x3 { 1.30, 1.00, 0.70 } * ks;
+		}
+		// The sky.
+		{
+			let dif = sqrt(clamp(0.5 + 0.5 * nor.y, 0.0, 1.0));
+			dif *= occ;
+			let spe = smoothstep(-0.2, 0.2, ref.y);
+			spe *= dif;
+			spe *= 0.04 + 0.96 * pow(clamp(1.0 + dot(nor, rd), 0.0, 1.0), 5.0);
+			spe *= calc_softshadow(pos, ref, 0.02, 2.5);
+			lin += col * 0.60 * dif * f32x3 { 0.40, 0.60, 1.15 };
+			lin += 2.00 * spe * f32x3 { 0.40, 0.60, 1.30 } * ks;
+		}
+		// The back.
+		{
+			let dif = clamp(dot(nor, normalize(f32x3 { 0.5, 0.0, 0.6 })),
+				0.0, 1.0) * clamp(1.0 - pos.y, 0.0, 1.0);
+			dif *= occ;
+			lin += col * 0.55 * dif * f32x3 { 0.25, 0.25, 0.25 };
+		}
+		// Subsurface scattering.
+		{
+			let dif = pow(clamp(1.0 + dot(nor, rd), 0.0, 1.0), 2.0);
+			dif *= occ;
+			lin += col * 0.25 * dif * f32x3 { 1.00, 1.00, 1.00 };
+		}
+
+		col = lin;
+		col = mix(col, f32x3 { 0.7, 0.7, 0.9 },
+			splat3(1.0 - exp(-0.0001 * t * t * t)));
+	}
+
+	return clamp(col, splat3(0), splat3(1));
+}
+
+fn set_camera(ro: f32x3, ta: f32x3, cr: f32) -> f32x3x3 {
+	let cw = normalize(ta - ro);
+	let cp = f32x3 { sin(cr), cos(cr), 0.0 };
+	let cu = normalize(cross(cw, cp));
+	let cv = cross(cu, cw);
+	return { cu, cv, cw };
+}
+
+// Shade the pixel whose center is at pixel, counted from the upper left. coord is counted from the
+// lower left, as in Shadertoy.
+fn main_image(pixel: f32x2, resolution: f32x2, seconds: f32) -> f32x4 {
+	let coord = f32x2 { pixel.x, resolution.y - pixel.y };
+	let time = 32.0 + seconds * 1.5;
+
+	// The camera.
+	let ta = f32x3 { 0.5, -0.5, -0.6 };
+	let ro = ta + f32x3 { 4.5 * cos(0.1 * time), 1.3, 4.5 * sin(0.1 * time) };
+	// From the camera to the world.
+	let ca = set_camera(ro, ta, 0.0);
+
+	// The focal length.
+	const FL = 2.5;
+
+	let tot = splat3(0);
+	for let m = 0; m < AA; m += 1 {
+		for let n = 0; n < AA; n += 1 {
+			let at = coord;
+			const if AA > 1 {
+				at += i32x2 { m, n } as f32x2 / AA as f32 - 0.5;
+			}
+			let p = (2.0 * at - resolution) / resolution.y;
+
+			// Direction of the ray.
+			let rd = ca * normalize(f32x3 { p, FL });
+
+			// Differentials of the ray.
+			let px = (2.0 * (coord + f32x2 { 1, 0 }) - resolution) / resolution.y;
+			let py = (2.0 * (coord + f32x2 { 0, 1 }) - resolution) / resolution.y;
+			let rdx = ca * normalize(f32x3 { px, FL });
+			let rdy = ca * normalize(f32x3 { py, FL });
+
+			let col = render(ro, rd, rdx, rdy);
+
+			// Gamma.
+			col = pow(col, splat3(0.4545));
+			tot += col;
+		}
+	}
+	tot /= (AA * AA) as f32;
+	return { tot, 1.0 };
+}
+
+[[layout(.Std140)]]
+struct Frame {
+	resolution: f32x2,
+	time: f32,
+}
+
+struct March {
+	[[constant(0)]] frame: Frame,
+	[[image(0)]] target: [image; 2]f32,
+}
+
+// Write one pixel per thread, top row first.
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn march(cs: March) with (t: std::Dispatch) {
+	let size = cs.frame.resolution;
+	let at = t.thread.id.xy;
+	thread if at.x as f32 >= size.x || at.y as f32 >= size.y {
+		return;
+	}
+	cs.target[...at] = main_image(at as f32x2 + 0.5, size, cs.frame.time);
+}
+
+struct Covered {
+	[[position]] position: f32x4,
+}
+
+// Fullscreen triangle computed from the vertex index alone.
+[[stage(.Vertex)]]
+fn cover() -> Covered with (vert: std::Vertex) {
+	let uv = i32x2 { (vert.index << 1) & 2, vert.index & 2 } as f32x2;
+	return { f32x4 { uv * 2.0 - 1.0, 0.0, 1.0 } };
+}
+
+struct Paint {
+	[[constant(0)]] frame: Frame,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Paint) -> Painted with (frag: std::Fragment) {
+	return { main_image(frag.coord.xy, fs.frame.resolution, fs.frame.time) };
+}

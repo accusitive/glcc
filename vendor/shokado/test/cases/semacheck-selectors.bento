@@ -1,0 +1,17 @@
+// References to members of a table keyed by different enumerators are apart, as build treats them.
+// The same enumerator twice still overlaps.
+
+enum Axis { X, Y, Z }
+
+fn swap(a: &thread f32, b: &thread f32) {
+	let t = *a;
+	*a = *b;
+	*b = t;
+}
+
+fn apart() -> f32 {
+	let t = [table; Axis]f32 { .X = 1.0, .Y = 2.0, .Z = 3.0 };
+	swap(&t[.X], &t[.Y]);
+	swap(&t[.Z], &t[.Z]); // error: this reference may overlap another one given to the same call
+	return t[.X];
+}

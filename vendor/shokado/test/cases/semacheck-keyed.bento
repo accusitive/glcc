@@ -1,0 +1,108 @@
+enum Tone { Low, Mid, High }
+domain Tap : i32 { -2..=2 }
+domain Gaps : u32 { 1, 2, 8 }
+
+struct Pair {
+	a: f32,
+	b: f32,
+}
+
+fn missing() -> [array; 4]f32 {
+	return { 0 = 1.0, 2..=3 = 2.0 }; // error: missing key '1'
+}
+
+fn twice() -> [array; 4]f32 {
+	return { 0..=2 = 1.0, 2..=3 = 2.0 }; // error: duplicate key '2'
+}
+
+fn beyond() -> [array; 4]f32 {
+	return { 0..=4 = 1.0 }; // error: '[array; 4]f32' has no key '4'
+}
+
+fn mixed() -> [array; 2]f32 {
+	return { 0 = 1.0, 2.0 }; // error: keyed and positional values cannot be mixed
+}
+
+fn named() -> [table; Tone]f32 {
+	return { .Low..=.High = 1.0 }; // error: '[table; Tone]f32' cannot be keyed by a range
+}
+
+fn tones() -> [table; Tone]f32 {
+	return { .Low = 1.0, .High = 2.0 }; // error: missing key '.Mid'
+}
+
+fn taps() -> [table; Tap]f32 {
+	return { -2..=0 = 1.0, 2 = 0.0 }; // error: missing key '1'
+}
+
+fn gaps() -> [table; Gaps]f32 {
+	return { 3..=5 = 1.0, 1..=2 = 0.0, 8 = 2.0 }; // error: '[table; Gaps]f32' has no key in this range
+}
+
+fn fields() -> Pair {
+	return Pair { .a = 1.0, .c = 2.0 }; // error: 'Pair' has no key '.c'
+}
+
+fn numbered() -> Pair {
+	return Pair { 0 = 1.0, .b = 2.0 }; // error: 'Pair' is keyed by field names, as in '.a'
+}
+
+fn half() -> Pair {
+	return Pair { .a = 1.0 }; // error: missing key '.b'
+}
+
+fn inferred() -> f32 {
+	let a = [array; ?]f32 { 0 = 1.0 }; // error: an initializer of '[array; ?]' cannot be keyed
+	return a[0];
+}
+
+fn variable(i: u32) -> [array; 2]f32 {
+	return { i = 1.0, 1 = 2.0 }; // error: expected a constant expression
+}
+
+fn empty() -> [array; 2]f32 {
+	return { 1..<1 = 1.0, 0..=1 = 2.0 }; // error: ranges cannot be empty
+}
+
+fn bare() {
+	let a = 0..<4; // error: ranges can only be used in domains, initializers, spreads, and 'for ... in'
+}
+
+fn open() {
+	for x in 1.. {} // error: open ranges are only allowed in domains
+}
+
+fn real() {
+	for x in 0.5..=2.5 {} // error: ranges can only be of integer type
+}
+
+fn huge() {
+	let a = [array; ?]u32 { ...0..<2000000 }; // error: constant has too many values
+	let b = [array; ?]u32 { ...0..=524288 }; // error: constant has too many values
+	let c = [array; ?]u32 { ...0..=524287 };
+	for x in 0..=4294967295 as u32 {} // error: range has too many values
+}
+
+fn counted(n: u32) {
+	for x in 0..<n {}
+	let a = [array; ?]u32 { ...0..<n }; // error: expected a constant expression
+	const for x in 0..<n {} // error: expected a constant expression
+}
+
+fn sized() -> [array; 5]u32 {
+	return [array; ?]u32 { ...0..<4 }; // error: expected '[array; 5]u32' but found '[array; 4]u32'
+}
+
+fn spread(xs: [array; 2]i32) -> u32 {
+	return [array; ?]u32 { ...xs, 1 }[0]; // error: expected 'u32' but found 'i32'
+}
+
+const SIGNED: i32 = 1;
+
+fn signed() -> [array; 2]f32 {
+	return { 0 = 0.0, SIGNED = 1.0 };
+}
+
+fn below() -> [array; 2]f32 {
+	return { -1 = 0.0, 0..=1 = 1.0 }; // error: '[array; 2]f32' has no key '-1'
+}

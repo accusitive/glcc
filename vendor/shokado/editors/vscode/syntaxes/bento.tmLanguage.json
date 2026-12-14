@@ -1,0 +1,423 @@
+{
+	"$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+	"name": "Bento",
+	"scopeName": "source.bento",
+	"fileTypes": [
+		"bento"
+	],
+	"patterns": [
+		{
+			"include": "#comments"
+		},
+		{
+			"include": "#module"
+		},
+		{
+			"include": "#attributes"
+		},
+		{
+			"include": "#declarations"
+		},
+		{
+			"include": "#statements"
+		}
+	],
+	"repository": {
+		"comments": {
+			"patterns": [
+				{
+					"name": "comment.line.documentation.bento",
+					"begin": "///(?!/)",
+					"beginCaptures": {
+						"0": {
+							"name": "punctuation.definition.comment.bento"
+						}
+					},
+					"end": "$"
+				},
+				{
+					"name": "comment.line.double-slash.bento",
+					"begin": "//",
+					"beginCaptures": {
+						"0": {
+							"name": "punctuation.definition.comment.bento"
+						}
+					},
+					"end": "$"
+				},
+				{
+					"include": "#block-comment"
+				}
+			]
+		},
+		"block-comment": {
+			"name": "comment.block.bento",
+			"begin": "/\\*",
+			"beginCaptures": {
+				"0": {
+					"name": "punctuation.definition.comment.begin.bento"
+				}
+			},
+			"end": "\\*/",
+			"endCaptures": {
+				"0": {
+					"name": "punctuation.definition.comment.end.bento"
+				}
+			},
+			"patterns": [
+				{
+					"include": "#block-comment"
+				}
+			]
+		},
+		"module": {
+			"patterns": [
+				{
+					"match": "\\b(module|import)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+					"captures": {
+						"1": {
+							"name": "keyword.other.import.bento"
+						},
+						"2": {
+							"name": "entity.name.namespace.bento"
+						}
+					}
+				},
+				{
+					"match": "\\b(using)\\s+(module)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+					"captures": {
+						"1": {
+							"name": "keyword.other.import.bento"
+						},
+						"2": {
+							"name": "keyword.other.import.bento"
+						},
+						"3": {
+							"name": "entity.name.namespace.bento"
+						}
+					}
+				},
+				{
+					"match": "\\b(using|export)\\b",
+					"name": "keyword.other.import.bento"
+				}
+			]
+		},
+		"attributes": {
+			"name": "meta.attribute.bento",
+			"begin": "\\[\\[(?=\\s*[A-Za-z_][A-Za-z0-9_]*\\s*(?:\\(|,|\\]\\]))",
+			"beginCaptures": {
+				"0": {
+					"name": "punctuation.section.attribute.begin.bento"
+				}
+			},
+			"end": "\\]\\]",
+			"endCaptures": {
+				"0": {
+					"name": "punctuation.section.attribute.end.bento"
+				}
+			},
+			"patterns": [
+				{
+					"include": "#comments"
+				},
+				{
+					"match": "\\b(thread|simdgroup|workgroup|storage|constant)\\b",
+					"name": "entity.other.attribute-name.bento"
+				},
+				{
+					"match": "\\b[A-Za-z_][A-Za-z0-9_]*\\b(?!\\s*::)",
+					"name": "entity.other.attribute-name.bento"
+				},
+				{
+					"include": "#attribute-arguments"
+				},
+				{
+					"match": ",",
+					"name": "punctuation.separator.comma.bento"
+				}
+			]
+		},
+		"attribute-arguments": {
+			"begin": "\\(",
+			"beginCaptures": {
+				"0": {
+					"name": "punctuation.section.parens.begin.bento"
+				}
+			},
+			"end": "\\)",
+			"endCaptures": {
+				"0": {
+					"name": "punctuation.section.parens.end.bento"
+				}
+			},
+			"patterns": [
+				{
+					"include": "#expressions"
+				}
+			]
+		},
+		"declarations": {
+			"patterns": [
+				{
+					"match": "\\b(fn)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+					"captures": {
+						"1": {
+							"name": "storage.type.function.bento"
+						},
+						"2": {
+							"name": "entity.name.function.bento"
+						}
+					}
+				},
+				{
+					"match": "\\b(struct|enum|domain|type)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+					"captures": {
+						"1": {
+							"name": "storage.type.bento"
+						},
+						"2": {
+							"name": "entity.name.type.bento"
+						}
+					}
+				},
+				{
+					"match": "\\b(with|requires)\\b",
+					"name": "keyword.other.clause.bento"
+				},
+				{
+					"match": "\\binterface\\b",
+					"name": "invalid.illegal.reserved.bento"
+				}
+			]
+		},
+		"statements": {
+			"patterns": [
+				{
+					"include": "#comments"
+				},
+				{
+					"include": "#attributes"
+				},
+				{
+					"include": "#declarations"
+				},
+				{
+					"match": "\\b(thread|simdgroup|workgroup)\\s+(?=(if|for)\\b)",
+					"captures": {
+						"1": {
+							"name": "storage.modifier.scope.bento"
+						}
+					}
+				},
+				{
+					"match": "\\b(const)\\s+(?=(if|for)\\b)",
+					"captures": {
+						"1": {
+							"name": "keyword.control.const.bento"
+						}
+					}
+				},
+				{
+					"match": "\\b(if|else|for|in|return|break|continue|kill|demote)\\b",
+					"name": "keyword.control.bento"
+				},
+				{
+					"match": "\\b(let|const)\\b",
+					"name": "storage.type.bento"
+				},
+				{
+					"include": "#expressions"
+				}
+			]
+		},
+		"expressions": {
+			"patterns": [
+				{
+					"include": "#comments"
+				},
+				{
+					"include": "#strings"
+				},
+				{
+					"include": "#numbers"
+				},
+				{
+					"match": "\\b(true|false)\\b",
+					"name": "constant.language.boolean.bento"
+				},
+				{
+					"match": "\\bself\\b",
+					"name": "variable.language.self.bento"
+				},
+				{
+					"match": "\\b(as)\\b",
+					"name": "keyword.operator.cast.bento"
+				},
+				{
+					"match": "(&)\\s*(thread|simdgroup|workgroup|storage|constant)\\b",
+					"captures": {
+						"1": {
+							"name": "keyword.operator.reference.bento"
+						},
+						"2": {
+							"name": "storage.modifier.space.bento"
+						}
+					}
+				},
+				{
+					"match": "\\b(?:thread|workgroup|storage|constant)(?=\\s*:(?!:))"
+				},
+				{
+					"match": "\\b(thread|simdgroup|workgroup|storage|constant)\\b",
+					"name": "storage.modifier.space.bento"
+				},
+				{
+					"include": "#types"
+				},
+				{
+					"match": "\\b([A-Za-z_][A-Za-z0-9_]*)(::)",
+					"captures": {
+						"1": {
+							"name": "entity.name.namespace.bento"
+						},
+						"2": {
+							"name": "punctuation.separator.namespace.bento"
+						}
+					}
+				},
+				{
+					"match": "\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+					"captures": {
+						"1": {
+							"name": "entity.name.function.call.bento"
+						}
+					}
+				},
+				{
+					"match": "(\\.)([A-Za-z_][A-Za-z0-9_]*)\\s*(?=\\()",
+					"captures": {
+						"1": {
+							"name": "punctuation.accessor.bento"
+						},
+						"2": {
+							"name": "entity.name.function.call.bento"
+						}
+					}
+				},
+				{
+					"match": "(?<![A-Za-z0-9_)\\]])(\\.)([A-Za-z_][A-Za-z0-9_]*)",
+					"captures": {
+						"1": {
+							"name": "punctuation.accessor.bento"
+						},
+						"2": {
+							"name": "constant.other.selector.bento"
+						}
+					}
+				},
+				{
+					"match": "(\\.)([A-Z][A-Za-z0-9_]*)\\b",
+					"captures": {
+						"1": {
+							"name": "punctuation.accessor.bento"
+						},
+						"2": {
+							"name": "constant.other.enum-member.bento"
+						}
+					}
+				},
+				{
+					"match": "(\\.)([A-Za-z0-9_]+)",
+					"captures": {
+						"1": {
+							"name": "punctuation.accessor.bento"
+						},
+						"2": {
+							"name": "variable.other.member.bento"
+						}
+					}
+				},
+				{
+					"match": "\\b[A-Z][A-Z0-9_]*\\b",
+					"name": "constant.other.bento"
+				},
+				{
+					"match": "\\b[A-Z][A-Za-z0-9_]*\\b",
+					"name": "entity.name.type.bento"
+				},
+				{
+					"match": "\\.\\.\\.",
+					"name": "keyword.operator.spread.bento"
+				},
+				{
+					"match": "->",
+					"name": "punctuation.separator.arrow.bento"
+				},
+				{
+					"match": "(?<=[A-Za-z0-9_])!(?=\\[)",
+					"name": "punctuation.definition.generic.bento"
+				},
+				{
+					"match": "\\*\\*=?|<<=?|>>=?|[-+*/%&|^@]=|&&|\\|\\||==|!=|<=|>=|[-+*/%&|^~!<>=@]",
+					"name": "keyword.operator.bento"
+				},
+				{
+					"match": "[;,:]",
+					"name": "punctuation.separator.bento"
+				}
+			]
+		},
+		"types": {
+			"patterns": [
+				{
+					"match": "\\b(?:(?:b(?:8|16|32)|[iu](?:8|16|32|64)|f(?:16|32))(?:x[2-4](?:x[2-4])?)?|sampler)\\b",
+					"name": "support.type.primitive.bento"
+				},
+				{
+					"match": "(?<=[\\[\\]])\\s*(array|table|layer|vector|matrix|image|sampled|texture)\\s*(?=;)",
+					"captures": {
+						"1": {
+							"name": "support.type.shape.bento"
+						}
+					}
+				}
+			]
+		},
+		"strings": {
+			"name": "string.quoted.double.bento",
+			"begin": "\"",
+			"end": "\"",
+			"patterns": [
+				{
+					"match": "\\\\.",
+					"name": "constant.character.escape.bento"
+				}
+			]
+		},
+		"numbers": {
+			"patterns": [
+				{
+					"match": "\\b0x[0-9A-Fa-f_]+\\b",
+					"name": "constant.numeric.hex.bento"
+				},
+				{
+					"match": "\\b0b[01_]+\\b",
+					"name": "constant.numeric.binary.bento"
+				},
+				{
+					"match": "\\b0o[0-7_]+\\b",
+					"name": "constant.numeric.octal.bento"
+				},
+				{
+					"match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*(?:[eE][+-]?[0-9]+)?\\b|\\b[0-9][0-9_]*[eE][+-]?[0-9]+\\b",
+					"name": "constant.numeric.float.bento"
+				},
+				{
+					"match": "\\b[0-9][0-9_]*\\b",
+					"name": "constant.numeric.integer.bento"
+				}
+			]
+		}
+	}
+}

@@ -1,0 +1,87 @@
+// let with patterns: '(...)' for the results of a call, '[...]' for the elements of arrays,
+// vectors, matrices, and tables, and '{...}' for the fields of structs. Patterns are matched in
+// order and nest. One item is skipped with '_' and the rest with a closing '...'. Through a
+// reference the names are references. Number i of the table is written by thread i.
+
+import std;
+
+domain Tap : i32 { -1..=1 }
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+struct Pair {
+	a: f32,
+	b: u32,
+}
+
+struct Box {
+	low: f32x2,
+	high: f32x2,
+	tag: u32,
+}
+
+fn split(x: f32) -> (f32, f32, u32) {
+	return x, x * 2.0, 3;
+}
+
+fn swap(a: &thread f32, b: &thread f32) {
+	let t = *a;
+	*a = *b;
+	*b = t;
+}
+
+fn bump(x: &thread f32) -> f32 {
+	*x += 1.0;
+	return *x;
+}
+
+[[stage(.Compute), workgroup_size(14)]]
+fn destructure(cs: Data) with (t: std::Dispatch, group: std::WorkGroup) {
+	let {_, size, _, {_, i}} = group;
+	let x = (t.thread.id.x / 14 + 1) as f32;
+	let table: [array; 14]f32;
+	let {a, b} = Pair { x * 0.5, 7 };
+	table[0] = a + b as f32;
+	let [first, _, third, ...] = [array; 5]f32 { x, 2.0, 3.0, 4.0, 5.0 };
+	table[1] = first + third;
+	let [vx, vy, vz] = f32x3 { x, 2.0, 4.0 };
+	table[2] = vx + vy * vz;
+	let [[m00, m01], column] = f32x2x2 { f32x2 { x, 2.0 }, f32x2 { 3.0, 4.0 } };
+	table[3] = m00 + m01 + column.y;
+	let [left, middle, right] = [table; Tap]f32 { x, 10.0, 100.0 };
+	table[4] = left + middle + right;
+	let {[lx, ly], high, _} = Box { f32x2 { x, 2.0 }, f32x2 { 3.0, 4.0 }, 5 };
+	table[5] = lx + ly + high.y;
+	let (s0, ...) = split(x);
+	let (_, s1, s2) = split(x);
+	table[6] = s0 + s1 + s2 as f32;
+	let ys = [array; 3]f32 { x, 2.0, 3.0 };
+	let [y0, y1, ...] = &ys;
+	swap(y0, y1);
+	*y1 += 10.0;
+	table[7] = ys[0] * 10.0 + ys[1];
+	let pair = Pair { x, 2 };
+	let {pa, pb} = &pair;
+	*pa += 1.5;
+	*pb *= 3;
+	table[8] = pair.a + pair.b as f32;
+	let n = x;
+	let _ = bump(&n);
+	table[9] = n;
+	table[10] = size.x as f32;
+	let [tx, ty, tz] = t.thread.id;
+	table[11] = (tx + ty + tz) as f32;
+	if let [low, top] = f32x2 { x, 3.0 }; low < top {
+		table[12] = top - low;
+	} else {
+		table[12] = 0.0;
+	}
+	let sum: u32 = 0;
+	for let [k, step] = [array; 2]u32 { 0, 2 }; k < 6; k += step {
+		sum += k;
+	}
+	table[13] = sum as f32;
+	cs.values[i] = table[i];
+}

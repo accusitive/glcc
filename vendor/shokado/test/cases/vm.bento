@@ -1,0 +1,312 @@
+import std;
+
+const TABLE = [array; 4]f32 { 0.5, 1.5, 2.5, 3.5 };
+
+struct Pair { a: f32, b: i32, }
+
+fn add(a: i32, b: i32) -> i32 {
+	return a + b;
+}
+
+fn odds(n: i32) -> i32 {
+	let total = 0;
+	for let i = 0; i < n; i += 1 {
+		if i == 7 {
+			break;
+		}
+		if (i & 1) == 0 {
+			continue;
+		}
+		total += i;
+	}
+	return total;
+}
+
+fn pick(a: f32, b: f32) -> f32 {
+	let x = a < b ? a * 2.0 : b;
+	if a > 3.0 {
+		x = 1.0;
+	}
+	return x;
+}
+
+fn swap(n: u32) -> u32 {
+	let a: u32 = 1;
+	let b: u32 = 2;
+	for let i: u32 = 0; i < n; i += 1 {
+		let t = a;
+		a = b;
+		b = t;
+	}
+	return a * 10 + b;
+}
+
+fn lookup(i: u32) -> f32 {
+	return TABLE[i];
+}
+
+fn local(i: u32) -> f32 {
+	let values = [array; 3]f32 { 1.0, 2.0, 3.0 };
+	values[i] = 5.0;
+	return values[0] + values[i];
+}
+
+fn length2(v: f32x3) -> f32 {
+	return v.x * v.x + v.y * v.y + v.z * v.z;
+}
+
+fn both(x: f32) -> (f32, i32) {
+	return x * 2.0, odds(5);
+}
+
+fn make(x: f32) -> Pair {
+	return Pair { x * 0.5, add(1, 2) };
+}
+
+fn divide(a: i32, b: i32) -> i32 {
+	return a / b;
+}
+
+fn outer(a: i32) -> i32 {
+	return divide(a, a - 3) + 1;
+}
+
+fn spin(n: i32) -> i32 {
+	let x = n;
+	for x >= 0 {
+		x += 1;
+	}
+	return x;
+}
+
+fn stuck(n: i32) -> i32 {
+	let x = n;
+	for x >= 0 {
+		x += 0;
+	}
+	return x;
+}
+
+fn huge(i: u32) -> f32 {
+	let xs: [array; 100000]f32;
+	xs[i] = 1.0;
+	return xs[i];
+}
+
+fn later(a: i32) -> i32 {
+	let x = divide(a, a - 3);
+	return divide(x, 1) + spin(0);
+}
+
+fn convert(x: f32) -> u8 {
+	return x as u8;
+}
+
+fn bump(n: &thread i32, by: i32) {
+	*n += by;
+}
+
+fn bumped(a: i32) -> i32 {
+	let v = a;
+	bump(&v, 2);
+	bump(&v, 3);
+	return v;
+}
+
+fn fill(i: u32) -> i32 {
+	let cells: [array; 4]i32;
+	for let k: u32 = 0; k < 4; k += 1 {
+		bump(&cells[k], 0);
+	}
+	return cells[i];
+}
+
+fn stored(i: u32) -> i32 {
+	let cells: [array; 4]i32;
+	for let k: u32 = 0; k < 4; k += 1 {
+		cells[k] = k as i32 * 3;
+	}
+	return cells[i];
+}
+
+fn renamed(n: i32) -> Pair {
+	let p = Pair { 1.0, 2 };
+	p.b = n;
+	return p;
+}
+
+fn spread() -> i32 {
+	let cells: [array; 2]i32;
+	cells[0] = 1;
+	return cells[1] + 1;
+}
+
+fn maybe(c: u32) -> i32 {
+	let x: i32;
+	if c > 0 {
+		x = 5;
+	}
+	return x + 1;
+}
+
+fn carried(n: u32) -> i32 {
+	let x: i32;
+	let s: i32 = 0;
+	for let i: u32 = 0; i < n; i += 1 {
+		s += 1;
+		x = s;
+	}
+	return x * 2;
+}
+
+fn again(n: u32) -> i32 {
+	let s: i32 = 0;
+	for let i: u32 = 0; i < n; i += 1 {
+		let c: [array; 2]i32;
+		c[i & 1] = 7;
+		s += c[0];
+	}
+	return s;
+}
+
+fn counted(n: u32) -> u32 {
+	let t: u32 = 0;
+	for let i: u32 = 0; i < n; i += 1 {
+		if (i & 1) == 1 {
+			t = t * 3 + i;
+		} else {
+			t = t >> 1;
+		}
+	}
+	return t;
+}
+
+fn wide(a: u64, b: u64) -> u64 {
+	return a * b + (a >> 3);
+}
+
+fn scaled(v: f32x3, s: f32) -> f32x3 {
+	return v * s + 1.0;
+}
+
+fn doubled(v: u64x2) -> u64x2 {
+	return v * 2 + v;
+}
+
+fn half(a: f16, b: f16) -> f16 {
+	return a * b;
+}
+
+fn turned(m: f32x2x2, v: f32x2) -> f32x2 {
+	return m * v;
+}
+
+fn at(v: f32x4, i: u32) -> f32 {
+	return v[i];
+}
+
+fn placed(v: f32x3, i: u32) -> f32x3 {
+	let w = v;
+	w[i] = 9.0;
+	return w;
+}
+
+fn dotted(a: f32x3, b: f32x3) -> f32 {
+	return std::dot(a, b);
+}
+
+fn signs(a: i32, b: i32) -> i32 {
+	return (a / b) * 100 + (a % b) * 10 + (a >> 1);
+}
+
+fn narrow(x: i64) -> i8 {
+	return x as i8;
+}
+
+fn widened(a: i8, b: u8) -> i64 {
+	return (a as i64) * 1000 + (b as i64);
+}
+
+fn reinterpreted(a: i32) -> u32 {
+	return a as u32;
+}
+
+fn quantized(x: f32) -> f32 {
+	return (x as f16) as f32;
+}
+
+fn chopped(x: f32) -> i16 {
+	return x as i16;
+}
+
+fn spaced(x: u64) -> f32 {
+	return x as f32;
+}
+
+fn atomics(x: u32) -> (u32, u32, u32, u32) {
+	let count: workgroup u32;
+	std::atomic_store(&count, x, .Workgroup, 0);
+	let added = std::atomic_add(&count, 5, .Workgroup, 0);
+	let swapped = std::atomic_compare_exchange(&count, x + 5, 100, .Workgroup, 0);
+	let most = std::atomic_max(&count, 7, .Workgroup, 0);
+	return added, swapped, most, std::atomic_load(&count, .Workgroup, 0);
+}
+
+fn atomic_bits(x: u32) -> (u32, u32, u32, u32) {
+	let mask: workgroup u32;
+	std::atomic_store(&mask, x, .Workgroup, std::RELEASE | std::WORKGROUP_MEMORY);
+	let anded = std::atomic_and(&mask, 6, .Workgroup, 0);
+	let ored = std::atomic_or(&mask, 9, .Workgroup, 0);
+	let xored = std::atomic_xor(&mask, 3, .Workgroup, 0);
+	std::atomic_sub(&mask, 2, .Workgroup, 0);
+	std::barrier(.Workgroup, .Workgroup, std::ACQUIRE_RELEASE | std::WORKGROUP_MEMORY);
+	std::fence(.Dispatch, std::ACQUIRE | std::STORAGE_MEMORY);
+	return anded, ored, xored, std::atomic_exchange(&mask, 0, .Workgroup, 0);
+}
+
+fn atomic_signs(x: i32) -> (i32, i32, f32, f32) {
+	let least: workgroup i32;
+	let real: workgroup f32;
+	std::atomic_store(&least, x, .Workgroup, 0);
+	std::atomic_store(&real, 1.5, .Workgroup, 0);
+	let low = std::atomic_min(&least, -4, .Workgroup, 0);
+	let sum = std::atomic_add(&real, 2.25, .Workgroup, 0);
+	std::atomic_max(&real, 0.5, .Workgroup, 0);
+	return low, std::atomic_load(&least, .Workgroup, 0), sum, std::atomic_load(&real, .Workgroup, 0);
+}
+
+fn lanes(x: i32) -> (i32, i32, i32, i32) {
+	return std::simdgroup_add(x, .Reduce), std::simdgroup_add(x, .Exclusive),
+		std::simdgroup_min(x, .Exclusive, 4), std::simdgroup_shuffle_xor(x, 1)
+		+ std::simdgroup_broadcast(x, 0) + std::simdgroup_rotate(x, 3);
+}
+
+fn votes(x: i32) -> (u32, u32, u32, u32) {
+	let ballot = std::simdgroup_ballot(x > 0);
+	let agreed = std::simdgroup_all(x > 1) && std::simdgroup_inverse_ballot(ballot)
+		&& std::simdgroup_elect() && std::simdgroup_all_equal(x) && std::simdgroup_ballot_bit(ballot, 0);
+	let counted = std::simdgroup_ballot_count(ballot, .Inclusive)
+		+ std::simdgroup_ballot_count(ballot, .Exclusive) * 10;
+	let ends = std::simdgroup_ballot_lsb(ballot) + std::simdgroup_ballot_msb(ballot);
+	return ballot.x + ballot.y + ballot.z + ballot.w, counted, agreed ? 1 : 0, ends;
+}
+
+fn reals(x: f32) -> (f32, f32, f32, f32) {
+	return std::simdgroup_add(x, .Inclusive), std::simdgroup_mul(x, .Exclusive),
+		std::simdgroup_max(x, .Reduce, 2), std::quad_swap(x, .Vertical) + std::quad_broadcast(x, 3);
+}
+
+fn masks(x: u32) -> (u32, u32, u32, u32) {
+	let both = std::simdgroup_and(u32x2 { x, x + 1 }, .Exclusive);
+	let seen = std::simdgroup_or(x > 2, .Exclusive) || std::simdgroup_any(x > 9);
+	let every = std::simdgroup_and(x > 2, .Exclusive);
+	return both.x, both.y - x, seen ? 1 : 0, every ? std::simdgroup_max(x, .Exclusive) + 1 : 9;
+}
+
+fn zeros(x: u32x2) -> u32x2 {
+	return std::leading_zeros(x);
+}
+
+fn nested(p: i32) -> i32x2 {
+	return (p < 0) ? ((p > 3) ? i32x2 { p, p } : i32x2 { p, p }) : i32x2 { p, 3 };
+}

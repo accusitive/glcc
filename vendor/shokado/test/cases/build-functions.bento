@@ -1,0 +1,67 @@
+// Functions passed as arguments, given to constants, and chosen with '?' at run time. Every call
+// through one becomes a direct call in the instance made for the function passed.
+
+import std;
+
+fn apply(cb: fn(x: i32) -> i32, x: i32) -> i32 {
+	return cb(x);
+}
+
+fn twice(x: i32) -> i32 { return x * 2; }
+fn halve(x: i32) -> i32 { return x / 2; }
+fn bump(x: f32) -> f32 { return x + 0.5; }
+fn bump(x: i32) -> i32 { return x + 1; }
+
+// The function is passed on to another call that is instanced for it in turn.
+fn forward(cb: fn(i32) -> i32, x: i32) -> i32 {
+	return apply(cb, x) + cb(1);
+}
+
+fn both(pick: fn(i32) -> i32, other: fn(i32) -> i32, x: i32) -> i32 {
+	return pick(other(x));
+}
+
+fn split(x: i32) -> (i32, i32) { return x / 10, x % 10; }
+
+fn digits(cb: fn(i32) -> (i32, i32), x: i32) -> i32 {
+	let (tens, ones) = cb(x);
+	return tens + ones;
+}
+
+fn over[T: Any](cb: fn(T) -> T, x: T) -> T {
+	return cb(cb(x));
+}
+
+const DOUBLE = twice;
+const CHOSEN = true ? halve : twice;
+
+struct Data {
+	[[storage(0)]] values:  [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(24)]]
+fn functions(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let odd = i % 2 == 1;
+	const local = halve;
+	let parts = [array; 12]i32 {
+		apply(twice, 10),
+		apply(halve, 10),
+		apply(odd ? twice : halve, 40),
+		apply(DOUBLE, 7),
+		CHOSEN(30) + local(8),
+		forward(twice, 5),
+		both(odd ? twice : halve, i > 6 ? bump : twice, 12),
+		apply(bump, 99),
+		digits(split, 47),
+		over(twice, 3),
+		over(bump, 2.0) as i32,
+		DOUBLE(local(DOUBLE(9))),
+	};
+	let j = i % 12;
+	let k = (j as i32) + 10;
+	let chosen = apply(j % 3 == 0 ? twice : j % 3 == 1 ? halve : bump, k)
+	           + both(j < 6 ? twice : halve, j % 2 == 0 ? bump : DOUBLE, k);
+	cs.results[i] = (i < 12 ? parts[j] : chosen) as f32;
+}

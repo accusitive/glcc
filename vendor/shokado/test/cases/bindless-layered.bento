@@ -1,0 +1,33 @@
+// Layered images and textures in the heap, picking a layer by a constant or a dynamic index, and
+// reading, writing and sampling through it, including from an array of layered images.
+
+import std;
+
+struct Images {
+	stacks:  [array; 4][layer; 3][image; 2]f32,
+	layered: [layer; _][image; 2]f32,
+	skies:   [layer; _][texture; 2]f32,
+}
+
+struct Filters {
+	linear: sampler,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+struct Draw {
+	[[constant(0), heap]]               images:  Images,
+	[[constant(1), heap]]               filters: Filters,
+	[[location(0), interpolate(.Flat)]] which:   u32,
+}
+
+[[stage(.Fragment)]]
+fn layered(fs: Draw) -> Pixel {
+	let at = i32x2 { 1, 2 };
+	fs.images.stacks[fs.which & 3][2][...at] = f32x4 { 1.0, 2.0, 3.0, 4.0 };
+	fs.images.layered[fs.which][...at] = fs.images.stacks[1][fs.which % 3][0, 0];
+	let lit = [sampled; 2]f32 { fs.images.skies[fs.which], fs.filters.linear };
+	return { fs.images.layered[1][...at] + lit.sample(f32x2 { 0.5, 0.5 }) };
+}

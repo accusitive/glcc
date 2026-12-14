@@ -1,0 +1,84 @@
+import std;
+
+[[layout(.Std140)]]
+struct Light {
+	position: f32x3,
+	color: f32x3,
+	radius: f32,
+	falloff: f32,
+	angle: f32,
+	flags: u32,
+	shadow: f32x4x4,
+	pad: f32x4,
+}
+
+[[layout(.Std140)]]
+struct Scene {
+	lights: [array; 8]Light,
+	ambient: f32x3,
+	time: f32,
+	count: u32,
+}
+
+[[layout(.Std140)]]
+struct Pair {
+	a: f32x4,
+	b: f32x4,
+}
+
+struct In {
+	[[location(0)]] uv: f32x2,
+	[[constant(0)]] scene: Scene,
+	[[constant(1)]] pair: Pair,
+}
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn lit(fs: In) -> Pixel with (frag: std::Fragment) {
+	let s = fs.scene;
+	let l = s.lights[2];
+	let d = std::length(l.position - frag.coord.xyz);
+	let glow = l.color * std::max(0.0, 1.0 - d / l.radius) + s.ambient;
+	return { f32x4 { glow, s.time } };
+}
+
+[[stage(.Fragment)]]
+fn full(fs: In) -> Pixel {
+	let p = fs.pair;
+	return { p.a * p.b };
+}
+
+[[stage(.Fragment)]]
+fn carry(fs: In) -> Pixel {
+	let s = fs.scene;
+	let l = s.lights[1];
+	thread for let i = 0; i < 3; i += 1 {
+		l.radius *= 0.5;
+		l.color += s.ambient * fs.uv.x;
+	}
+	return { f32x4 { l.color, l.radius } };
+}
+
+[[layout(.Std430)]]
+struct Particle {
+	position: f32x3,
+	velocity: f32x3,
+	mass: f32,
+	life: f32,
+	color: f32x4,
+	trail: [array; 8]f32x3,
+}
+
+struct Step {
+	[[storage(0)]] particles: [array; _]Particle,
+	[[constant(1)]] dt: f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn advance(cs: Step) with (t: std::Dispatch) {
+	let p = cs.particles[t.thread.id.x];
+	cs.particles[t.thread.id.x].position = p.position + p.velocity * cs.dt;
+}

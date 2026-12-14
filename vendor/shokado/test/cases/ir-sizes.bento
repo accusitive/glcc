@@ -1,0 +1,7 @@
+fn halves(const n: u32) -> u32 requires n >= 1 {
+	let a: [array; n][array; 1073741824]u16; // error: an instance would make this type too large // note: types cannot be larger than 2 GiB
+	return 1;
+}
+
+fn fits() -> u32 { return halves(1); }
+fn spills() -> u32 { return halves(4); }

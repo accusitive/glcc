@@ -1,0 +1,86 @@
+// Sizes and level counts of 8 by 8 sampled textures with 4 levels. Layered textures without a count
+// are given 4 layers. Single layers are queried with a constant layer and with a layer known only
+// at run time. Number i of the table is written by thread i. Every kind and dimension of texture
+// and image is queried in the forms entry point for the validators.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+	[[texture(0)]] flat:   [sampled; 2]f32,
+	[[texture(1)]] sky:    [sampled; 6]f32,
+	[[texture(2)]] three:  [layer; 3][sampled; 2]f32,
+	[[texture(3)]] stack:  [layer; _][sampled; 2]f32,
+	[[texture(4)]] skies:  [layer; 2][sampled; 6]f32,
+}
+
+[[stage(.Compute), workgroup_size(40)]]
+fn sizes(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let flat = cs.flat.dimensions();
+	let half = cs.flat.dimensions(1);
+	let last = cs.flat.dimensions(3);
+	let sky = cs.sky.dimensions();
+	let quarter = cs.sky.dimensions(2);
+	let three = cs.three.dimensions();
+	let thin = cs.three.dimensions(1);
+	let one = cs.three[2].dimensions();
+	let small = cs.three[2].dimensions(2);
+	let stack = cs.stack.dimensions();
+	let some = cs.stack[i % 4].dimensions(1);
+	let skies = cs.skies.dimensions();
+	let tiny = cs.skies.dimensions(3);
+	let face = cs.skies[1].dimensions();
+	let table = [array; 40]u32 {
+		flat.x, flat.y, half.x, half.y, last.x, last.y, cs.flat.levels(),
+		sky.x, sky.y, quarter.x, quarter.y, cs.sky.levels(),
+		three.x, three.y, three.z, thin.x, thin.y, thin.z, one.x, one.y, small.x, small.y,
+		cs.three.levels(), cs.three[1].levels(),
+		stack.x, stack.y, stack.z, some.x, some.y, cs.stack.levels(),
+		skies.x, skies.y, skies.z, tiny.x, tiny.y, tiny.z, face.x, face.y, cs.skies.levels(),
+		cs.skies[0].levels(),
+	};
+	cs.values[i] = table[i] as f32;
+}
+
+struct Forms {
+	[[storage(0)]]  out: [array; _]u32,
+	[[texture(0)]]  t1:  [texture; 1]f32,
+	[[texture(1)]]  t2:  [texture; 2]i32,
+	[[texture(2)]]  t3:  [texture; 3]u32,
+	[[texture(3)]]  t6:  [texture; 6]f32,
+	[[texture(4)]]  l1:  [layer; 3][texture; 1]f32,
+	[[texture(5)]]  l2:  [layer; _][texture; 2]f32,
+	[[texture(6)]]  l6:  [layer; 2][texture; 6]f32,
+	[[texture(7)]]  m2:  [texture; 2][array; 4]f32,
+	[[texture(8)]]  ml:  [layer; _][texture; 2][array; _]f32,
+	[[texture(9)]]  s1:  [sampled; 1]f32,
+	[[texture(10)]] s3:  [sampled; 3]f32,
+	[[texture(11)]] sl6: [layer; _][sampled; 6]f32,
+	[[image(0)]]    i1:  [image; 1]f32,
+	[[image(1)]]    i3:  [image; 3]f32,
+	[[image(2)]]    i6:  [image; 6]f32,
+	[[image(3)]]    il6: [layer; _][image; 6]f32,
+	[[image(4)]]    il2: [layer; 5][image; 2]f32,
+	[[image(5)]]    im:  [image; 2][array; 2]f32,
+	[[image(6)]]    iml: [layer; _][image; 2][array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn forms(cs: Forms) {
+	cs.out[0] = cs.t1.dimensions() + cs.t1.dimensions(1) + cs.t1.levels();
+	cs.out[1] = cs.t2.dimensions().y + cs.t2.dimensions(cs.out[9]).x + cs.t2.levels();
+	cs.out[2] = cs.t3.dimensions().z + cs.t3.levels();
+	cs.out[3] = cs.t6.dimensions().y + cs.t6.levels();
+	cs.out[4] = cs.l1.dimensions().y + cs.l1[1].dimensions() + cs.l1.levels() + cs.l1[2].levels();
+	cs.out[5] = cs.l2.dimensions(2).z + cs.l2[cs.out[8]].dimensions(1).x + cs.l2.levels();
+	cs.out[6] = cs.l6.dimensions().z + cs.l6[1].dimensions().x;
+	cs.out[7] = cs.m2.dimensions().x + cs.ml.dimensions().z + cs.ml[0].dimensions().y;
+	cs.out[8] = cs.s1.dimensions(2) + cs.s1.levels() + cs.s3.dimensions().z + cs.s3.levels();
+	cs.out[9] = cs.sl6.dimensions().z + cs.sl6[1].dimensions(1).y + cs.sl6[0].levels();
+	cs.out[10] = cs.i1.dimensions() + cs.i3.dimensions().z + cs.i6.dimensions().x;
+	cs.out[11] = cs.il6.dimensions().z + cs.il6[1].dimensions().y + cs.il2.dimensions().z;
+	cs.out[12] = cs.im.dimensions().y + cs.im.samples();
+	cs.out[13] = cs.m2.samples() + cs.ml.samples() + cs.ml[1].samples();
+	cs.out[14] = cs.iml.samples() + cs.iml[0].samples() + cs.iml.dimensions().z;
+}

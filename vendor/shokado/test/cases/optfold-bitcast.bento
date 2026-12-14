@@ -1,0 +1,35 @@
+module bits;
+
+[[opcode(206)]] fn pack(x: f16x2) -> u32;
+[[opcode(206)]] fn unpack(x: u32) -> f16x2;
+[[opcode(206)]] fn widen(x: u32x2) -> f32x2;
+
+export fn packed() -> u32 {
+	return pack(f16x2 { 1.0, -2.0 });
+}
+
+export fn edges() -> u32 {
+	return pack(f16x2 { 65504.0, 0.000000059604645 });
+}
+
+export fn signs() -> u32 {
+	return pack(f16x2 { -0.0, 0.00006103515625 });
+}
+
+export fn unpacked() -> f16x2 {
+	return unpack(3221240832);
+}
+
+export fn widened() -> f32x2 {
+	return widen(u32x2 { 1065353216, 3221225472 });
+}
+
+export fn strict() -> f32x2 {
+	return widen(u32x2 { 2143289344, 1065353216 });
+}
+
+export fn flushed() -> f32x2 {
+	[[math(.NoNaNs)]] {
+		return widen(u32x2 { 2143289344, 1065353216 });
+	}
+}

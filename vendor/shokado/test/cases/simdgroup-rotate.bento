@@ -1,0 +1,25 @@
+// Simdgroup rotation, available in Vulkan from VK_KHR_shader_subgroup_rotate. The lane read from by
+// each thread, found by rotating lane numbers, is compared with the lane expected.
+
+import std;
+
+struct Data {
+	[[storage(0)]] input:   [array; _]f32,
+	[[storage(1)]] results: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn rotated(cs: Data) with (t: std::Dispatch, group: std::WorkGroup, simd: std::SimdGroup) {
+	let l = simd.lane;
+	let s = simd.size;
+	let by_one = std::simdgroup_rotate(l, 1);
+	let by_five = std::simdgroup_rotate(l * 2, 5);
+	let held = std::simdgroup_rotate(l == 3, s - 1);
+	let checks = [array; 4]u32 {
+		by_one == (l + 1) % s ? 1 : 0,
+		by_five == (l + 5) % s * 2 ? 1 : 0,
+		held == ((l + s - 1) % s == 3) ? 1 : 0,
+		std::simdgroup_rotate(7, 3),
+	};
+	cs.results[t.thread.id.x] = checks[group.thread.index % 4] as f32;
+}

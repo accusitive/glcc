@@ -1,0 +1,18 @@
+// Constant shift amounts out of range.
+
+const WIDE: u8 = 1 << 8; // error: the shift amount must be in 0..<8
+
+struct Surface { [[location(0)]] p: f32x2, [[location(1)]] q: u32x2, }
+struct Shaded { [[color(0)]] color: f32x4, }
+
+[[stage(.Fragment)]]
+fn shade(fs: Surface) -> Shaded {
+	let i = fs.q.x as i32;
+	let k: u32 = 3;
+	let a = fs.q.x << 32; // error: the shift amount must be in 0..<32
+	let b = i >> -1; // error: the shift amount must be in 0..<32
+	let c = fs.q << u32x2 { 1, 40 }; // error: the shift amount must be in 0..<32
+	k <<= 33; // error: the shift amount must be in 0..<32
+	let d = (fs.q.x << 31) + (fs.q.x >> 0) + (k << WIDE);
+	return { f32x4 { fs.p, a as f32 + b as f32, (c.x + d) as f32 } };
+}

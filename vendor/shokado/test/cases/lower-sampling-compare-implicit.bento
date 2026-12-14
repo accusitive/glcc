@@ -1,0 +1,54 @@
+// Comparisons at implicit levels from the derivatives of a fragment shader. Every API must draw the
+// same picture. Depth textures contain (512 * f + 64 * l + 8 * y + x + 0.5) / 16384 at x and y of
+// level l and layer or face f. With uv over the whole picture the level would be -5. A bias of 5
+// plus the band of 64 rows selects levels 0 to 3 down the picture. The reference rises across it.
+
+import std;
+
+[[layout(.Std140)]]
+struct Frame {
+	resolution: f32x2,
+	time: f32,
+}
+
+struct Covered {
+	[[position]] position: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn cover() -> Covered with (vert: std::Vertex) {
+	let uv = i32x2 { (vert.index << 1) & 2, vert.index & 2 } as f32x2;
+	return { f32x4 { uv * 2.0 - 1.0, 0.0, 1.0 } };
+}
+
+struct Paint {
+	[[constant(0)]] frame:    Frame,
+	[[texture(0)]]  shadow:   [sampled; 2]f32,
+	[[texture(1)]]  stack:    [layer; _][sampled; 2]f32,
+	[[texture(2)]]  sky:      [sampled; 6]f32,
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Paint) -> Painted with (frag: std::Fragment) {
+	let uv = frag.coord.xy / fs.frame.resolution;
+	let band = std::floor(frag.coord.y / 64.0);
+	let r = (uv.x * 320.0 + band * 64.0) / 16384.0;
+	let a = fs.shadow.compare(uv, r);
+	let b = fs.shadow.compare(uv, r, std::Bias { 5.0 + band });
+	let c = fs.shadow.compare(uv, r, std::Bias { 6.0 }, std::Offset { i32x2 { 1, 0 } }, std::Clamp { 2.0 });
+	let (d, resident) = fs.shadow.compare(uv, r, std::Bias { 5.0 + band });
+	let (level, unclamped) = fs.shadow.lod(uv);
+	let e = fs.stack[band as u32].compare(uv, r + band * 0.03125, std::Clamp { band });
+	let f = fs.sky.compare(f32x3 { uv * 2.0 - 1.0, 1.0 }, r + 0.125, std::Bias { 5.0 });
+	let g = fs.sky.compare(f32x3 { 1.0, uv * 2.0 - 1.0 }, r, std::Clamp { 1.0 });
+	return { f32x4 {
+		(a + b + c + d) / 4.0,
+		(e + f + g) / 3.0,
+		(level - unclamped) / 16.0,
+		resident ? 1.0 : 0.0,
+	} };
+}

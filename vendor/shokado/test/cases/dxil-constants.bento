@@ -1,0 +1,55 @@
+// Matrices, arrays, tables, bools, and 16-bit and 64-bit lanes in constant buffers, laid out by the
+// std140 rules.
+
+import std;
+
+struct Constants {
+	[[storage(0)]] out: [array; _]f32x4,
+	[[constant(0)]] basis: f32x3x3,
+	[[constant(1)]] weights: [array; 4]f32,
+	[[constant(2)]] offsets: [array; 3]f32x2,
+	[[constant(3)]] pairs: f32x2x2,
+	[[constant(4)]] lit: b32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn constants(cs: Constants) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let v = cs.basis[i % 3] * cs.weights[i % 4];
+	let o = cs.offsets[i % 3] + cs.pairs[1];
+	cs.out[i] = f32x4 { v.x + o.x, v.y + o.y, cs.lit ? v.z : 0.0, cs.weights[2] };
+}
+
+enum Axis { X, Y, Z }
+
+[[layout(.Std430)]]
+struct Wide {
+	scale: f16,
+	tint: f16x3,
+	count: u16,
+	mask: u64,
+	masks: u64x3,
+	offset: i64,
+	steps: i16x4,
+	uv: f16x2,
+	lit: b16,
+	falloff: [table; Axis]f32,
+}
+
+struct Lanes {
+	[[storage(0)]] floats: [array; _]f32,
+	[[storage(1)]] words: [array; _]u32,
+	[[storage(2)]] tables: [array; _][table; Axis]f32,
+	[[constant(0)]] wide: Wide,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn wide(cs: Lanes) {
+	let i = cs.words[0] % 3;
+	let w = cs.wide;
+	cs.floats[0] = (w.scale + cs.wide.tint[i] + w.uv.y) as f32 + w.falloff[.Y];
+	cs.words[1] = (w.mask + cs.wide.masks[i] + w.masks.z) as u32 + w.offset as u32;
+	cs.words[2] = w.count as u32 + w.steps.w as u32;
+	cs.words[3] = w.lit ? 1 : 0;
+	cs.tables[i] = w.falloff;
+}

@@ -1,0 +1,32 @@
+// Immediates refused by sema.
+
+import std;
+
+[[layout(.Std140)]]
+struct Pair {
+	a: f32x4,
+	b: f32x4,
+}
+
+struct Shaded { [[color(0)]] color: f32x4, }
+
+struct Skewed {
+	[[immediate(4)]] tint: f32x4, // error: immediate offset 4 is not a multiple of 16, the alignment of 'f32x4'
+}
+
+struct Wide {
+	[[immediate(0)]] pair: Pair,
+}
+
+struct Inside {
+	[[immediate(16)]] tint: f32x4, // error: this immediate overlaps the immediate 'pair'
+}
+
+struct Heaped {
+	[[immediate(128), heap]] slot: u32, // error: only constant buffers can be heaps
+}
+
+[[stage(.Fragment)]] fn skewed(fs: Skewed) -> Shaded { return { fs.tint }; }
+[[stage(.Fragment)]] fn wide(fs: Wide) -> Shaded { return { fs.pair.a }; }
+[[stage(.Fragment)]] fn inside(fs: Inside) -> Shaded { return { fs.tint }; }
+[[stage(.Fragment)]] fn heaped(fs: Heaped) -> Shaded { return { f32x4 { 0, 0, 0, 1 } }; }

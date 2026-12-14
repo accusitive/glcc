@@ -336,14 +336,12 @@ pub enum Action {
     /// `--emit-full-mir`: like `EmitMir`, with the source location of
     /// every located instruction annotated.
     EmitFullMir,
-    /// `--emit-isa`: prism IR text (the shader IR's canonical form).
-    EmitIsa,
-    /// `--emit-spirv`: SPIR-V binary.
+    /// `--emit-shokado`: shokado IR text (`.sll`).
+    EmitShokado,
+    /// `--emit-sbc`: shokado bytecode image (`.sbc`).
+    EmitSbc,
+    /// `--emit-spirv`: SPIR-V binary (via shokado's generator).
     EmitSpirv,
-    /// `--emit-rsx`: RSX (PS3) program text.
-    EmitRsx,
-    /// `--emit-xenos`: Xenos (Xbox 360) microcode text.
-    EmitXenos,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -858,10 +856,9 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
             "-fsyntax-only" => job.action = Action::SyntaxOnly,
             "--emit-mir" => job.action = Action::EmitMir,
             "--emit-full-mir" => job.action = Action::EmitFullMir,
-            "--emit-isa" => job.action = Action::EmitIsa,
+            "--emit-shokado" => job.action = Action::EmitShokado,
+            "--emit-sbc" => job.action = Action::EmitSbc,
             "--emit-spirv" => job.action = Action::EmitSpirv,
-            "--emit-rsx" => job.action = Action::EmitRsx,
-            "--emit-xenos" => job.action = Action::EmitXenos,
             // Accepted by the pre-scan above (which also rejects it
             // for the C flavor); nothing position-dependent to do here.
             "--edg-c" => {}
@@ -2954,12 +2951,7 @@ fn do_emit_mir(ctx: &Ctx, job: &Job, full: bool) -> Outcome<()> {
 /// single compilable input, else `<stem>.<ext>` per input in the
 /// working directory.
 fn shader_outputs(job: &Job, target: glcc_prism::ShaderTarget) -> std::result::Result<Vec<PathBuf>, String> {
-    let ext = match target {
-        glcc_prism::ShaderTarget::Isa => "isa",
-        glcc_prism::ShaderTarget::Spirv => "spv",
-        glcc_prism::ShaderTarget::Rsx => "rsx",
-        glcc_prism::ShaderTarget::Xenos => "xenos",
-    };
+    let ext = target.extension();
     let compilable: Vec<usize> = job
         .order
         .iter()
@@ -2985,10 +2977,10 @@ fn shader_outputs(job: &Job, target: glcc_prism::ShaderTarget) -> std::result::R
         .collect())
 }
 
-/// `--emit-isa`/`--emit-spirv`/`--emit-rsx`/`--emit-xenos`: run every
-/// prism input through the shader pipeline and write the target's
-/// artifact. The ISA form is the shared shader IR's canonical text;
-/// the other targets lower from the same IR.
+/// `--emit-shokado`/`--emit-sbc`/`--emit-spirv`: run every prism
+/// input through the shader pipeline and write the target's
+/// artifact. All three are shokado output forms: IR text, the
+/// bytecode image, and SPIR-V from shokado's generator.
 fn do_emit_shader(ctx: &Ctx, job: &Job, target: glcc_prism::ShaderTarget) -> Outcome<()> {
     if !job.prism {
         return Err(fail(format!("{} requires -fprism", target.flag())));
@@ -3609,7 +3601,7 @@ pub fn run(argv: Vec<OsString>, flavor: Flavor) -> i32 {
         dry_run: job.dry_run,
     };
     if job.prism && matches!(job.action, Action::Link | Action::Compile) {
-        eprintln!("glcc: error: prism sources do not produce objects; use --emit-isa, --emit-spirv, --emit-rsx, or --emit-xenos");
+        eprintln!("glcc: error: prism sources do not produce objects; use --emit-shokado, --emit-sbc, or --emit-spirv");
         return 1;
     }
     let outcome = match job.action {
@@ -3618,10 +3610,9 @@ pub fn run(argv: Vec<OsString>, flavor: Flavor) -> i32 {
         Action::SyntaxOnly => do_syntax_only(&ctx, &job),
         Action::EmitMir => do_emit_mir(&ctx, &job, false),
         Action::EmitFullMir => do_emit_mir(&ctx, &job, true),
-        Action::EmitIsa => do_emit_shader(&ctx, &job, glcc_prism::ShaderTarget::Isa),
+        Action::EmitShokado => do_emit_shader(&ctx, &job, glcc_prism::ShaderTarget::Shokado),
+        Action::EmitSbc => do_emit_shader(&ctx, &job, glcc_prism::ShaderTarget::Sbc),
         Action::EmitSpirv => do_emit_shader(&ctx, &job, glcc_prism::ShaderTarget::Spirv),
-        Action::EmitRsx => do_emit_shader(&ctx, &job, glcc_prism::ShaderTarget::Rsx),
-        Action::EmitXenos => do_emit_shader(&ctx, &job, glcc_prism::ShaderTarget::Xenos),
         Action::Compile => do_compile(&ctx, &job, None).and_then(|(produced, _)| {
             if job.depgen.is_some() {
                 // `-MT` defaults to the real outputs here.

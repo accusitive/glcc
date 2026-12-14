@@ -1,0 +1,20 @@
+// Floats are canonicalized by adding zero without signed zeros or by negating twice. Values just
+// computed by a float operation are already canonical and are used as they are. Values loaded from
+// memory are canonicalized.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn canonical(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let x = cs.values[i];
+	[[math(.NoSignedZeros)]] {
+		cs.values[i + 1] = x * 3.0 + 0.0;
+		cs.values[i + 2] = x + 0.0;
+		cs.values[i + 3] = -(-(x * 5.0));
+	}
+}

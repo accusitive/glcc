@@ -1,0 +1,41 @@
+// Context with data fields given by 'with' statements and passed through a 'with' clause. For each
+// of the first 64 threads, middle(i) = 3i + 1 is written first, then 3i from the shadowing 'with'
+// of the inner block, and then 3 once the outer 'with' is back in scope.
+
+import std;
+
+struct View {
+	scale: f32,
+	offset: struct { x: f32, y: f32, },
+}
+
+fn twice(x: f32) -> f32 with (v: View) {
+	return x * v.scale + v.offset.x;
+}
+
+fn middle(x: f32) -> f32 with (v: View, d: std::Dispatch) {
+	return twice(x) + d.thread.id.x as f32;
+}
+
+fn offset[T: Any](x: T) -> f32 with (v: View) {
+	return v.offset.x - v.offset.x;
+}
+
+struct Out {
+	[[storage(0)]] o: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn main(cs: Out) with (d: std::Dispatch) {
+	let i = d.thread.id.x;
+	thread if i >= 64 {
+		return;
+	}
+	with View = { 2.0, { 1.0, 0.0 } };
+	cs.o[i] = middle(i as f32);
+	{
+		with View = { 3.0, { 0.0, 0.0 } };
+		cs.o[i + 64] = twice(i as f32) + offset(i);
+	}
+	cs.o[i + 128] = twice(1.0);
+}

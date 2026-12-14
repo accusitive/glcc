@@ -1,0 +1,98 @@
+// Builtins in a const fn, run on the VM at compile time with constant arguments and on the GPU at
+// run time with arguments read back from the buffer. Both halves must agree.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+const fn bits(x: u32) -> u32 {
+	return std::bit_count(x) + std::leading_zeros(x) * 100 + std::trailing_zeros(x) * 10000;
+}
+
+const fn twists(x: u32) -> u32 {
+	const big: u32 = 4294967295;
+	let (sum, carry) = std::add_carry(big, x);
+	let (low, high) = std::mul_extended(x << 28, 6);
+	return std::rotate(x, 29) + (std::bitfield_reverse(x) >> 20) + std::mul_hi(x << 28, 6) * 1000
+	     + std::mad(x, 3, 1) * 10000 + (sum + carry * 2 + low + high * 4) * 1000000;
+}
+
+const fn signs(x: i32) -> i32 {
+	const near: i32 = 2147483600;
+	return std::hadd(x, 2) * 100 + std::rhadd(x, 2) * 10 + std::add_sat(near + x, 100) - near - x
+	     + std::max3(x, 9, 5) * 1000 + std::min3(x, 9, 5) * 100000;
+}
+
+const fn floats(x: f32) -> f32 {
+	return std::step(0.5, x) * 10.0 + std::mix(2.0, 4.0, 0.25 * x) * 100.0
+	     + std::smoothstep(0.0, 1.0, 0.5 * x) * 1000.0 + std::fma(2.0, 3.0, x) * 10000.0;
+}
+
+const fn shape(x: f32) -> f32 {
+	let v = std::cross(f32x3 { 1.0, 0.0, 0.0 }, f32x3 { 0.0, x, 0.0 });
+	return std::length(f32x3 { 3.0 * x, 4.0 * x, 0.0 }) * 10.0 + v.z
+	     + std::saturate(1.5 * x) * 100.0;
+}
+
+const fn geometry(x: f32) -> f32 {
+	let n = f32x3 { 0.0, 0.0, 1.0 };
+	let f = std::face_forward(n, f32x3 { 0.0, 0.0, x }, n);
+	let r = std::refract(f32x3 { 0.0, 0.0, -x }, n, 1.0);
+	let t = std::refract(f32x3 { 0.6, 0.0, -0.8 * x }, n, 2.0);
+	let d = std::distance(f32x3 { 1.0, 2.0, 3.0 * x }, f32x3 { 4.0, 6.0, 3.0 });
+	return d * 100.0 + f.z * 10.0 + r.z + t.x * 1000.0;
+}
+
+const fn matrices(x: f32) -> f32 {
+	let m2 = f32x2x2 { 2.0 * x, 0.0, 0.0, 4.0 };
+	let m3 = f32x3x3 { x, 0.0, 0.0, 2.0, 1.0, 0.0, 0.0, 0.0, 2.0 };
+	let m4 = f32x4x4 { 2.0, 0.0, 0.0, 0.0, 0.0, x, 0.0, 0.0, 0.0, 0.0, 4.0, 0.0, 1.0, 0.0, 0.0, 1.0 };
+	let i2 = std::inverse(m2);
+	let i3 = std::inverse(m3);
+	let i4 = std::inverse(m4);
+	return std::determinant(m2) + std::determinant(m3) * 10.0 + std::determinant(m4) * 100.0
+	     + i2[1].y * 1000.0 + i3[1].x * 10000.0 + i4[3].x * 100000.0;
+}
+
+const fn parts(x: f32) -> f32 {
+	let (f, w) = std::modf(2.75 * x);
+	let (g, v) = std::modf(-3.0 * x);
+	let (m, e) = std::frexp(12.0 * x);
+	let (k, j) = std::frexp(-12.0 * x);
+	return f * 1000.0 + w * 100.0 + m * 10.0 + e as f32 + v * 10000.0 + g + k * 100000.0
+	     + j as f32 * 1000000.0;
+}
+
+const BITS = bits(8);
+const TWISTS = twists(8);
+const SIGNS = signs(-7);
+const FLOATS = floats(1.0);
+const SHAPE = shape(1.0);
+const GEOMETRY = geometry(1.0);
+const MATRICES = matrices(1.0);
+const PARTS = parts(1.0);
+
+[[stage(.Compute), workgroup_size(1)]]
+fn builtins(cs: Data) {
+	cs.values[10] = 8.0;
+	cs.values[11] = -7.0;
+	cs.values[12] = 1.0;
+	cs.values[0] = BITS as f32;
+	cs.values[1] = bits(cs.values[10] as u32) as f32;
+	cs.values[2] = TWISTS as f32;
+	cs.values[3] = twists(cs.values[10] as u32) as f32;
+	cs.values[4] = SIGNS as f32;
+	cs.values[5] = signs(cs.values[11] as i32) as f32;
+	cs.values[6] = FLOATS;
+	cs.values[7] = floats(cs.values[12]);
+	cs.values[8] = SHAPE;
+	cs.values[9] = shape(cs.values[12]);
+	cs.values[13] = GEOMETRY;
+	cs.values[14] = geometry(cs.values[12]);
+	cs.values[15] = MATRICES;
+	cs.values[16] = matrices(cs.values[12]);
+	cs.values[17] = PARTS;
+	cs.values[18] = parts(cs.values[12]);
+}

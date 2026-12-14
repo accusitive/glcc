@@ -1,0 +1,30 @@
+// Base vertex and base instance as seen by the vertex shader, drawn with --first 4. The fullscreen
+// triangle is built from the low two bits of the vertex index and is unchanged by a base of 4. Red
+// is the vertex index without those bits over 8 and green is the instance over 8.
+
+import std;
+
+struct Bases {
+	[[location(0), interpolate(.Flat)]] vertex:   u32,
+	[[location(1), interpolate(.Flat)]] instance: u32,
+}
+
+struct Covered {
+	[[position]] position: f32x4,
+	...Bases,
+}
+
+[[stage(.Vertex)]]
+fn cover() -> Covered with (vert: std::Vertex) {
+	let uv = i32x2 { (vert.index << 1) & 2, vert.index & 2 } as f32x2;
+	return { f32x4 { uv * 2.0 - 1.0, 0.0, 1.0 }, (vert.index & ~3) as u32, vert.instance as u32 };
+}
+
+struct Painted {
+	[[color(0)]] color: f32x4,
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Bases) -> Painted {
+	return { f32x4 { fs.vertex as f32 / 8.0, fs.instance as f32 / 8.0, 0.0, 1.0 } };
+}

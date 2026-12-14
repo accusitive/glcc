@@ -1,0 +1,8 @@
+// A constant array too long for one SPIR-V instruction.
+
+const T = [array; ?]u32 { ...0..=69999 };
+
+struct Data { [[storage(0)]] v: [array; _]u32 }
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(d: Data) { d.v[0] = T[d.v[1]]; }

@@ -1,0 +1,58 @@
+// Vulkan-only textures and samplers, bound separately and joined in the shader.
+
+import std;
+
+struct Pixel {
+	[[color(0)]] color: f32x4,
+}
+
+struct Paint {
+	[[texture(0)]] albedo: [texture; 2]f32,
+	[[sampler(0)]] nearest: sampler,
+	[[sampler(1)]] linear: sampler,
+	[[texture(1)]] masks: [layer; 4][texture; 2]u32,
+	[[texture(2)]] color: [texture; 2][array; 4]f32,
+	[[texture(3)]] sky: [texture; 6]f32,
+}
+
+fn read(t: [sampled; 2]f32, at: i32x2) -> f32x4 {
+	return t[...at];
+}
+
+fn join(t: [texture; 2]f32, s: sampler, at: i32x2) -> f32x4 {
+	return read([sampled; 2]f32 { t, s }, at);
+}
+
+fn average(t: [texture; 2][array; 4]f32, at: i32x2) -> f32x4 {
+	let sum = f32x4 { 0.0, 0.0, 0.0, 0.0 };
+	const for let i = 0; i < 4; i += 1 {
+		sum += t[...at][i];
+	}
+	return sum * 0.25;
+}
+
+[[stage(.Fragment)]]
+fn paint(fs: Paint) -> Pixel with (frag: std::Fragment) {
+	let at = frag.coord.xy as i32x2;
+	let near = [sampled; 2]f32 { fs.albedo, fs.nearest };
+	let masks = [layer; 4][sampled; 2]u32 { fs.masks, fs.linear };
+	let mask = [sampled; 2]u32 { fs.masks[at.x as u32 & 3], fs.nearest };
+	let sky = [sampled; 6]f32 { fs.sky, fs.linear };
+	let color = average(fs.color, at);
+	let a = read(near, at) + read([sampled; 2]f32 { fs.albedo, fs.linear }, at);
+	let m = masks[2][...at] + mask[...at];
+	return { a + join(fs.albedo, fs.linear, at) + m as f32x4 + color };
+}
+
+struct Copy {
+	[[texture(0)]] source: [layer; _][texture; 2]f32,
+	[[sampler(0)]] point: sampler,
+	[[image(0)]] target: [image; 2]f32,
+}
+
+[[stage(.Compute), workgroup_size(8, 8)]]
+fn copy(cs: Copy) with (t: std::Dispatch) {
+	let at = t.thread.id.xy;
+	let layer = [sampled; 2]f32 { cs.source[t.thread.id.z], cs.point };
+	cs.target[...at] = layer[...at as i32x2];
+}

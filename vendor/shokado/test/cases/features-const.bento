@@ -1,0 +1,48 @@
+// Compile-time reads of features, left in the module until values for them are given to skd-llc.
+
+domain PassCount : u32 { 1..=4 }
+
+feature Lighting {
+	Shadows: b32,
+	Passes: PassCount,
+}
+
+const fn fib(n: u32) -> u32 {
+	let a: u32 = 0;
+	let b: u32 = 1;
+	for let i: u32 = 0; i < n; i += 1 {
+		let c = a + b;
+		a = b;
+		b = c;
+	}
+	return a;
+}
+
+const SCALES = [array; 4]u32 { 1, 2, 3, 4 };
+
+struct Out {
+	[[storage(0)]] out: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn run(cs: Out) {
+	let sum: f32 = 0.5;
+	const if Lighting.Shadows {
+		sum += 1.0;
+	}
+	const for let i: u32 = 0; i < Lighting.Passes as u32; i += 1 {
+		sum += 2.0;
+	}
+	const if fib(Lighting.Passes as u32) > 1 {
+		sum += 16.0;
+	}
+	const for let k: u32 = 0; k < Lighting.Passes as u32; k += 1 {
+		const if SCALES[k] > 2 {
+			sum += 64.0;
+		}
+	}
+	const if SCALES[Lighting.Passes as u32 - 1] > 2 {
+		sum += 128.0;
+	}
+	cs.out[0] = sum;
+}

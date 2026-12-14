@@ -1,0 +1,25 @@
+// Bools of 8, 16, and 32 bits in logic, conditions, conversions, and a generic bounded by Boolean.
+// Since none of them is stored in memory, every API with narrow types can run it. Weights for the
+// facts true of i are summed into lane i.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+fn either[T: Boolean](a: T, b: T) -> T {
+	return a || b;
+}
+
+[[stage(.Compute), workgroup_size(64)]]
+fn logic(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let odd = (i % 2 == 1) as b8;
+	let big = (i >= 4) as b16;
+	let both = odd && big as b8;
+	let some = either(odd as b16, !big);
+	let n: b8 = !both;
+	let low = (both ? 1.0 : 0.0) + (some as f32) * 2.0;
+	cs.values[i] = low + (n ? 4.0 : 0.0) + ((odd == true) ? 8.0 : 0.0);
+}

@@ -1,0 +1,27 @@
+import lib;
+struct Surface {
+	[[location(0)]] normal: f32x3,
+	[[location(1), interpolate(.Flat)]] steps: u32,
+}
+struct Shaded { [[color(0)]] color: f32x4, }
+const fn grown(n: u32) -> u32 { return lib::doubled(n) + 1; }
+const COUNT = grown(3);
+const fn applied(f: const fn(u32) -> u32, x: u32) -> u32 { return f(x) + lib::tripled(x); }
+const NINE = applied(grown, 2);
+const fn quadrupled(const n: u32) -> u32 { return n * 4; }
+fn tiered(const n: u32) -> f32 {
+	const if quadrupled(n) > 4 {
+		return 2.0;
+	}
+	return 1.0;
+}
+[[stage(.Fragment)]]
+fn main(fs: Surface) -> Shaded {
+	let light = lib::Light { f32x3 { 1, 1, 0 }, f32x3 { 1, 0.5, 0 } };
+	let color = lib::shade(light, fs.normal, fs.steps) * lib::half(1.0);
+	if color.x > 0.5 {
+		color.y = COUNT as f32;
+		color.z = tiered(2);
+	}
+	return { color };
+}

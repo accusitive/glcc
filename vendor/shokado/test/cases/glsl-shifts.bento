@@ -1,0 +1,16 @@
+// Scalars shifted by vectors. GLSL shifts a vector by a scalar but not a scalar by a vector.
+
+struct Data {
+	[[storage(0)]] i: [array; _]i32x3,
+	[[storage(1)]] u: [array; _]u32x2,
+	[[storage(2)]] s: [array; _]u32,
+}
+
+[[stage(.Compute), workgroup_size(1)]]
+fn main(d: Data) {
+	let k = d.s[0];
+	d.u[0] = k << (d.u[1] & 31);
+	d.u[2] = k >> (d.u[3] & 31);
+	d.i[0] = (k as i32) << (d.i[1] & 31);
+	d.i[2] = (k as i32) >> (d.i[3] & 31);
+}

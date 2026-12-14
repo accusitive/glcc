@@ -1,0 +1,64 @@
+{
+	"name": "bento",
+	"displayName": "Bento",
+	"description": "Syntax highlighting, diagnostics, hovers, go to definition and an outline for the Bento shading language.",
+	"version": "0.1.0",
+	"publisher": "bento",
+	"license": "UNLICENSED",
+	"engines": {
+		"vscode": "^1.91.0"
+	},
+	"categories": [
+		"Programming Languages"
+	],
+	"main": "./extension.js",
+	"activationEvents": [
+		"onLanguage:bento"
+	],
+	"contributes": {
+		"languages": [
+			{
+				"id": "bento",
+				"aliases": [
+					"Bento",
+					"bento"
+				],
+				"extensions": [
+					".bento"
+				],
+				"configuration": "./language-configuration.json"
+			}
+		],
+		"grammars": [
+			{
+				"language": "bento",
+				"scopeName": "source.bento",
+				"path": "./syntaxes/bento.tmLanguage.json"
+			}
+		],
+		"configuration": {
+			"title": "Bento",
+			"properties": {
+				"bento.server.path": {
+					"type": "string",
+					"default": "",
+					"description": "The bto-lsp program to run. Left empty, it is found on the PATH, then in the first folder open, or with no folder open, in the directories of the open .bento files and those above them. ${workspaceFolder} stands for the first folder open."
+				},
+				"bento.server.importPaths": {
+					"type": "array",
+					"items": {
+						"type": "string"
+					},
+					"default": [],
+					"description": "Directories to look in for an imported module's name.sbc, passed to bto-lsp as -i. A relative one is taken from the first folder open, and ${workspaceFolder} stands for that folder."
+				}
+			}
+		}
+	},
+	"dependencies": {
+		"vscode-languageclient": "^10.1.2"
+	},
+	"__metadata": {
+		"size": 2629366
+	}
+}

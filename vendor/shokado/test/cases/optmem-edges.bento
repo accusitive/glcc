@@ -1,0 +1,21 @@
+fn carried(b: b32) -> f32 {
+	let x = 0.0;
+	for ; b; {
+		const for let i: u32 = 0; i < 254; i += 1 {
+			if b { x = x + 1.0; break; }
+		}
+		continue;
+	}
+	return x;
+}
+
+fn spilled(b: b32) -> f32 {
+	let x = 0.0;
+	for ; b; {
+		const for let i: u32 = 0; i < 300; i += 1 {
+			if b { x = x + 1.0; break; }
+		}
+		continue;
+	}
+	return x;
+}

@@ -1,0 +1,173 @@
+import std;
+using module std;
+
+struct Light { position: f32x3, color: f32x4, }
+struct Pair { first: f32, second: f32, }
+struct Mine { first: f32, ...Pair, } // error: field 'first' from '...Pair' is already declared
+struct One { first: f32, }
+struct Twice { ...One, ...One, } // error: field 'first' from '...One' is already declared
+enum Axis { X, Y, Z, Forward }
+enum Byte : u8 { High = 255, Over } // error: enumerator 'Over' does not fit in 'u8'
+enum Tiny : i8 { Big = 128 } // error: 128 does not fit in 'i8'
+enum Real : f32 { X } // error: an enum is a signed or unsigned integer type, not 'f32'
+
+fn add(a: f32, b: f32) -> f32 { return a + b; }
+fn sq(x: f32) -> f32 { return x * x; }
+fn small(x: u8) -> u8 { return x; }
+fn two() -> (f32, f32) { return 1.0, 2.0; }
+fn pick(a: Axis) -> f32 { return 1.0; }
+
+fn calls(x: f32) -> f32 {
+	let a = add(1.0); // error: 'add' requires 2 arguments, not 1
+	let (b, c) = sq(x); // error: 'sq' returns 1 value, not 2
+	let d: i32 = sq(x); // error: expected 'i32' but found 'f32'
+	let e = two(); // error: 'two' returns 2 values, not 1
+	let f = small(300); // error: 300 does not fit in 'u8'
+	let g = small(1.5); // error: expected 'u8' but found a float literal
+	let h = pick(.W); // error: 'Axis' has no enumerator 'W'
+	let i = sq(.X); // error: expected 'f32' but found the selector '.X'
+	return x;
+}
+
+fn negated(a: u32) -> b32 {
+	let b: u32 = -(-4 + 1); // error: -4 does not fit in 'u32'
+	return a == --4; // error: -4 does not fit in 'u32'
+}
+
+fn early(x: f32) -> f32 {
+	return x;
+	let y = 2.0; // warning: unreachable code
+}
+
+fn late(x: f32) -> f32 {
+	if x > 0.0 { return x; }
+} // error: function 'late' ends without returning a value
+
+fn spelling(l: Light, n: f32x3) -> f32 {
+	let length2 = 1.0;
+	let a = l.positon; // error: 'Light' has no field 'positon'; did you mean 'position'?
+	let b = Axis.Forwrd; // error: 'Axis' has no enumerator 'Forwrd'; did you mean 'Forward'?
+	let c = normalise(n); // error: undeclared function 'normalise'; did you mean 'normalize'?
+	let d = dto(n, n); // error: undeclared function 'dto'; did you mean 'dot'?
+	let e = lenght2; // error: undeclared name 'lenght2'; did you mean 'length2'?
+	let f: Ligth = l; // error: undeclared type 'Ligth'; did you mean 'Light'?
+	let g = std::dto(n, n); // error: undeclared function 'std::dto'; did you mean 'std::dot'?
+	let h = Axis.W; // error: 'Axis' has no enumerator 'W'
+	let k = n.xyzw; // error: 'w' is out of range for 'f32x3'
+	return n.q; // error: 'q' is not a swizzle of 'xyzw' or 'rgba'
+}
+
+fn endless() -> i32 {
+	for true {} // error: this loop never ends // note: nothing in it breaks out, returns, or kills
+}
+
+fn choose(x: f32, v: f32x2, m: b32x2) -> f32 {
+	let a = x ? 1.0 : 2.0; // error: expected 'b32' but found 'f32'
+	let b = x > 0.0 ? v : 1.0; // error: the two sides of ':' are 'f32x2' and 'f32'
+	let c = any x; // error: 'any' cannot be used on 'f32'
+	let d = all v < v && any m ? 1.0 : 0.0;
+	return d;
+}
+
+struct Sampling {
+	[[texture(0)]] a: [sampled; 2]f32,
+	[[image(0)]] b: [image; 2]f32,
+	[[texture(1)]] c: [image; 2]f32, // error: 'texture' binds a texture or a sampled texture, not '[image; 2]f32'
+	[[image(1)]] d: [sampled; 6]f32, // error: 'image' binds an image, not '[sampled; 6]f32'
+	[[texture(2)]] f: [sampled; 6]f32,
+	[[texture(3)]] g: [layer; 4][sampled; 2]f32,
+	[[texture(4)]] h: [texture; 2][array; 4]f32,
+}
+
+fn four(t: [sampled; 4]f32) -> f32 { return 1.0; } // error: an image has 1, 2, or 3 dimensions, or 6 for a cube
+fn deep(t: [layer; _][sampled; 3]f32) -> f32 { return 1.0; } // error: a layered image has 1 or 2 dimensions, or 6 for a cube
+fn empty(t: [layer; 0][image; 2]f32) -> f32 { return 1.0; } // error: expected a positive, non-zero integer for layer count
+fn flat(t: [sampled; 3][array; 4]f32) -> f32 { return 1.0; } // error: multisampled images are only 2D
+fn vectors(t: [layer; 2][vector; 2]f32) -> f32 { return 1.0; } // error: layers are images, textures, or sampled textures, not 'f32x2'
+fn twice(t: [layer; 2][layer; 2][texture; 2]f32) -> f32 { return 1.0; } // error: layers are images, textures, or sampled textures, not '[layer; 2][texture; 2]f32'
+fn many(t: [sampled; 2][array; 4]f32) -> f32 { return 1.0; } // error: a sampled texture has no samples // help: write a multisampled texture as '[texture; 2][array; S]T'
+fn odd(t: [image; 2][array; 3]f32) -> f32 { return 1.0; } // error: a count of samples is 1, 2, 4, 8, 16, 32, or 64
+fn nested(t: [texture; 2][array; 2][array; 4]f32) -> f32 { return 1.0; } // error: an image's texels are f32, i32 or u32, not '[array; 4]f32'
+
+struct Sampled { [[color(0)]] color: f32x4, }
+
+[[stage(.Fragment)]]
+fn sampling(fs: Sampling) -> Sampled {
+	fs.a[0, 0] = f32x4 { 1.0, 1.0, 1.0, 1.0 }; // error: a texture can only be read
+	let x = fs.f[0, 0, 0]; // error: a '[sampled; 6]f32' has no texels to read by coordinate
+	fs.g[1][0, 0] = f32x4 { 1.0, 1.0, 1.0, 1.0 }; // error: a texture can only be read
+	let y = fs.g[0, 1]; // error: '[layer; 4][sampled; 2]f32' accepts one index
+	let w = fs.g[]; // error: '[layer; 4][sampled; 2]f32' accepts one index
+	let spread = fs.g[...u32x2 { 0, 1 }]; // error: '[layer; 4][sampled; 2]f32' accepts one index
+	let z = fs.h[0, 0]; // error: a texel of a multisampled image needs a sample index after it
+	fs.h[0, 0][1] = f32x4 { 1.0, 1.0, 1.0, 1.0 }; // error: a texture can only be read
+	let s = fs.b[0, 0, 1]; // error: a storage image takes no level // note: storage images are read at the level of their binding
+	let m = fs.h[0, 0, 1][0]; // error: a multisampled texture takes no level // note: multisampled textures have one level
+	let l = fs.a[0, 0, 1, 2]; // error: this texture requires 2 coordinates and then an optional level, not 4
+	let v = fs.a[...i32x3 { 0, 0, 1 }];
+	let e = fs.a[0, 0, 1] + fs.g[1][0, 0, 2];
+	return { fs.a[0, 0] };
+}
+
+struct Joining {
+	[[texture(0)]] t: [texture; 2]f32,
+	[[sampler(0)]] s: sampler,
+	[[sampler(1)]] u: [texture; 2]f32, // error: 'sampler' binds a sampler, not '[texture; 2]f32'
+	[[texture(1)]] v: sampler, // error: 'texture' binds a texture or a sampled texture, not 'sampler'
+	[[image(0)]] w: [texture; 2]f32, // error: 'image' binds an image, not '[texture; 2]f32'
+	[[texture(2)]] l: [layer; 4][texture; 2]u32,
+}
+
+[[stage(.Fragment)]]
+fn joining(fs: Joining) -> Sampled with (frag: std::Fragment) {
+	let a = fs.t[0, 0];
+	let b = [sampled; 2]f32 { fs.t }; // error: '[sampled; 2]f32' is built from a '[texture; 2]f32' and a 'sampler'
+	let c = [sampled; 2]u32 { fs.t, fs.s }; // error: expected '[texture; 2]u32' but found '[texture; 2]f32'
+	let d = [sampled; 2]f32 { fs.t, fs.t }; // error: expected 'sampler' but found '[texture; 2]f32'
+	let e = [texture; 2]f32 { fs.t, fs.s }; // error: '[texture; 2]f32' cannot be built with '{ ... }'
+	let f = [sampled; 2]u32 { fs.l, fs.s }; // error: expected '[texture; 2]u32' but found '[layer; 4][texture; 2]u32'
+	let g: sampler; // error: a 'sampler' must be bound where it is declared
+	let h = &fs.s; // error: a reference can't refer to 'sampler' // help: pass it without '&'
+	let i = frag.coord.x > 0.0 ? fs.s : fs.s;
+	let j = [sampled; 2]u32 { fs.l[1], fs.s };
+	return { j[0, 0] as f32x4 };
+}
+
+struct Old {
+	[[sampled(0)]] x: [sampled; 2]f32, // error: unknown attribute 'sampled'
+}
+
+const TAPS: [array; ?]f32 = { 0.25, 0.5, 0.25 };
+const MORE = [array; ?]u32 { 1, 2, 3, 4 };
+
+fn open(x: [array; ?]f32) -> f32 { return 1.0; } // error: '[array; ?]' takes its length from the '{ ... }' it is declared with
+
+fn inferred(i: u32) -> f32 {
+	let w: [array; ?]f32 = { 1.0, 2.0 };
+	let s = [array; ?]u32 { ...MORE, 5 };
+	let k: [array; 5]u32 = s;
+	let e = [array; ?]u32 {}; // error: '[array; ?]' needs at least one element
+	let n: [array; ?]u32 = MORE; // error: '[array; ?]' takes its length from the '{ ... }' it is declared with
+	return TAPS[2] + (k[i] + MORE[3]) as f32 + w[1];
+}
+
+type Keyed = [table; u32]f32; // error: a table is keyed by an enum or a domain, not 'u32'
+enum Nothing {}
+type Unkeyed = [table; Nothing]f32; // error: tables cannot be keyed by 'Nothing', which has no values
+type Huge = [array; 256][array; 1073741824][array; 67108864]u8; // error: type '[array; 1073741824][array; 67108864]u8' is too large // note: types cannot be larger than 2 GiB
+struct Wide { a: [array; 1073741824]u16, b: u8, } // error: type 'Wide' is too large // note: types cannot be larger than 2 GiB
+type Full = [array; 2147483648]u8;
+
+struct Lifted {
+	[[position]] position: f32x4,
+}
+
+[[stage(.Vertex)]]
+fn lifted() -> Lifted {
+	demote; // error: 'demote' cannot be used in a '.Vertex' entry point // note: 'demote' is only allowed in fragment shaders
+	kill; // error: 'kill' cannot be used in a '.Vertex' entry point // note: 'kill' is only allowed in fragment shaders
+}
+
+fn carries(x: f32) -> f32 {
+	demote;
+} // error: function 'carries' ends without returning a value

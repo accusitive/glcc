@@ -1,0 +1,117 @@
+// const fn calls with constant arguments are evaluated on the VM at compile time. With run-time
+// arguments they are ordinary calls.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+const fn square(x: f32) -> f32 {
+	return x * x;
+}
+
+const fn fib(n: u32) -> u32 {
+	let a: u32 = 0;
+	let b: u32 = 1;
+	for let i: u32 = 0; i < n; i += 1 {
+		let c = a + b;
+		a = b;
+		b = c;
+	}
+	return a;
+}
+
+const fn pick(i: u32) -> f32 {
+	const VALUES = [array; 4]f32 { 0.5, 1.5, 2.5, 3.5 };
+	return VALUES[i];
+}
+
+const fn total(n: u32) -> f32 {
+	let s = 0.0;
+	for let i: u32 = 0; i < n; i += 1 {
+		s += pick(i) * square(2.0);
+	}
+	return s;
+}
+
+fn squared() -> f32 {
+	return square(3.0);
+}
+
+fn both() -> f32x2 {
+	return f32x2 { square(2.0), pick(1) };
+}
+
+const fn gaussian(sigma: f32) -> [array; 7]f32 {
+	let w: [array; 7]f32;
+	let sum = 0.0;
+	for let i: u32 = 0; i < 7; i += 1 {
+		let x = i as f32 - 3.0;
+		w[i] = std::exp(-x * x / (2.0 * sigma * sigma));
+		sum += w[i];
+	}
+	for let i: u32 = 0; i < 7; i += 1 {
+		w[i] /= sum;
+	}
+	return w;
+}
+
+fn tiers(const n: u32) -> f32 {
+	const if fib(n) > 3 {
+		return 2.0;
+	}
+	return 1.0;
+}
+
+const fn doubled(const n: u32) -> u32 {
+	return n * 2;
+}
+
+const fn scaled[T: Any](x: u32) -> u32 {
+	return x * std::size_of![T]();
+}
+
+const fn offset[T: Any](x: u32) -> u32 {
+	return scaled![T](x) + 1;
+}
+
+fn chosen(const n: u32) -> f32 {
+	const if doubled(n) > 4 {
+		return 2.0;
+	}
+	return 1.0;
+}
+
+fn widened[T: Any]() -> f32 {
+	const if offset![T](3) > 13 {
+		return 8.0;
+	}
+	return 4.0;
+}
+
+const FIB = fib(10);
+const AREA = square(1.5);
+const SUM = total(4);
+const BLUR = gaussian(1.5);
+
+[[stage(.Compute), workgroup_size(1)]]
+fn computed(cs: Data) {
+	let xs: [array; fib(5)]f32;
+	xs[4] = 7.0;
+	cs.values[0] = FIB as f32;
+	cs.values[1] = AREA;
+	cs.values[2] = square(cs.values[1]);
+	cs.values[3] = fib(7) as f32;
+	cs.values[4] = pick(2);
+	cs.values[5] = fib(cs.values[0] as u32 / 11) as f32;
+	cs.values[6] = SUM;
+	cs.values[7] = xs[4];
+	cs.values[8] = squared();
+	cs.values[9] = both().y;
+	cs.values[10] = BLUR[3];
+	cs.values[11] = BLUR[0];
+	cs.values[12] = tiers(4) + tiers(5) * 10.0;
+	cs.values[13] = chosen(2) + chosen(5) * 10.0;
+	cs.values[14] = widened![u32]() + widened![f32x2]() * 10.0;
+}

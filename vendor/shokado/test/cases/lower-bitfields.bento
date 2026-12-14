@@ -1,0 +1,38 @@
+// Bit field inserts and extracts at 16 and 64 bits, available in GLSL, SPIR-V without maintenance9,
+// and DXIL only at 32 bits. 16-bit fields are lowered through 32 bits and 64-bit ones to shifts and
+// masks. Counts of 0 and 64 and a count known only at run time are tested. Number i of the table is
+// written by thread i.
+
+import std;
+
+struct Data {
+	[[storage(0)]] values: [array; _]f32,
+}
+
+[[stage(.Compute), workgroup_size(11)]]
+fn wide(cs: Data) with (t: std::Dispatch) {
+	let i = t.thread.id.x;
+	let k = cs.values[1] as u32;
+	let table: [array; 11]u32;
+	let a = (0xABCD * k) as u16;
+	table[0] = std::bitfield_extract(a, 4, 8) as u32;
+	let b = (0xF0F0 * k) as u16 as i16;
+	table[1] = (std::bitfield_extract(b, 8, 8) + 100 as i16) as u32;
+	table[2] = std::bitfield_insert(0xFFFF as u16, (k - 1) as u16, 4, 8) as u32;
+	let c = 0x123456789ABCDEF0 as u64 * k as u64;
+	table[3] = std::bitfield_extract(c, 32, 16) as u32;
+	let d = std::bitfield_insert(c, 0xF as u64, 60, 4);
+	table[4] = std::bitfield_extract(d, 56, 8) as u32;
+	let e = (k as i64) << 63 as i64;
+	table[5] = (std::bitfield_extract(e, 60, 4) + 100 as i64) as u32;
+	let n = k * 8;
+	table[6] = std::bitfield_extract(c, 32, n) as u32;
+	table[7] = std::bitfield_extract(c, 4, n - 8) as u32;
+	table[8] = (std::bitfield_extract(e, 0, n * 8) == e) as u32;
+	let <p0:8, p1:8> = a;
+	table[9] = p0 as u32 + p1 as u32;
+	let wide: i64 = <(-2 * (k as i64)):40, 5:24>;
+	let <w0:40, w1:24> = wide;
+	table[10] = (w0 * 10 + w1 + 100) as u32;
+	cs.values[i] = table[i] as f32;
+}

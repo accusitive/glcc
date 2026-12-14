@@ -1,0 +1,31 @@
+const W: u32 = 10;
+
+fn take(x: u32) -> u32 {
+	return x;
+}
+
+fn packs(a: u32, b: u32, i: i32) -> u32 {
+	let q = <a:16, b:16>; // error: cannot tell the type of this '< ... >'
+	let r: u32 = <a:20, b:20>; // error: 'u32' has 32 bits, not 40
+	let s: u32 = <300:8>; // error: 300 does not fit in 8 bits
+	let t: f32 = <a:16, b:16>; // error: 'f32' cannot be built with '< ... >'
+	let u: u32 = <i:8>; // error: expected 'u32' but found 'i32'
+	let v: i32 = <(-9):4>; // error: -9 does not fit in 4 bits
+	let w: u32 = <a:0>; // error: a bit field is 1 to 64 bits wide
+	let x = take(<a:4>); // error: cannot tell the type of this '< ... >'
+	let y: u32 = <a:b>; // error: expected a constant expression
+	let z: u32 = <>; // error: expected a bit field but found '>'
+	let fits: i32 = <(-8):4, 7:4>;
+	let ok: u32 = <a:W, (b + 1):W, _:12,>;
+	return ok;
+}
+
+fn unpacks(a: u32, f: f32, v: u16x2, n: u16) -> u32 {
+	let <c:4, d:4> = f; // error: expected an integer or integer vector but found 'f32'
+	let <e:9, g:9> = n; // error: 'u16' has 16 bits, not 18
+	let <h:2>= a;
+	let <lo:8, hi:8> = v;
+	let <> = a; // error: expected a variable name but found '>'
+	let <j:4, j:4> = a; // error: 'j' is already declared in this scope
+	return h + lo.x as u32;
+}
