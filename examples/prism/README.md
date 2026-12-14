@@ -5,10 +5,9 @@ Thirteen shader stages compiled with the prism dialect: `glcc -fprism
 `--emit-sbc` into the shokado bytecode image (`.sbc`, consumable
 by the vendored shokado tools under `vendor/shokado`), and
 `--emit-spirv` into a SPIR-V module through shokado's own SPIR-V
-generator, all under `build/`. There is no executable to run;
-`make show` builds everything and prints the shokado IR, and
-`make check` runs `spirv-val` over the modules when it is
-installed.
+generator, all under `build/`. `make show` builds everything and
+prints the shokado IR, and `make check` runs `spirv-val` over the
+modules when it is installed.
 
 | shader | what it shows |
 |---|---|
@@ -39,3 +38,11 @@ use `LIBGL_ALWAYS_SOFTWARE=1 make run`. Geometry, uniform values,
 and procedural textures live in `glhost.c`'s scene table; note
 prism's `mul4x4` computes `dot(column_i, v)` per component, so the
 host uploads matrices transposed to compensate.
+
+**Windowed mode:** `./build/<scene> --window` (or `make run-window`)
+opens an X11 window (EGL window surface) and animates the scene —
+wave time advances, lit/toon cubes rotate; `S` snapshots a PPM,
+`Q`/`Esc`/close quits. Needs a display (`DISPLAY`; WSLg provides
+`:0` under WSL2, where `LIBGL_ALWAYS_SOFTWARE=1` is the safe
+setting) plus `libX11` headers/library to build. Headless mode
+remains the default and is what `make run` exercises.

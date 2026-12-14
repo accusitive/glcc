@@ -51,10 +51,16 @@ build/%.host.o: glhost.c
 	$(CC) -O1 -DSCENE_NAME="\"$*\"" -I../../vendor/shokado/src/lib/shokado -c $< -o $@
 
 build/%: build/%.host.o build/libshokado.a
-	$(CC) $< build/libshokado.a -o $@ -lEGL -lGL -lm
+	$(CC) $< build/libshokado.a -o $@ -lEGL -lGL -lX11 -lm
 
 run: all
 	@for exe in $(EXES); do echo "== $$exe =="; ./$$exe || exit 1; done
+
+# Animated windowed mode (X11; under WSL2 WSLg provides the display,
+# LIBGL_ALWAYS_SOFTWARE=1 may be needed there): each executable
+# opens a window, S snapshots a PPM, Q/Esc/close quits.
+run-window: all
+	@for exe in $(EXES); do echo "== $$exe =="; ./$$exe --window || exit 1; done
 
 show: $(SLL)
 	@for f in $(SLL); do echo "== $$f =="; cat "$$f"; echo; done
@@ -68,4 +74,4 @@ check: $(SPV)
 clean:
 	rm -rf build
 
-.PHONY: all run show check clean
+.PHONY: all run run-window show check clean

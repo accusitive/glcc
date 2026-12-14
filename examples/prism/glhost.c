@@ -27,6 +27,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
+
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
 
 #include "skd_common.h"
 #include "skd_const.h"
@@ -46,6 +52,10 @@ static void die(const char* what) {
 	fprintf(stderr, "glhost: %s\n", what);
 	exit(1);
 }
+
+/* Seconds since window-mode start; 0 in headless one-shot mode,
+ * which keeps every scene's still image deterministic. */
+static float g_time = 0.0f;
 
 static int glhost_debug(void) {
 	return getenv("GLHOST_DEBUG") != NULL;
@@ -267,7 +277,7 @@ static int fill_vs(const char* name, float* out, int max) {
 	(void)max;
 	Mat4 mvp;
 	if (strcmp(name, "mvp") == 0) {
-		scene_mvp(mvp, 0.25f, 0.15f, 2.2f);
+		scene_mvp(mvp, 0.25f + g_time * 0.25f, 0.15f, 2.2f);
 		set_mat(out, mvp);
 		return 16;
 	}
@@ -301,12 +311,12 @@ static int fill_lit(const char* name, float* out, int max) {
 	(void)max;
 	Mat4 m, model;
 	if (strcmp(name, "mvp") == 0) {
-		scene_mvp(m, 0.65f, 0.4f, 3.6f);
+		scene_mvp(m, 0.65f + g_time * 0.35f, 0.4f + g_time * 0.13f, 3.6f);
 		set_mat(out, m);
 		return 16;
 	}
 	if (strcmp(name, "model") == 0) {
-		model_rot(model, 0.65f, 0.4f);
+		model_rot(model, 0.65f + g_time * 0.35f, 0.4f + g_time * 0.13f);
 		set_mat(out, model);
 		return 16;
 	}
@@ -343,7 +353,7 @@ static int fill_wave_vs(const char* name, float* out, int max) {
 		set_mat(out, m);
 		return 16;
 	}
-	if (strcmp(name, "time") == 0) { out[0] = 1.7f; return 1; }
+	if (strcmp(name, "time") == 0) { out[0] = 1.7f + g_time; return 1; }
 	if (strcmp(name, "amp") == 0) { out[0] = 0.09f; return 1; }
 	return 0;
 }
@@ -360,12 +370,12 @@ static int fill_toon(const char* name, float* out, int max) {
 	(void)max;
 	Mat4 m, model;
 	if (strcmp(name, "mvp") == 0) {
-		scene_mvp(m, -0.5f, 0.3f, 3.4f);
+		scene_mvp(m, -0.5f + g_time * 0.3f, 0.3f + g_time * 0.11f, 3.4f);
 		set_mat(out, m);
 		return 16;
 	}
 	if (strcmp(name, "model") == 0) {
-		model_rot(model, -0.5f, 0.3f);
+		model_rot(model, -0.5f + g_time * 0.3f, 0.3f + g_time * 0.11f);
 		set_mat(out, model);
 		return 16;
 	}
@@ -774,6 +784,30 @@ static int scatter_leaves(const SKDType* type, const float* values, int cursor,
  * reflection for SPIR-V programs, so everything keys off the SKD
  * module: binding numbers were offset per stage at load time to be
  * program-unique.) */
+typedef struct UboSlot {
+	GLuint buffer;
+	uint32_t binding;
+	int size;
+	const SKDType* type;
+	char name[256];
+	int is_vs;
+} UboSlot;
+
+static UboSlot g_ubos[64];
+static int g_nubos = 0;
+
+static int fill_values_for(const char* gname, int is_vs, const Scene* scene, float* values) {
+	memset(values, 0, sizeof(float) * 256);
+	if (strcmp(scene->name, "wave") == 0) {
+		fill_wave_dispatch(gname, values, 256, is_vs);
+		return 256;
+	}
+	if (scene->fill) {
+		return scene->fill(gname, values, 256);
+	}
+	return 0;
+}
+
 static void setup_uniforms(GLuint prog, LoadedModule* mods, int* is_vs_flags,
                            int nmods, const Scene* scene) {
 	for (int m = 0; m < nmods; m++) {
@@ -791,17 +825,7 @@ static void setup_uniforms(GLuint prog, LoadedModule* mods, int* is_vs_flags,
 			         (const char*)skd_slice_data(g->symbol.name));
 			if (g->binding.kind == SKD_IR_BIND_CONSTANT) {
 				float values[256];
-				memset(values, 0, sizeof values);
-				int total = 0;
-				if (strcmp(scene->name, "wave") == 0) {
-					float tmp[256];
-					memset(tmp, 0, sizeof tmp);
-					fill_wave_dispatch(gname, tmp, 256, is_vs_flags[m]);
-					memcpy(values, tmp, sizeof values);
-					total = 256;
-				} else if (scene->fill) {
-					total = scene->fill(gname, values, 256);
-				}
+				int total = fill_values_for(gname, is_vs_flags[m], scene, values);
 				int size = (int)g->symbol.type->size;
 				if (size < 16) {
 					size = 16;
@@ -814,6 +838,15 @@ static void setup_uniforms(GLuint prog, LoadedModule* mods, int* is_vs_flags,
 				glBindBuffer(GL_UNIFORM_BUFFER, ubo);
 				glBufferData(GL_UNIFORM_BUFFER, size, buffer, GL_STATIC_DRAW);
 				glBindBufferBase(GL_UNIFORM_BUFFER, g->binding.number, ubo);
+				if (g_nubos < 64) {
+					UboSlot* slot = &g_ubos[g_nubos++];
+					slot->buffer = ubo;
+					slot->binding = g->binding.number;
+					slot->size = size;
+					slot->type = g->symbol.type;
+					snprintf(slot->name, sizeof slot->name, "%s", gname);
+					slot->is_vs = is_vs_flags[m];
+				}
 				/* If the linker named the block, also pin its index
 				 * to the same point (best effort). */
 				const GLuint bindex = glGetUniformBlockIndex(prog, gname);
@@ -861,6 +894,21 @@ static void setup_uniforms(GLuint prog, LoadedModule* mods, int* is_vs_flags,
 		}
 	}
 	glActiveTexture(GL_TEXTURE0);
+}
+
+/* Re-upload animated uniform values into the buffers created by
+ * setup_uniforms (window mode, per frame). */
+static void setup_uniforms_update(const Scene* scene) {
+	for (int i = 0; i < g_nubos; i++) {
+		const UboSlot* slot = &g_ubos[i];
+		float values[256];
+		const int total = fill_values_for(slot->name, slot->is_vs, scene, values);
+		unsigned char* buffer = (unsigned char*)calloc(1, (size_t)slot->size);
+		scatter_leaves(slot->type, values, 0, buffer, 0, total);
+		glBindBuffer(GL_UNIFORM_BUFFER, slot->buffer);
+		glBufferSubData(GL_UNIFORM_BUFFER, 0, slot->size, buffer);
+		free(buffer);
+	}
 }
 
 static void setup_attribs(GLuint prog, LoadedModule* lm, const Scene* scene) {
@@ -939,16 +987,143 @@ static EGLContext make_gl_context(EGLDisplay* out_dpy) {
 	return EGL_NO_CONTEXT;
 }
 
-int main(int argc, char** argv) {
-	const char* scene_name = SCENE_NAME;
-	if (argc > 1) {
-		scene_name = argv[1];
+static void write_ppm_file(const char* path, const unsigned char* rgba, int w, int h) {
+	FILE* out = fopen(path, "wb");
+	if (!out) {
+		die("cannot open output PPM");
 	}
-	const char* out_path = argc > 2 ? argv[2] : NULL;
+	fprintf(out, "P6\n%d %d\n255\n", w, h);
+	for (int y = h - 1; y >= 0; y--) {
+		for (int x = 0; x < w; x++) {
+			fwrite(rgba + (y * w + x) * 4, 1, 3, out);
+		}
+	}
+	fclose(out);
+}
+
+static void print_ascii(const unsigned char* rgba, int w, int h) {
+	static const char shading[] = " .:-=+*#%@";
+	const int aw = 72;
+	const int ah = 36;
+	for (int gy = 0; gy < ah; gy++) {
+		for (int gx = 0; gx < aw; gx++) {
+			const int x = gx * w / aw;
+			const int y = h - 1 - gy * h / ah;
+			const unsigned char* px = rgba + (y * w + x) * 4;
+			const float lum = 0.299f * px[0] / 255.0f
+			                + 0.587f * px[1] / 255.0f
+			                + 0.114f * px[2] / 255.0f;
+			int idx = (int)(lum * 10.0f);
+			if (idx < 0) idx = 0;
+			if (idx > 9) idx = 9;
+			fputc(shading[idx], stdout);
+		}
+		fputc('\n', stdout);
+	}
+}
+
+int main(int argc, char** argv) {
+	int window_mode = 0;
+	const char* positional[2];
+	int npos = 0;
+	for (int i = 1; i < argc; i++) {
+		if (strcmp(argv[i], "--window") == 0) {
+			window_mode = 1;
+		} else if (npos < 2) {
+			positional[npos++] = argv[i];
+		}
+	}
+	const char* scene_name = npos > 0 ? positional[0] : SCENE_NAME;
+	const char* out_path = npos > 1 ? positional[1] : NULL;
 	Scene scene = get_scene(scene_name);
 
 	EGLDisplay dpy = EGL_NO_DISPLAY;
-	EGLContext egl_ctx = make_gl_context(&dpy);
+	EGLContext egl_ctx = EGL_NO_CONTEXT;
+	EGLSurface win_surf = EGL_NO_SURFACE;
+	Display* xdpy = NULL;
+	Window xwin = 0;
+	Atom wm_delete = 0;
+	int win_w = 640, win_h = 480;
+	if (window_mode) {
+		xdpy = XOpenDisplay(NULL);
+		if (!xdpy) {
+			die("no X display (is DISPLAY set? under WSL2, WSLg provides :0)");
+		}
+		const int screen = DefaultScreen(xdpy);
+		dpy = eglGetPlatformDisplay(EGL_PLATFORM_X11_KHR, (EGLNativeDisplayType)xdpy, NULL);
+		if (dpy == EGL_NO_DISPLAY) {
+			dpy = eglGetDisplay((EGLNativeDisplayType)xdpy);
+		}
+		if (dpy == EGL_NO_DISPLAY || !eglInitialize(dpy, NULL, NULL)) {
+			die("EGL init failed (window mode)");
+		}
+		eglBindAPI(EGL_OPENGL_API);
+		const EGLint cfg_attrs[] = {
+			EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT,
+			EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+			EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+			EGL_DEPTH_SIZE, 24,
+			EGL_NONE,
+		};
+		EGLConfig cfg;
+		EGLint ncfg = 0;
+		if (!eglChooseConfig(dpy, cfg_attrs, &cfg, 1, &ncfg) || ncfg == 0) {
+			die("no EGL window config");
+		}
+		EGLint vis_id = 0;
+		eglGetConfigAttrib(dpy, cfg, EGL_NATIVE_VISUAL_ID, &vis_id);
+		XVisualInfo vtemplate;
+		memset(&vtemplate, 0, sizeof vtemplate);
+		vtemplate.visualid = (VisualID)vis_id;
+		int nvis = 0;
+		XVisualInfo* vi = XGetVisualInfo(xdpy, VisualIDMask, &vtemplate, &nvis);
+		if (!vi) {
+			die("no X visual for EGL config");
+		}
+		Window root = RootWindow(xdpy, screen);
+		Colormap cmap = XCreateColormap(xdpy, root, vi->visual, AllocNone);
+		XSetWindowAttributes wa;
+		memset(&wa, 0, sizeof wa);
+		wa.colormap = cmap;
+		wa.event_mask = ExposureMask | KeyPressMask | StructureNotifyMask;
+		xwin = XCreateWindow(xdpy, root, 0, 0, win_w, win_h, 0, vi->depth,
+		                     InputOutput, vi->visual, CWColormap | CWEventMask, &wa);
+		wm_delete = XInternAtom(xdpy, "WM_DELETE_WINDOW", False);
+		XSetWMProtocols(xdpy, xwin, &wm_delete, 1);
+		char title[256];
+		snprintf(title, sizeof title, "prism: %s (S=snapshot, Q=quit)", scene_name);
+		XStoreName(xdpy, xwin, title);
+		XMapWindow(xdpy, xwin);
+		XFlush(xdpy);
+		XFree(vi);
+		{
+			EGLint red = 0, green = 0, blue = 0, alpha = 0, depth = 0, stencil = 0, samples = 0;
+			eglGetConfigAttrib(dpy, cfg, EGL_RED_SIZE, &red);
+			eglGetConfigAttrib(dpy, cfg, EGL_GREEN_SIZE, &green);
+			eglGetConfigAttrib(dpy, cfg, EGL_BLUE_SIZE, &blue);
+			eglGetConfigAttrib(dpy, cfg, EGL_ALPHA_SIZE, &alpha);
+			eglGetConfigAttrib(dpy, cfg, EGL_DEPTH_SIZE, &depth);
+			eglGetConfigAttrib(dpy, cfg, EGL_STENCIL_SIZE, &stencil);
+			eglGetConfigAttrib(dpy, cfg, EGL_SAMPLES, &samples);
+			if (glhost_debug()) {
+				fprintf(stderr, "glhost: EGL config rgba=%d%d%d%d depth=%d stencil=%d samples=%d\n",
+				        red, green, blue, alpha, depth, stencil, samples);
+			}
+		}
+		win_surf = eglCreateWindowSurface(dpy, cfg, (EGLNativeWindowType)xwin, NULL);
+		if (win_surf == EGL_NO_SURFACE) {
+			die("eglCreateWindowSurface failed");
+		}
+		const EGLint ctx45[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 5,
+		                        EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
+		egl_ctx = eglCreateContext(dpy, cfg, EGL_NO_CONTEXT, ctx45);
+		if (!egl_ctx || !eglMakeCurrent(dpy, win_surf, win_surf, egl_ctx)) {
+			die("no EGL window context");
+		}
+		eglSwapInterval(dpy, 1);
+	} else {
+		egl_ctx = make_gl_context(&dpy);
+	}
 	if (egl_ctx == EGL_NO_CONTEXT) {
 		/* Retry on the default display (e.g. WSLg X11). */
 		EGLDisplay fallback = eglGetDisplay(EGL_DEFAULT_DISPLAY);
@@ -1081,6 +1256,127 @@ int main(int argc, char** argv) {
 	if (scene.vs_stem) {
 		setup_attribs(prog, &vs_mod, &scene);
 	}
+	{
+		LoadedModule mods[2];
+		int is_vs[2];
+		int nmods = 0;
+		if (scene.vs_stem) {
+			mods[nmods] = vs_mod;
+			is_vs[nmods++] = 1;
+		}
+		mods[nmods] = fs_mod;
+		is_vs[nmods++] = 0;
+		setup_uniforms(prog, mods, is_vs, nmods, &scene);
+	}
+	if (window_mode) {
+		struct timespec t0;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		unsigned char* snap = NULL;
+		int snap_w = 0, snap_h = 0;
+		int want_snap = 1;
+		int snap_delay = 0;
+		int done = 0;
+		char default_path[256];
+		if (!out_path) {
+			snprintf(default_path, sizeof default_path, "build/%s.ppm", scene_name);
+			out_path = default_path;
+		}
+		glUseProgram(prog);
+		glEnable(GL_DEPTH_TEST);
+		glDepthFunc(GL_LESS);
+		glDisable(GL_CULL_FACE);
+		/* Snapshot FBO: glReadPixels from the window surface's
+		 * front buffer returns black under Mesa/X11, so snapshots
+		 * re-render offscreen (the headless path) instead. */
+		GLuint snap_fbo = 0, snap_color = 0, snap_depth = 0;
+		glGenFramebuffers(1, &snap_fbo);
+		glBindFramebuffer(GL_FRAMEBUFFER, snap_fbo);
+		glGenTextures(1, &snap_color);
+		glActiveTexture(GL_TEXTURE0 + 31);
+		glBindTexture(GL_TEXTURE_2D, snap_color);
+		glActiveTexture(GL_TEXTURE0);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+		glGenRenderbuffers(1, &snap_depth);
+		glBindRenderbuffer(GL_RENDERBUFFER, snap_depth);
+		glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, win_w, win_h);
+		glBindFramebuffer(GL_FRAMEBUFFER, 0);
+		while (!done) {
+			XFlush(xdpy);
+			while (XPending(xdpy)) {
+				XEvent ev;
+				XNextEvent(xdpy, &ev);
+				switch (ev.type) {
+				case ClientMessage:
+					if ((Atom)ev.xclient.data.l[0] == wm_delete) {
+						done = 1;
+					}
+					break;
+				case KeyPress: {
+					const KeySym ks = XLookupKeysym(&ev.xkey, 0);
+					if (ks == XK_q || ks == XK_Q || ks == XK_Escape) {
+						done = 1;
+					} else if (ks == XK_s || ks == XK_S) {
+						want_snap = 1;
+						snap_delay = 0;
+					}
+					break;
+				}
+				case ConfigureNotify:
+					win_w = ev.xconfigure.width;
+					win_h = ev.xconfigure.height;
+					break;
+				default:
+					break;
+				}
+			}
+			struct timespec now;
+			clock_gettime(CLOCK_MONOTONIC, &now);
+			g_time = (float)(now.tv_sec - t0.tv_sec)
+			       + (float)(now.tv_nsec - t0.tv_nsec) / 1.0e9f;
+			setup_uniforms_update(&scene);
+			glViewport(0, 0, win_w, win_h);
+			glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+			glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+			glDrawArrays(GL_TRIANGLES, 0, scene.nverts);
+			eglSwapBuffers(dpy, win_surf);
+			if (want_snap && --snap_delay <= 0) {
+				snap = (unsigned char*)realloc(snap, (size_t)win_w * (size_t)win_h * 4);
+				glBindFramebuffer(GL_FRAMEBUFFER, snap_fbo);
+				glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+				glActiveTexture(GL_TEXTURE0 + 31);
+				glBindTexture(GL_TEXTURE_2D, snap_color);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, win_w, win_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+				glActiveTexture(GL_TEXTURE0);
+				glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, snap_color, 0);
+				glBindRenderbuffer(GL_RENDERBUFFER, snap_depth);
+				glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, win_w, win_h);
+				glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, snap_depth);
+				glViewport(0, 0, win_w, win_h);
+				glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+				glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+				glDrawArrays(GL_TRIANGLES, 0, scene.nverts);
+				glReadPixels(0, 0, win_w, win_h, GL_RGBA, GL_UNSIGNED_BYTE, snap);
+				write_ppm_file(out_path, snap, win_w, win_h);
+				snap_w = win_w;
+				snap_h = win_h;
+				want_snap = 0;
+				glBindFramebuffer(GL_FRAMEBUFFER, 0);
+				fprintf(stderr, "glhost: snapshot -> %s err=0x%x\n", out_path, glGetError());
+			}
+			{
+				struct timespec pause_ts = {0, 8000000};
+				nanosleep(&pause_ts, NULL);
+			}
+		}
+		if (snap) {
+			print_ascii(snap, snap_w, snap_h);
+		}
+		printf("%s: wrote %s (window %dx%d)\n", scene_name, out_path, snap_w, snap_h);
+		free(snap);
+		return 0;
+	}
+
 	/* Framebuffer. */
 	GLuint fbo = 0, color_tex = 0, depth_rb = 0;
 	glGenFramebuffers(1, &fbo);
@@ -1099,19 +1395,6 @@ int main(int argc, char** argv) {
 		die("framebuffer incomplete");
 	}
 	glUseProgram(prog);
-	{
-		LoadedModule mods[2];
-		int is_vs[2];
-		int nmods = 0;
-		if (scene.vs_stem) {
-			mods[nmods] = vs_mod;
-			is_vs[nmods++] = 1;
-		}
-		mods[nmods] = fs_mod;
-		is_vs[nmods++] = 0;
-		setup_uniforms(prog, mods, is_vs, nmods, &scene);
-	}
-
 	glViewport(0, 0, W, H);
 	glEnable(GL_DEPTH_TEST);
 	glDepthFunc(GL_LESS);
