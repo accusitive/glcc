@@ -3933,7 +3933,7 @@ fn opt_pipeline_promotes_spills() {
                 changed |= mir::passes::Mem2Reg.run(func);
                 changed |= mir::passes::ConstFold.run(func);
                 changed |= mir::passes::InstCombine.run(func);
-                changed |= mir::passes::Cse.run(func);
+                changed |= mir::passes::Cse::default().run(func);
                 changed |= mir::passes::SimplifyCfg.run(func);
                 changed |= mir::passes::DeadCodeElim.run(func);
                 if !changed {

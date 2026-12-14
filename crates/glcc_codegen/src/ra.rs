@@ -631,7 +631,7 @@ pub fn allocate(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         }
         let kept = (next - base) as usize;
         if kept < spare_count as usize {
-            let mut rewrite = |r: &mut Reg| {
+            let rewrite = |r: &mut Reg| {
                 if let Reg::Spill(s) = r
                     && *s >= base
                 {

@@ -66,14 +66,16 @@ pub(crate) fn address_info(func: &Function, value: Value) -> Option<AddressInfo>
         }),
         InstKind::GetElementPtr { base, indices } => {
             let mut info = address_info(func, *base)?;
-            let mut ty = match &func.values[*base].ty {
-                Ty::Ptr { pointee, .. } => (**pointee).clone(),
+            // Borrowed walk: the element type is only read for sizes
+            // and field offsets, never owned.
+            let mut ty: &Ty = match &func.values[*base].ty {
+                Ty::Ptr { pointee, .. } => pointee,
                 _ => return Some(info),
             };
             for index in indices.iter() {
                 match index {
                     crate::ty::GepIndex::Field(field) => {
-                        let Ty::Struct { fields, offsets, .. } = &ty else {
+                        let Ty::Struct { fields, offsets, .. } = ty else {
                             info.offset = None;
                             continue;
                         };
@@ -82,20 +84,20 @@ pub(crate) fn address_info(func: &Function, value: Value) -> Option<AddressInfo>
                             continue;
                         };
                         info.offset = info.offset.and_then(|off| off.checked_add(*field_offset));
-                        ty = next.clone();
+                        ty = next;
                     }
                     crate::ty::GepIndex::ConstIndex(index) => {
-                        let (step, next) = match &ty {
-                            Ty::Array { elem, .. } => (elem.size_bytes(), (**elem).clone()),
-                            other => (other.size_bytes(), other.clone()),
+                        let (step, next) = match ty {
+                            Ty::Array { elem, .. } => (elem.size_bytes(), &**elem),
+                            other => (other.size_bytes(), other),
                         };
                         info.offset = info.offset.and_then(|off| index.checked_mul(step).and_then(|delta| off.checked_add(delta)));
                         ty = next;
                     }
                     crate::ty::GepIndex::Index(index) => {
-                        let (step, next) = match &ty {
-                            Ty::Array { elem, .. } => (elem.size_bytes(), (**elem).clone()),
-                            other => (other.size_bytes(), other.clone()),
+                        let (step, next) = match ty {
+                            Ty::Array { elem, .. } => (elem.size_bytes(), &**elem),
+                            other => (other.size_bytes(), other),
                         };
                         info.offset = match (info.offset, int_const(func, *index)) {
                             (Some(off), Some((_, index))) => u64::try_from(index).ok().and_then(|index| index.checked_mul(step)).and_then(|delta| off.checked_add(delta)),

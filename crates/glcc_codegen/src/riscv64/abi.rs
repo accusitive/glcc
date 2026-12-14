@@ -253,14 +253,6 @@ pub(crate) fn add_i(d: PReg, a: PReg, imm: i64) -> MInst {
     )
 }
 
-pub(crate) fn sub_i(d: PReg, a: PReg, imm: i64) -> MInst {
-    MInst::new(
-        op_id(Op::SubI),
-        Width::W64,
-        vec![Operand::Reg(Reg::P(d)), Operand::Reg(Reg::P(a)), Operand::Imm(imm)],
-    )
-}
-
 fn sp_mem(disp: i64) -> crate::machine::MemOperand {
     crate::machine::MemOperand {
         base: Some(Reg::P(PReg::gpr(regs::SP))),

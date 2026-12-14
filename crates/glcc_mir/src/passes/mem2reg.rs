@@ -246,7 +246,7 @@ fn promote_slots_except(func: &mut Function, skip: &std::collections::HashSet<Va
         for (index, slot) in promotable.iter().enumerate() {
             slot_of_addr[slot.addr.index()] = index as u32;
         }
-        let dom = DomInfo::compute(func, &reachable);
+        let dom = DomInfo::compute_with_frontiers(func, &reachable);
         let switch_targets = switch_targets(func);
         let mut undef_cache: Vec<(Ty, Value)> = Vec::new();
         changed |= promote_batch(

@@ -3,6 +3,7 @@ use glcc_mir::{Function, Inst, InstKind, Value};
 use crate::machine::{MInst, MemOperand, Operand, PReg, Reg, SymOperand, SymTarget, VReg, Width};
 use crate::sel::{FuncSel, is_f64, is_wide_float, result_dest, result_vreg, single_operand, single_value, store_result};
 
+use super::mem::slot_mem;
 use super::tables::{Op, op_id};
 
 // -- float helpers ---------------------------------------------------------
@@ -36,16 +37,6 @@ fn pool_mem(name: &'static str) -> MemOperand {
     }
 }
 
-fn slot_mem(slot: u32) -> MemOperand {
-    MemOperand {
-        base: Some(Reg::FI(slot)),
-        index: None,
-        scale: 0,
-        disp: 0,
-        sym: None,
-    }
-}
-
 /// Spill a wide-float value into a fresh 16-byte frame slot, returning
 /// the slot. F80/F128 have no immediate or register-only addressing, so
 /// every pointer-taking helper call goes through one of these.
@@ -54,7 +45,7 @@ fn spill_wide(sel: &mut FuncSel, v: VReg) -> u32 {
     sel.emit(MInst::new(
         op_id(Op::MovupsS),
         Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(slot_mem(slot))],
+        smallvec::smallvec![Operand::Reg(Reg::V(v)), Operand::Mem(slot_mem(slot, 0))],
     ));
     slot
 }
@@ -63,7 +54,7 @@ fn load_wide(sel: &mut FuncSel, dst: VReg, slot: u32) {
     sel.emit(MInst::new(
         op_id(Op::MovupsL),
         Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot))],
+        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(slot, 0))],
     ));
 }
 
@@ -72,7 +63,7 @@ fn slot_addr(sel: &mut FuncSel, slot: u32) -> VReg {
     sel.emit(MInst::new(
         sel.isa.lea_op(),
         Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(slot_mem(slot))],
+        smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(slot_mem(slot, 0))],
     ));
     vr
 }
@@ -134,7 +125,7 @@ pub(super) fn fneg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         sel.emit(MInst::new(
             op_id(Op::Load),
             Width::W64,
-            smallvec::smallvec![Operand::Reg(Reg::V(hi)), Operand::Mem(MemOperand { disp: 8, ..slot_mem(slot) })],
+            smallvec::smallvec![Operand::Reg(Reg::V(hi)), Operand::Mem(slot_mem(slot, 8))],
         ));
         let sign = sel.alloc_vreg();
         let bits = 0x8000_0000_0000_0000u64 as i64;
@@ -152,7 +143,7 @@ pub(super) fn fneg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         sel.emit(MInst::new(
             op_id(Op::Store),
             Width::W64,
-            smallvec::smallvec![Operand::Reg(Reg::V(flipped)), Operand::Mem(MemOperand { disp: 8, ..slot_mem(slot) })],
+            smallvec::smallvec![Operand::Reg(Reg::V(flipped)), Operand::Mem(slot_mem(slot, 8))],
         ));
         load_wide(sel, dst, slot);
         return true;
@@ -298,12 +289,12 @@ pub(super) fn wide_float_binop(sel: &mut FuncSel, mir: &Function, inst: Inst) ->
 fn call_from_i128(sel: &mut FuncSel, name: &'static str, dst: VReg, src: VReg) {
     let slot = spill_wide(sel, src);
     let lo = sel.alloc_vreg();
-    sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(lo)), Operand::Mem(slot_mem(slot))]));
+    sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(lo)), Operand::Mem(slot_mem(slot, 0))]));
     let hi = sel.alloc_vreg();
     sel.emit(MInst::new(
         op_id(Op::Load),
         Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(hi)), Operand::Mem(MemOperand { disp: 8, ..slot_mem(slot) })],
+        smallvec::smallvec![Operand::Reg(Reg::V(hi)), Operand::Mem(slot_mem(slot, 8))],
     ));
     let out = sel.slot(16, 16);
     let out_addr = slot_addr(sel, out);

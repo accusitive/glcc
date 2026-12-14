@@ -146,7 +146,6 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     // Variadic tail pins: the anonymous a-regs join the same parallel
     // move set so the allocator resolves the whole file at once.
     let mut tail_gp: Vec<(usize, crate::machine::VReg)> = Vec::new();
-    let mut tail_fp: Vec<(usize, crate::machine::VReg)> = Vec::new();
     if mir.sig.variadic {
         for k in gp_named..regs::ARG_REGS.len() {
             let vr = sel.alloc_vreg();
@@ -162,7 +161,6 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
         // tail to pin or spill.
     }
     sel.emit(MInst::new(OpId::NOP, Width::W64, smallvec::smallvec![]));
-    let _ = tail_fp;
     for (pv, slot, off) in piece_stores {
         let dst = crate::machine::MemOperand {
             base: Some(Reg::FI(slot)),

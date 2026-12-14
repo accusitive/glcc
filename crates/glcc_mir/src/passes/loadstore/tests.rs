@@ -500,3 +500,57 @@ fn volatile_and_call_barriers_keep_the_load() {
     func.blocks[entry].term = Some(Terminator::Return { val: Some(sum) });
     assert!(!run(&mut func), "a call may write through p");
 }
+
+#[test]
+fn forwarded_value_stored_then_reloaded_chains_to_the_original() {
+    // The second load forwards to a value this same pass replaces, so
+    // the deferred rewrite must collapse load2 -> load1 -> stored const
+    // in one sweep instead of leaving a use of the dead load1.
+    let (mut func, entry, p) = ptr_func();
+    let q = param(&mut func, entry, Ty::ptr(Ty::int(32)), 1);
+    let five = int_const(&mut func, 5);
+    emit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: p,
+            val: five,
+            flags: MemFlags::plain(),
+        },
+        Ty::Void,
+    );
+    let first = emit(
+        &mut func,
+        entry,
+        InstKind::Load {
+            addr: p,
+            flags: MemFlags::plain(),
+        },
+        Ty::int(32),
+    );
+    emit(
+        &mut func,
+        entry,
+        InstKind::Store {
+            addr: q,
+            val: first,
+            flags: MemFlags::plain(),
+        },
+        Ty::Void,
+    );
+    let second = emit(
+        &mut func,
+        entry,
+        InstKind::Load {
+            addr: q,
+            flags: MemFlags::plain(),
+        },
+        Ty::int(32),
+    );
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(second) });
+
+    assert!(run(&mut func));
+    assert_eq!(func.blocks[entry].insts.len(), 2, "both loads removed, both stores stay");
+    assert_eq!(returned(&func), five);
+    assert!(!run(&mut func), "second run is a no-op");
+}

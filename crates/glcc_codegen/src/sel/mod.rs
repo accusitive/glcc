@@ -172,7 +172,7 @@ pub fn float_pool_entries(module: &glcc_mir::Module) -> Vec<(String, Vec<u8>)> {
     // first pair, `fabs` clears with the second. They are padded to
     // 16 bytes because packed `xorpd`/`andpd` read a full XMM operand
     // (the zero high half keeps the upper lane untouched).
-    let mut mask16 = |bits: u64, is_f64: bool, seen: &mut std::collections::BTreeMap<(bool, u64), Vec<u8>>| {
+    let mask16 = |bits: u64, is_f64: bool, seen: &mut std::collections::BTreeMap<(bool, u64), Vec<u8>>| {
         let mut bytes: Vec<u8> = if is_f64 { bits.to_le_bytes().to_vec() } else { (bits as u32).to_le_bytes().to_vec() };
         bytes.resize(16, 0);
         seen.entry((is_f64, bits)).or_insert(bytes);

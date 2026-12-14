@@ -4,26 +4,34 @@
 //! expression is reused when an identical one was computed in a
 //! dominating block, or earlier in the same block. Only instructions
 //! whose result is entirely fixed by their operands participate —
-//! memory reads, calls, allocas, atomics, and the `Va*` state machine
-//! never merge, and neither do side-effecting ops.
+//! memory reads, allocas, atomics, and the `Va*` state machine
+//! never merge, and neither do side-effecting ops. Calls merge only
+//! when the callee is in the pass's pure set (see
+//! [`PureCallCse`], which infers it), and `Cse` on its own therefore
+//! never merges calls.
 //!
 //! Commutative arithmetic and equality comparisons are keyed with
 //! their operands canonically ordered, so `a + b` and `b + a` share a
 //! value number.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use smallvec::SmallVec;
 
-use crate::ir::{Block, Extern, FcmpPred, Func, Function, Global, IcmpPred, Inst, InstKind, PackedIntOp, Sse41Op, SsseaOp, Value};
-use crate::pass::FunctionPass;
+use crate::ir::{Block, Extern, FcmpPred, Func, Function, Global, IcmpPred, Inst, InstKind, Module, PackedIntOp, Sse41Op, SsseaOp, Value};
+use crate::pass::{FunctionPass, ModulePass};
 use crate::ty::{GepIndex, Ty};
 
 use super::DomInfo;
 
 /// Common-subexpression elimination over the dominator tree.
 #[derive(Default)]
-pub struct Cse;
+pub struct Cse {
+    /// Callees whose calls may merge by `(callee, args)`. Empty for
+    /// the plain function pass; [`PureCallCse`] fills it from its
+    /// purity inference.
+    pure_calls: HashSet<Func>,
+}
 
 impl FunctionPass for Cse {
     fn name(&self) -> &'static str {
@@ -56,7 +64,7 @@ impl FunctionPass for Cse {
                             kept.push(inst);
                             continue;
                         };
-                        let Some(key) = key(func, inst, &redirect) else {
+                        let Some(key) = key(func, inst, &redirect, &self.pure_calls) else {
                             kept.push(inst);
                             continue;
                         };
@@ -149,6 +157,7 @@ enum ExprKey {
     ExternAddr(Extern),
     GlobalAddr(Global),
     GetFramePointer,
+    Call { callee: Func, args: SmallVec<[Value; 4]> },
     Splat(Value),
     ExtractLane { vec: Value, lane: u8 },
     ShuffleVector { lhs: Value, rhs: Value, lanes: SmallVec<[u8; 8]> },
@@ -227,7 +236,7 @@ enum CmpOp {
 /// determined by the operands. Operands already CSE'd in this run are
 /// resolved through `redirect`, so a later expression matches the same
 /// key it would have matched if the rewrite had been applied eagerly.
-fn key(func: &Function, inst: Inst, redirect: &std::collections::HashMap<Value, Value>) -> Option<Key> {
+fn key(func: &Function, inst: Inst, redirect: &std::collections::HashMap<Value, Value>, pure_calls: &HashSet<Func>) -> Option<Key> {
     let r = |v: Value| redirect.get(&v).copied().unwrap_or(v);
     let result = func.insts[inst].result?;
     let ty = func.values[result].ty.clone();
@@ -338,6 +347,10 @@ fn key(func: &Function, inst: Inst, redirect: &std::collections::HashMap<Value, 
             aux: aux.map(r),
             imm: *imm,
         },
+        InstKind::Call { callee, args } if pure_calls.contains(callee) => ExprKey::Call {
+            callee: *callee,
+            args: args.iter().map(|&a| r(a)).collect(),
+        },
         InstKind::FuncAddr { func: target } => ExprKey::FuncAddr(*target),
         InstKind::ExternAddr { target } => ExprKey::ExternAddr(*target),
         InstKind::GlobalAddr { global } => ExprKey::GlobalAddr(*global),
@@ -359,6 +372,93 @@ fn bin(op: BinOp, a: Value, b: Value) -> ExprKey {
 /// Canonical operand order for commutative operations.
 fn sorted(a: Value, b: Value) -> (Value, Value) {
     if a.index() <= b.index() { (a, b) } else { (b, a) }
+}
+
+/// CSE restricted to calls of callees inferred pure over the whole
+/// module: pure callers never merge, so this runs as a module pass
+/// after the function pipeline (in particular after loop unrolling
+/// has duplicated invariant calls) and applies the ordinary `Cse`
+/// walk with the inferred set. Pure means the result is fixed by
+/// the arguments alone: no loads or stores, no extern or indirect
+/// calls, no atomics, asm, or `Va*` ops, and calls only to pure
+/// callees. The greatest fixpoint lets a pure function call itself
+/// (or a mutually pure cycle) without seeding it pure by fiat.
+pub struct PureCallCse;
+
+impl ModulePass for PureCallCse {
+    fn name(&self) -> &'static str {
+        "pure-call-cse"
+    }
+
+    fn run(&mut self, module: &mut Module) -> bool {
+        let pure_calls = pure_functions(module);
+        if pure_calls.is_empty() {
+            return false;
+        }
+        let mut cse = Cse { pure_calls };
+        let mut changed = false;
+        for _ in 0..16 {
+            let mut any = false;
+            for func in module.funcs.iter_mut() {
+                any |= cse.run(func);
+            }
+            changed |= any;
+            if !any {
+                break;
+            }
+        }
+        changed
+    }
+}
+
+/// Functions defined in `module` whose every call with equal
+/// arguments returns an equal value. Declarations (no body) never
+/// qualify — their definition is elsewhere — and neither do
+/// `returns_twice`, naked, alias, or coroutine bodies, whose entry
+/// mechanics are not ordinary computation. The body check is
+/// deliberately narrower than `InstKind::is_pure`: frame-pointer
+/// and register reads vary between calls even at equal arguments,
+/// and shader/EH queries are excluded for the same reason.
+fn pure_functions(module: &Module) -> HashSet<Func> {
+    let mut pure: HashSet<Func> = (0..module.funcs.len())
+        .filter_map(|i| {
+            let func = &module.funcs[Func::from_usize(i)];
+            let eligible = !func.blocks.is_empty() && !func.returns_twice && !func.naked && func.alias_of.is_none() && func.coroutine.is_none();
+            eligible.then(|| Func::from_usize(i))
+        })
+        .collect();
+    loop {
+        let impure: Vec<Func> = pure
+            .iter()
+            .copied()
+            .filter(|&callee| {
+                let func = &module.funcs[callee];
+                func.blocks.iter().flat_map(|b| &b.insts).any(|&inst| !body_inst_pure(&func.insts[inst].kind, &pure))
+            })
+            .collect();
+        if impure.is_empty() {
+            return pure;
+        }
+        for callee in impure {
+            pure.remove(&callee);
+        }
+    }
+}
+
+fn body_inst_pure(kind: &InstKind, pure: &HashSet<Func>) -> bool {
+    match kind {
+        InstKind::Call { callee, .. } => pure.contains(callee),
+        // Division traps identically on identical arguments, so a
+        // callee containing it stays deterministic for CSE's purpose.
+        InstKind::Udiv(..) | InstKind::Sdiv(..) | InstKind::Urem(..) | InstKind::Srem(..) => true,
+        kind => {
+            kind.is_pure()
+                && !matches!(
+                    kind,
+                    InstKind::GetFramePointer | InstKind::ReadRegister { .. } | InstKind::SampleImage { .. } | InstKind::EhTypeId { .. }
+                )
+        }
+    }
 }
 
 #[cfg(test)]

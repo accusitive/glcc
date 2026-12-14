@@ -1,7 +1,7 @@
-use glcc_mir::{FcmpPred, Function, Inst, Ty, Value};
+use glcc_mir::{FcmpPred, Function, Inst};
 
 use crate::machine::{MInst, Operand, Reg, Width};
-use crate::sel::{FuncSel, result_vreg};
+use crate::sel::FuncSel;
 
 use super::helpers::{check_no_quad, float_width};
 use super::tables::{Op, op_id};
@@ -81,18 +81,4 @@ pub(super) fn fcmp_bool(sel: &mut FuncSel, mir: &Function, inst: Inst) -> crate:
         }
     }
     dst
-}
-
-pub(super) fn fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst) {
-    let dst = result_vreg(sel, mir, inst);
-    let b = fcmp_bool(sel, mir, inst);
-    sel.emit(MInst::new(
-        op_id(Op::MovRR),
-        Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(b))],
-    ));
-}
-
-pub(super) fn is_quad_ty(ty: &Ty) -> bool {
-    matches!(ty, Ty::Float(glcc_mir::FloatKind::F128))
 }

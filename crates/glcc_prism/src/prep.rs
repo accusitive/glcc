@@ -64,7 +64,7 @@ fn prepare_in_place(module: &mut Module) -> Result<(), String> {
         .add_func_pass(passes::ConstFold)
         .add_func_pass(passes::Sccp)
         .add_func_pass(passes::InstCombine)
-        .add_func_pass(passes::Cse)
+        .add_func_pass(passes::Cse::default())
         .add_func_pass(passes::SimplifyCfg)
         .add_func_pass(passes::DeadCodeElim);
     pm.run(module);

@@ -252,7 +252,11 @@ pub fn optimize_with(module: &mut Module, level: OptLevel, cfg: OptConfig) -> Ve
     // vectorizer's analysis cannot recognize, so running them
     // inside the rerun loop would block LoopVec from ever firing
     // on loops it did not reach in an earlier iteration.
-    let mut late = PassManager::new();
+    // Pure-call CSE runs here (module passes precede the function
+    // passes of this manager): LoopUnroll inside `function_pipeline`
+    // may have duplicated an identical call to a pure callee, and
+    // merging it now beats letting rotation clone it further.
+    let mut late = PassManager::new().add_module_pass(passes::PureCallCse);
     if level.rotates() {
         late = late.add_func_pass(passes::RotateLoops);
     }
@@ -326,7 +330,7 @@ fn function_pipeline(cfg: OptConfig, level: OptLevel) -> PassManager {
     }
     pm = pm
         .add_func_pass(passes::ConstMerge)
-        .add_func_pass(passes::Cse)
+        .add_func_pass(passes::Cse::default())
         .add_func_pass(passes::Licm)
         .add_func_pass(passes::SimplifyCfg)
         .add_func_pass(passes::DeadCodeElim);

@@ -1,9 +1,21 @@
 use glcc_mir::{Function, Inst, InstKind, Value};
 
-use crate::machine::{MInst, Operand, PReg, Reg, SymOperand, SymTarget, Width};
+use crate::machine::{MInst, MemOperand, Operand, PReg, Reg, SymOperand, SymTarget, Width};
 use crate::sel::{FuncSel, ValLoc, gep_layout, result_vreg};
 
 use super::tables::{Op, op_id};
+
+/// Frame-slot-relative memory operand shared by the float, vector,
+/// and select paths.
+pub(super) fn slot_mem(slot: u32, disp: i64) -> MemOperand {
+    MemOperand {
+        base: Some(Reg::FI(slot)),
+        index: None,
+        scale: 0,
+        disp,
+        sym: None,
+    }
+}
 
 pub(super) fn addr(sel: &mut FuncSel, mir: &Function, inst: Inst, target: SymTarget) {
     let dst = result_vreg(sel, mir, inst);

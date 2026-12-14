@@ -46,7 +46,6 @@ pub(crate) fn integrated_as_arch(target: Target, riscv_soft_float: bool) -> Opti
             Os::Xenon => glasm::Arch::Ppc64Xenon,
             _ => glasm::Arch::Ppc64,
         }),
-        _ => None,
     }
 }
 

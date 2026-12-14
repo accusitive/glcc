@@ -15,7 +15,6 @@ fn const_of(mir: &Function, v: Value) -> Option<i64> {
 }
 
 fn rr(sel: &mut FuncSel, mir: &Function, op: OpId, width: Width, dst: crate::machine::VReg, a: Value, b: Value) {
-    use crate::machine::OpId;
     let av = sel.value_vreg(mir, a);
     let bv = sel.value_vreg(mir, b);
     sel.emit(MInst::new(op, width, smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(av)), Operand::Reg(Reg::V(bv))]));

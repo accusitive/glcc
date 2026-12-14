@@ -8,9 +8,10 @@
 
 use glcc_mir::{Const, Def, FloatKind, Function, Inst, InstKind, PackedIntOp, PackedPackKind, PackedShufMode, Sse41Op, SsseaOp, Ty, Value};
 
-use crate::machine::{MInst, MemOperand, Operand, Reg, RegClass, VReg, Width};
+use crate::machine::{MInst, Operand, Reg, RegClass, VReg, Width};
 use crate::sel::{FuncSel, ValLoc, result_dest, single_value, store_result};
 
+use super::mem::slot_mem;
 use super::tables::{Op, op_id};
 
 /// Width carried by vector instructions: the 32-bit form adds no
@@ -106,16 +107,6 @@ fn emit_imm_op(sel: &mut FuncSel, op: Op, dst: VReg, src: VReg, imm: i64) {
         VW,
         smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(imm)],
     ));
-}
-
-fn slot_mem(slot: u32, disp: i64) -> MemOperand {
-    MemOperand {
-        base: Some(Reg::FI(slot)),
-        index: None,
-        scale: 0,
-        disp,
-        sym: None,
-    }
 }
 
 /// Copy a vector into a fresh 16-byte frame slot so individual lanes can

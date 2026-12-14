@@ -9,7 +9,7 @@ use super::asm::select_asm;
 use super::call::call;
 use super::cond::{emit_icmp, icc, select_cc};
 use super::float::{fabs, fcmp, fneg, load_float, store_float, uf_to_i, wide_float_binop, wide_float_conv, wide_float_fcmp, wide_float_unop, widen_sse};
-use super::mem::{addr, copy_bytes, gep, mem_intrinsic, memset_inline};
+use super::mem::{addr, copy_bytes, gep, mem_intrinsic, memset_inline, slot_mem};
 use super::regs;
 use super::tables::{Op, op_id};
 use super::vaarg::{va_arg, va_start};
@@ -1337,13 +1337,6 @@ fn select_via_bitcasts(sel: &mut FuncSel, mir: &Function, inst: Inst, then_val: 
     let else_vr = sel.value_vreg(mir, else_val);
     if is_wide_float(&mir.values[mir.insts[inst].result.expect("select has a result")].ty) {
         let cc = select_cc(sel, mir, cond);
-        let slot_mem = |slot: u32, disp: i64| crate::machine::MemOperand {
-            base: Some(Reg::FI(slot)),
-            index: None,
-            scale: 0,
-            disp,
-            sym: None,
-        };
         let then_slot = sel.slot(16, 16);
         sel.emit(MInst::new(
             op_id(Op::MovupsS),

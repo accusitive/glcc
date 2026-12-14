@@ -6,7 +6,7 @@
 use glcc_mir::{Def, Function, Inst, InstKind, Value};
 
 use crate::machine::{MInst, Operand, Reg, Width};
-use crate::sel::{FuncSel, const_int, scalar_bits_of};
+use crate::sel::FuncSel;
 
 use super::helpers::canonicalize;
 use super::tables::{Op, op_id};
@@ -180,30 +180,4 @@ pub(super) fn cond_branch(sel: &mut FuncSel, mir: &Function, cond: Value) -> (cr
         smallvec::smallvec![Operand::Reg(Reg::V(z)), Operand::Imm(0)],
     ));
     (a, z, PRED_NE)
-}
-
-/// Zero-extended 0/1 test helpers used by select lowering: returns a
-/// vreg holding the boolean value of `cond`.
-pub(super) fn bool_value(sel: &mut FuncSel, mir: &Function, cond: Value) -> crate::machine::VReg {
-    if sel.is_fused(cond)
-        && let Def::Inst(cmp_inst) = mir.values[cond].def
-    {
-        match mir.insts[cmp_inst].kind {
-            InstKind::Icmp { pred, .. } => return emit_icmp_bool(sel, mir, cmp_inst, pred),
-            InstKind::Fcmp { .. } => return super::float::fcmp_bool(sel, mir, cmp_inst),
-            _ => {}
-        }
-    }
-    canonicalize(sel, mir, cond, false)
-}
-
-/// Constant-zero comparison shortcut info: `narrow_bits` of a value
-/// compared against a constant (kept for parity with aarch64; the
-/// register forms handle all cases, so this only reports width).
-pub(super) fn const_bits(mir: &Function, v: Value) -> Option<i64> {
-    const_int(mir, v)
-}
-
-pub(super) fn value_bits(mir: &Function, v: Value) -> u32 {
-    scalar_bits_of(mir, v)
 }

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ir::{Block, Const, Def, InstData, Terminator, ValueData};
+use crate::ir::{Block, Const, Def, InstData, MemFlags, Terminator, ValueData};
 use crate::ty::{FloatKind, Signature};
 use crate::verify::verify_func;
 
@@ -42,7 +42,7 @@ fn returned(func: &Function) -> Value {
 }
 
 fn run(func: &mut Function) -> bool {
-    let changed = Cse.run(func);
+    let changed = Cse::default().run(func);
     let errors = verify_func(func);
     assert!(errors.is_empty(), "verifier: {errors:?}");
     changed
@@ -330,6 +330,116 @@ fn merges_duplicate_vector_and_mulh_expressions() {
         InstKind::Add(a, b) => assert_eq!(a, b),
         other => panic!("expected add, got {other:?}"),
     }
+}
+
+fn call_count(func: &Function) -> usize {
+    func.blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|&&inst| matches!(func.insts[inst].kind, InstKind::Call { .. }))
+        .count()
+}
+
+/// A one-argument callee whose body doubles its argument.
+fn doubling_callee() -> Function {
+    let sig = Signature::new(vec![Ty::int(32)], Ty::int(32));
+    let (mut func, entry) = Function::new("double", sig);
+    let x = param(&mut func, entry, Ty::int(32), 0);
+    let doubled = emit(&mut func, entry, InstKind::Add(x, x), Ty::int(32));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(doubled) });
+    func
+}
+
+/// A caller that calls `callee` twice with the same argument.
+fn twice_calling_caller(callee: Func, arg_ty: Ty, arg: impl Fn(&mut Function, Block) -> Value) -> (Function, Value) {
+    let sig = Signature::new(vec![arg_ty.clone()], Ty::int(32));
+    let (mut func, entry) = Function::new("caller", sig);
+    let a = arg(&mut func, entry);
+    let first = emit(&mut func, entry, InstKind::Call { callee, args: [a].into_iter().collect() }, Ty::int(32));
+    let second = emit(&mut func, entry, InstKind::Call { callee, args: [a].into_iter().collect() }, Ty::int(32));
+    let sum = emit(&mut func, entry, InstKind::Add(first, second), Ty::int(32));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(sum) });
+    (func, first)
+}
+
+#[test]
+fn pure_call_cse_merges_identical_calls_to_a_pure_callee() {
+    let mut module = Module::new();
+    let callee = module.push_func(doubling_callee());
+    let (caller, first) = twice_calling_caller(callee, Ty::int(32), |func, _entry| iconst(func, 32, 34));
+    let caller_id = module.push_func(caller);
+
+    // The plain function pass has no purity knowledge and must not merge.
+    assert!(!Cse::default().run(&mut module.funcs[caller_id]), "plain Cse never merges calls");
+
+    assert!(PureCallCse.run(&mut module));
+    let func = &module.funcs[caller_id];
+    let errors = verify_func(func);
+    assert!(errors.is_empty(), "verifier: {errors:?}");
+    assert_eq!(call_count(func), 1, "second identical call merged into the first");
+    let returned = returned(func);
+    let Some(inst) = def_inst(func, returned) else {
+        panic!("sum has no defining instruction");
+    };
+    match &func.insts[inst].kind {
+        InstKind::Add(a, b) => assert_eq!((a, b), (&first, &first)),
+        other => panic!("expected add, got {other:?}"),
+    }
+    assert!(!PureCallCse.run(&mut module), "second run is a no-op");
+}
+
+#[test]
+fn pure_call_cse_leaves_calls_to_a_storing_callee_alone() {
+    let sig = Signature::new(vec![Ty::ptr(Ty::int(32))], Ty::int(32));
+    let (mut impure, entry) = Function::new("store_and_return", sig);
+    let p = param(&mut impure, entry, Ty::ptr(Ty::int(32)), 0);
+    let one = iconst(&mut impure, 32, 1);
+    emit(
+        &mut impure,
+        entry,
+        InstKind::Store {
+            addr: p,
+            val: one,
+            flags: MemFlags::plain(),
+        },
+        Ty::Void,
+    );
+    impure.blocks[entry].term = Some(Terminator::Return { val: Some(one) });
+
+    let mut module = Module::new();
+    let callee = module.push_func(impure);
+    let (caller, _first) = twice_calling_caller(callee, Ty::ptr(Ty::int(32)), |func, entry| {
+        param(func, entry, Ty::ptr(Ty::int(32)), 0)
+    });
+    let caller_id = module.push_func(caller);
+
+    assert!(!pure_functions(&module).contains(&callee), "a storing callee is not pure");
+    assert!(!PureCallCse.run(&mut module), "impure calls never merge");
+    assert_eq!(call_count(&module.funcs[caller_id]), 2);
+}
+
+#[test]
+fn pure_functions_includes_a_self_recursive_pure_callee() {
+    let sig = Signature::new(vec![Ty::int(32)], Ty::int(32));
+    let (mut func, entry) = Function::new("selfish", sig);
+    let x = param(&mut func, entry, Ty::int(32), 0);
+    // The callee gets id 0 as the module's first function.
+    let doubled = emit(&mut func, entry, InstKind::Add(x, x), Ty::int(32));
+    let recursive = emit(
+        &mut func,
+        entry,
+        InstKind::Call {
+            callee: Func::from_usize(0),
+            args: [x].into_iter().collect(),
+        },
+        Ty::int(32),
+    );
+    let sum = emit(&mut func, entry, InstKind::Add(doubled, recursive), Ty::int(32));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(sum) });
+
+    let mut module = Module::new();
+    module.push_func(func);
+    assert!(pure_functions(&module).contains(&Func::from_usize(0)), "greatest fixpoint keeps the recursive callee pure");
 }
 
 fn def_inst(func: &Function, v: Value) -> Option<Inst> {

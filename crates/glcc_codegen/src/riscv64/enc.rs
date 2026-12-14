@@ -18,11 +18,9 @@ const OPC_OP32: u32 = 0x3b;
 const OPC_LOAD: u32 = 0x03;
 const OPC_STORE: u32 = 0x23;
 const OPC_BR: u32 = 0x63;
-const OPC_LUI: u32 = 0x37;
 const OPC_AUIPC: u32 = 0x17;
 const OPC_JAL: u32 = 0x6f;
 const OPC_JALR: u32 = 0x67;
-const OPC_SYSTEM: u32 = 0x73;
 const OPC_FP_LOAD: u32 = 0x07;
 const OPC_FP_STORE: u32 = 0x27;
 const OPC_FP_OP: u32 = 0x53;
@@ -459,7 +457,7 @@ pub fn encode(f: &MFunction, inst: &MInst, out: &mut EncOut) {
             out.block_refs.push((8, targets[0]));
         }
         Op::Bl => {
-            let Some(Operand::Sym(sym)) = inst.ops.iter().find_map(|o| match o { Operand::Sym(s) => Some(o), _ => None }) else { panic!("glcc native backend: call without a symbol operand") };
+            let Some(Operand::Sym(sym)) = inst.ops.iter().find_map(|o| match o { Operand::Sym(_) => Some(o), _ => None }) else { panic!("glcc native backend: call without a symbol operand") };
             word(out, enc_u(0, regs::RA as u32, OPC_AUIPC));
             word(out, enc_i(0, regs::RA as u32, 0, regs::RA as u32, OPC_JALR));
             out.relocs.push(RelocReq {
@@ -616,20 +614,6 @@ pub(super) fn br_funct3(pred: i64) -> (i64, bool) {
         cond::PRED_UGT => (6, true),
         cond::PRED_UGE => (7, false),
         _ => unreachable!("branch pred {pred}"),
-    }
-}
-
-/// Branch-predicate inversion at the funct3 level (for completeness;
-/// BrCond carries the full predicate instead).
-#[allow(dead_code)]
-pub(super) fn invert_funct3(f3: i64) -> i64 {
-    match f3 {
-        0 => 1,
-        1 => 0,
-        4 => 5,
-        5 => 4,
-        6 => 7,
-        _ => 6,
     }
 }
 

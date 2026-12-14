@@ -15,12 +15,12 @@
 //! barriers unless an extern's [`ExternEffect`](crate::ir::ExternEffect)
 //! promises it does not write program-visible memory.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::ir::{Block, Function, InstKind, Value};
 use crate::pass::FunctionPass;
 
-use super::{address_info, non_escaping_stack_slots, ranges_may_overlap};
+use super::{address_info, collapse_chains, non_escaping_stack_slots, ranges_may_overlap};
 
 /// Store-to-load forwarding and redundant load elimination.
 #[derive(Default)]
@@ -48,16 +48,29 @@ impl FunctionPass for LoadStoreForward {
             return false;
         }
         let non_escaping = non_escaping_stack_slots(func);
+        // Rewrites are collected and applied in one sweep at the end,
+        // as in CSE: per-load `replace_uses` rescans the whole arena
+        // (orphans included) for every forwarded load. Entry values
+        // can name a load this same pass replaces (a store of a
+        // forwarded load), so chains are collapsed before the sweep.
+        // Analysis during the scan reads arena kinds/types, which a
+        // deferred rewrite does not disturb; a use whose address was
+        // itself forwarded may simply forward one sweep later.
+        let mut redirect: HashMap<Value, Value> = HashMap::new();
         let mut changed = false;
         for index in 0..func.blocks.len() {
             let block = Block::from_usize(index);
-            changed |= forward_block(func, block, &non_escaping);
+            changed |= forward_block(func, block, &non_escaping, &mut redirect);
+        }
+        if !redirect.is_empty() {
+            collapse_chains(&mut redirect);
+            func.remap_operands(&redirect);
         }
         changed
     }
 }
 
-fn forward_block(func: &mut Function, block: Block, non_escaping: &HashSet<Value>) -> bool {
+fn forward_block(func: &mut Function, block: Block, non_escaping: &HashSet<Value>, redirect: &mut HashMap<Value, Value>) -> bool {
     let insts = std::mem::take(&mut func.blocks[block].insts);
     let mut entries: Vec<Entry> = Vec::new();
     let mut out = Vec::with_capacity(insts.len());
@@ -116,7 +129,7 @@ fn forward_block(func: &mut Function, block: Block, non_escaping: &HashSet<Value
             Action::Keep => out.push(inst),
             Action::Replace(value) => {
                 let result = func.insts[inst].result.expect("load result");
-                func.replace_uses(result, value);
+                redirect.insert(result, value);
                 changed = true;
             }
             Action::Barrier => {

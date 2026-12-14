@@ -13,11 +13,24 @@ pub struct DomInfo {
     /// Immediate dominator of every reachable block except the entry.
     pub idom: Vec<Option<Block>>,
     pub children: Vec<Vec<Block>>,
+    /// Dominance frontiers, one list per block. Empty unless built
+    /// with [`DomInfo::compute_with_frontiers`]: only Mem2Reg's phi
+    /// placement reads them, and the idom-climb construction costs
+    /// more than every other field combined on join-heavy CFGs.
     pub df: Vec<Vec<Block>>,
 }
 
 impl DomInfo {
     pub fn compute(func: &Function, reachable: &[bool]) -> DomInfo {
+        Self::compute_inner(func, reachable, false)
+    }
+
+    /// [`DomInfo::compute`] plus dominance frontiers in `df`.
+    pub fn compute_with_frontiers(func: &Function, reachable: &[bool]) -> DomInfo {
+        Self::compute_inner(func, reachable, true)
+    }
+
+    fn compute_inner(func: &Function, reachable: &[bool], want_df: bool) -> DomInfo {
         let count = func.blocks.len();
         let rpo = reverse_postorder(func, reachable);
         let mut rpo_index = vec![usize::MAX; count];
@@ -73,18 +86,20 @@ impl DomInfo {
         // predecessors but not the join itself; the dominator walk
         // visits exactly the x's between the two.
         let mut df = vec![Vec::new(); count];
-        for &join in &rpo {
-            if preds[join.index()].len() < 2 {
-                continue;
-            }
-            for &pred in &preds[join.index()] {
-                let mut runner = pred;
-                while Some(runner) != idom[join.index()] {
-                    df[runner.index()].push(join);
-                    if runner == func.entry {
-                        break;
+        if want_df {
+            for &join in &rpo {
+                if preds[join.index()].len() < 2 {
+                    continue;
+                }
+                for &pred in &preds[join.index()] {
+                    let mut runner = pred;
+                    while Some(runner) != idom[join.index()] {
+                        df[runner.index()].push(join);
+                        if runner == func.entry {
+                            break;
+                        }
+                        runner = idom[runner.index()].unwrap_or(func.entry);
                     }
-                    runner = idom[runner.index()].unwrap_or(func.entry);
                 }
             }
         }

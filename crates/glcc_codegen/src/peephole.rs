@@ -248,7 +248,7 @@ pub fn drop_dead_spill_stores(f: &mut MFunction) {
     }
     // Slot index space: dense positions of the slot ids present.
     let mut ids: Vec<u32> = Vec::new();
-    let mut index_of = |s: u32, ids: &mut Vec<u32>| -> usize {
+    let index_of = |s: u32, ids: &mut Vec<u32>| -> usize {
         match ids.iter().position(|&x| x == s) {
             Some(i) => i,
             None => {

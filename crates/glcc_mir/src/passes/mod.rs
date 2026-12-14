@@ -41,7 +41,7 @@ pub mod wide_int;
 pub use aggscalarize::ScalarizeAggregates;
 pub use constfold::ConstFold;
 pub use constmerge::ConstMerge;
-pub use cse::Cse;
+pub use cse::{Cse, PureCallCse};
 pub use dce::DeadCodeElim;
 pub use dom::{DomInfo, reverse_postorder};
 pub use dse::DeadStoreElim;
