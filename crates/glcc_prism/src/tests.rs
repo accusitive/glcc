@@ -89,7 +89,7 @@ struct FSOut fs_main(struct FSIn i) {
     assert!(text.contains("@fs_main"), "{text}");
     assert!(text.contains("sample"), "texture sample:\n{text}");
     assert!(text.contains("texture"), "texture binding:\n{text}");
-    assert!(text.contains("sampler"), "sampler binding:\n{text}");
+    assert!(text.contains("sampled"), "combined sampled-image binding:\n{text}");
 }
 
 #[test]

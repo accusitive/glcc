@@ -1,16 +1,31 @@
-# Prism shader examples: compile each C shader to shokado IR text
-# (.sll), the shokado bytecode image (.sbc), and a SPIR-V module
-# with `glcc -fprism --emit-shokado|--emit-sbc|--emit-spirv`. There
-# is no executable to run; `make show` prints the shokado IR.
-# Prefers the repo's build tree; falls back to an installed glcc.
+# Prism shader examples. Each shader compiles with
+# `glcc -fprism` to shokado IR text (.sll), the shokado bytecode
+# image (.sbc), and a SPIR-V module (.spv). Each scene also builds
+# a runnable executable (build/<scene>, from glhost.c + the vendored
+# shokado library) that renders the scene offscreen with OpenGL
+# and writes build/<scene>.ppm plus an ASCII preview:
+#
+#   make        # shaders + executables
+#   make run    # also run every executable
+#   make show   # print the shokado IR
+#
+# Headless GL needs EGL surfaceless (or a display); under WSL2 use
+# LIBGL_ALWAYS_SOFTWARE=1 make run.
 GLCC ?= $(firstword $(wildcard ../../target/debug/glcc) glcc)
+CC ?= cc
 
-SHADERS := vs frag rings tri_vs tri_fs lit_vs lit_fs sky_fs checker_fs wave_vs wave_fs toon_vs toon_fs
+SHADERS := vs vs_fs frag rings tri_vs tri_fs lit_vs lit_fs sky_fs checker_fs wave_vs wave_fs toon_vs toon_fs fullscreen_vs
+SCENES := vs frag rings tri lit sky checker wave toon
+
 SLL := $(SHADERS:%=build/%.sll)
 SBC := $(SHADERS:%=build/%.sbc)
 SPV := $(SHADERS:%=build/%.spv)
+EXES := $(SCENES:%=build/%)
 
-all: $(SLL) $(SBC) $(SPV)
+SKD_SRC := $(wildcard ../../vendor/shokado/src/lib/shokado/*.c)
+SKD_OBJ := $(patsubst ../../vendor/shokado/src/lib/shokado/%.c,build/obj/%.o,$(SKD_SRC))
+
+all: $(SLL) $(SBC) $(SPV) $(EXES)
 
 build/%.sll: %.c
 	mkdir -p $(dir $@)
@@ -24,6 +39,23 @@ build/%.spv: %.c
 	mkdir -p $(dir $@)
 	$(GLCC) -fprism -O1 --emit-spirv $< -o $@
 
+build/libshokado.a: $(SKD_OBJ)
+	ar rcs $@ $^
+
+build/obj/%.o: ../../vendor/shokado/src/lib/shokado/%.c
+	mkdir -p $(dir $@)
+	$(CC) -O2 -std=c11 -I../../vendor/shokado/src/lib/shokado -c $< -o $@
+
+build/%.host.o: glhost.c
+	mkdir -p $(dir $@)
+	$(CC) -O1 -DSCENE_NAME="\"$*\"" -I../../vendor/shokado/src/lib/shokado -c $< -o $@
+
+build/%: build/%.host.o build/libshokado.a
+	$(CC) $< build/libshokado.a -o $@ -lEGL -lGL -lm
+
+run: all
+	@for exe in $(EXES); do echo "== $$exe =="; ./$$exe || exit 1; done
+
 show: $(SLL)
 	@for f in $(SLL); do echo "== $$f =="; cat "$$f"; echo; done
 
@@ -36,4 +68,4 @@ check: $(SPV)
 clean:
 	rm -rf build
 
-.PHONY: all show check clean
+.PHONY: all run show check clean

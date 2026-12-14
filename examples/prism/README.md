@@ -25,3 +25,17 @@ installed.
 `make` builds the shokado IR, bytecode, and SPIR-V artifacts,
 `make show` prints the IR, `make check` validates the SPIR-V when
 `spirv-val` is available, and `make clean` removes `build/`.
+
+The shader pairs above also build as **runnable executables**
+(`build/vs`, `build/frag`, `build/rings`, `build/tri`, `build/lit`,
+`build/sky`, `build/checker`, `build/wave`, `build/toon`, from
+`glhost.c`): each loads its `.sbc` modules, generates GL-flavored
+SPIR-V in-process via the vendored shokado library, renders
+offscreen with OpenGL (`ARB_gl_spirv`), and writes
+`build/<scene>.ppm` plus an ASCII preview. `make run` builds and
+runs them all. Requirements: EGL + a GL 4.5 driver with
+`GL_ARB_gl_spirv` (Mesa llvmpipe works, surfaceless); under WSL2
+use `LIBGL_ALWAYS_SOFTWARE=1 make run`. Geometry, uniform values,
+and procedural textures live in `glhost.c`'s scene table; note
+prism's `mul4x4` computes `dot(column_i, v)` per component, so the
+host uploads matrices transposed to compensate.

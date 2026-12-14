@@ -92,7 +92,7 @@ pub struct Lowerer<'a> {
     visited: HashSet<Block>,
     orig_entry: Block,
     uniform_skds: Vec<(u32, Type)>,
-    sampler_skds: Vec<(u32, u32, Type)>,
+    sampler_skds: Vec<(u32, Type)>,
     loops: Vec<LoopCtx>,
 }
 
@@ -161,22 +161,18 @@ impl<'a> Lowerer<'a> {
                 .global_bind(&uniform.name, ty, &Binding::kind("constant", number))?;
             self.uniform_skds.push((id, ty));
         }
+        // One combined sampled-image global per sampler2D: shokado's
+        // GL generators reject separate texture+sampler pairs, and
+        // Vulkan accepts the combined form as one descriptor.
         let texel = self.skd.scalar("float", 32)?;
-        let texture_ty = self.skd.image(texel, 2, "texture")?;
         let sampled_ty = self.skd.image(texel, 2, "sampled")?;
         for (i, sampler) in self.interface.samplers.iter().enumerate() {
-            let tex = self.skd.global_bind(
-                &format!("{}.texture", sampler.name),
-                texture_ty,
+            let id = self.skd.global_bind(
+                &sampler.name,
+                sampled_ty,
                 &Binding::kind("texture", i as u32),
             )?;
-            let sampler_ty = self.skd.sampler();
-            let samp = self.skd.global_bind(
-                &format!("{}.sampler", sampler.name),
-                sampler_ty,
-                &Binding::kind("sampler", i as u32),
-            )?;
-            self.sampler_skds.push((tex, samp, sampled_ty));
+            self.sampler_skds.push((id, sampled_ty));
         }
         Ok(())
     }
@@ -1585,13 +1581,8 @@ impl<'a> Lowerer<'a> {
 
     fn lower_sample(&mut self, image: Value, coord: Value, env: &mut Env) -> Result<Operand, String> {
         let sampler = self.sampler_of(image, env)?;
-        let (tex_id, samp_id, sampled_ty) = self.sampler_skds[sampler as usize];
-        let f32_e = self.skd.scalar("float", 32)?;
-        let tex_ty = self.skd.image(f32_e, 2, "texture")?;
-        let tex = self.skd.build("global", tex_ty, &[Operand::literal(tex_id)])?;
-        let sampler_ty = self.skd.sampler();
-        let samp = self.skd.build("global", sampler_ty, &[Operand::literal(samp_id)])?;
-        let sampled = self.skd.build("sampled", sampled_ty, &[tex, samp])?;
+        let (tex_id, sampled_ty) = self.sampler_skds[sampler as usize];
+        let sampled = self.skd.build("global", sampled_ty, &[Operand::literal(tex_id)])?;
         let coord_op = self.operand_of(coord, env)?;
         let f32_ty = self.skd.scalar("float", 32)?;
         let vec4 = self.skd.vector(f32_ty, 4)?;
