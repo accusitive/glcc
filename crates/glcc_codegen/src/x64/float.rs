@@ -293,21 +293,55 @@ pub(super) fn wide_float_binop(sel: &mut FuncSel, mir: &Function, inst: Inst) ->
     true
 }
 
+/// Split a 128-bit integer vreg into its register halves through a
+/// spill slot: the `__glccrt_*_from_*128` wrappers take `(out, lo, hi)`.
+fn call_from_i128(sel: &mut FuncSel, name: &'static str, dst: VReg, src: VReg) {
+    let slot = spill_wide(sel, src);
+    let lo = sel.alloc_vreg();
+    sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(lo)), Operand::Mem(slot_mem(slot))]));
+    let hi = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        op_id(Op::Load),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(hi)), Operand::Mem(MemOperand { disp: 8, ..slot_mem(slot) })],
+    ));
+    let out = sel.slot(16, 16);
+    let out_addr = slot_addr(sel, out);
+    let g = sel.isa.abi().arg_regs();
+    call_helper(sel, name, None, &[(out_addr, g[0]), (lo, g[1]), (hi, g[2])]);
+    load_wide(sel, dst, out);
+}
+
 /// `Sqrt`/`Ceil`/`Floor` on F80: the x87 helpers cover all three. F128
-/// has no libcall in the vendored subset yet.
+/// rides libm's `*f128` entries (correctly rounded/`sqrt`, exact
+/// `ceil`/`floor`; the Linux link always carries `-lm`), in the same
+/// one-XMM-in/out shape as the quad arithmetic. Windows has no
+/// `*f128` CRT entries, so the panic stays there.
 pub(super) fn wide_float_unop(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     let src_v = single_value(mir, inst);
     let dst = result_vreg(sel, mir, inst);
     let src = sel.value_vreg(mir, src_v);
+    if !is_f80(mir, src_v) {
+        if sel.isa.coff() {
+            panic!("glcc native backend: f128 sqrt/ceil/floor has no runtime helper yet");
+        }
+        let name = match &mir.insts[inst].kind {
+            InstKind::Sqrt(_) => "sqrtf128",
+            InstKind::Ceil(_) => "ceilf128",
+            InstKind::Floor(_) => "floorf128",
+            _ => unreachable!(),
+        };
+        let vargs = sel.isa.abi().vec_arg_regs();
+        let vret = sel.isa.abi().vec_ret_reg();
+        call_helper(sel, name, Some((dst, vret)), &[(src, vargs[0])]);
+        return true;
+    }
     let name = match &mir.insts[inst].kind {
         InstKind::Sqrt(_) => "__glccrt_f80_sqrt",
         InstKind::Ceil(_) => "__glccrt_f80_ceil",
         InstKind::Floor(_) => "__glccrt_f80_floor",
         _ => unreachable!(),
     };
-    if !is_f80(mir, src_v) {
-        panic!("glcc native backend: f128 sqrt/ceil/floor has no runtime helper yet");
-    }
     call_f80_out(sel, name, dst, &[src]);
     true
 }
@@ -425,8 +459,10 @@ fn f128_fcmp(sel: &mut FuncSel, pred: glcc_mir::FcmpPred, av: VReg, bv: VReg, ds
 /// Integer/float conversion involving a wide float. F80 rides the
 /// pointer-taking `__glccrt_f80_*` helpers; F128 rides the vendored
 /// compiler-rt entries, which pass and return their value in one XMM
-/// register exactly like the arithmetic helpers. F80<->F128 and 128-bit
-/// integer conversions have no helper wired up yet.
+/// register exactly like the arithmetic helpers. The 128-bit-integer
+/// and F80<->F128 conversions ride the out-pointer wrappers in
+/// `rt/glccrt.c` (single compiler-rt rounding each); those wrappers
+/// are ELF-only, so COFF keeps the panic.
 pub(super) fn wide_float_conv(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     use glcc_mir::FloatKind;
     let kind = &mir.insts[inst].kind;
@@ -441,7 +477,17 @@ pub(super) fn wide_float_conv(sel: &mut FuncSel, mir: &Function, inst: Inst) -> 
             let unsigned = matches!(kind, InstKind::UItoF(_));
             let bits = crate::sel::scalar_bits_of(mir, src_v);
             if bits > 64 {
-                panic!("glcc native backend: 128-bit integer to a wide float is not supported yet");
+                if sel.isa.coff() {
+                    panic!("glcc native backend: 128-bit integer to a wide float is not supported yet");
+                }
+                let name = match (&dst_ty, unsigned) {
+                    (glcc_mir::Ty::Float(FloatKind::F80), false) => "__glccrt_f80_from_i128",
+                    (glcc_mir::Ty::Float(FloatKind::F80), true) => "__glccrt_f80_from_u128",
+                    (_, false) => "__glccrt_f128_from_i128",
+                    (_, true) => "__glccrt_f128_from_u128",
+                };
+                call_from_i128(sel, name, dst, src);
+                return true;
             }
             if dst_ty == glcc_mir::Ty::Float(FloatKind::F80) {
                 let name = match (bits <= 32, unsigned) {
@@ -471,7 +517,17 @@ pub(super) fn wide_float_conv(sel: &mut FuncSel, mir: &Function, inst: Inst) -> 
             let unsigned = matches!(kind, InstKind::UFtoI(_));
             let bits = crate::sel::scalar_bits_of(mir, res);
             if bits > 64 {
-                panic!("glcc native backend: wide float to a 128-bit integer is not supported yet");
+                if sel.isa.coff() {
+                    panic!("glcc native backend: wide float to a 128-bit integer is not supported yet");
+                }
+                let name = match (src_ty == glcc_mir::Ty::Float(FloatKind::F80), unsigned) {
+                    (true, false) => "__glccrt_f80_to_i128",
+                    (true, true) => "__glccrt_f80_to_u128",
+                    (false, false) => "__glccrt_f128_to_i128",
+                    (false, true) => "__glccrt_f128_to_u128",
+                };
+                call_f80_out(sel, name, dst, &[src]);
+                return true;
             }
             let ret = sel.isa.abi().ret_reg();
             if src_ty == glcc_mir::Ty::Float(FloatKind::F80) {
@@ -527,7 +583,11 @@ pub(super) fn wide_float_conv(sel: &mut FuncSel, mir: &Function, inst: Inst) -> 
                     call_helper(sel, name, Some((dst, vret)), &[(src, varg[0])]);
                 }
                 (FloatKind::F80, FloatKind::F128) | (FloatKind::F128, FloatKind::F80) => {
-                    panic!("glcc native backend: conversion between f80 and f128 is not supported yet")
+                    if sel.isa.coff() {
+                        panic!("glcc native backend: conversion between f80 and f128 is not supported yet");
+                    }
+                    let name = if from == FloatKind::F80 { "__glccrt_f80_to_f128" } else { "__glccrt_f128_to_f80" };
+                    call_f80_out(sel, name, dst, &[src]);
                 }
                 _ => unreachable!("f32/f64 conversions keep the SSE path"),
             }

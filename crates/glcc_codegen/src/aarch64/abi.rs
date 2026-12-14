@@ -20,6 +20,10 @@ impl AbiImpl for Aapcs64 {
         match ty {
             Ty::Void => RetLoc::Void,
             Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => RetLoc::Reg(PReg::gpr(0)),
+            // A 128-bit integer returns in the x0:x1 pair.
+            Ty::Int { bits } if *bits <= 128 => RetLoc::Regs([PReg::gpr(0), PReg::gpr(1), PReg::gpr(0), PReg::gpr(0), PReg::gpr(0), PReg::gpr(0), PReg::gpr(0), PReg::gpr(0)], 2),
+            Ty::WideInt { .. } if ty.size_bytes() <= 16 => RetLoc::Regs([PReg::gpr(0), PReg::gpr(1), PReg::gpr(0), PReg::gpr(0), PReg::gpr(0), PReg::gpr(0), PReg::gpr(0), PReg::gpr(0)], 2),
+            Ty::WideInt { .. } => RetLoc::Memory,
             Ty::Bool => RetLoc::Reg(PReg::gpr(0)),
             // F128 returns in v0 per AAPCS64.
             Ty::Float(_) => RetLoc::Reg(PReg::vec(0)),
@@ -47,6 +51,38 @@ impl AbiImpl for Aapcs64 {
     fn param_loc(&self, gp_used: usize, fp_used: usize, ty: &Ty) -> ParamLoc {
         match ty {
             Ty::Int { bits } | Ty::Ptr { bits, .. } if *bits <= 64 => {
+                if gp_used < regs::ARG_REGS.len() {
+                    ParamLoc::Reg(regs::ARG_REGS[gp_used])
+                } else {
+                    ParamLoc::Stack
+                }
+            }
+            // A 128-bit integer crosses in an even GP register pair
+            // (AAPCS64 16-byte alignment), like a 16-byte composite.
+            Ty::Int { bits } if *bits <= 128 => {
+                let start = gp_used.next_multiple_of(2);
+                if start + 2 > regs::ARG_REGS.len() {
+                    ParamLoc::Stack
+                } else {
+                    let mut pregs = [regs::ARG_REGS[0]; 8];
+                    pregs[..2].copy_from_slice(&regs::ARG_REGS[start..start + 2]);
+                    ParamLoc::Regs(pregs, 2)
+                }
+            }
+            Ty::WideInt { .. } if ty.size_bytes() <= 16 => {
+                let chunks = ty.size_bytes().div_ceil(8) as usize;
+                let start = if chunks > 1 { gp_used.next_multiple_of(2) } else { gp_used };
+                if start + chunks > regs::ARG_REGS.len() {
+                    ParamLoc::Stack
+                } else {
+                    let mut pregs = [regs::ARG_REGS[0]; 8];
+                    pregs[..chunks].copy_from_slice(&regs::ARG_REGS[start..(chunks + start)]);
+                    ParamLoc::Regs(pregs, chunks as u8)
+                }
+            }
+            // Wider wide integers cross by reference like large
+            // composites: one GP slot holds the caller's copy pointer.
+            Ty::WideInt { .. } => {
                 if gp_used < regs::ARG_REGS.len() {
                     ParamLoc::Reg(regs::ARG_REGS[gp_used])
                 } else {

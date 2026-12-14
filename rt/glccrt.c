@@ -543,6 +543,40 @@
   "	.zero	8"
   );
 
+  /* Wide conversions the vendored soft-float entries cannot be called
+     for directly from the native backend: __glcc_extendxftf2 and
+     __glcc_fixxfti take the long double by value on the stack (SysV),
+     and __glcc_trunctfxf2/__glcc_floattixf return it in st(0), which
+     the machine-code backend has no register for. These wrappers keep
+     the out-pointer convention of the x87 helpers above; the compiler
+     emits exactly the calls to the vendored entries (resolved inside
+     the combined glccrt.o), so every conversion is the single,
+     correctly-rounded compiler-rt operation. */
+  extern __float128 __glcc_extendxftf2(long double);
+  extern long double __glcc_trunctfxf2(__float128);
+  extern long double __glcc_floattixf(__int128);
+  extern long double __glcc_floatuntixf(unsigned __int128);
+  extern __int128 __glcc_fixxfti(long double);
+  extern unsigned __int128 __glcc_fixunsxfti(long double);
+
+  void __glccrt_f80_to_f128(void *out, const void *in) {
+    *(__float128 *)out = __glcc_extendxftf2(*(const long double *)in);
+  }
+  void __glccrt_f128_to_f80(void *out, const void *in) {
+    *(long double *)out = __glcc_trunctfxf2(*(const __float128 *)in);
+  }
+  void __glccrt_f80_from_i128(void *out, __int128 v) {
+    *(long double *)out = __glcc_floattixf(v);
+  }
+  void __glccrt_f80_from_u128(void *out, unsigned __int128 v) {
+    *(long double *)out = __glcc_floatuntixf(v);
+  }
+  void __glccrt_f80_to_i128(void *out, const void *in) {
+    *(__int128 *)out = __glcc_fixxfti(*(const long double *)in);
+  }
+  void __glccrt_f80_to_u128(void *out, const void *in) {
+    *(unsigned __int128 *)out = __glcc_fixunsxfti(*(const long double *)in);
+  }
 
 #elif defined(__x86_64__)
 
@@ -841,6 +875,107 @@
    other blocks (and the Win64 C setjmp) already leave `.text`. */
 #if defined(__x86_64__) && !defined(_WIN32)
 __asm__(".text");
+#endif
+
+/* __int128 <-> __float128 conversions, behind the out-pointer
+   convention of the x87 helpers: the 128-bit integer crosses in a
+   register pair, the quad crosses as its 16-byte bit image through
+   a pointer. Implemented on unsigned __int128 bit operations only
+   (no __float128 type: clang exposes neither spelling on every
+   target), with compiler-rt's saturation rules for out-of-range
+   float-to-int results. Windows runtimes are compiled by glcc
+   itself and keep the soft-float subset instead, so these stay
+   ELF-only. Conversions are exact: one round-to-nearest-even from
+   the integer, truncation toward zero with saturation back. */
+#if !defined(_WIN32)
+static void __glcc_u128_to_f128(unsigned __int128 v, int neg, unsigned long long *lo,
+                                unsigned long long *hi) {
+  if (v == 0) {
+    *lo = 0;
+    *hi = neg ? (1ULL << 63) : 0ULL;
+    return;
+  }
+  unsigned long long h = (unsigned long long)(v >> 64);
+  int p = h ? 64 + (63 - __builtin_clzll(h))
+            : (63 - __builtin_clzll((unsigned long long)v));
+  int exp = p + 16383;
+  unsigned __int128 mant;
+  if (p <= 112) {
+    mant = v << (112 - p);
+  } else {
+    int sh = p - 112;
+    mant = v >> sh;
+    unsigned __int128 round_bit = (v >> (sh - 1)) & 1;
+    unsigned __int128 sticky = 0;
+    if (sh > 1)
+      sticky = (v & (((unsigned __int128)1 << (sh - 1)) - 1)) != 0;
+    if (round_bit && (sticky || (mant & 1))) {
+      mant += 1;
+      if (mant >> 113) {
+        mant >>= 1;
+        exp += 1;
+      }
+    }
+  }
+  *lo = (unsigned long long)mant;
+  *hi = ((unsigned long long)exp << 48) | (unsigned long long)(mant >> 64) |
+        (neg ? (1ULL << 63) : 0ULL);
+}
+
+static unsigned __int128 __glcc_f128_to_u128_mag(unsigned long long lo,
+                                                 unsigned long long hi, int *neg) {
+  *neg = (hi >> 63) != 0;
+  int e = (int)((hi >> 48) & 0x7fff) - 16383;
+  if (e < 0)
+    return 0;
+  if (e >= 128)
+    return ~(unsigned __int128)0;
+  unsigned __int128 sig =
+      (((unsigned __int128)(hi & 0xffffffffffffULL)) << 64) | lo;
+  sig |= (unsigned __int128)1 << 112;
+  if (e < 112)
+    return sig >> (112 - e);
+  return sig << (e - 112);
+}
+
+static void __glcc_store_f128(void *out, unsigned long long lo, unsigned long long hi) {
+  *(unsigned __int128 *)out = ((unsigned __int128)hi << 64) | lo;
+}
+
+void __glccrt_f128_from_i128(void *out, __int128 v) {
+  unsigned long long lo, hi;
+  unsigned __int128 mag = v < 0 ? -(unsigned __int128)v : (unsigned __int128)v;
+  __glcc_u128_to_f128(mag, v < 0, &lo, &hi);
+  __glcc_store_f128(out, lo, hi);
+}
+void __glccrt_f128_from_u128(void *out, unsigned __int128 v) {
+  unsigned long long lo, hi;
+  __glcc_u128_to_f128(v, 0, &lo, &hi);
+  __glcc_store_f128(out, lo, hi);
+}
+void __glccrt_f128_to_i128(void *out, const void *in) {
+  unsigned __int128 bits = *(const unsigned __int128 *)in;
+  unsigned long long lo = (unsigned long long)bits;
+  unsigned long long hi = (unsigned long long)(bits >> 64);
+  int neg;
+  unsigned __int128 mag = __glcc_f128_to_u128_mag(lo, hi, &neg);
+  __int128 r;
+  if (neg)
+    r = mag >= ((unsigned __int128)1 << 127) ? (__int128)(((unsigned __int128)1 << 127))
+                                             : -(__int128)mag;
+  else
+    r = mag > (((unsigned __int128)1 << 127) - 1) ? (__int128)(((unsigned __int128)1 << 127) - 1)
+                                                  : (__int128)mag;
+  *(__int128 *)out = r;
+}
+void __glccrt_f128_to_u128(void *out, const void *in) {
+  unsigned __int128 bits = *(const unsigned __int128 *)in;
+  unsigned long long lo = (unsigned long long)bits;
+  unsigned long long hi = (unsigned long long)(bits >> 64);
+  int neg;
+  unsigned __int128 mag = __glcc_f128_to_u128_mag(lo, hi, &neg);
+  *(unsigned __int128 *)out = neg ? 0 : mag;
+}
 #endif
 
 /* `_Float16` helpers. The MIR legalization pass rewrites every half

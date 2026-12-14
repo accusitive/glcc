@@ -39,23 +39,43 @@ impl AbiImpl for SysV {
                 let Some(pieces) = struct_pieces(ty) else {
                     return RetLoc::Memory;
                 };
-                let all_int = pieces.iter().all(|(c, _)| *c == RegClass::Gpr);
-                let all_vec = pieces.iter().all(|(c, _)| *c == RegClass::Vec);
+                // A lone quad crosses whole in one XMM register like
+                // a vector (the eightbyte-piece marshaling below
+                // would carry only its low half).
+                if pieces.as_slice() == [(RegClass::Vec, 16)] {
+                    return RetLoc::Reg(PReg::vec(0));
+                }
+                // SysV returns each eightbyte in its own class's next
+                // return register: INTEGER pieces in rax then rdx,
+                // SSE pieces in xmm0 then xmm1, independently — a
+                // mixed aggregate is rax+xmm0, not memory.
                 let mut pregs = [PReg::gpr(regs::RAX); 8];
-                if all_vec {
-                    pregs[0] = PReg::vec(0);
-                    pregs[1] = PReg::vec(1);
-                } else if !all_int {
-                    // Mixed rax/xmm0 returns: rare; defer until needed.
-                    return RetLoc::Memory;
-                } else if pieces.len() > 1 {
-                    // SysV integer pieces: rax then rdx.
-                    pregs[1] = PReg::gpr(regs::RDX);
+                let (mut g, mut v) = (0usize, 0usize);
+                for (i, (class, _)) in pieces.iter().enumerate() {
+                    pregs[i] = if *class == RegClass::Gpr {
+                        let p = [regs::RAX, regs::RDX][g];
+                        g += 1;
+                        PReg::gpr(p)
+                    } else {
+                        let p = PReg::vec(v as u8);
+                        v += 1;
+                        p
+                    };
                 }
                 RetLoc::Regs(pregs, pieces.len() as u8)
             }
             Ty::Struct { .. } | Ty::Array { .. } => RetLoc::Memory,
             // A 16-byte integer is two INTEGER eightbytes: rax then rdx.
+            Ty::Int { bits } if *bits <= 128 => RetLoc::Regs([
+                PReg::gpr(regs::RAX),
+                PReg::gpr(regs::RDX),
+                PReg::gpr(regs::RAX),
+                PReg::gpr(regs::RAX),
+                PReg::gpr(regs::RAX),
+                PReg::gpr(regs::RAX),
+                PReg::gpr(regs::RAX),
+                PReg::gpr(regs::RAX),
+            ], 2),
             Ty::WideInt { .. } if ty.size_bytes() <= 16 => RetLoc::Regs(
                 [
                     PReg::gpr(regs::RAX),
@@ -69,6 +89,8 @@ impl AbiImpl for SysV {
                 ],
                 2,
             ),
+            // Wider wide integers return through the sret pointer.
+            Ty::WideInt { .. } => RetLoc::Memory,
             _ => panic!("glcc native backend: return type {ty:?} not yet supported"),
         }
     }
@@ -126,6 +148,13 @@ impl AbiImpl for SysV {
                 let Some(pieces) = struct_pieces(ty) else {
                     return ParamLoc::Stack;
                 };
+                if pieces.as_slice() == [(RegClass::Vec, 16)] {
+                    return if fp_used < regs::VEC_ARG_REGS.len() {
+                        ParamLoc::Reg(regs::VEC_ARG_REGS[fp_used])
+                    } else {
+                        ParamLoc::Stack
+                    };
+                }
                 let gp_need = pieces.iter().filter(|(c, _)| *c == RegClass::Gpr).count();
                 let fp_need = pieces.len() - gp_need;
                 if gp_used + gp_need > regs::ARG_REGS.len() || fp_used + fp_need > regs::VEC_ARG_REGS.len() {
@@ -148,6 +177,27 @@ impl AbiImpl for SysV {
             }
             // A 16-byte integer is two INTEGER eightbytes in successive
             // registers, and goes wholly on the stack when they run out.
+            Ty::Int { bits } if *bits <= 128 => {
+                let pieces = ty.size_bytes().div_ceil(8) as usize;
+                if gp_used + pieces > regs::ARG_REGS.len() {
+                    // Register pairs run out: wholly on the stack,
+                    // like a wide integer.
+                    return ParamLoc::Stack;
+                }
+                ParamLoc::Regs(
+                    [
+                        regs::ARG_REGS[gp_used],
+                        regs::ARG_REGS[gp_used + 1],
+                        regs::ARG_REGS[0],
+                        regs::ARG_REGS[0],
+                        regs::ARG_REGS[0],
+                        regs::ARG_REGS[0],
+                        regs::ARG_REGS[0],
+                        regs::ARG_REGS[0],
+                    ],
+                    pieces as u8,
+                )
+            }
             Ty::WideInt { .. } if ty.size_bytes() <= 16 => {
                 let pieces = ty.size_bytes().div_ceil(8) as usize;
                 if gp_used + pieces > regs::ARG_REGS.len() {
@@ -168,7 +218,7 @@ impl AbiImpl for SysV {
                 )
             }
             // Larger aggregates travel on the stack, never split.
-            Ty::Struct { .. } => ParamLoc::Stack,
+            Ty::Struct { .. } | Ty::WideInt { .. } => ParamLoc::Stack,
             _ => panic!("glcc native backend: parameter type {ty:?} not yet supported"),
         }
     }
@@ -241,6 +291,7 @@ impl AbiImpl for Win64 {
             // Win64 has no multi-register SSE/integer pair rule for
             // integers: a 16-byte integer returns in rax:rdx, like a
             // 16-byte struct.
+            Ty::Int { bits } if *bits <= 128 => RetLoc::Regs([PReg::gpr(regs::RAX), PReg::gpr(regs::RDX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX), PReg::gpr(regs::RAX)], 2),
             Ty::WideInt { .. } if ty.size_bytes() <= 8 => RetLoc::Regs([PReg::gpr(regs::RAX); 8], 1),
             Ty::WideInt { .. } if ty.size_bytes() <= 16 => RetLoc::Regs(
                 [
@@ -255,6 +306,7 @@ impl AbiImpl for Win64 {
                 ],
                 2,
             ),
+            Ty::WideInt { .. } => RetLoc::Memory,
             _ => panic!("glcc native backend: return type {ty:?} not yet supported"),
         }
     }
@@ -284,7 +336,8 @@ impl AbiImpl for Win64 {
             // A 16-byte integer follows the same rule: one argument slot
             // holds the address of the caller's copy.
             Ty::WideInt { .. } if ty.size_bytes() <= 8 => ParamLoc::Regs([regs::WIN64_ARG_REGS[position]; 8], 1),
-            Ty::WideInt { .. } if ty.size_bytes() <= 16 => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
+            Ty::WideInt { .. } => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
+            Ty::Int { bits } if *bits <= 128 => ParamLoc::Reg(regs::WIN64_ARG_REGS[position]),
             _ => panic!("glcc native backend: parameter type {ty:?} not yet supported"),
         }
     }
@@ -334,6 +387,7 @@ impl AbiImpl for Win64 {
             Ty::Vector { .. } => true,
             Ty::Struct { .. } if struct_is_vector(ty) => true,
             Ty::Struct { .. } | Ty::WideInt { .. } => ty.size_bytes() > 8,
+            Ty::Int { bits } => *bits > 64,
             _ => false,
         }
     }
@@ -543,39 +597,70 @@ fn struct_is_vector(ty: &Ty) -> bool {
 /// INTEGER (integer wins ties). `None` when the layout is not
 /// representable.
 pub(crate) fn struct_pieces(ty: &Ty) -> Option<Vec<(crate::machine::RegClass, u64)>> {
-    // Arrays classify exactly like structs whose fields are the
-    // elements laid out back to back (a returned union the frontend
-    // lowered to its array member).
-    let synthesized: Vec<Ty>;
-    let synthesized_offsets: Vec<u64>;
-    let (fields, offsets): (&[Ty], &[u64]) = match ty {
-        Ty::Struct { fields, offsets, .. } => (fields, offsets),
-        Ty::Array { elem, len } => {
-            if *len > 64 {
-                return None;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Leaf {
+        Int,
+        Sse,
+        Quad,
+        Memory,
+    }
+    fn leaves(ty: &Ty, base: u64, out: &mut Vec<(u64, u64, Leaf)>) {
+        match ty {
+            Ty::Bool | Ty::Int { .. } | Ty::WideInt { .. } | Ty::Ptr { .. } => out.push((base, ty.size_bytes(), Leaf::Int)),
+            Ty::Float(glcc_mir::FloatKind::F32) | Ty::Float(glcc_mir::FloatKind::F64) => out.push((base, ty.size_bytes(), Leaf::Sse)),
+            Ty::Float(glcc_mir::FloatKind::F128) => out.push((base, 16, Leaf::Quad)),
+            Ty::Float(glcc_mir::FloatKind::F80) | Ty::Void | Ty::BuiltinVaList { .. } => out.push((base, 1, Leaf::Memory)),
+            Ty::Float(_) => out.push((base, ty.size_bytes(), Leaf::Int)),
+            Ty::Vector { elem, .. } => out.push((base, ty.size_bytes(), if matches!(**elem, Ty::Float(_)) { Leaf::Sse } else { Leaf::Int })),
+            Ty::Array { elem, len } => {
+                let stride = elem.size_bytes();
+                for i in 0..*len {
+                    leaves(elem, base + i * stride, out);
+                }
             }
-            synthesized = vec![(**elem).clone(); *len as usize];
-            let stride = elem.size_bytes();
-            synthesized_offsets = (0..*len).map(|i| i * stride).collect();
-            (&synthesized, &synthesized_offsets)
+            Ty::Struct { fields, offsets, .. } => {
+                for (field, off) in fields.iter().zip(offsets.iter()) {
+                    leaves(field, base + off, out);
+                }
+            }
         }
-        _ => return None,
-    };
+    }
     let size = ty.size_bytes();
-    let mut pieces = Vec::new();
-    let mut base = 0u64;
-    while base < size {
-        let end = (base + 8).min(size);
-        let mut sse = true;
-        for (f, off) in fields.iter().zip(offsets.iter()) {
-            let f_end = off + f.size_bytes();
-            if *off < end && f_end > base && !matches!(f, Ty::Float(_) | Ty::Vector { .. }) {
-                sse = false;
+    let mut lv: Vec<(u64, u64, Leaf)> = Vec::new();
+    leaves(ty, 0, &mut lv);
+    // A lone quad rides in one XMM register, never split (the
+    // Cranelift backend's rule, matching GCC's __float128 handling).
+    if lv.len() == 1 && lv[0] == (0, 16, Leaf::Quad) {
+        return Some(vec![(RegClass::Vec, 16)]);
+    }
+    // Any x87 leaf poisons the aggregate to memory class, and a quad
+    // leaf in a multi-field aggregate does the same: neither eightbyte
+    // voting nor register pairs describe them (SysV classify_alg:
+    // F80 fields are MEMORY, and __float128 does not fit the
+    // eightbyte rules outside the lone-quad case).
+    if lv.iter().any(|(_, _, c)| matches!(c, Leaf::Memory | Leaf::Quad)) {
+        return None;
+    }
+    let n = size.div_ceil(8) as usize;
+    if n > 2 {
+        return None;
+    }
+    let mut classes: Vec<Option<Leaf>> = vec![None; n];
+    for (off, len, class) in &lv {
+        for i in 0..n {
+            let start = (i * 8) as u64;
+            if *off < start + 8 && off + len > start && (*class == Leaf::Int || classes[i].is_none()) {
+                classes[i] = Some(*class);
             }
         }
-        let class = if sse { crate::machine::RegClass::Vec } else { crate::machine::RegClass::Gpr };
-        pieces.push((class, end - base));
-        base = end;
+    }
+    let mut pieces = Vec::with_capacity(n);
+    for (i, class) in classes.iter().enumerate() {
+        let Some(class) = class else { return None };
+        pieces.push((
+            if *class == Leaf::Int { RegClass::Gpr } else { RegClass::Vec },
+            (size - (i * 8) as u64).min(8),
+        ));
     }
     Some(pieces)
 }
@@ -681,6 +766,32 @@ mod tests {
         let mixed = aggregate(16, vec![int(32), float(glcc_mir::FloatKind::F64)], vec![0, 8]);
         let pieces = struct_pieces(&mixed).expect("representable");
         assert_eq!(pieces.iter().map(|(c, _)| *c).collect::<Vec<_>>(), vec![RegClass::Gpr, RegClass::Vec]);
+
+        // A mixed INTEGER+SSE return is rax+xmm0, not memory.
+        match sysv.ret_loc(&mixed) {
+            RetLoc::Regs(pregs, 2) => {
+                assert_eq!(pregs[0], PReg::gpr(regs::RAX));
+                assert_eq!(pregs[1], PReg::vec(0));
+            }
+            other => panic!("expected mixed register return, got {other:?}"),
+        }
+
+        // A lone quad rides whole in one XMM register, both ways.
+        let quad = aggregate(16, vec![float(glcc_mir::FloatKind::F128)], vec![0]);
+        assert_eq!(struct_pieces(&quad), Some(vec![(RegClass::Vec, 16)]));
+        assert_eq!(sysv.ret_loc(&quad), RetLoc::Reg(PReg::vec(0)));
+        assert_eq!(sysv.param_loc(0, 0, &quad), ParamLoc::Reg(regs::VEC_ARG_REGS[0]));
+
+        // An x87 leaf (direct or nested) poisons the aggregate to
+        // memory/stack; a quad leaf beside other fields does too.
+        let ld = aggregate(16, vec![float(glcc_mir::FloatKind::F80)], vec![0]);
+        assert_eq!(struct_pieces(&ld), None);
+        assert_eq!(sysv.ret_loc(&ld), RetLoc::Memory);
+        assert_eq!(sysv.param_loc(0, 0, &ld), ParamLoc::Stack);
+        let nested = aggregate(24, vec![aggregate(16, vec![float(glcc_mir::FloatKind::F80)], vec![0])], vec![0]);
+        assert_eq!(struct_pieces(&nested), None);
+        let quad_mixed = aggregate(24, vec![float(glcc_mir::FloatKind::F128), int(64)], vec![0, 16]);
+        assert_eq!(struct_pieces(&quad_mixed), None);
     }
 
     #[test]

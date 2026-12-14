@@ -51,6 +51,104 @@ b0:
     assert!(asm.contains("__glcc_letf2"), "expected the quad compare call:\n{asm}");
 }
 
+fn listing_scalar_i128(mir: &str) -> String {
+    // Default config keeps i128 scalar (the EDG/direct-MIR path):
+    // conversions lower in the backend, not the legalizer.
+    let mut module = glcc_mir::parse_module(mir).expect("MIR parses");
+    glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig::default());
+    glcc_codegen::emit_module(&module, glcc_codegen::Arch::X86_64).expect("native object").asm
+}
+
+#[test]
+fn f80_f128_conversions_call_the_wrappers() {
+    let asm = listing(
+        r#"
+.func @xtoq sig=(f80) -> f128
+.params %0:f80
+b0:
+  %1:f128 = fpext %0
+  ret %1
+"#,
+    );
+    assert!(asm.contains("__glccrt_f80_to_f128"), "expected the extend wrapper:\n{asm}");
+
+    let asm = listing(
+        r#"
+.func @qtox sig=(f128) -> f80
+.params %0:f128
+b0:
+  %1:f80 = fptrunc %0
+  ret %1
+"#,
+    );
+    assert!(asm.contains("__glccrt_f128_to_f80"), "expected the trunc wrapper:\n{asm}");
+}
+
+#[test]
+fn f128_ceil_floor_sqrt_call_libm_f128() {
+    for (op, helper) in [("ceil", "ceilf128"), ("floor", "floorf128"), ("sqrt", "sqrtf128")] {
+        let asm = listing(&format!(
+            r#"
+.func @qunop sig=(f128) -> f128
+.params %0:f128
+b0:
+  %1:f128 = {op} %0
+  ret %1
+"#
+        ));
+        assert!(asm.contains(helper), "expected the {helper} call:\n{asm}");
+    }
+}
+
+#[test]
+fn i128_conversions_are_exact_and_never_panic() {
+    // Legalized path: the pass synthesizes a conversion helper.
+    let asm = listing(
+        r#"
+.func @itoq sig=(i128) -> f128
+.params %0:i128
+b0:
+  %1:f128 = sitof %0
+  ret %1
+"#,
+    );
+    assert!(asm.contains("__glcc_wide_to_f128"), "expected the synthesized conversion helper:\n{asm}");
+
+    let asm = listing(
+        r#"
+.func @xtoi sig=(f80) -> i128
+.params %0:f80
+b0:
+  %1:i128 = sftoi %0
+  ret %1
+"#,
+    );
+    assert!(!asm.is_empty(), "expected a listing for the F80 decomposition:\n{asm}");
+
+    // Scalar path (no legalization): the backend calls the wrappers.
+    let asm = listing_scalar_i128(
+        r#"
+.func @itox sig=(i128) -> f80
+.params %0:i128
+b0:
+  %1:f80 = sitof %0
+  ret %1
+"#,
+    );
+    assert!(asm.contains("__glccrt_f80_from_i128"), "expected the from-i128 wrapper:\n{asm}");
+
+    let asm = listing_scalar_i128(
+        r#"
+.func @qtoi sig=(f128) -> i128
+.params %0:f128
+b0:
+  %1:i128 = sftoi %0
+  ret %1
+"#,
+    );
+    assert!(asm.contains("__glccrt_f128_to_i128"), "expected the to-i128 wrapper:\n{asm}");
+}
+
 #[test]
 fn f128_conversions_call_the_quad_helpers() {
     let asm = listing(

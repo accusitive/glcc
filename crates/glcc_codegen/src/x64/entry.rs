@@ -467,9 +467,12 @@ pub(super) fn entry(sel: &mut FuncSel, mir: &Function) -> bool {
     true
 }
 
-/// Spill one entry parameter into the va register save area.
+/// Spill one entry parameter into the va register save area. FP
+/// slots are 16 bytes: F32/F64 readers load only their own low
+/// bytes, but an F128 (or 16-byte vector) argument needs the whole
+/// slot stored, so FP spills are always full-width moves.
 fn spill_save_area(sel: &mut FuncSel, save_slot: u32, disp: i64, vr: crate::machine::VReg, float: bool) {
-    let (op, width) = if float { (Op::MovsdS, Width::W64) } else { (Op::Store, Width::W64) };
+    let (op, width) = if float { (Op::MovupsS, Width::W64) } else { (Op::Store, Width::W64) };
     sel.emit(MInst::new(
         op_id(op),
         width,

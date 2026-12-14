@@ -148,6 +148,16 @@ fn load_quad(sel: &mut FuncSel, dst: VReg, slot: u32) {
     ));
 }
 
+fn slot_addr(sel: &mut FuncSel, slot: u32) -> VReg {
+    let vr = sel.alloc_vreg();
+    sel.emit(MInst::new(
+        sel.isa.lea_op(),
+        Width::W64,
+        smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Mem(slot_mem(slot, 0))],
+    ));
+    vr
+}
+
 /// Emit a helper call: `result` pins the returned value to a fixed
 /// register; `args` ride the call's `call_args` pins, resolved by the
 /// allocator as one parallel move set before the call.
@@ -268,7 +278,9 @@ fn quad_fcmp(sel: &mut FuncSel, mir: &Function, inst: Inst, pred: glcc_mir::Fcmp
 
 /// Integer/float conversions involving a quad, through the vendored
 /// `__glcc_*tf*` entries. 128-bit integer conversions (either way)
-/// have no helper wired up yet, matching the x86-64 backend.
+/// ride the out-pointer wrappers in `rt/glccrt.c` (one host libcall
+/// each, correctly rounded), with the integer crossing as a register
+/// pair after the out pointer.
 pub(super) fn quad_conv(sel: &mut FuncSel, mir: &Function, inst: Inst) {
     let kind = &mir.insts[inst].kind;
     let dst = result_vreg(sel, mir, inst);
@@ -285,7 +297,18 @@ pub(super) fn quad_conv(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             let unsigned = matches!(kind, InstKind::UItoF(_));
             let bits = scalar_bits_of(mir, src_v);
             if bits > 64 {
-                panic!("glcc native backend: 128-bit integer to a quad float is not supported yet");
+                let src = sel.value_vreg(mir, src_v);
+                let slot = spill_quad(sel, src);
+                let lo = sel.alloc_vreg();
+                sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(lo)), Operand::Mem(slot_mem(slot, 0))]));
+                let hi = sel.alloc_vreg();
+                sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(hi)), Operand::Mem(slot_mem(slot, 8))]));
+                let out = sel.slot(16, 16);
+                let out_addr = slot_addr(sel, out);
+                let name = if unsigned { "__glccrt_f128_from_u128" } else { "__glccrt_f128_from_i128" };
+                call_helper(sel, name, None, &[(out_addr, gargs[0]), (lo, gargs[1]), (hi, gargs[2])]);
+                load_quad(sel, dst, out);
+                return;
             }
             let name = match (bits <= 32, unsigned) {
                 (true, false) => "__glcc_floatsitf",
@@ -300,7 +323,15 @@ pub(super) fn quad_conv(sel: &mut FuncSel, mir: &Function, inst: Inst) {
             let unsigned = matches!(kind, InstKind::UFtoI(_));
             let bits = scalar_bits_of(mir, res);
             if bits > 64 {
-                panic!("glcc native backend: quad float to a 128-bit integer is not supported yet");
+                let src_vr = sel.value_vreg(mir, src_v);
+                let src_slot = spill_quad(sel, src_vr);
+                let out = sel.slot(16, 16);
+                let name = if unsigned { "__glccrt_f128_to_u128" } else { "__glccrt_f128_to_i128" };
+                let out_addr = slot_addr(sel, out);
+                let in_addr = slot_addr(sel, src_slot);
+                call_helper(sel, name, None, &[(out_addr, gargs[0]), (in_addr, gargs[1])]);
+                load_quad(sel, dst, out);
+                return;
             }
             let name = match (bits <= 32, unsigned) {
                 (true, false) => "__glcc_fixtfsi",

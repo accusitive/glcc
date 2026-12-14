@@ -1327,10 +1327,60 @@ fn float_const_bits(mir: &Function, v: Value) -> Option<u128> {
 
 /// CMOV is integer-only: move both values through GPRs, cmov, and move
 /// the winner back. The upper bits are don't-care for the losing lane.
+/// A wide float is 16 bytes: no single GPR move carries it, so both
+/// arms spill and each 64-bit half is picked through a slot (the
+/// loads/stores between the cmovs write no flags, so the condition
+/// `select_cc` set survives both).
 fn select_via_bitcasts(sel: &mut FuncSel, mir: &Function, inst: Inst, then_val: Value, else_val: Value, cond: Value) {
     let dst = result_vreg(sel, mir, inst);
     let then_vr = sel.value_vreg(mir, then_val);
     let else_vr = sel.value_vreg(mir, else_val);
+    if is_wide_float(&mir.values[mir.insts[inst].result.expect("select has a result")].ty) {
+        let cc = select_cc(sel, mir, cond);
+        let slot_mem = |slot: u32, disp: i64| crate::machine::MemOperand {
+            base: Some(Reg::FI(slot)),
+            index: None,
+            scale: 0,
+            disp,
+            sym: None,
+        };
+        let then_slot = sel.slot(16, 16);
+        sel.emit(MInst::new(
+            op_id(Op::MovupsS),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(then_vr)), Operand::Mem(slot_mem(then_slot, 0))],
+        ));
+        let else_slot = sel.slot(16, 16);
+        sel.emit(MInst::new(
+            op_id(Op::MovupsS),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(else_vr)), Operand::Mem(slot_mem(else_slot, 0))],
+        ));
+        let out_slot = sel.slot(16, 16);
+        for disp in [0i64, 8] {
+            let t = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(t)), Operand::Mem(slot_mem(then_slot, disp))]));
+            let e = sel.alloc_vreg();
+            sel.emit(MInst::new(op_id(Op::Load), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(e)), Operand::Mem(slot_mem(else_slot, disp))]));
+            let chosen = sel.alloc_vreg();
+            sel.emit(MInst::new(
+                op_id(Op::Cmov),
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(Reg::V(chosen)), Operand::Reg(Reg::V(e)), Operand::Reg(Reg::V(t)), Operand::Imm(cc as i64)],
+            ));
+            sel.emit(MInst::new(
+                op_id(Op::Store),
+                Width::W64,
+                smallvec::smallvec![Operand::Reg(Reg::V(chosen)), Operand::Mem(slot_mem(out_slot, disp))],
+            ));
+        }
+        sel.emit(MInst::new(
+            op_id(Op::MovupsL),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(dst)), Operand::Mem(slot_mem(out_slot, 0))],
+        ));
+        return;
+    }
     let g_else = sel.alloc_vreg();
     let g_then = sel.alloc_vreg();
     sel.emit(MInst::new(

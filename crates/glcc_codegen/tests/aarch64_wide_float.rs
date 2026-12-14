@@ -107,6 +107,38 @@ b0:
 }
 
 #[test]
+fn i128_conversions_call_the_wrappers() {
+    // Default config keeps i128 scalar: the backend lowers through
+    // the rt/glccrt.c wrappers with the integer as a register pair.
+    let listing_scalar = |mir: &str| -> String {
+        let mut module = glcc_mir::parse_module(mir).expect("MIR parses");
+        glcc_mir::optimize_with(&mut module, glcc_mir::OptLevel::None, glcc_mir::OptConfig::default());
+        glcc_codegen::emit_module(&module, glcc_codegen::Arch::Aarch64).expect("native object").asm
+    };
+    let asm = listing_scalar(
+        r#"
+.func @itoq sig=(i128) -> f128
+.params %0:i128
+b0:
+  %1:f128 = sitof %0
+  ret %1
+"#,
+    );
+    assert!(asm.contains("__glccrt_f128_from_i128"), "expected the from-i128 wrapper:\n{asm}");
+
+    let asm = listing_scalar(
+        r#"
+.func @qtoi sig=(f128) -> i128
+.params %0:f128
+b0:
+  %1:i128 = sftoi %0
+  ret %1
+"#,
+    );
+    assert!(asm.contains("__glccrt_f128_to_i128"), "expected the to-i128 wrapper:\n{asm}");
+}
+
+#[test]
 fn f128_sqrt_calls_libm_sqrtl() {
     let asm = listing(
         r#"

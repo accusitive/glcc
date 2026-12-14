@@ -355,13 +355,65 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
     let InstKind::VaArg { ap } = mir.insts[inst].kind else { unreachable!() };
     let res = mir.insts[inst].result.expect("va_arg has a result");
     let res_ty = mir.values[res].ty.clone();
-    let is_float = matches!(res_ty, glcc_mir::Ty::Float(_));
     if res_ty.is_aggregate() {
         return va_arg_aggregate(sel, mir, inst);
     }
     if matches!(res_ty, glcc_mir::Ty::WideInt { .. }) {
         panic!("glcc native backend: va_arg of {res_ty:?} is not yet supported");
     }
+    // SysV passes long double wholly on the stack (16-byte slot in
+    // the overflow area, never the FP register save area): read it
+    // there and bump the overflow cursor by the full slot.
+    if matches!(res_ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F80)) {
+        let ap_addr = sel.value_vreg(mir, ap);
+        let dst = result_vreg(sel, mir, inst);
+        let ovf = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::Load),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(ovf)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::V(ap_addr)),
+                    index: None,
+                    scale: 0,
+                    disp: 8,
+                    sym: None
+                })
+            ],
+        ));
+        sel.emit(MInst::new(
+            op_id(Op::MovupsL),
+            Width::W64,
+            smallvec::smallvec![
+                Operand::Reg(Reg::V(dst)),
+                Operand::Mem(crate::machine::MemOperand {
+                    base: Some(Reg::V(ovf)),
+                    index: None,
+                    scale: 0,
+                    disp: 0,
+                    sym: None
+                })
+            ],
+        ));
+        let bumped = sel.alloc_vreg();
+        sel.emit(MInst::new(
+            op_id(Op::AddI),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(bumped)), Operand::Reg(Reg::V(ovf)), Operand::Imm(16)],
+        ));
+        let mut ovf_m = sel.mem_of(mir, ap);
+        ovf_m.disp += 8;
+        sel.emit(MInst::new(op_id(Op::Store), Width::W64, smallvec::smallvec![Operand::Reg(Reg::V(bumped)), Operand::Mem(ovf_m)]));
+        return true;
+    }
+    // Vectors up to 16 bytes ride one FP save slot like F128;
+    // wider vectors would need two slots (32 bytes), which the
+    // wide-float carrier cannot hold here.
+    if matches!(res_ty, glcc_mir::Ty::Vector { .. }) && res_ty.size_bytes() > 16 {
+        panic!("glcc native backend: va_arg of {res_ty:?} is not yet supported");
+    }
+    let is_float = matches!(res_ty, glcc_mir::Ty::Float(_)) || matches!(res_ty, glcc_mir::Ty::Vector { .. });
     let is_f64 = is_f64(mir, res);
 
     // cursor field: +0 for GP, +4 for FP; limits 48 / 176.
@@ -417,7 +469,10 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
 
     // the value itself
     let dst = result_vreg(sel, mir, inst);
-    let (load_op, width) = if is_float {
+    let is_wide = matches!(res_ty, glcc_mir::Ty::Float(glcc_mir::FloatKind::F128)) || matches!(res_ty, glcc_mir::Ty::Vector { .. });
+    let (load_op, width) = if is_wide {
+        (Op::MovupsL, Width::W64)
+    } else if is_float {
         (if is_f64 { Op::MovsdL } else { Op::MovssL }, Width::W64)
     } else {
         (Op::Load, value_width(&res_ty))
@@ -440,17 +495,18 @@ pub(super) fn va_arg(sel: &mut FuncSel, mir: &Function, inst: Inst) -> bool {
         smallvec::smallvec![Operand::Reg(Reg::V(new_off)), Operand::Mem(off_m)],
     ));
     // overflow cursor bumps only when the register path was not
-    // taken: bumped = cursor < limit ? ovf : ovf + 8. The Cmov's dst
-    // is reuse-tied to ovf, so cmovAE brings in ovf + 8 exactly on the
+    // taken: bumped = cursor < limit ? ovf : ovf + slot. The Cmov's dst
+    // is reuse-tied to ovf, so cmovAE brings in ovf + slot exactly on the
     // overflow path (cc 0x2/B would invert it). The compare is
     // re-emitted: the first Cmov's flags were consumed and the
-    // intervening address-load/add clobber them.
+    // intervening address-load/add clobber them. An overflowed wide
+    // argument occupies a full 16-byte slot.
     let bumped = sel.alloc_vreg();
     let plus8 = sel.alloc_vreg();
     sel.emit(MInst::new(
         op_id(Op::AddI),
         Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(plus8)), Operand::Reg(Reg::V(ovf)), Operand::Imm(8)],
+        smallvec::smallvec![Operand::Reg(Reg::V(plus8)), Operand::Reg(Reg::V(ovf)), Operand::Imm(if is_wide { 16 } else { 8 })],
     ));
     sel.emit(MInst::new(op_id(Op::CmpI), Width::W32, smallvec::smallvec![Operand::Reg(Reg::V(off)), Operand::Imm(limit)]));
     sel.emit(MInst::new(

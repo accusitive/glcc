@@ -101,7 +101,11 @@ pub(super) fn select_cc(sel: &mut FuncSel, mir: &Function, cond: Value) -> u8 {
         value_width(&mir.values[cond].ty),
         smallvec::smallvec![Operand::Reg(Reg::V(vr)), Operand::Reg(Reg::V(vr))],
     ));
-    0xF
+    // TEST r, r sets ZF exactly when the (0/1) boolean is zero; the
+    // sign flag is the boolean's top bit (always 0), so a signed
+    // condition like NL would be taken unconditionally. NE is the
+    // only flag pair that reads the tested value itself.
+    0x5
 }
 
 /// The compare width of an `Icmp`: its operands' scalar width. A W32

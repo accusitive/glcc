@@ -220,11 +220,17 @@ glcc_toolchain ─► glcc_pp ─► glcc_frontend ─► glcc_lower_mir ─► 
   aarch64/riscv64. The Cranelift backend carries F80/F128 as Clif `F128`
   with software support (`glcc_lower_cl/src/quad/` + `rt/softfloat/` +
   x87 asm in `rt/glccrt.c`); the native backend does the same on x86-64
-  (16-byte Vec values, arithmetic/compare/conversion via `__glcc_*tf3`
-  and `__glccrt_f80_*`), except F80↔F128, 128-bit-int↔wide-float, and
-  F128 `sqrt`/`ceil`/`floor`, which have no helper yet and panic. On
-  aarch64/ppc64 the native backend still rejects wide floats (routing
-  them through `__*tf3` libcalls is the next milestone).
+  and aarch64 (16-byte Vec values, arithmetic/compare/conversion via
+  `__glcc_*tf3`, `__glccrt_f80_*`, and the `__glccrt_*_i128`/`f128`
+  wrappers in `rt/glccrt.c`). All F80/F128↔i128 and F80↔F128
+  conversions are single-rounding (compiler-rt/libm) on SysV;
+  Windows COFF still lacks the wrappers (scalar i128↔F128 panics
+  there; the C path goes through the pass's exact limb helpers).
+  Integer↔float conversion for wide integers is exact
+  round-to-nearest-even in `glcc_mir`'s wide-int legalization
+  (synthesized `__glcc_wide_to_*` helpers; no F64 accumulation).
+  On ppc64 the native backend still rejects wide floats, and on
+  riscv64 it rejects F128 entirely.
 - **Runtime**: `rt/glccrt.c` (x87 f80, variadic trampolines, setjmp,
   quad trampolines) is compiled by root `build.rs` into
   `~/.local/lib/glcc/glccrt.o` (and `glccrt-win64.lib` / `glccrt-mingw.a`

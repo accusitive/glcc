@@ -152,6 +152,7 @@ pub struct LegalizeWideInts {
     /// units pass [`LIMB_BITS`].
     max_bits: u32,
     helpers: HashMap<(u32, DivKind), Func>,
+    float_helpers: HashMap<(u32, crate::ty::FloatKind, bool), Func>,
 }
 
 impl Default for LegalizeWideInts {
@@ -169,6 +170,7 @@ impl LegalizeWideInts {
         Self {
             max_bits,
             helpers: HashMap::new(),
+            float_helpers: HashMap::new(),
         }
     }
 }
@@ -202,9 +204,37 @@ impl ModulePass for LegalizeWideInts {
         for (bits, kind) in needed {
             self.ensure_helper(module, bits, kind);
         }
+        // Integer-to-float conversions go through synthesized helpers
+        // (one per width/kind/sign): the exact RNE extraction is a
+        // few hundred limb instructions, and inlining it at every
+        // call site produced function bodies the backends'
+        // constant preparation and allocation handled poorly. The helper
+        // body is the same float_from_limbs chain, compiled once.
+        let mut needed_f: Vec<(u32, crate::ty::FloatKind, bool)> = Vec::new();
+        for func in module.funcs.iter() {
+            for inst in func.insts.iter() {
+                let signed = match &inst.kind {
+                    InstKind::SItoF(a) if wide_of(func, *a) => true,
+                    InstKind::UItoF(a) if wide_of(func, *a) => false,
+                    _ => continue,
+                };
+                let a = single_operand_of(&inst.kind);
+                let kind = match &func.values[inst.result.expect("cast has a result")].ty {
+                    Ty::Float(kind) => *kind,
+                    _ => continue,
+                };
+                let key = (wide_bits(func, a), kind, signed);
+                if !needed_f.contains(&key) {
+                    needed_f.push(key);
+                }
+            }
+        }
+        for (bits, kind, signed) in needed_f {
+            self.ensure_float_helper(module, bits, kind, signed);
+        }
         for index in 0..module.funcs.len() {
             let func = &mut module.funcs[Func::from_usize(index)];
-            legalize_function(func, &self.helpers);
+            legalize_function(func, &self.helpers, &self.float_helpers, self.max_bits);
         }
         true
     }
@@ -727,131 +757,443 @@ fn sdiv_limbs(func: &mut Function, block: Block, a: &[Value], b: &[Value], bits:
     select_limbs(func, block, negate_result, &neg_quotient, &quotient)
 }
 
-fn float_from_limbs(func: &mut Function, block: Block, limbs: &[Value], bits: u32, result_ty: Ty, signed: bool) -> Value {
-    let f64_ty = Ty::Float(crate::ty::FloatKind::F64);
-    // A negative value is accumulated through its magnitude, so the
+/// Number of significant bits in one limb (0 for zero), by a
+/// branchless descending-shift scan. The scan leaves the top set
+/// bit in `x` (0 or 1), which the final add counts.
+fn limb_bitlen(func: &mut Function, block: Block, v: Value) -> Value {
+    let mut result = i64_const(func, 0);
+    let mut x = v;
+    for shift in [32, 16, 8, 4, 2, 1] {
+        let shifted = shr_imm(func, block, x, shift);
+        let zero = i64_const(func, 0);
+        let cond = icmp_i64(func, block, IcmpPred::Ne, shifted, zero);
+        let step = i64_const(func, shift);
+        let cand = emit_value(func, block, InstKind::Add(result, step), Ty::int(LIMB_BITS));
+        result = select_i64(func, block, cond, cand, result);
+        x = select_i64(func, block, cond, shifted, x);
+    }
+    emit_value(func, block, InstKind::Add(result, x), Ty::int(LIMB_BITS))
+}
+
+/// `2^e` in `kind`'s encoding, saturating to infinity past the
+/// largest finite exponent (a scaling factor that large only occurs
+/// when the scaled value overflows anyway).
+fn pow2_const(kind: crate::ty::FloatKind, e: i32) -> Const {
+    use crate::ty::FloatKind;
+    let bits: u128 = match kind {
+        FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
+        FloatKind::F32 => {
+            let f = e + 127;
+            if f < 0 {
+                0
+            } else if f >= 255 {
+                0x7f80_0000
+            } else {
+                (f as u128) << 23
+            }
+        }
+        FloatKind::F64 => {
+            let f = e + 1023;
+            if f < 0 {
+                0
+            } else if f >= 2047 {
+                0x7ff0_0000_0000_0000
+            } else {
+                (f as u128) << 52
+            }
+        }
+        FloatKind::F80 => {
+            let f = e + 16383;
+            if f < 0 {
+                0
+            } else if f >= 32767 {
+                (1u128 << 63) | (0x7fffu128 << 64)
+            } else {
+                (1u128 << 63) | ((f as u128) << 64)
+            }
+        }
+        FloatKind::F128 => {
+            let f = e + 16383;
+            if f < 0 {
+                0
+            } else if f >= 32767 {
+                0x7fffu128 << 112
+            } else {
+                (f as u128) << 112
+            }
+        }
+    };
+    Const::Float { kind, bits }
+}
+
+/// Convert wide limbs to a float with one round-to-nearest-even.
+///
+/// The magnitude's top mantissa bits are extracted with the wide
+/// shift, the discarded low bits form the round and sticky bits, and
+/// the (at most M+1-bit) mantissa is converted exactly limb by limb
+/// (top-down Horner: every partial sum is representable) and scaled
+/// by a power of two built by squaring. One rounding total, in
+/// integer space; accumulating in the destination float (the old
+/// F64 limb sum) rounded at every limb and again on widening.
+fn float_from_limbs(func: &mut Function, block: Block, limbs: &[Value], bits: u32, result_ty: Ty, signed: bool, scalar128: bool) -> Value {
+    let kind = match result_ty {
+        Ty::Float(kind) => kind,
+        ref other => panic!("integer-to-float result is {other:?}"),
+    };
+    let mantissa_bits: i64 = match kind {
+        crate::ty::FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
+        crate::ty::FloatKind::F32 => 24,
+        crate::ty::FloatKind::F64 => 53,
+        crate::ty::FloatKind::F80 => 64,
+        crate::ty::FloatKind::F128 => 113,
+    };
+    let zero = i64_const(func, 0);
+    let one = i64_const(func, 1);
+    // A negative value is converted through its magnitude, so the
     // limbs never have to be interpreted modulo 2^bits in float space.
     let (limbs, negative) = if signed {
         let sign = sign_bit(func, block, limbs, bits);
-        let zero = i64_const(func, 0);
         let negative = icmp_i64(func, block, IcmpPred::Ne, sign, zero);
         let negated = negate_limbs(func, block, limbs);
         (select_limbs(func, block, negative, &negated, limbs), Some(negative))
     } else {
         (limbs.to_vec(), None)
     };
-    let mut acc = typed_const(
-        func,
-        f64_ty.clone(),
-        Const::Float {
-            kind: crate::ty::FloatKind::F64,
-            bits: 0,
-        },
-    );
-    let two64 = typed_const(
-        func,
-        f64_ty.clone(),
-        Const::Float {
-            kind: crate::ty::FloatKind::F64,
-            bits: (2f64.powi(64)).to_bits() as u128,
-        },
-    );
-    for &limb in limbs.iter().rev() {
-        acc = emit_value(func, block, InstKind::FMul(acc, two64), f64_ty.clone());
-        let piece = emit_value(func, block, InstKind::UItoF(limb), f64_ty.clone());
-        acc = emit_value(func, block, InstKind::FAdd(acc, piece), f64_ty.clone());
+    let nonzero = limbs.iter().fold(bool_const(func, false), |acc, &limb| {
+        let nz = icmp_i64(func, block, IcmpPred::Ne, limb, zero);
+        or_bool(func, block, acc, nz)
+    });
+    // Highest set bit position p (0 for zero), by descending scan.
+    // A limb's top bit sits at i*64 + bitlen - 1; the -1 folds into
+    // the base (only consulted when the limb is nonzero).
+    let mut p = zero;
+    let mut found = bool_const(func, false);
+    for (i, &limb) in limbs.iter().enumerate().rev() {
+        let bl = limb_bitlen(func, block, limb);
+        let base = i64_const(func, (i as i64) * i64::from(LIMB_BITS) - 1);
+        let cand = emit_value(func, block, InstKind::Add(bl, base), Ty::int(LIMB_BITS));
+        let has = icmp_i64(func, block, IcmpPred::Ne, bl, zero);
+        let not_found = bool_not(func, block, found);
+        let use_it = and_bool(func, block, not_found, has);
+        // Arithmetic select: p += use * (cand - p). A MIR Select on
+        // this And-chain condition reached the backend's plain-bool
+        // test path, which no fused compare covers.
+        let use01 = zext_i64(func, block, use_it);
+        let diff = emit_value(func, block, InstKind::Sub(cand, p), Ty::int(LIMB_BITS));
+        let delta = emit_value(func, block, InstKind::Mul(use01, diff), Ty::int(LIMB_BITS));
+        p = emit_value(func, block, InstKind::Add(p, delta), Ty::int(LIMB_BITS));
+        found = or_bool(func, block, found, use_it);
     }
-    if let Some(negative) = negative {
-        let negated = emit_value(func, block, InstKind::FNeg(acc), f64_ty.clone());
-        acc = emit_value(
-            func,
-            block,
-            InstKind::Select {
-                cond: negative,
-                then_val: negated,
-                else_val: acc,
-            },
-            f64_ty.clone(),
-        );
+    // s = max(p + 1 - M, 0): bits to discard for an M-bit mantissa.
+    let p1 = emit_value(func, block, InstKind::Add(p, one), Ty::int(LIMB_BITS));
+    let m_const = i64_const(func, mantissa_bits);
+    let over = emit_value(func, block, InstKind::Sub(p1, m_const), Ty::int(LIMB_BITS));
+    let s_pos = icmp_i64(func, block, IcmpPred::Slt, zero, over);
+    let s_mask_i = zext_i64(func, block, s_pos);
+    let s_mask = emit_value(func, block, InstKind::Neg(s_mask_i), Ty::int(LIMB_BITS));
+    let s = emit_value(func, block, InstKind::And(over, s_mask), Ty::int(LIMB_BITS));
+    let t_limbs = shift_limbs(func, block, &limbs, s, bits, ShiftKind::LShr);
+    // Round and sticky bits: bit s-1 of the magnitude, and any below.
+    let s_gt1 = icmp_i64(func, block, IcmpPred::Slt, one, s);
+    let s_minus1 = emit_value(func, block, InstKind::Sub(s, one), Ty::int(LIMB_BITS));
+    let s1 = select_i64(func, block, s_pos, s_minus1, zero);
+    let shifted = shift_limbs(func, block, &limbs, s1, bits, ShiftKind::LShr);
+    let round_limb = and_imm(func, block, shifted[0], 1);
+    let round_bit = icmp_i64(func, block, IcmpPred::Ne, round_limb, zero);
+    let back = shift_limbs(func, block, &shifted, s1, bits, ShiftKind::Shl);
+    let sticky_any = limbs.iter().zip(back.iter()).fold(bool_const(func, false), |acc, (&a, &b)| {
+        let diff = emit_value(func, block, InstKind::Xor(a, b), Ty::int(LIMB_BITS));
+        let nz = icmp_i64(func, block, IcmpPred::Ne, diff, zero);
+        or_bool(func, block, acc, nz)
+    });
+    let sticky = and_bool(func, block, s_gt1, sticky_any);
+    let t_limb = and_imm(func, block, t_limbs[0], 1);
+    let t_odd = icmp_i64(func, block, IcmpPred::Ne, t_limb, zero);
+    let sticky_or_odd = or_bool(func, block, sticky, t_odd);
+    let round_and = and_bool(func, block, round_bit, sticky_or_odd);
+    let round_up = and_bool(func, block, s_pos, round_and);
+    let inc = zext_i64(func, block, round_up);
+    let mut inc_limbs = vec![inc];
+    inc_limbs.resize(limbs.len(), zero);
+    let t_limbs = add_limbs(func, block, &t_limbs, &inc_limbs);
+    // Exact conversion of the (M+1)-bit mantissa, top limb first.
+    // Every partial sum is the mantissa with its low limbs cleared,
+    // whose significant span fits the destination mantissa, and each
+    // limb piece is narrower than the destination precision at its
+    // position (a nonzero limb i exists only when 64i < M+1), so the
+    // multiply-by-2^64/add chain never rounds.
+    let mut acc = typed_const(func, result_ty.clone(), Const::Float { kind, bits: 0 });
+    let two64 = typed_const(func, result_ty.clone(), pow2_const(kind, 64));
+    for (idx, &limb) in t_limbs.iter().enumerate().rev() {
+        if idx + 1 != t_limbs.len() {
+            acc = emit_value(func, block, InstKind::FMul(acc, two64), result_ty.clone());
+        }
+        let piece = emit_value(func, block, InstKind::UItoF(limb), result_ty.clone());
+        acc = emit_value(func, block, InstKind::FAdd(acc, piece), result_ty.clone());
     }
-    let Ty::Float(kind) = result_ty else {
-        panic!("integer-to-float result is not a float");
-    };
-    match kind {
+    // Scale by 2^s, constructed directly in the destination
+    // encoding: the exponent field is s+bias (clamped to the all-ones
+    // field, which is infinity with a zero mantissa — the correct
+    // overflow result for a conversion), the mantissa is 1.0's. No
+    // float Select chain: a wide-float select's cmov pair depends on
+    // flags surviving spills, and a 0/1 select chain needs none.
+    let (bias, max_field): (i64, i64) = match kind {
         crate::ty::FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
-        crate::ty::FloatKind::F64 => acc,
-        crate::ty::FloatKind::F32 => emit_value(func, block, InstKind::Fptrunc(acc), result_ty),
-        crate::ty::FloatKind::F80 | crate::ty::FloatKind::F128 => emit_value(func, block, InstKind::Fpext(acc), result_ty),
+        crate::ty::FloatKind::F32 => (127, 255),
+        crate::ty::FloatKind::F64 => (1023, 2047),
+        crate::ty::FloatKind::F80 | crate::ty::FloatKind::F128 => (16383, 32767),
+    };
+    let bias_const = i64_const(func, bias);
+    let exp_val = emit_value(func, block, InstKind::Add(s, bias_const), Ty::int(LIMB_BITS));
+    let max_const = i64_const(func, max_field);
+    let over_max = icmp_i64(func, block, IcmpPred::Sgt, exp_val, max_const);
+    let exp_field = select_i64(func, block, over_max, max_const, exp_val);
+    let scale = match kind {
+        crate::ty::FloatKind::F32 => {
+            let e32 = emit_value(func, block, InstKind::Trunc(exp_field), Ty::int(32));
+            let sh = typed_const(func, Ty::int(32), Const::Int { bits: 32, value: 23 });
+            let bits32 = emit_value(func, block, InstKind::Shl(e32, sh), Ty::int(32));
+            emit_value(func, block, InstKind::Bitcast(bits32), result_ty.clone())
+        }
+        crate::ty::FloatKind::F64 => {
+            let bits64 = shr_imm(func, block, exp_field, 0);
+            let sh = i64_const(func, 52);
+            let bits64 = emit_value(func, block, InstKind::Shl(bits64, sh), Ty::int(LIMB_BITS));
+            emit_value(func, block, InstKind::Bitcast(bits64), result_ty.clone())
+        }
+        crate::ty::FloatKind::F80 => {
+            if scalar128 {
+                // Scalar-i128 construction for backends that carry
+                // i128 natively (Cranelift bitcasts cannot read
+                // aggregate values): exponent field at bits 64..79.
+                let e128 = emit_value(func, block, InstKind::Zext(exp_field), Ty::int(128));
+                let sh = i128_const(func, 64);
+                let shifted = emit_value(func, block, InstKind::Shl(e128, sh), Ty::int(128));
+                let mant = i128_const(func, 1 << 63);
+                let bits = emit_value(func, block, InstKind::Or(shifted, mant), Ty::int(128));
+                emit_value(func, block, InstKind::Bitcast(bits), result_ty.clone())
+            } else {
+                let mant_lo = i64_const(func, i64::MIN);
+                let wide = build_wide(func, block, 128, &[mant_lo, exp_field], None);
+                emit_value(func, block, InstKind::Bitcast(wide), result_ty.clone())
+            }
+        }
+        crate::ty::FloatKind::F128 => {
+            if scalar128 {
+                let e128 = emit_value(func, block, InstKind::Zext(exp_field), Ty::int(128));
+                let sh = i128_const(func, 112);
+                let bits = emit_value(func, block, InstKind::Shl(e128, sh), Ty::int(128));
+                emit_value(func, block, InstKind::Bitcast(bits), result_ty.clone())
+            } else {
+                let hi = shr_imm(func, block, exp_field, 0);
+                let sh = i64_const(func, 48);
+                let hi = emit_value(func, block, InstKind::Shl(hi, sh), Ty::int(LIMB_BITS));
+                let zero_lo = i64_const(func, 0);
+                let wide = build_wide(func, block, 128, &[zero_lo, hi], None);
+                emit_value(func, block, InstKind::Bitcast(wide), result_ty.clone())
+            }
+        }
+        crate::ty::FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
+    };
+    acc = emit_value(func, block, InstKind::FMul(acc, scale), result_ty.clone());
+    match negative {
+        None => acc,
+        Some(negative) => {
+            // Sign by multiplying by a constructed -1.0/+1.0 factor:
+            // the sign bit is XORed into the factor's encoding (the
+            // same limb arithmetic as the scale above), gated by the
+            // magnitude being nonzero so a signed zero stays +0.0.
+            let (limb_idx, sign_bit): (usize, i64) = match kind {
+                crate::ty::FloatKind::F32 => (0, 1 << 31),
+                crate::ty::FloatKind::F64 => (0, i64::MIN),
+                crate::ty::FloatKind::F80 => (1, 1 << 15),
+                crate::ty::FloatKind::F128 => (1, i64::MIN),
+                crate::ty::FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
+            };
+            let apply_sign = and_bool(func, block, negative, nonzero);
+            let apply01 = zext_i64(func, block, apply_sign);
+            let neg_mask = emit_value(func, block, InstKind::Neg(apply01), Ty::int(LIMB_BITS));
+            let xor_bit = and_imm(func, block, neg_mask, sign_bit);
+            let factor = match kind {
+                crate::ty::FloatKind::F32 => {
+                    let base = typed_const(func, Ty::int(32), Const::Int { bits: 32, value: 127 << 23 });
+                    let base64 = emit_value(func, block, InstKind::Zext(base), Ty::int(LIMB_BITS));
+                    let xored = emit_value(func, block, InstKind::Xor(base64, xor_bit), Ty::int(LIMB_BITS));
+                    let back = emit_value(func, block, InstKind::Trunc(xored), Ty::int(32));
+                    emit_value(func, block, InstKind::Bitcast(back), result_ty.clone())
+                }
+                crate::ty::FloatKind::F64 => {
+                    let base = i64_const(func, 1023 << 52);
+                    let xored = emit_value(func, block, InstKind::Xor(base, xor_bit), Ty::int(LIMB_BITS));
+                    emit_value(func, block, InstKind::Bitcast(xored), result_ty.clone())
+                }
+                crate::ty::FloatKind::F80 => {
+                    if scalar128 {
+                        let a128 = emit_value(func, block, InstKind::Zext(apply01), Ty::int(128));
+                        let nmask = emit_value(func, block, InstKind::Neg(a128), Ty::int(128));
+                        let sbit = i128_const(func, 1 << 79);
+                        let xbit = emit_value(func, block, InstKind::And(nmask, sbit), Ty::int(128));
+                        let base = i128_const(func, (16383i128 << 64) | (1 << 63));
+                        let bits = emit_value(func, block, InstKind::Xor(base, xbit), Ty::int(128));
+                        emit_value(func, block, InstKind::Bitcast(bits), result_ty.clone())
+                    } else {
+                        let mant = i64_const(func, i64::MIN);
+                        let exp = i64_const(func, 16383);
+                        let hi = emit_value(func, block, InstKind::Xor(exp, xor_bit), Ty::int(LIMB_BITS));
+                        let wide = build_wide(func, block, 128, &[mant, hi], None);
+                        emit_value(func, block, InstKind::Bitcast(wide), result_ty.clone())
+                    }
+                }
+                crate::ty::FloatKind::F128 => {
+                    if scalar128 {
+                        let a128 = emit_value(func, block, InstKind::Zext(apply01), Ty::int(128));
+                        let nmask = emit_value(func, block, InstKind::Neg(a128), Ty::int(128));
+                        let sbit = i128_const(func, i128::MIN);
+                        let xbit = emit_value(func, block, InstKind::And(nmask, sbit), Ty::int(128));
+                        let base = i128_const(func, ((16383u128) << 112) as i128);
+                        let bits = emit_value(func, block, InstKind::Xor(base, xbit), Ty::int(128));
+                        emit_value(func, block, InstKind::Bitcast(bits), result_ty.clone())
+                    } else {
+                        let zero_lo = i64_const(func, 0);
+                        let exp = i64_const(func, 16383 << 48);
+                        let hi = emit_value(func, block, InstKind::Xor(exp, xor_bit), Ty::int(LIMB_BITS));
+                        let wide = build_wide(func, block, 128, &[zero_lo, hi], None);
+                        emit_value(func, block, InstKind::Bitcast(wide), result_ty.clone())
+                    }
+                }
+                crate::ty::FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
+            };
+            let _ = limb_idx;
+            emit_value(func, block, InstKind::FMul(acc, factor), result_ty.clone())
+        }
     }
 }
 
 /// Truncate a float to a wide integer's limbs.
 ///
-/// The backend lowers `fcvt_to_sint`/`fcvt_to_uint` only at 32 and 64
-/// bits, so an `f32`/`f64` source is split into its integer mantissa
-/// and binary exponent here and the mantissa is shifted into place with
-/// the wide integer shift. 80- and 128-bit floats already have a
-/// working scalar-to-`i128` path, which then extends to the target
-/// width.
-fn limbs_from_float(func: &mut Function, block: Block, value: Value, target_bits: u32, signed: bool) -> Vec<Value> {
+/// Every source kind is split into its integer mantissa and binary
+/// exponent here and the mantissa is shifted into place with the wide
+/// integer shift: the 80- and 128-bit sources bitcast to a 128-bit
+/// wide value and read back as two limbs, so no backend ever sees a
+/// scalar `i128` conversion or shift. The decomposition is exact for
+/// every finite value (subnormals included: a zero exponent field
+/// uses effective exponent 1 with no implicit bit, which is the
+/// subnormal scaling for all four formats, and the x87 pseudo-
+/// denormal reading for F80). Out-of-range and NaN inputs are
+/// undefined behavior in C; the shifts simply wrap modulo the target
+/// width there, as the old scalar-`i128` path wrapped through its
+/// extension.
+fn shr_imm(func: &mut Function, block: Block, v: Value, amt: i64) -> Value {
+    let c = i64_const(func, amt);
+    emit_value(func, block, InstKind::LShr(v, c), Ty::int(LIMB_BITS))
+}
+
+fn and_imm(func: &mut Function, block: Block, v: Value, mask: i64) -> Value {
+    let c = i64_const(func, mask);
+    emit_value(func, block, InstKind::And(v, c), Ty::int(LIMB_BITS))
+}
+
+fn or_imm(func: &mut Function, block: Block, v: Value, mask: i64) -> Value {
+    let c = i64_const(func, mask);
+    emit_value(func, block, InstKind::Or(v, c), Ty::int(LIMB_BITS))
+}
+
+fn sub_imm(func: &mut Function, block: Block, v: Value, amt: i64) -> Value {
+    let c = i64_const(func, amt);
+    emit_value(func, block, InstKind::Sub(v, c), Ty::int(LIMB_BITS))
+}
+
+fn i128_const(func: &mut Function, value: i128) -> Value {
+    typed_const(func, Ty::int(128), Const::Int { bits: 128, value })
+}
+
+fn limbs_from_float(func: &mut Function, block: Block, value: Value, target_bits: u32, signed: bool, scalar128: bool) -> Vec<Value> {
     let kind = match func.values[value].ty {
         Ty::Float(kind) => kind,
         ref other => panic!("float-to-integer source is {other:?}"),
     };
-    let (frac_bits, exp_mask, bias, sign_shift, raw) = match kind {
+    // Backends with native scalar i128 (Cranelift) convert through
+    // the scalar path: their bitcast cannot produce an aggregate
+    // result. The limb decomposition below is for 64-bit backends,
+    // whose selectors cannot shift a scalar i128 either.
+    if scalar128 && matches!(kind, crate::ty::FloatKind::F80 | crate::ty::FloatKind::F128) {
+        let scalar_ty = Ty::int(MAX_SCALAR_INT_BITS);
+        let conv = if signed { InstKind::SFtoI(value) } else { InstKind::UFtoI(value) };
+        let scalar = emit_value(func, block, conv, scalar_ty);
+        return extend_to_limbs(func, block, scalar, target_bits, signed);
+    }
+    let zero = i64_const(func, 0);
+    let one = i64_const(func, 1);
+    // (sign bit, exponent field, mantissa limbs with the implicit bit
+    // applied for normals, exponent bias including the fraction
+    // width). For F80 the explicit integer bit is already mantissa
+    // bit 63, subnormals included, so no implicit select applies.
+    let (sign, exp_field, mantissa_limbs, bias) = match kind {
         crate::ty::FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
         crate::ty::FloatKind::F32 => {
-            let raw = emit_value(func, block, InstKind::Bitcast(value), Ty::int(32));
-            let wide = emit_value(func, block, InstKind::Zext(raw), Ty::int(LIMB_BITS));
-            (23, 0xff, 127 + 23, 31, wide)
+            let raw32 = emit_value(func, block, InstKind::Bitcast(value), Ty::int(32));
+            let raw = emit_value(func, block, InstKind::Zext(raw32), Ty::int(LIMB_BITS));
+            let shifted = shr_imm(func, block, raw, 31);
+            let sign = emit_value(func, block, InstKind::And(shifted, one), Ty::int(LIMB_BITS));
+            let shifted = shr_imm(func, block, raw, 23);
+            let exp_field = and_imm(func, block, shifted, 0xff);
+            let fraction = and_imm(func, block, raw, (1 << 23) - 1);
+            let normal = icmp_i64(func, block, IcmpPred::Ne, exp_field, zero);
+            let implicit = i64_const(func, 1 << 23);
+            let with_implicit = emit_value(func, block, InstKind::Or(fraction, implicit), Ty::int(LIMB_BITS));
+            let mantissa = select_i64(func, block, normal, with_implicit, fraction);
+            (sign, exp_field, vec![mantissa], 127 + 23)
         }
         crate::ty::FloatKind::F64 => {
             let raw = emit_value(func, block, InstKind::Bitcast(value), Ty::int(LIMB_BITS));
-            (52, 0x7ff, 1023 + 52, 63, raw)
+            let shifted = shr_imm(func, block, raw, 63);
+            let sign = emit_value(func, block, InstKind::And(shifted, one), Ty::int(LIMB_BITS));
+            let shifted = shr_imm(func, block, raw, 52);
+            let exp_field = and_imm(func, block, shifted, 0x7ff);
+            let fraction = and_imm(func, block, raw, (1 << 52) - 1);
+            let normal = icmp_i64(func, block, IcmpPred::Ne, exp_field, zero);
+            let implicit = i64_const(func, 1 << 52);
+            let with_implicit = emit_value(func, block, InstKind::Or(fraction, implicit), Ty::int(LIMB_BITS));
+            let mantissa = select_i64(func, block, normal, with_implicit, fraction);
+            (sign, exp_field, vec![mantissa], 1023 + 52)
         }
-        crate::ty::FloatKind::F80 | crate::ty::FloatKind::F128 => {
-            let scalar_ty = Ty::int(MAX_SCALAR_INT_BITS);
-            let kind = if signed { InstKind::SFtoI(value) } else { InstKind::UFtoI(value) };
-            let scalar = emit_value(func, block, kind, scalar_ty);
-            return extend_to_limbs(func, block, scalar, target_bits, signed);
+        crate::ty::FloatKind::F80 => {
+            let raw = emit_value(func, block, InstKind::Bitcast(value), wide_ty(128));
+            let limbs = limbs_of(func, block, raw);
+            let shifted = shr_imm(func, block, limbs[1], 15);
+            let sign = emit_value(func, block, InstKind::And(shifted, one), Ty::int(LIMB_BITS));
+            let exp_field = and_imm(func, block, limbs[1], 0x7fff);
+            // The 64-bit mantissa (explicit integer bit included) is
+            // limb 0 verbatim; value = mantissa * 2^(e' - 16383 - 63).
+            (sign, exp_field, vec![limbs[0]], 16383 + 63)
+        }
+        crate::ty::FloatKind::F128 => {
+            let raw = emit_value(func, block, InstKind::Bitcast(value), wide_ty(128));
+            let limbs = limbs_of(func, block, raw);
+            let shifted = shr_imm(func, block, limbs[1], 63);
+            let sign = emit_value(func, block, InstKind::And(shifted, one), Ty::int(LIMB_BITS));
+            let shifted = shr_imm(func, block, limbs[1], 48);
+            let exp_field = and_imm(func, block, shifted, 0x7fff);
+            let frac_hi = and_imm(func, block, limbs[1], (1i64 << 48) - 1);
+            let normal = icmp_i64(func, block, IcmpPred::Ne, exp_field, zero);
+            let with_implicit_hi = or_imm(func, block, frac_hi, 1 << 48);
+            let hi = select_i64(func, block, normal, with_implicit_hi, frac_hi);
+            (sign, exp_field, vec![limbs[0], hi], 16383 + 112)
         }
     };
 
-    let zero = i64_const(func, 0);
-    let sign = {
-        let shift = i64_const(func, sign_shift);
-        let shifted = emit_value(func, block, InstKind::LShr(raw, shift), Ty::int(LIMB_BITS));
-        let one = i64_const(func, 1);
-        emit_value(func, block, InstKind::And(shifted, one), Ty::int(LIMB_BITS))
-    };
     let negative = icmp_i64(func, block, IcmpPred::Ne, sign, zero);
-    let exponent = {
-        let shift = i64_const(func, frac_bits);
-        let shifted = emit_value(func, block, InstKind::LShr(raw, shift), Ty::int(LIMB_BITS));
-        let mask = i64_const(func, exp_mask);
-        emit_value(func, block, InstKind::And(shifted, mask), Ty::int(LIMB_BITS))
-    };
-    let fraction = {
-        let mask = i64_const(func, (1 << frac_bits) - 1);
-        emit_value(func, block, InstKind::And(raw, mask), Ty::int(LIMB_BITS))
-    };
-    // The implicit leading one is absent for zero and subnormals, whose
-    // integer part is zero anyway.
-    let normal = icmp_i64(func, block, IcmpPred::Ne, exponent, zero);
-    let mantissa = {
-        let implicit = i64_const(func, 1 << frac_bits);
-        let with_implicit = emit_value(func, block, InstKind::Or(fraction, implicit), Ty::int(LIMB_BITS));
-        select_i64(func, block, normal, with_implicit, fraction)
-    };
-    // value = mantissa * 2^(exponent - bias), truncated toward zero.
-    let bias = i64_const(func, bias);
-    let exponent = emit_value(func, block, InstKind::Sub(exponent, bias), Ty::int(LIMB_BITS));
+    // value = mantissa * 2^(e' - bias), truncated toward zero, with
+    // e' = max(exp_field, 1) (the subnormal scaling).
+    let normal = icmp_i64(func, block, IcmpPred::Ne, exp_field, zero);
+    let e_prime = select_i64(func, block, normal, exp_field, one);
+    let exponent = sub_imm(func, block, e_prime, bias);
     let shift_right = icmp_i64(func, block, IcmpPred::Slt, exponent, zero);
     let distance = emit_value(func, block, InstKind::Neg(exponent), Ty::int(LIMB_BITS));
     let amount = select_i64(func, block, shift_right, distance, exponent);
 
     let count = target_bits.div_ceil(LIMB_BITS) as usize;
-    let mut mantissa_limbs = vec![mantissa];
+    let mut mantissa_limbs = mantissa_limbs;
     mantissa_limbs.resize(count, zero);
     let left = shift_limbs(func, block, &mantissa_limbs, amount, target_bits, ShiftKind::Shl);
     let right = shift_limbs(func, block, &mantissa_limbs, amount, target_bits, ShiftKind::LShr);
@@ -860,7 +1202,8 @@ fn limbs_from_float(func: &mut Function, block: Block, value: Value, target_bits
     select_limbs(func, block, negative, &negated, &magnitude)
 }
 
-fn legalize_function(func: &mut Function, helpers: &HashMap<(u32, DivKind), Func>) {
+
+fn legalize_function(func: &mut Function, helpers: &HashMap<(u32, DivKind), Func>, float_helpers: &HashMap<(u32, crate::ty::FloatKind, bool), Func>, max_bits: u32) {
     let blocks = func.blocks.len();
     for index in 0..blocks {
         let block = Block::from_usize(index);
@@ -1053,15 +1396,27 @@ fn legalize_function(func: &mut Function, helpers: &HashMap<(u32, DivKind), Func
                 }
                 InstKind::SItoF(a) | InstKind::UItoF(a) => {
                     let bits = wide_bits(func, *a);
-                    let limbs = limbs_of(func, block, *a);
                     let signed = matches!(data.kind, InstKind::SItoF(_));
-                    let value = float_from_limbs(func, block, &limbs, bits, result_ty.clone(), signed);
-                    emit_as(func, block, InstKind::Bitcast(value), result_ty.clone(), result);
+                    let kind = match &result_ty {
+                        Ty::Float(kind) => *kind,
+                        other => panic!("integer-to-float result is {other:?}"),
+                    };
+                    let helper = float_helpers[&(bits, kind, signed)];
+                    emit_as(
+                        func,
+                        block,
+                        InstKind::Call {
+                            callee: helper,
+                            args: [*a].into_iter().collect(),
+                        },
+                        result_ty.clone(),
+                        result,
+                    );
                 }
                 InstKind::SFtoI(a) | InstKind::UFtoI(a) => {
                     let bits = wide_result_bits(func, result, &result_ty);
                     let signed = matches!(data.kind, InstKind::SFtoI(_));
-                    let limbs = limbs_from_float(func, block, *a, bits, signed);
+                    let limbs = limbs_from_float(func, block, *a, bits, signed, max_bits >= MAX_SCALAR_INT_BITS);
                     build_wide(func, block, bits, &limbs, Some(result));
                 }
                 other => panic!("wide integer legalization does not support {other:?} in {}", func.name),
@@ -1128,6 +1483,15 @@ fn wide_result_bits(func: &Function, result: Value, ty: &Ty) -> u32 {
 }
 
 impl LegalizeWideInts {
+    fn ensure_float_helper(&mut self, module: &mut Module, bits: u32, kind: crate::ty::FloatKind, signed: bool) {
+        if self.float_helpers.contains_key(&(bits, kind, signed)) {
+            return;
+        }
+        let helper = build_float_helper(bits, kind, signed, self.max_bits >= MAX_SCALAR_INT_BITS);
+        let id = module.push_func(helper);
+        self.float_helpers.insert((bits, kind, signed), id);
+    }
+
     fn ensure_helper(&mut self, module: &mut Module, bits: u32, kind: DivKind) {
         if self.helpers.contains_key(&(bits, kind)) {
             return;
@@ -1136,6 +1500,34 @@ impl LegalizeWideInts {
         let id = module.push_func(helper);
         self.helpers.insert((bits, kind), id);
     }
+}
+
+fn single_operand_of(kind: &InstKind) -> Value {
+    match kind {
+        InstKind::SItoF(a) | InstKind::UItoF(a) => *a,
+        _ => unreachable!("single_operand_of on a conversion"),
+    }
+}
+
+/// One synthesized `WideInt -> float` conversion helper: the exact
+/// RNE extraction of [`float_from_limbs`] as a standalone function.
+fn build_float_helper(bits: u32, kind: crate::ty::FloatKind, signed: bool, scalar128: bool) -> Function {
+    let suffix = match kind {
+        crate::ty::FloatKind::F16 => unreachable!("float16 is legalized before wide integers"),
+        crate::ty::FloatKind::F32 => "f32",
+        crate::ty::FloatKind::F64 => "f64",
+        crate::ty::FloatKind::F80 => "f80",
+        crate::ty::FloatKind::F128 => "f128",
+    };
+    let name = format!("__glcc_wide_to_{}{}${bits}", suffix, if signed { "s" } else { "u" });
+    let ret_ty = Ty::Float(kind);
+    let (mut func, entry) = Function::new(&name, Signature::new(vec![wide_ty(bits)], ret_ty.clone()));
+    func.local = true;
+    let a = add_param(&mut func, entry, wide_ty(bits), 0);
+    let limbs = limbs_of(&mut func, entry, a);
+    let value = float_from_limbs(&mut func, entry, &limbs, bits, ret_ty, signed, scalar128);
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(value) });
+    func
 }
 
 fn build_div_helper(bits: u32, kind: DivKind) -> Function {
