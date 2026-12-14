@@ -1594,6 +1594,27 @@ pub fn tail_calls(f: &mut MFunction, isa: &'static dyn TargetIsa) {
     }
     use crate::machine::OpId;
     use crate::x64::tables::{Op, op_id};
+    // An argument may point into this frame (the address of a local
+    // passed to the callee, sqlite3's `Walker w` being the type
+    // specimen): tearing the frame down before the jump would leave
+    // the callee reading its own frame over the dead local. Any
+    // slot — user locals, spill slots, a variadic save area — means
+    // such an address can exist, as does a dynamic alloca's
+    // register-sized rsp subtraction. Slotless functions cannot
+    // form a frame pointer at all (promoted allocas never escape),
+    // so their arguments cannot dangle.
+    if !f.frame.slots.is_empty() {
+        return;
+    }
+    let rsp = crate::machine::Reg::P(crate::machine::PReg::gpr(crate::x64::regs::RSP));
+    let has_dynamic_alloca = f.blocks.iter().flat_map(|b| &b.insts).any(|inst| {
+        inst.op == op_id(Op::SubRR)
+            && matches!(inst.ops.first(), Some(Operand::Reg(r)) if *r == rsp)
+            && matches!(inst.ops.get(1), Some(Operand::Reg(r)) if *r == rsp)
+    });
+    if has_dynamic_alloca {
+        return;
+    }
     let epi_len = if f.frame.frameless {
         0
     } else if f.frame.no_frame_pointer {
