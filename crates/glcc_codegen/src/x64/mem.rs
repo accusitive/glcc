@@ -328,24 +328,30 @@ pub(super) fn mem_intrinsic(sel: &mut FuncSel, mir: &Function, inst: Inst, name:
 /// architectural on x86-64, so no alignment is assumed.
 pub(super) fn memset_inline(sel: &mut FuncSel, dst: &crate::machine::MemOperand, byte: u8, len: u64) {
     let pattern = (byte as u64) * 0x0101_0101_0101_0101;
-    let pv = sel.alloc_vreg();
-    sel.emit(MInst::new(
-        sel.isa.const_move_op(pattern as i64),
-        Width::W64,
-        smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Imm(pattern as i64)],
-    ));
-    let store_at = |sel: &mut FuncSel, off: i64, width: Width| {
+    // A pattern that fits the sign-extended imm32 store form (zero
+    // and 0xff fills) stores as `movq $imm, mem` with no register
+    // materialization at all.
+    let fits_imm = (pattern as i32 as i64) == pattern as i64;
+    let pv = if fits_imm && len >= 8 {
+        None
+    } else {
+        let pv = sel.alloc_vreg();
         sel.emit(MInst::new(
-            op_id(Op::Store),
-            width,
-            smallvec::smallvec![
-                Operand::Reg(Reg::V(pv)),
-                Operand::Mem(crate::machine::MemOperand {
-                    disp: dst.disp + off,
-                    ..dst.clone()
-                })
-            ],
+            sel.isa.const_move_op(pattern as i64),
+            Width::W64,
+            smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Imm(pattern as i64)],
         ));
+        Some(pv)
+    };
+    let store_at = |sel: &mut FuncSel, off: i64, width: Width| {
+        let mem = crate::machine::MemOperand {
+            disp: dst.disp + off,
+            ..dst.clone()
+        };
+        match pv {
+            Some(pv) => sel.emit(MInst::new(op_id(Op::Store), width, smallvec::smallvec![Operand::Reg(Reg::V(pv)), Operand::Mem(mem)])),
+            None => sel.emit(MInst::new(op_id(Op::MovIM), width, smallvec::smallvec![Operand::Mem(mem), Operand::Imm(pattern as i64)])),
+        }
     };
     if len < 8 {
         let mut off = 0i64;

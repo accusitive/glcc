@@ -65,6 +65,7 @@ pub fn expand(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         return;
     }
     f.frame.saved_callee = saved_callee;
+    f.frame.no_frame_pointer = no_frame_pointer(f, isa);
     layout(f, isa);
     resolve_frame_refs(f, isa);
     isa.abi().emit_prologue(f);
@@ -86,6 +87,49 @@ fn frameless(f: &MFunction, isa: &'static dyn TargetIsa) -> bool {
     for block in &f.blocks {
         for inst in &block.insts {
             if inst.asm.is_some() || isa.opcodes().spec(inst.op).flags.call || inst.eh_unwind.is_some() {
+                return false;
+            }
+            for op in &inst.ops {
+                match op {
+                    crate::machine::Operand::Reg(r) | crate::machine::Operand::FixedReg(r, _) => {
+                        if touches(r) {
+                            return false;
+                        }
+                    }
+                    crate::machine::Operand::Mem(m) if (m.base.as_ref().is_some_and(touches) || m.index.as_ref().is_some_and(touches)) => {
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Whether the prologue can skip the frame pointer entirely: it
+/// pushes the callee-saved registers and subtracts at most an
+/// alignment pad, so nothing may address the frame through the
+/// frame pointer (slots, stack-passed arguments, the variadic
+/// register save area, and debug homes all do), and no landing-pad
+/// or inline-asm body may describe the frame some other way. The
+/// Win64 shadow store counts as an outgoing area, which keeps
+/// Win64 callers on the frame-pointer path (their stack arguments
+/// live at fixed rsp offsets the epilogue teardown would move).
+fn no_frame_pointer(f: &MFunction, isa: &'static dyn TargetIsa) -> bool {
+    if isa.name() != "x86_64"
+        || !f.frame.slots.is_empty()
+        || !f.value_slots.is_empty()
+        || f.frame.outgoing_args != 0
+        || f.personality.is_some()
+    {
+        return false;
+    }
+    let frame_ptr = isa.reginfo().frame_ptr;
+    let touches = |r: &Reg| *r == Reg::P(frame_ptr);
+    for block in &f.blocks {
+        for inst in &block.insts {
+            if inst.asm.is_some() || inst.eh_unwind.is_some() {
                 return false;
             }
             for op in &inst.ops {

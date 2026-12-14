@@ -254,11 +254,13 @@ pub(crate) fn sp_adjust(insts: &mut Vec<MInst>, d: PReg, a: PReg, imm: i64) {
     let adj = |d2: PReg, base: PReg, v: i64| {
         if add { add_i(d2, base, v) } else { sub_i(d2, base, v) }
     };
-    if lo == 0 {
+    if hi != 0 {
         insts.push(adj(d, a, hi));
+        if lo != 0 {
+            insts.push(adj(d, d, lo));
+        }
     } else {
-        insts.push(adj(d, a, hi));
-        insts.push(adj(d, d, lo));
+        insts.push(adj(d, a, lo));
     }
 }
 

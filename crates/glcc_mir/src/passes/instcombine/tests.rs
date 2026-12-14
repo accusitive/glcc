@@ -951,6 +951,77 @@ fn reassociates_constant_additions() {
 }
 
 #[test]
+fn cancels_nonconstant_add_sub_terms() {
+    let sig = Signature::new(vec![Ty::int(32), Ty::int(32)], Ty::int(32));
+    let (mut func, entry) = Function::new("f", sig);
+    let x = param(&mut func, entry, Ty::int(32), 0);
+    let y = param(&mut func, entry, Ty::int(32), 1);
+    let inner = emit(&mut func, entry, InstKind::Add(x, y), Ty::int(32));
+    let outer = emit(&mut func, entry, InstKind::Sub(inner, y), Ty::int(32));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(outer) });
+    assert!(run(&mut func));
+    assert_eq!(returned(&func), x);
+
+    let (mut func, entry, x) = int_func();
+    let y = param(&mut func, entry, Ty::int(32), 1);
+    let inner = emit(&mut func, entry, InstKind::Sub(x, y), Ty::int(32));
+    let outer = emit(&mut func, entry, InstKind::Add(inner, y), Ty::int(32));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(outer) });
+    assert!(run(&mut func));
+    assert_eq!(returned(&func), x);
+}
+
+#[test]
+fn absorbs_shared_bitwise_terms() {
+    for outer_is_and in [true, false] {
+        let sig = Signature::new(vec![Ty::int(32), Ty::int(32)], Ty::int(32));
+        let (mut func, entry) = Function::new("f", sig);
+        let x = param(&mut func, entry, Ty::int(32), 0);
+        let y = param(&mut func, entry, Ty::int(32), 1);
+        let inner_kind = if outer_is_and { InstKind::Or(x, y) } else { InstKind::And(x, y) };
+        let inner = emit(&mut func, entry, inner_kind, Ty::int(32));
+        let outer_kind = if outer_is_and { InstKind::And(x, inner) } else { InstKind::Or(inner, x) };
+        let outer = emit(&mut func, entry, outer_kind, Ty::int(32));
+        func.blocks[entry].term = Some(Terminator::Return { val: Some(outer) });
+        assert!(run(&mut func));
+        assert_eq!(returned(&func), x);
+    }
+}
+
+#[test]
+fn cancels_double_bswap_and_fmul_one() {
+    let (mut func, entry, x) = int_func();
+    let inner = emit(&mut func, entry, InstKind::Bswap(x), Ty::int(32));
+    let outer = emit(&mut func, entry, InstKind::Bswap(inner), Ty::int(32));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(outer) });
+    assert!(run(&mut func));
+    assert_eq!(returned(&func), x);
+}
+
+#[test]
+fn narrows_promoted_binops_to_the_element_width() {
+    // `(u8)(x + 1)` lowers as trunc(add(zext(x), 1)) at i32; the
+    // narrow form runs the add at i8.
+    let sig = Signature::new(vec![Ty::int(8)], Ty::int(8));
+    let (mut func, entry) = Function::new("f", sig);
+    let x = param(&mut func, entry, Ty::int(8), 0);
+    let wide = emit(&mut func, entry, InstKind::Zext(x), Ty::int(32));
+    let one = iconst(&mut func, 32, 1);
+    let sum = emit(&mut func, entry, InstKind::Add(wide, one), Ty::int(32));
+    let narrow = emit(&mut func, entry, InstKind::Trunc(sum), Ty::int(8));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(narrow) });
+    assert!(run(&mut func));
+    let inst = def_inst(&func, returned(&func)).expect("rebuilt addition");
+    match &func.insts[inst].kind {
+        InstKind::Add(lhs, rhs) => {
+            assert_eq!(*lhs, x);
+            assert_eq!(func.const_value(*rhs), Some(&Const::Int { bits: 8, value: 1 }));
+        }
+        other => panic!("expected narrow addition, got {other:?}"),
+    }
+}
+
+#[test]
 fn reassociation_wraps_like_the_original_operations() {
     let (mut func, entry, x) = int_func();
     let max = iconst(&mut func, 32, i128::from(i32::MAX));

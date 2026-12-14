@@ -309,6 +309,29 @@ fn merges_float_binops_commutatively() {
     }
 }
 
+#[test]
+fn merges_duplicate_vector_and_mulh_expressions() {
+    let vty = Ty::vector_shape(Ty::int(32), 4);
+    let sig = Signature::new(vec![Ty::int(32), vty.clone()], vty.clone());
+    let (mut func, entry) = Function::new("f", sig);
+    let x = param(&mut func, entry, Ty::int(32), 0);
+    let _v = param(&mut func, entry, vty.clone(), 1);
+    let s1 = emit(&mut func, entry, InstKind::Splat(x), vty.clone());
+    let s2 = emit(&mut func, entry, InstKind::Splat(x), vty.clone());
+    let e1 = emit(&mut func, entry, InstKind::ExtractLane { vec: s1, lane: 2 }, Ty::int(32));
+    let e2 = emit(&mut func, entry, InstKind::ExtractLane { vec: s2, lane: 2 }, Ty::int(32));
+    let sum = emit(&mut func, entry, InstKind::Add(e1, e2), Ty::int(32));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(sum) });
+    assert!(run(&mut func));
+    let Some(inst) = def_inst(&func, sum) else {
+        panic!("sum has no defining instruction");
+    };
+    match &func.insts[inst].kind {
+        InstKind::Add(a, b) => assert_eq!(a, b),
+        other => panic!("expected add, got {other:?}"),
+    }
+}
+
 fn def_inst(func: &Function, v: Value) -> Option<Inst> {
     match &func.values[v].def {
         Def::Inst(i) if i.index() < func.insts.len() => Some(*i),

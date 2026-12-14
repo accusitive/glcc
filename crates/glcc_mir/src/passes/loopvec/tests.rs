@@ -119,6 +119,83 @@ fn runtime_add_loop_from(start: i128) -> (Function, Block, Value, Value, Value) 
     (func, header, dst, src, n)
 }
 
+/// `dst[i] = src[i] / 7` (or `% 7` when `remainder`): an unsigned
+/// divide-by-constant loop for DivConst vectorization.
+fn runtime_udiv_loop(remainder: bool) -> Function {
+    let sig = Signature::new(vec![Ty::ptr(Ty::int(32)), Ty::ptr(Ty::int(32)), Ty::int(32)], Ty::Void);
+    let (mut func, entry) = Function::new("f", sig);
+    let dst = param(&mut func, entry, Ty::ptr(Ty::int(32)), 0);
+    let src = param(&mut func, entry, Ty::ptr(Ty::int(32)), 1);
+    let n = param(&mut func, entry, Ty::int(32), 2);
+    let dsti = emit(&mut func, entry, InstKind::PtrToInt(dst), Ty::int(64));
+    let srci = emit(&mut func, entry, InstKind::PtrToInt(src), Ty::int(64));
+    let header = func.push_block(vec![Ty::int(32)]);
+    let iv = func.blocks[header].params[0];
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec::smallvec![iconst(&mut func, 32, 0)],
+    });
+    let body = func.push_block(vec![]);
+    let exit = func.push_block(vec![]);
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: n,
+        },
+        Ty::Bool,
+    );
+    func.blocks[header].term = Some(Terminator::CondBr {
+        cond,
+        then_block: body,
+        else_block: exit,
+        then_args: smallvec::smallvec![],
+        else_args: smallvec::smallvec![],
+    });
+    let sext = emit(&mut func, body, InstKind::Sext(iv), Ty::int(64));
+    let two = iconst(&mut func, 64, 2);
+    let scaled = emit(&mut func, body, InstKind::Shl(sext, two), Ty::int(64));
+    let daddr = emit(&mut func, body, InstKind::Add(dsti, scaled), Ty::int(64));
+    let dptr = emit(&mut func, body, InstKind::IntToPtr(daddr), Ty::ptr(Ty::int(32)));
+    let saddr = emit(&mut func, body, InstKind::Add(srci, scaled), Ty::int(64));
+    let sptr = emit(&mut func, body, InstKind::IntToPtr(saddr), Ty::ptr(Ty::int(32)));
+    let loaded = emit(
+        &mut func,
+        body,
+        InstKind::Load {
+            addr: sptr,
+            flags: MemFlags::plain(),
+        },
+        Ty::int(32),
+    );
+    let seven = iconst(&mut func, 32, 7);
+    let divided = emit(
+        &mut func,
+        body,
+        if remainder { InstKind::Urem(loaded, seven) } else { InstKind::Udiv(loaded, seven) },
+        Ty::int(32),
+    );
+    emit_unit(
+        &mut func,
+        body,
+        InstKind::Store {
+            addr: dptr,
+            val: divided,
+            flags: MemFlags::plain(),
+        },
+    );
+    let one = iconst(&mut func, 32, 1);
+    let next = emit(&mut func, body, InstKind::Add(iv, one), Ty::int(32));
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec::smallvec![next],
+    });
+    func.blocks[exit].term = Some(Terminator::Return { val: None });
+    func
+}
+
 #[test]
 fn debug_shape() {
     let (func, ..) = runtime_add_loop();
@@ -147,6 +224,15 @@ fn run(func: &mut Function) -> bool {
 
 fn vector_values(func: &Function) -> usize {
     func.values.iter().filter(|d| matches!(d.ty, Ty::Vector { .. })).count()
+}
+
+#[test]
+fn unsigned_div_loop_vectorizes() {
+    for remainder in [false, true] {
+        let mut func = runtime_udiv_loop(remainder);
+        assert!(run(&mut func), "unsigned div loop should vectorize");
+        assert!(vector_values(&func) > 0, "no vector values emitted");
+    }
 }
 
 #[test]

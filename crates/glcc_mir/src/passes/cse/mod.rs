@@ -15,7 +15,7 @@ use std::collections::HashMap;
 
 use smallvec::SmallVec;
 
-use crate::ir::{Block, Extern, FcmpPred, Func, Function, Global, IcmpPred, Inst, InstKind, Value};
+use crate::ir::{Block, Extern, FcmpPred, Func, Function, Global, IcmpPred, Inst, InstKind, PackedIntOp, Sse41Op, SsseaOp, Value};
 use crate::pass::FunctionPass;
 use crate::ty::{GepIndex, Ty};
 
@@ -149,6 +149,12 @@ enum ExprKey {
     ExternAddr(Extern),
     GlobalAddr(Global),
     GetFramePointer,
+    Splat(Value),
+    ExtractLane { vec: Value, lane: u8 },
+    ShuffleVector { lhs: Value, rhs: Value, lanes: SmallVec<[u8; 8]> },
+    Sssea { op: SsseaOp, lhs: Value, rhs: Option<Value>, imm: u32 },
+    PackedInt { op: PackedIntOp, lhs: Value, rhs: Option<Value>, imm: u32 },
+    Sse41 { op: Sse41Op, lhs: Value, rhs: Option<Value>, aux: Option<Value>, imm: u32 },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -170,11 +176,18 @@ enum BinOp {
     FSub,
     FMul,
     FDiv,
+    Umulh,
+    Smulh,
+    Min,
+    Max,
 }
 
 impl BinOp {
     fn commutative(self) -> bool {
-        matches!(self, BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::FAdd | BinOp::FMul)
+        matches!(
+            self,
+            BinOp::Add | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor | BinOp::FAdd | BinOp::FMul | BinOp::Umulh | BinOp::Smulh
+        )
     }
 }
 
@@ -294,6 +307,36 @@ fn key(func: &Function, inst: Inst, redirect: &std::collections::HashMap<Value, 
             agg: r(*agg),
             elem: r(*elem),
             index: *index,
+        },
+        InstKind::Umulh(a, b) => bin(BinOp::Umulh, r(*a), r(*b)),
+        InstKind::Smulh(a, b) => bin(BinOp::Smulh, r(*a), r(*b)),
+        InstKind::Min { a, b } => bin(BinOp::Min, r(*a), r(*b)),
+        InstKind::Max { a, b } => bin(BinOp::Max, r(*a), r(*b)),
+        InstKind::Splat(v) => ExprKey::Splat(r(*v)),
+        InstKind::ExtractLane { vec, lane } => ExprKey::ExtractLane { vec: r(*vec), lane: *lane },
+        InstKind::ShuffleVector { lhs, rhs, lanes } => ExprKey::ShuffleVector {
+            lhs: r(*lhs),
+            rhs: r(*rhs),
+            lanes: lanes.iter().copied().collect(),
+        },
+        InstKind::Sssea { op, lhs, rhs, imm } => ExprKey::Sssea {
+            op: *op,
+            lhs: r(*lhs),
+            rhs: rhs.map(r),
+            imm: *imm,
+        },
+        InstKind::PackedInt { op, lhs, rhs, imm } => ExprKey::PackedInt {
+            op: *op,
+            lhs: r(*lhs),
+            rhs: rhs.map(r),
+            imm: *imm,
+        },
+        InstKind::Sse41 { op, lhs, rhs, aux, imm } => ExprKey::Sse41 {
+            op: *op,
+            lhs: r(*lhs),
+            rhs: rhs.map(r),
+            aux: aux.map(r),
+            imm: *imm,
         },
         InstKind::FuncAddr { func: target } => ExprKey::FuncAddr(*target),
         InstKind::ExternAddr { target } => ExprKey::ExternAddr(*target),

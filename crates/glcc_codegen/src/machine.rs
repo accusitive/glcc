@@ -619,6 +619,10 @@ pub struct FrameInfo {
     /// The function needs no prologue or epilogue at all: no slots, no
     /// callee-saved registers, no calls, and no frame-pointer reference.
     pub frameless: bool,
+    /// The prologue saves callee-saved registers without establishing
+    /// a frame pointer: no slots, no outgoing area, and no
+    /// frame-pointer reference anywhere in the body (x86-64 only).
+    pub no_frame_pointer: bool,
 }
 
 /// A machine function: blocks of instructions with virtual registers.

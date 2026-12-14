@@ -33,6 +33,9 @@ pub(crate) struct FuncFrame {
     /// Bytes the prologue subtracts from rsp (after the callee-saved
     /// pushes), for the SEH `ALLOC` unwind code.
     pub stack_adjust: u32,
+    /// The prologue pushes callee-saved registers without setting up
+    /// a frame pointer, so the CFI stays rsp-relative throughout.
+    pub no_frame_pointer: bool,
     pub eh: Option<FuncEh>,
 }
 
@@ -418,9 +421,25 @@ pub(crate) fn emit(asm: &mut AsmModule, isa: &'static dyn TargetIsa, mir: &glcc_
             }
             write_advance(&mut data, (end - at) as u64);
             at = end;
+            if frame.no_frame_pointer {
+                // CFA stays rsp-relative: each push advances the
+                // byte offset by 8 and leaves the pushed register
+                // that far (in factored units) below the CFA; a
+                // trailing stack subtraction (the alignment pad)
+                // advances it further with no register rule.
+                data.push(0x0e); // def_cfa_offset (bytes)
+                if let Some(&reg) = frame.saved.get(index) {
+                    write_uleb(&mut data, (8 * (index + 2)) as u64);
+                    data.push(0x80 | (reg & 0x3f));
+                    write_uleb(&mut data, (index + 2) as u64);
+                } else {
+                    write_uleb(&mut data, (8 * (frame.saved.len() + 1) + frame.stack_adjust as usize) as u64);
+                }
+                continue;
+            }
             match index {
                 0 => {
-                    data.push(0x0e); // def_cfa_offset
+                    data.push(0x0e); // def_cfa_offset (bytes)
                     write_uleb(&mut data, 16);
                     data.push(0x80 | 6); // offset rbp
                     write_uleb(&mut data, 2);
@@ -488,12 +507,20 @@ fn emit_seh(asm: &mut AsmModule, isa: &'static dyn TargetIsa, mir: &glcc_mir::Mo
         // `SET_FPREG` is needed: undoing the pushes and the allocation
         // reaches the caller's rsp).
         let mut codes: Vec<(u16, u8, u8, Vec<u16>)> = Vec::new();
-        if let Some(&end) = frame.prologue_ends.first() {
-            codes.push((end as u16, UWOP_PUSH_NONVOL, 5, Vec::new()));
-        }
-        for (i, &reg) in frame.saved.iter().enumerate() {
-            if let Some(&end) = frame.prologue_ends.get(i + 2) {
-                codes.push((end as u16, UWOP_PUSH_NONVOL, reg, Vec::new()));
+        if frame.no_frame_pointer {
+            for (i, &reg) in frame.saved.iter().enumerate() {
+                if let Some(&end) = frame.prologue_ends.get(i) {
+                    codes.push((end as u16, UWOP_PUSH_NONVOL, reg, Vec::new()));
+                }
+            }
+        } else {
+            if let Some(&end) = frame.prologue_ends.first() {
+                codes.push((end as u16, UWOP_PUSH_NONVOL, 5, Vec::new()));
+            }
+            for (i, &reg) in frame.saved.iter().enumerate() {
+                if let Some(&end) = frame.prologue_ends.get(i + 2) {
+                    codes.push((end as u16, UWOP_PUSH_NONVOL, reg, Vec::new()));
+                }
             }
         }
         if frame.stack_adjust > 0 {

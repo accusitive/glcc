@@ -331,6 +331,84 @@ fn nested_copy_loop_becomes_memcpy_call() {
     assert!(errors.is_empty(), "verifier after idiom: {errors:?}");
 }
 
+/// `for (i = 0; i < n; i++) dst[i] = 0xAB` over one alloca: a fill
+/// loop with a constant byte.
+fn module_with_fill_loop(byte: i128) -> (Module, crate::ir::Func) {
+    let mut module = Module::new();
+    let sig = Signature::new(vec![], Ty::Void);
+    let (mut func, entry) = Function::new("f", sig);
+    let dst = emit(&mut func, entry, InstKind::Alloca { pointee: Ty::int(8), count: 1 }, Ty::ptr(Ty::int(8)));
+    let header = func.push_block(vec![Ty::int(32)]);
+    let iv = func.blocks[header].params[0];
+    func.blocks[entry].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![iconst(&mut func, 32, 0)],
+    });
+    let body = func.push_block(vec![]);
+    let exit = func.push_block(vec![Ty::int(32)]);
+    let bound = iconst(&mut func, 32, 65536);
+    let cond = emit(
+        &mut func,
+        header,
+        InstKind::Icmp {
+            pred: IcmpPred::Slt,
+            lhs: iv,
+            rhs: bound,
+        },
+        Ty::Bool,
+    );
+    func.blocks[header].term = Some(Terminator::CondBr {
+        cond,
+        then_block: body,
+        else_block: exit,
+        then_args: smallvec![],
+        else_args: smallvec![iv],
+    });
+    let base_i = emit(&mut func, body, InstKind::PtrToInt(dst), Ty::int(64));
+    let iv64 = emit(&mut func, body, InstKind::Sext(iv), Ty::int(64));
+    let a = emit(&mut func, body, InstKind::Add(base_i, iv64), Ty::int(64));
+    let daddr = emit(&mut func, body, InstKind::IntToPtr(a), Ty::ptr(Ty::int(8)));
+    let byte_v = iconst(&mut func, 8, byte);
+    emit_unit(
+        &mut func,
+        body,
+        InstKind::Store {
+            addr: daddr,
+            val: byte_v,
+            flags: MemFlags::plain(),
+        },
+    );
+    let one = iconst(&mut func, 32, 1);
+    let next = emit(&mut func, body, InstKind::Add(iv, one), Ty::int(32));
+    func.blocks[body].term = Some(Terminator::Br {
+        dest: header,
+        args: smallvec![next],
+    });
+    func.blocks[exit].term = Some(Terminator::Return { val: None });
+    let id = module.funcs.push(func);
+    (module, id)
+}
+
+fn has_memset_call(module: &Module, func_id: crate::ir::Func) -> bool {
+    let f = &module.funcs[func_id];
+    f.blocks.iter().flat_map(|b| &b.insts).any(|&i| {
+        matches!(&f.insts[i].kind, InstKind::CallExtern { target, .. }
+            if module.externs[*target].name == "memset")
+    })
+}
+
+#[test]
+fn fill_loop_becomes_memset_call() {
+    let (mut module, id) = module_with_fill_loop(0xab);
+    let mut pass = LoopIdiom { enabled: true };
+    assert!(pass.run(&mut module), "expected the fill loop to be recognized");
+    assert!(has_memset_call(&module, id), "expected a memset call");
+    assert!(!has_memcpy_call(&module, id));
+    let errors = verify_func(&module.funcs[id]);
+    assert!(errors.is_empty(), "verifier: {errors:?}");
+    assert!(!pass.run(&mut module), "second run is a no-op");
+}
+
 #[test]
 fn disabled_pass_is_a_no_op() {
     let (mut module, id) = module_with_copy_loop(false);

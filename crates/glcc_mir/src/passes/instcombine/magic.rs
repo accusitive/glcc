@@ -18,19 +18,8 @@
 //! `e = m - 2^n`, which may be negative; the wide product is
 //! interpreted signed.
 
-/// The multiplier `e` and shift for unsigned division by `d`:
-/// `(x + (x*e >> n)) >> shift`, truncated to `n` bits, is `x / d` for
-/// every `n`-bit `x`. `d` must be at least two and fit in `n` bits; a
-/// power of two takes the shift rewrite instead.
-pub(super) fn unsigned_magic(d: u128, n: u32) -> Option<(u128, u32)> {
-    if d < 2 || n == 0 || n > 64 || d >= 1u128 << n || d.count_ones() == 1 {
-        return None;
-    }
-    let shift = bit_length(d);
-    let m = ceil_pow2_over(n + shift, d);
-    let e = m - (1u128 << n);
-    (e != 0 && e < 1u128 << n).then_some((e, shift))
-}
+pub(super) use crate::passes::common::unsigned_magic;
+use crate::passes::common::{bit_length, ceil_pow2_over};
 
 /// The multiplier `e` and shift for signed division by the positive
 /// constant `d`: `(x + (x*e >>s n)) >>s shift`, minus `(x >>s 2n-1)`,
@@ -86,17 +75,6 @@ pub(super) fn narrow_signed_magic(d: i128, n: u32) -> Option<(u128, u32)> {
         }
     }
     None
-}
-
-fn bit_length(d: u128) -> u32 {
-    128 - (d - 1).leading_zeros()
-}
-
-/// `ceil(2^p / d)` for a `d` that does not divide `2^p`, valid up to
-/// `p == 128` because `d` is not a power of two.
-fn ceil_pow2_over(p: u32, d: u128) -> u128 {
-    let numerator = if p >= 128 { u128::MAX } else { (1u128 << p) - 1 };
-    numerator / d + 1
 }
 
 #[cfg(test)]

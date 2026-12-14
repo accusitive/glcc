@@ -5,7 +5,10 @@ use crate::ir::{Const, Def, FcmpPred, Function, InstKind, Terminator, Value};
 use crate::pass::FunctionPass;
 use crate::ty::{FloatKind, Ty};
 
-use super::{eval_icmp, fold_ashr_bits, fold_div_bits, fold_fcmp_bits, fold_int2_bits, fold_neg_bits, fold_not_bits, fold_shift_bits, int_const, int_ty_bits, mask, wrap};
+use super::{
+    eval_icmp, fold_ashr_bits, fold_bswap_bits, fold_clz_bits, fold_ctz_bits, fold_div_bits, fold_fcmp_bits, fold_int2_bits, fold_mulh_bits,
+    fold_neg_bits, fold_not_bits, fold_popcnt_bits, fold_shift_bits, int_const, int_ty_bits, mask, wrap,
+};
 
 /// Fold constant arithmetic, comparisons, selects, and branches on
 /// constant conditions.
@@ -59,6 +62,17 @@ impl FunctionPass for ConstFold {
                 InstKind::Srem(a, b) => fold_div(func, *a, *b, true, true),
                 InstKind::Neg(a) => fold_neg(func, *a),
                 InstKind::Not(a) => fold_not(func, *a),
+                InstKind::Clz(a) => fold_int_unary(func, *a, result_ty.as_ref(), fold_clz_bits),
+                InstKind::Ctz(a) => fold_int_unary(func, *a, result_ty.as_ref(), fold_ctz_bits),
+                InstKind::Popcnt(a) => fold_int_unary(func, *a, result_ty.as_ref(), fold_popcnt_bits),
+                InstKind::Bswap(a) => fold_int_unary(func, *a, result_ty.as_ref(), fold_bswap_bits),
+                InstKind::Umulh(a, b) => fold_mulh(func, *a, *b, false),
+                InstKind::Smulh(a, b) => fold_mulh(func, *a, *b, true),
+                InstKind::Sqrt(a) => fold_float_unary(func, *a, FloatUnary::Sqrt),
+                InstKind::Ceil(a) => fold_float_unary(func, *a, FloatUnary::Ceil),
+                InstKind::Floor(a) => fold_float_unary(func, *a, FloatUnary::Floor),
+                InstKind::Min { a, b } => fold_float_minmax(func, *a, *b, true),
+                InstKind::Max { a, b } => fold_float_minmax(func, *a, *b, false),
                 InstKind::Trunc(a) => fold_conv(func, *a, result_ty.as_ref(), |x, _, tb| wrap(tb, x)),
                 InstKind::Zext(a) => fold_conv(func, *a, result_ty.as_ref(), |x, ob, tb| wrap(tb, ((x as u128) & mask(ob)) as i128)),
                 InstKind::Sext(a) => fold_conv(func, *a, result_ty.as_ref(), |x, _, tb| wrap(tb, x)),
@@ -225,6 +239,108 @@ fn fold_neg(func: &Function, a: Value) -> Option<Const> {
 fn fold_not(func: &Function, a: Value) -> Option<Const> {
     let (bits, x) = int_const(func, a)?;
     fold_not_bits(bits, x)
+}
+
+/// Fold a width-taking unary integer op (`clz`/`ctz`/`popcnt`/`bswap`).
+fn fold_int_unary(func: &Function, a: Value, result_ty: Option<&Ty>, f: fn(u32, i128, u32) -> Option<Const>) -> Option<Const> {
+    let (bits, x) = int_const(func, a)?;
+    let result_bits = result_ty.and_then(int_ty_bits)?;
+    f(bits, x, result_bits)
+}
+
+/// Fold the high half of a widening multiply.
+fn fold_mulh(func: &Function, a: Value, b: Value, signed: bool) -> Option<Const> {
+    let (bits, x) = int_const(func, a)?;
+    let (_, y) = int_const(func, b)?;
+    fold_mulh_bits(bits, x, y, signed)
+}
+
+#[derive(Clone, Copy)]
+enum FloatUnary {
+    Sqrt,
+    Ceil,
+    Floor,
+}
+
+/// Fold `sqrt`/`ceil`/`floor` over an `f32`/`f64` constant. Negative
+/// square roots stay unfolded (the NaN bit pattern is the backend's).
+fn fold_float_unary(func: &Function, a: Value, op: FloatUnary) -> Option<Const> {
+    let (kind, v) = match func.const_value(a)? {
+        Const::Float {
+            kind: kind @ FloatKind::F32,
+            bits,
+        } => (*kind, f32::from_bits(*bits as u32) as f64),
+        Const::Float {
+            kind: kind @ FloatKind::F64,
+            bits,
+        } => (*kind, f64::from_bits(*bits as u64)),
+        _ => return None,
+    };
+    let apply = |v: f64| match op {
+        FloatUnary::Sqrt => v.sqrt(),
+        FloatUnary::Ceil => v.ceil(),
+        FloatUnary::Floor => v.floor(),
+    };
+    let bits = match kind {
+        FloatKind::F32 => {
+            let v = v as f32;
+            if matches!(op, FloatUnary::Sqrt) && v < 0.0 {
+                return None;
+            }
+            let r = match op {
+                FloatUnary::Sqrt => v.sqrt(),
+                FloatUnary::Ceil => v.ceil(),
+                FloatUnary::Floor => v.floor(),
+            };
+            r.to_bits() as u128
+        }
+        FloatKind::F64 => {
+            if matches!(op, FloatUnary::Sqrt) && v < 0.0 {
+                return None;
+            }
+            apply(v).to_bits() as u128
+        }
+        _ => return None,
+    };
+    Some(Const::Float { kind, bits })
+}
+
+/// Fold a float `min`/`max` only where every backend agrees: equal
+/// bit patterns, or unequal non-NaN operands (NaN propagation and
+/// signed zeros differ between `minss` and the prism hardware op).
+fn fold_float_minmax(func: &Function, a: Value, b: Value, is_min: bool) -> Option<Const> {
+    let (kind, l, r) = match (func.const_value(a)?, func.const_value(b)?) {
+        (
+            Const::Float {
+                kind: kind @ FloatKind::F32,
+                bits: l,
+            },
+            Const::Float { kind: FloatKind::F32, bits: r },
+        ) => (*kind, l, r),
+        (
+            Const::Float {
+                kind: kind @ FloatKind::F64,
+                bits: l,
+            },
+            Const::Float { kind: FloatKind::F64, bits: r },
+        ) => (*kind, l, r),
+        _ => return None,
+    };
+    if l == r {
+        return Some(Const::Float { kind, bits: *l });
+    }
+    let (lf, rf) = match kind {
+        FloatKind::F32 => (f32::from_bits(*l as u32) as f64, f32::from_bits(*r as u32) as f64),
+        _ => (f64::from_bits(*l as u64), f64::from_bits(*r as u64)),
+    };
+    if lf.is_nan() || rf.is_nan() || lf == rf {
+        return None;
+    }
+    let pick_l = if is_min { lf < rf } else { lf > rf };
+    Some(Const::Float {
+        kind,
+        bits: if pick_l { *l } else { *r },
+    })
 }
 
 /// Fold an arithmetic shift right (sign-preserving Rust `>>` on the

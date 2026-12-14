@@ -228,6 +228,112 @@ pub(crate) fn fold_ashr_bits(bits: u32, x: i128, s: i128) -> Option<Const> {
     })
 }
 
+/// Count leading zeros at the operand width. Zero stays unfolded:
+/// `__builtin_clz(0)` is UB in C and the backends leave the result
+/// undefined there (`bsr` with no bits set).
+pub(crate) fn fold_clz_bits(bits: u32, x: i128, result_bits: u32) -> Option<Const> {
+    if bits == 0 || bits > 128 || result_bits == 0 || result_bits > 128 {
+        return None;
+    }
+    let v = (x as u128) & mask(bits);
+    if v == 0 {
+        return None;
+    }
+    let count = v.leading_zeros() - (128 - bits);
+    Some(Const::Int {
+        bits: result_bits,
+        value: wrap(result_bits, count as i128),
+    })
+}
+
+/// Count trailing zeros at the operand width; zero stays unfolded
+/// like [`fold_clz_bits`].
+pub(crate) fn fold_ctz_bits(bits: u32, x: i128, result_bits: u32) -> Option<Const> {
+    if bits == 0 || bits > 128 || result_bits == 0 || result_bits > 128 {
+        return None;
+    }
+    let v = (x as u128) & mask(bits);
+    if v == 0 {
+        return None;
+    }
+    Some(Const::Int {
+        bits: result_bits,
+        value: wrap(result_bits, v.trailing_zeros() as i128),
+    })
+}
+
+/// Count set bits in the operand's low `bits`.
+pub(crate) fn fold_popcnt_bits(bits: u32, x: i128, result_bits: u32) -> Option<Const> {
+    if bits == 0 || bits > 128 || result_bits == 0 || result_bits > 128 {
+        return None;
+    }
+    let v = (x as u128) & mask(bits);
+    Some(Const::Int {
+        bits: result_bits,
+        value: wrap(result_bits, v.count_ones() as i128),
+    })
+}
+
+/// Reverse the bytes of a byte-multiple width.
+pub(crate) fn fold_bswap_bits(bits: u32, x: i128, result_bits: u32) -> Option<Const> {
+    if bits == 0 || bits > 128 || bits % 8 != 0 || result_bits == 0 || result_bits > 128 {
+        return None;
+    }
+    let v = (x as u128) & mask(bits);
+    let swapped = v.swap_bytes() >> (128 - bits);
+    Some(Const::Int {
+        bits: result_bits,
+        value: wrap(result_bits, swapped as i128),
+    })
+}
+
+/// High half of a widening multiply, widths up to 64 (the product
+/// fits in `i128`; wider widths stay for the legalizer).
+pub(crate) fn fold_mulh_bits(bits: u32, x: i128, y: i128, signed: bool) -> Option<Const> {
+    if bits == 0 || bits > 64 {
+        return None;
+    }
+    let high = if signed {
+        (x.wrapping_mul(y)) >> bits
+    } else {
+        let m = mask(bits);
+        (((x as u128) & m) * ((y as u128) & m) >> bits) as i128
+    };
+    Some(Const::Int {
+        bits,
+        value: wrap(bits, high),
+    })
+}
+
+pub(crate) fn bit_length(d: u128) -> u32 {
+    128 - (d - 1).leading_zeros()
+}
+
+/// `ceil(2^p / d)` for a `d` that does not divide `2^p`, valid up to
+/// `p == 128` because `d` is not a power of two.
+pub(crate) fn ceil_pow2_over(p: u32, d: u128) -> u128 {
+    let numerator = if p >= 128 { u128::MAX } else { (1u128 << p) - 1 };
+    numerator / d + 1
+}
+
+/// The multiplier `e` and shift for unsigned division by `d`:
+/// `(x + (x*e >> n)) >> shift`, truncated to `n` bits, is `x / d` for
+/// every `n`-bit `x`. `d` must be at least two and fit in `n` bits; a
+/// power of two takes the shift rewrite instead. With `l` the bit
+/// length of `d` and `m = ceil(2^(n+l)/d)`, `floor(x*m/2^(n+l))`
+/// equals `x/d` for every `n`-bit `x`, because the multiplier's
+/// rounding error stays below `2^-l * x/(d*2^n) < 1/d`; `e = m - 2^n`
+/// carries that high part through a double-width product.
+pub(crate) fn unsigned_magic(d: u128, n: u32) -> Option<(u128, u32)> {
+    if d < 2 || n == 0 || n > 64 || d >= 1u128 << n || d.count_ones() == 1 {
+        return None;
+    }
+    let shift = bit_length(d);
+    let m = ceil_pow2_over(n + shift, d);
+    let e = m - (1u128 << n);
+    (e != 0 && e < 1u128 << n).then_some((e, shift))
+}
+
 /// IEEE NaN semantics for one `Fcmp` over resolved float values.
 pub(crate) fn fold_fcmp_bits(pred: FcmpPred, l: f64, r: f64) -> bool {
     let nan = l.is_nan() || r.is_nan();

@@ -17,6 +17,8 @@ pub(crate) enum ElemOp {
     Or,
     Xor,
     Shl,
+    LShr,
+    AShr,
     FAdd,
     FSub,
     FMul,
@@ -32,6 +34,8 @@ pub(crate) fn elem_op(kind: &InstKind) -> Option<ElemOp> {
         InstKind::Or(..) => ElemOp::Or,
         InstKind::Xor(..) => ElemOp::Xor,
         InstKind::Shl(..) => ElemOp::Shl,
+        InstKind::LShr(..) => ElemOp::LShr,
+        InstKind::AShr(..) => ElemOp::AShr,
         InstKind::FAdd(..) => ElemOp::FAdd,
         InstKind::FSub(..) => ElemOp::FSub,
         InstKind::FMul(..) => ElemOp::FMul,
@@ -50,6 +54,8 @@ impl ElemOp {
             ElemOp::Or => InstKind::Or(a, b),
             ElemOp::Xor => InstKind::Xor(a, b),
             ElemOp::Shl => InstKind::Shl(a, b),
+            ElemOp::LShr => InstKind::LShr(a, b),
+            ElemOp::AShr => InstKind::AShr(a, b),
             ElemOp::FAdd => InstKind::FAdd(a, b),
             ElemOp::FSub => InstKind::FSub(a, b),
             ElemOp::FMul => InstKind::FMul(a, b),
@@ -72,6 +78,8 @@ impl ElemOp {
             | InstKind::Or(a, b)
             | InstKind::Xor(a, b)
             | InstKind::Shl(a, b)
+            | InstKind::LShr(a, b)
+            | InstKind::AShr(a, b)
             | InstKind::FAdd(a, b)
             | InstKind::FSub(a, b)
             | InstKind::FMul(a, b)

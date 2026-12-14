@@ -1,5 +1,6 @@
 //! Loop-idiom recognition: a unit-stride copy loop becomes a
-//! `memcpy` call.
+//! `memcpy` call, and a unit-stride fill loop (`dst[i] = c`) becomes
+//! a `memset` call.
 //!
 //! `for (i = 0; i < n; i++) dst[i] = src[i]` vectorizes to a 16-byte
 //! loop at best; libc's `memcpy` (wide vectors, unrolled, tuned
@@ -81,6 +82,9 @@ impl ModulePass for LoopIdiom {
 struct Plan {
     header: Block,
     exit: Block,
+    /// `Some` for a fill loop (`dst[i] = fill`): the loop-invariant
+    /// stored value, and `src` is `None`. `None` for a copy loop.
+    fill: Option<Value>,
     /// Index of the induction variable among the header params.
     /// Other params thread through unchanged (LICM-hoisted bases).
     iv_index: usize,
@@ -94,7 +98,7 @@ struct Plan {
     /// Normalized continue predicate (`iv < bound`): Slt or Ult.
     pred: IcmpPred,
     bound: Value,
-    src: Affine,
+    src: Option<Affine>,
     dst: Affine,
     elem_size: i64,
     /// Exit-edge arguments of the header arm that leaves the loop.
@@ -131,12 +135,20 @@ fn apply_one(module: &mut Module) -> bool {
             found
         };
         if let Some(plan) = plan {
-            let memcpy = memcpy_extern(module);
-            apply(&mut module.funcs[func_id], memcpy, &plan);
+            let target = if plan.fill.is_some() { memset_extern(module) } else { memcpy_extern(module) };
+            apply(&mut module.funcs[func_id], target, &plan);
             return true;
         }
     }
     false
+}
+
+fn memset_extern(module: &mut Module) -> Extern {
+    if let Some((id, _)) = module.externs.iter_enumerated().find(|(_, e)| e.name == "memset" || e.name == "__memset") {
+        return id;
+    }
+    let sig = Signature::new(vec![Ty::ptr(Ty::int(8)), Ty::int(32), Ty::int(64)], Ty::ptr(Ty::int(8)));
+    module.push_extern("memset", sig)
 }
 
 fn memcpy_extern(module: &mut Module) -> Extern {
@@ -484,11 +496,15 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, 
             _ => return None,
         }
     }
-    let (src_addr, load_result) = load?;
     let (dst_addr, store_val) = store?;
-    // The stored value is the loaded value, through bitcasts only;
-    // nothing else in the loop may read the chain.
-    let mut chain: HashSet<Value> = HashSet::from([load_result]);
+    // Copy loops store the loaded value (through bitcasts only);
+    // fill loops store a loop-invariant byte and have no load.
+    let fill = load.is_none();
+    let esz;
+    if let Some((src_addr, load_result)) = load {
+        // The stored value is the loaded value, through bitcasts only;
+        // nothing else in the loop may read the chain.
+        let mut chain: HashSet<Value> = HashSet::from([load_result]);
     let mut cur = store_val;
     while cur != load_result {
         let Def::Inst(i) = func.values[cur].def else { return None };
@@ -523,24 +539,48 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, 
     if func.values[dst_addr].ty != func.values[src_addr].ty {
         return None;
     }
-    let esz = pointee.size_bytes();
+    esz = pointee.size_bytes();
     if esz == 0 || func.values[load_result].ty.size_bytes() != esz || func.values[store_val].ty.size_bytes() != esz {
         return None;
+    }
+    } else {
+        // Fill loop: byte stores of a loop-invariant `i8` (a
+        // constant, a threaded header param, or a value defined
+        // outside the loop). Wider elements stay a loop: `memset`
+        // would need every byte of the stored value equal.
+        let Ty::Ptr { pointee, .. } = func.values[dst_addr].ty.clone() else { return None };
+        esz = pointee.size_bytes();
+        if esz != 1 || func.values[store_val].ty != Ty::int(8) {
+            return None;
+        }
+        let invariant = func.blocks[header].params.contains(&store_val)
+            || match value_block(func, store_val) {
+                None => true,
+                Some(b) => !set.contains(&b),
+            };
+        if !invariant {
+            return None;
+        }
     }
     // Global address materializations are loop-invariant even when
     // the frontend emits them inside the body (LICM would hoist
     // them later); affine analysis must see through them.
     let in_loop = |v: Value| matches!(value_block(func, v), Some(b) if set.contains(&b)) && !is_global_materialization(func, v);
-    let src = affine_of_with_inv(func, src_addr, iv, in_loop);
     let dst_iv = dst_iv_index.map_or(iv, |j| func.blocks[header].params[j]);
-    let dst = affine_of_with_inv(func, dst_addr, dst_iv, in_loop);
-    let src = src?;
-    let dst = dst?;
-    for aff in [&src, &dst] {
-        if aff.iv_coeff != esz as i64 || aff.base_off != 0 || aff.inv.is_some() || (aff.root.is_none() && aff.root_int.is_none()) {
-            return None;
-        }
+    let dst = affine_of_with_inv(func, dst_addr, dst_iv, in_loop)?;
+    if dst.iv_coeff != esz as i64 || dst.base_off != 0 || dst.inv.is_some() || (dst.root.is_none() && dst.root_int.is_none()) {
+        return None;
     }
+    let src = match load {
+        Some((src_addr, _)) => {
+            let src = affine_of_with_inv(func, src_addr, iv, in_loop)?;
+            if src.iv_coeff != esz as i64 || src.base_off != 0 || src.inv.is_some() || (src.root.is_none() && src.root_int.is_none()) {
+                return None;
+            }
+            Some(src)
+        }
+        None => None,
+    };
     // Entry edges into the header must be ordinary arg-carrying
     // edges (the rewrite retargets them at the new preheader).
     let mut entries: Vec<Block> = Vec::new();
@@ -563,18 +603,20 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, 
             return None;
         }
     }
-    // Disjointness: distinct known objects. Roots may be header
-    // params (LICM-hoisted bases); resolve those through the entry
-    // edges, whose arguments must all agree.
-    let root_value = |aff: &Affine| aff.root_int.or(aff.root).expect("checked above");
-    // Disjointness over allocation-site sets (see `root_bases`).
-    let (src_bases, dst_bases) = (root_bases(func, root_value(&src), realloc_externs), root_bases(func, root_value(&dst), realloc_externs));
-    let (Some(src_bases), Some(dst_bases)) = (&src_bases, &dst_bases) else {
-        return None;
-    };
-    let disjoint = bases_disjoint(src_bases, dst_bases);
-    if !disjoint {
-        return None;
+    // Disjointness (copy loops only): distinct known objects.
+    // Roots may be header params (LICM-hoisted bases); resolve
+    // those through the entry edges, whose arguments must all agree.
+    if let Some(src) = &src {
+        let root_value = |aff: &Affine| aff.root_int.or(aff.root).expect("checked above");
+        // Disjointness over allocation-site sets (see `root_bases`).
+        let (src_bases, dst_bases) = (root_bases(func, root_value(src), realloc_externs), root_bases(func, root_value(&dst), realloc_externs));
+        let (Some(src_bases), Some(dst_bases)) = (&src_bases, &dst_bases) else {
+            return None;
+        };
+        let disjoint = bases_disjoint(src_bases, dst_bases);
+        if !disjoint {
+            return None;
+        }
     }
     // Phi final-value remapping (see `apply`) needs the single
     // entry's computed final values to dominate every outside use.
@@ -584,6 +626,7 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, 
     Some(Plan {
         header,
         exit,
+        fill: fill.then_some(store_val),
         iv_index,
         dst_iv_index,
         remap_outside: outside_uses,
@@ -597,7 +640,7 @@ fn analyze(func: &Function, dom: &DomInfo, header: Block, set: &HashSet<Block>, 
     })
 }
 
-fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
+fn apply(func: &mut Function, target: Extern, plan: &Plan) {
     let header_params: Vec<Value> = func.blocks[plan.header].params.clone();
     let iv = header_params[plan.iv_index];
     let iv_ty = func.values[iv].ty.clone();
@@ -663,9 +706,29 @@ fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
             push_inst(func, pred, InstKind::Add(dst_init, trip), iv_ty.clone())
         });
         let dst_base = base_int_in_entry(func, pred, &header_params, &edge_args, &plan.dst);
-        let src_base = base_int_in_entry(func, pred, &header_params, &edge_args, &plan.src);
         let dst = affine_address(func, pred, dst_base, dst_init64, plan.elem_size);
-        let src = affine_address(func, pred, src_base, init64, plan.elem_size);
+        // Second argument: the source base for a copy, or the fill
+        // byte (zero-extended to the `int` parameter) for a fill. A
+        // fill value that is a header param threads through this
+        // entry edge; anything else dominates the predecessor.
+        let mid = match (plan.src.as_ref(), plan.fill) {
+            (Some(src_aff), None) => {
+                let src_base = base_int_in_entry(func, pred, &header_params, &edge_args, src_aff);
+                affine_address(func, pred, src_base, init64, plan.elem_size)
+            }
+            (None, Some(fill)) => {
+                let byte = match header_params.iter().position(|&p| p == fill) {
+                    Some(j) => edge_args[j],
+                    None => fill,
+                };
+                match func.values[byte].ty {
+                    Ty::Int { bits: 32 } => byte,
+                    Ty::Int { bits } if bits < 32 => push_inst(func, pred, InstKind::Zext(byte), Ty::int(32)),
+                    _ => unreachable!("analyze checked the fill width"),
+                }
+            }
+            _ => unreachable!("analyze sets exactly one of src/fill"),
+        };
         let guard = push_inst(
             func,
             pred,
@@ -710,14 +773,14 @@ fn apply(func: &mut Function, memcpy: Extern, plan: &Plan) {
 
         let do_call = func.push_block(vec![]);
         let ret_ty = Ty::ptr(Ty::int(8));
-        let args = smallvec::smallvec![dst, src, len];
+        let args = smallvec::smallvec![dst, mid, len];
         let call_result = func.values.push(ValueData {
             ty: ret_ty,
             def: Def::Inst(crate::ir::Inst::from_usize(func.insts.len())),
         });
         let call_inst = func.insts.push(InstData {
             block: do_call,
-            kind: InstKind::CallExtern { target: memcpy, args },
+            kind: InstKind::CallExtern { target, args },
             result: Some(call_result),
             loc: None,
         });

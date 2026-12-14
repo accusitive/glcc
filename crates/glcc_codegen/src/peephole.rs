@@ -963,20 +963,35 @@ pub fn lea_multiply(f: &mut MFunction, isa: &'static dyn TargetIsa) {
         let insts = std::mem::take(&mut f.blocks[bi].insts);
         let mut out: Vec<MInst> = Vec::with_capacity(insts.len());
         for inst in insts {
+            // `x * k` arrives as `imul$ k`; `x << s` (which is what
+            // `x * 2^s` and `x + x` become in MIR) arrives as `shl$ s`
+            // and folds for s in 1..=3 (mag 2/4/8).
             let shape = match (&inst.ops[..], inst.width) {
-                ([Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(k)], Width::W32 | Width::W64) if inst.op == op_id(Op::ImulI) => Some((*dst, *src, *k)),
+                ([Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(k)], Width::W32 | Width::W64) if inst.op == op_id(Op::ImulI) => {
+                    Some((*dst, *src, *k, false))
+                }
+                ([Operand::Reg(Reg::V(dst)), Operand::Reg(Reg::V(src)), Operand::Imm(s)], Width::W32 | Width::W64) if inst.op == op_id(Op::ShlI) && (1..=3).contains(s) => {
+                    Some((*dst, *src, 1i64 << *s, true))
+                }
                 _ => None,
             };
-            let Some((dst, src, k)) = shape else {
+            let Some((dst, src, k, from_shift)) = shape else {
                 out.push(inst);
                 continue;
             };
-            let (mag, negated) = if k < 0 { (-k, true) } else { (k, false) };
+            let (mag, negated) = if from_shift {
+                (k, false)
+            } else if k < 0 {
+                (-k, true)
+            } else {
+                (k, false)
+            };
             // MemOperand scale is log2 of the index multiplier.
             let scale: u8 = match mag {
+                2 => 0,
                 3 | 6 => 1,
-                5 | 10 => 2,
-                9 | 7 => 3,
+                4 | 5 | 10 => 2,
+                8 | 9 | 7 => 3,
                 _ => {
                     out.push(inst);
                     continue;
@@ -1002,6 +1017,23 @@ pub fn lea_multiply(f: &mut MFunction, isa: &'static dyn TargetIsa) {
                     if negated {
                         out.push(neg(dst, mid, width, loc));
                     }
+                }
+                2 => {
+                    // `x << 1`: lea (x, x, 1) needs no separate add.
+                    out.push(lea(dst, src, 0, width, loc));
+                }
+                4 | 8 => {
+                    // `x << 2` / `x << 3`: index-only lea, scaled.
+                    let mut inst = MInst::new(
+                        op_id(Op::Lea),
+                        width,
+                        smallvec::smallvec![
+                            Operand::Reg(Reg::V(dst)),
+                            Operand::Mem(MemOperand { base: None, index: Some(Reg::V(src)), scale, disp: 0, sym: None }),
+                        ],
+                    );
+                    inst.loc = loc;
+                    out.push(inst);
                 }
                 _ => {
                     // 7: 8x - x, the lea carries no base.
@@ -1305,7 +1337,7 @@ pub fn fold_shifted_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) {
 /// then each add becomes a scaled `lea` and the scaling dies. A `lea`
 /// selection already emitted over the scaled value absorbs the
 /// scaling the same way.
-fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
+pub fn fold_scaled_adds(f: &mut MFunction, isa: &'static dyn TargetIsa) -> bool {
     // Every non-definition use site of each vreg, plus the set of
     // vregs used somewhere a scaled lea cannot rewrite (branch
     // arguments, fixed-register pins).
@@ -1537,6 +1569,99 @@ fn note_use(uses: &mut HashMap<VReg, Option<Vec<MemUse>>>, v: VReg, site: Option
         }
     } else {
         uses.insert(v, site.map(|site| vec![site]));
+    }
+}
+
+/// Sibling tail calls: a direct call immediately followed by the
+/// frame epilogue and a return becomes teardown plus `jmp sym`, so
+/// the callee returns straight to our caller and this frame never
+/// occupies the stack across the call. Runs after frame expansion,
+/// which is what makes the epilogue insts available to move in
+/// front of the jump.
+///
+/// The strict shape (`call` directly before the epilogue) excludes
+/// every case the jump would break: stack-passed arguments are
+/// wrapped in `sub rsp`/`add rsp` around the call, aggregate
+/// results are unpacked after it, and a computed return value sits
+/// between it and the return. Register arguments survive the
+/// teardown because arg registers are caller-saved and the epilogue
+/// only pops callee-saved registers (checked per call); Win64 is
+/// excluded outright, since its shadow store lives in the frame
+/// the teardown would dismantle.
+pub fn tail_calls(f: &mut MFunction, isa: &'static dyn TargetIsa) {
+    if isa.name() != "x86_64" || f.personality.is_some() || isa.abi().shadow_space() != 0 {
+        return;
+    }
+    use crate::machine::OpId;
+    use crate::x64::tables::{Op, op_id};
+    let epi_len = if f.frame.frameless {
+        0
+    } else if f.frame.no_frame_pointer {
+        usize::from(f.frame.stack_adjust > 0) + f.frame.saved_regs.len()
+    } else if f.frame.saved_regs.is_empty() {
+        2
+    } else {
+        f.frame.saved_regs.len() + 3
+    };
+    let reginfo = isa.reginfo();
+    let eligible = |call: &MInst| {
+        call.op == op_id(Op::Call)
+            && call.eh_unwind.is_none()
+            && call.ops.iter().any(|o| matches!(o, Operand::Sym(_)))
+            && call.call_args.as_ref().is_some_and(|args| {
+                args.iter().all(|p| !reginfo.info(*p).callee_saved && !f.frame.saved_regs.contains(p))
+            })
+    };
+    let jmp_sym = |call: &MInst| {
+        let sym = call.ops.iter().find_map(|o| match o {
+            Operand::Sym(s) => Some(s.clone()),
+            _ => None,
+        });
+        let mut jmp = call.clone();
+        jmp.op = op_id(Op::JmpSym);
+        jmp.ops = sym.into_iter().map(Operand::Sym).collect();
+        jmp.call_args = None;
+        jmp
+    };
+    for bi in 0..f.blocks.len() {
+        let n = f.blocks[bi].insts.len();
+        // Same-block shape: `call`, epilogue, `ret`.
+        if n >= epi_len + 2 && f.blocks[bi].insts[n - 1].op == OpId::RET {
+            let call_idx = n - 2 - epi_len;
+            if eligible(&f.blocks[bi].insts[call_idx]) {
+                let epilogue: Vec<MInst> = f.blocks[bi].insts[call_idx + 1..n - 1].to_vec();
+                let jmp = jmp_sym(&f.blocks[bi].insts[call_idx]);
+                let block = &mut f.blocks[bi];
+                block.insts.truncate(call_idx);
+                block.insts.extend(epilogue);
+                block.insts.push(jmp);
+                continue;
+            }
+        }
+        // Cross-block shape: `call`, `jmp` to a return block whose
+        // tail is the epilogue. The return block stays for any other
+        // predecessor; this path just tears down before jumping.
+        if n >= 2 && f.blocks[bi].insts[n - 1].op == OpId::JMP {
+            let Some(info) = f.blocks[bi].insts[n - 1].branch.clone() else { continue };
+            let Some(&ret_block) = info.targets.first() else { continue };
+            let rinsts = &f.blocks[ret_block as usize].insts;
+            // The return block must be exactly epilogue + RET: any
+            // other inst (materializing a constant return, say)
+            // means the call's result does not flow straight to the
+            // return, and jumping to the callee would skip work the
+            // continuation still owes.
+            if rinsts.len() != epi_len + 1 || rinsts.last().is_none_or(|i| i.op != OpId::RET) {
+                continue;
+            }
+            if eligible(&f.blocks[bi].insts[n - 2]) {
+                let epilogue: Vec<MInst> = rinsts[rinsts.len() - 1 - epi_len..rinsts.len() - 1].to_vec();
+                let jmp = jmp_sym(&f.blocks[bi].insts[n - 2]);
+                let block = &mut f.blocks[bi];
+                block.insts.truncate(n - 2);
+                block.insts.extend(epilogue);
+                block.insts.push(jmp);
+            }
+        }
     }
 }
 

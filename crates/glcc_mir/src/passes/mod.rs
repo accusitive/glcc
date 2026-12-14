@@ -69,7 +69,8 @@ pub use unroll::{LoopInterchange, LoopUnroll};
 pub use wide_int::LegalizeWideInts;
 
 pub(crate) use common::{
-    aggregate_leaves, collapse_chains, eval_icmp, fold_ashr_bits, fold_div_bits, fold_fcmp_bits, fold_int2_bits, fold_neg_bits, fold_not_bits, fold_shift_bits, int_const,
+    aggregate_leaves, collapse_chains, eval_icmp, fold_ashr_bits, fold_bswap_bits, fold_clz_bits, fold_ctz_bits, fold_div_bits, fold_fcmp_bits, fold_int2_bits,
+    fold_mulh_bits, fold_neg_bits, fold_not_bits, fold_popcnt_bits, fold_shift_bits, int_const, unsigned_magic,
     int_ty_bits, make_unit, make_value, mask, undef_value, wrap, zero_const_for,
 };
 pub(crate) use memory::{AddressInfo, MemoryObject, address_info, non_escaping_stack_slots, range_contains, ranges_may_overlap};

@@ -30,6 +30,41 @@ fn folds_constant_arithmetic() {
 }
 
 #[test]
+fn folds_pure_unary_and_mulh_constants() {
+    let sig = Signature::new(vec![], Ty::int(32));
+    let (mut func, entry) = Function::new("pure", sig);
+    let c = |func: &mut Function, v: i128| func.push_const(Const::Int { bits: 32, value: v });
+    let pop_c = c(&mut func, 0xff);
+    let pop = push_value(&mut func, entry, InstKind::Popcnt(pop_c), Ty::int(32));
+    let clz_c = c(&mut func, 1);
+    let clz = push_value(&mut func, entry, InstKind::Clz(clz_c), Ty::int(32));
+    let bswap_c = c(&mut func, 0x1234);
+    let bswap = push_value(&mut func, entry, InstKind::Bswap(bswap_c), Ty::int(32));
+    let hi_a = c(&mut func, 0x1_0000);
+    let hi_b = c(&mut func, 0x1_0000);
+    let hi = push_value(&mut func, entry, InstKind::Umulh(hi_a, hi_b), Ty::int(32));
+    let sum1 = push_value(&mut func, entry, InstKind::Add(pop, clz), Ty::int(32));
+    let sum2 = push_value(&mut func, entry, InstKind::Add(bswap, hi), Ty::int(32));
+    let total = push_value(&mut func, entry, InstKind::Add(sum1, sum2), Ty::int(32));
+    func.blocks[entry].term = Some(Terminator::Return { val: Some(total) });
+    let mut fold = ConstFold;
+    fold.run(&mut func);
+    let Terminator::Return { val } = func.blocks[entry].term.clone().unwrap() else {
+        unreachable!()
+    };
+    // popcnt(0xff)=8, clz(1)=31, bswap32(0x1234)=0x34120000 (wrapped
+    // i32), umulh(0x10000,0x10000)=1; total wraps to 0x34120000+40.
+    let c = func.const_value(val.unwrap()).unwrap();
+    assert_eq!(
+        c,
+        &Const::Int {
+            bits: 32,
+            value: 0x3412_0028i32 as i32 as i128
+        }
+    );
+}
+
+#[test]
 fn int_const_folds_address_arithmetic() {
     let (mut func, entry) = Function::new("address", Signature::new(vec![], Ty::int(64)));
     let one = func.push_const(Const::Int { bits: 32, value: 1 });

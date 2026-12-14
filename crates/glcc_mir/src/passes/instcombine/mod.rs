@@ -165,6 +165,8 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
                 Some(Plan::Value(*b))
             } else if a == b && int_ty_bits(result_ty).is_some() {
                 Some(Plan::ShlBy(*a, 1))
+            } else if let Some(v) = cancel_add_sub(func, *a, *b) {
+                Some(Plan::Value(v))
             } else {
                 reassociate_add(func, result_ty, *a, *b)
             }
@@ -180,6 +182,8 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
                 Some(Plan::AddConst(*a, 1))
             } else if is_all_ones(func, *a) {
                 Some(Plan::Inst(InstKind::Not(*b)))
+            } else if let Some(v) = cancel_sub_add(func, *a, *b) {
+                Some(Plan::Value(v))
             } else {
                 reassociate_sub(func, result_ty, *a, *b)
             }
@@ -238,6 +242,8 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
                 Some(Plan::Value(*b))
             } else if is_all_ones(func, *b) {
                 Some(Plan::Value(*a))
+            } else if let Some(v) = absorbed(func, *a, *b, true) {
+                Some(Plan::Value(v))
             } else {
                 combine_bitwise(func, result_ty, *a, *b, Bitwise::And).or_else(|| zext_bitwise(func, result_ty, *a, *b, Bitwise::And))
             }
@@ -251,6 +257,8 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
                 Some(Plan::Value(*b))
             } else if a == b {
                 Some(Plan::Value(*a))
+            } else if let Some(v) = absorbed(func, *a, *b, false) {
+                Some(Plan::Value(v))
             } else {
                 combine_bitwise(func, result_ty, *a, *b, Bitwise::Or).or_else(|| zext_bitwise(func, result_ty, *a, *b, Bitwise::Or))
             }
@@ -266,9 +274,35 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
                 Some(Plan::Inst(InstKind::Not(*b)))
             } else if is_all_ones(func, *b) {
                 Some(Plan::Inst(InstKind::Not(*a)))
+            } else if let Some(v) = cancel_xor(func, *a, *b) {
+                Some(Plan::Value(v))
             } else {
                 combine_bitwise(func, result_ty, *a, *b, Bitwise::Xor).or_else(|| zext_bitwise(func, result_ty, *a, *b, Bitwise::Xor))
             }
+        }
+        InstKind::FMul(a, b) => {
+            if is_float_one(func, *b) {
+                Some(Plan::Value(*a))
+            } else if is_float_one(func, *a) {
+                Some(Plan::Value(*b))
+            } else {
+                None
+            }
+        }
+        InstKind::FSub(a, b) => {
+            if is_float_positive_zero(func, *b) {
+                Some(Plan::Value(*a))
+            } else {
+                None
+            }
+        }
+        InstKind::Min { a, b } | InstKind::Max { a, b } if a == b => Some(Plan::Value(*a)),
+        InstKind::Bswap(a) => {
+            let inner = def_inst(func, *a)?;
+            let InstKind::Bswap(x) = func.insts[inner].kind else {
+                return None;
+            };
+            (func.values[x].ty == *result_ty).then_some(Plan::Value(x))
         }
         // Division by a power of two is exact scaling: `x / 2^k`
         // rounds identically to `x * 2^-k` for every input (both are
@@ -295,6 +329,19 @@ fn plan(func: &Function, inst: Inst, kind: &InstKind, use_counts: &[u32]) -> Opt
                 // `trunc` keeps only the low bits, so an AND whose mask
                 // covers all of them is redundant.
                 InstKind::And(x, c) if trunc_mask_covers(func, *c, result_ty) => Some(Plan::Inst(InstKind::Trunc(*x))),
+                // `trunc(a op b)` at the narrow width is `trunc(a) op
+                // trunc(b)` for the ops whose low bits never depend on
+                // high bits (add/sub/mul/bitwise-except-shift-right):
+                // C promotions emit exactly this shape
+                // (`trunc(add(zext x, 1))` for `u8` arithmetic), and
+                // narrowing it here is what lets the vectorizer see
+                // the element-width tree.
+                InstKind::Add(x, y) => trunc_through_binop(func, result_ty, *x, *y, TruncBinop::Add),
+                InstKind::Sub(x, y) => trunc_through_binop(func, result_ty, *x, *y, TruncBinop::Sub),
+                InstKind::Mul(x, y) => trunc_through_binop(func, result_ty, *x, *y, TruncBinop::Mul),
+                InstKind::And(x, y) => trunc_through_binop(func, result_ty, *x, *y, TruncBinop::And),
+                InstKind::Or(x, y) => trunc_through_binop(func, result_ty, *x, *y, TruncBinop::Or),
+                InstKind::Xor(x, y) => trunc_through_binop(func, result_ty, *x, *y, TruncBinop::Xor),
                 _ => None,
             }
         }
@@ -1269,6 +1316,22 @@ fn ascii_after_sub_one(func: &Function, pred: IcmpPred, lhs: Value, rhs: Value) 
         return None;
     }
     let trunc = def_inst(func, lhs)?;
+    // The narrowed form `x - 1 <u 127` at i8 (what trunc-through-sub
+    // produces from the wide spelling) matches directly.
+    if let InstKind::Sub(narrow, one) = func.insts[trunc].kind
+        && int_const(func, one).is_some_and(|(_, v)| v == 1)
+    {
+        let ty = func.values[narrow].ty.clone();
+        if matches!(ty, Ty::Int { bits: 8 }) && func.values[lhs].ty == ty {
+            return Some(Plan::NarrowCompare {
+                value: narrow,
+                pred: IcmpPred::Sgt,
+                ty,
+                constant: 0,
+            });
+        }
+        return None;
+    }
     let InstKind::Trunc(sub) = func.insts[trunc].kind else {
         return None;
     };
@@ -1469,6 +1532,148 @@ fn arith_bits(ty: &Ty) -> Option<u32> {
     match ty {
         Ty::Int { bits } => Some(*bits),
         _ => None,
+    }
+}
+
+/// `(x + y) - y` and `(x - y) + y`, and `x + (y - x)`: exact in
+/// wrapping arithmetic, so the shared term cancels.
+fn cancel_sub_add(func: &Function, a: Value, b: Value) -> Option<Value> {
+    let inst = def_inst(func, a)?;
+    match &func.insts[inst].kind {
+        InstKind::Add(x, y) => {
+            if *y == b {
+                Some(*x)
+            } else if *x == b {
+                Some(*y)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn cancel_add_sub(func: &Function, a: Value, b: Value) -> Option<Value> {
+    for (outer, other) in [(a, b), (b, a)] {
+        let Some(inst) = def_inst(func, other) else { continue };
+        if let InstKind::Sub(x, y) = &func.insts[inst].kind
+            && *y == outer
+        {
+            return Some(*x);
+        }
+    }
+    None
+}
+
+/// `(x ^ y) ^ y` cancels the shared term, like the add/sub pair.
+fn cancel_xor(func: &Function, a: Value, b: Value) -> Option<Value> {
+    for (outer, other) in [(a, b), (b, a)] {
+        let Some(inst) = def_inst(func, other) else { continue };
+        if let InstKind::Xor(x, y) = &func.insts[inst].kind {
+            if *y == outer {
+                return Some(*x);
+            }
+            if *x == outer {
+                return Some(*y);
+            }
+        }
+    }
+    None
+}
+
+/// Absorption: `x | (x & y)` and `x & (x | y)` are both `x`.
+fn absorbed(func: &Function, a: Value, b: Value, outer_is_and: bool) -> Option<Value> {
+    for (outer, other) in [(a, b), (b, a)] {
+        let Some(inst) = def_inst(func, other) else { continue };
+        let hit = match (&func.insts[inst].kind, outer_is_and) {
+            (InstKind::Or(x, y), true) => *x == outer || *y == outer,
+            (InstKind::And(x, y), false) => *x == outer || *y == outer,
+            _ => false,
+        };
+        if hit {
+            return Some(outer);
+        }
+    }
+    None
+}
+
+fn is_float_one(func: &Function, v: Value) -> bool {
+    matches!(
+        func.const_value(v),
+        Some(Const::Float {
+            kind: FloatKind::F32,
+            bits: 0x3f80_0000
+        } | Const::Float {
+            kind: FloatKind::F64,
+            bits: 0x3ff0_0000_0000_0000
+        } | Const::Float {
+            kind: FloatKind::F16,
+            bits: 0x3c00
+        })
+    )
+}
+
+fn is_float_positive_zero(func: &Function, v: Value) -> bool {
+    matches!(func.const_value(v), Some(Const::Float { bits: 0, .. }))
+}
+
+#[derive(Clone, Copy)]
+enum TruncBinop {
+    Add,
+    Sub,
+    Mul,
+    And,
+    Or,
+    Xor,
+}
+
+/// One operand of a trunc-through-binop rewrite: either the narrow
+/// value an extension came from, or a constant.
+enum TruncSide {
+    Val(Value),
+    Const(i128),
+}
+
+fn trunc_side(func: &Function, v: Value, result_ty: &Ty) -> Option<TruncSide> {
+    if let Some((_, c)) = int_const(func, v) {
+        return Some(TruncSide::Const(c));
+    }
+    let inst = def_inst(func, v)?;
+    match &func.insts[inst].kind {
+        InstKind::Zext(x) | InstKind::Sext(x) if func.values[*x].ty == *result_ty => Some(TruncSide::Val(*x)),
+        _ => None,
+    }
+}
+
+/// `trunc(a op b)` where each operand is an extension of a
+/// result-width value or a constant: narrow the operation itself.
+fn trunc_through_binop(func: &Function, result_ty: &Ty, a: Value, b: Value, op: TruncBinop) -> Option<Plan> {
+    let bits = int_ty_bits(result_ty)?;
+    let mk = |x: Value, y: Value| match op {
+        TruncBinop::Add => InstKind::Add(x, y),
+        TruncBinop::Sub => InstKind::Sub(x, y),
+        TruncBinop::Mul => InstKind::Mul(x, y),
+        TruncBinop::And => InstKind::And(x, y),
+        TruncBinop::Or => InstKind::Or(x, y),
+        TruncBinop::Xor => InstKind::Xor(x, y),
+    };
+    let const_plan = |x: Value, c: i128, swapped: bool| -> Option<Plan> {
+        let c = wrap(bits, c);
+        Some(match op {
+            TruncBinop::Add => Plan::AddConst(x, c),
+            TruncBinop::Sub if !swapped => Plan::SubConst(x, c),
+            TruncBinop::Mul => Plan::MulConst(x, c),
+            TruncBinop::And => Plan::AndConst(x, c),
+            TruncBinop::Or => Plan::OrConst(x, c),
+            TruncBinop::Xor => Plan::XorConst(x, c),
+            TruncBinop::Sub => return None,
+        })
+    };
+    match (trunc_side(func, a, result_ty)?, trunc_side(func, b, result_ty)?) {
+        (TruncSide::Val(x), TruncSide::Val(y)) => Some(Plan::Inst(mk(x, y))),
+        (TruncSide::Val(x), TruncSide::Const(c)) => const_plan(x, c, false),
+        (TruncSide::Const(c), TruncSide::Val(y)) => const_plan(y, c, true),
+        (TruncSide::Const(_), TruncSide::Const(_)) => None,
     }
 }
 

@@ -536,7 +536,7 @@ pub enum InstKind {
 /// The lane shape is read off the operand types: pairwise/absolute/sign
 /// operations keep the operand type, `MaddUbs` maps byte lanes to
 /// half-count word lanes, and `AlignR` works on `<2 x i64>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SsseaOp {
     /// `phaddw`/`phaddd`: adjacent lane pairs summed per operand half.
     HAdd,
@@ -575,7 +575,7 @@ pub enum SsseaOp {
 }
 
 /// Which pack saturation a [`PackedIntOp::Pack`] applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PackedPackKind {
     /// `packsswb`: signed 16-bit lanes to signed bytes.
     SignedByte,
@@ -588,7 +588,7 @@ pub enum PackedPackKind {
 }
 
 /// Which 128-bit shuffle a [`PackedIntOp::Shuf`] performs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PackedShufMode {
     /// `pshufd`: two-bit selectors over the dwords.
     D,
@@ -601,7 +601,7 @@ pub enum PackedShufMode {
 /// Which SSE2 packed-integer operation a [`InstKind::PackedInt`]
 /// computes. Lane shapes come from the operand types, except the
 /// shape-changing forms noted on [`InstKind::PackedInt`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PackedIntOp {
     /// `paddsb`/`paddsw` (signed) or `paddusb`/`paddusw` (unsigned).
     SatAdd { unsigned: bool },
@@ -707,7 +707,7 @@ impl PackedIntOp {
 }
 
 /// Which SSE4.1 operation a [`InstKind::Sse41`] computes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Sse41Op {
     /// `ptestz`: 1 if `lhs & rhs == 0`.
     TestZ,

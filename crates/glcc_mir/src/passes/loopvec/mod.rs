@@ -554,9 +554,10 @@ enum VNode {
     Select(Value, Value, Value),
     /// Widening convert of a narrower subtree (`Sext`/`Zext`).
     Widen { src: Value, kind: Widen },
-    /// Signed division/remainder by a positive i32 constant,
-    /// emitted as a vector multiply-by-reciprocal sequence.
-    DivConst { src: Value, divisor: i32, remainder: bool },
+    /// Division/remainder by a positive i32 constant (signed or
+    /// unsigned), emitted as a vector multiply-by-reciprocal
+    /// sequence.
+    DivConst { src: Value, divisor: u32, signed: bool, remainder: bool },
 }
 
 struct Plan {
@@ -937,7 +938,33 @@ fn build_tree(
                 return None;
             }
             value_tree(func, shape, *a, elem, in_loop, loads, trees)?;
-            Some(VNode::DivConst { src: *a, divisor: d as i32, remainder })
+            Some(VNode::DivConst {
+                src: *a,
+                divisor: d as u32,
+                signed: true,
+                remainder,
+            })
+        }
+        InstKind::Udiv(a, b) | InstKind::Urem(a, b) => {
+            let remainder = matches!(func.insts[inst].kind, InstKind::Urem(..));
+            if func.values[value].ty != *elem || *elem != Ty::int(32) {
+                return None;
+            }
+            let (_, d) = int_const(func, *b)?;
+            let divisor = (d as u128 & 0xffff_ffff) as u32;
+            // Divisors at 2^31 and up need a shift of 32, whose
+            // quotient is the carry out of the final u32 add; that
+            // carry is not a lane op, so those stay scalar.
+            if divisor == 0 || divisor >= 1 << 31 {
+                return None;
+            }
+            value_tree(func, shape, *a, elem, in_loop, loads, trees)?;
+            Some(VNode::DivConst {
+                src: *a,
+                divisor,
+                signed: false,
+                remainder,
+            })
         }
         InstKind::SItoF(src) => {
             // Induction-derived integer tree converted per lane.
@@ -1000,6 +1027,8 @@ fn build_int_tree(func: &Function, shape: &Shape, value: Value, int_ty: &Ty, in_
         InstKind::Or(a, b) => (ElemOp::Or, *a, *b),
         InstKind::Xor(a, b) => (ElemOp::Xor, *a, *b),
         InstKind::Shl(a, b) => (ElemOp::Shl, *a, *b),
+        InstKind::LShr(a, b) => (ElemOp::LShr, *a, *b),
+        InstKind::AShr(a, b) => (ElemOp::AShr, *a, *b),
         _ => return None,
     };
     build_int_tree(func, shape, a, int_ty, in_loop, trees)?;
@@ -1020,6 +1049,8 @@ fn operands_of(kind: &InstKind, op: ElemOp) -> Option<(Value, Value)> {
         | InstKind::Or(a, b)
         | InstKind::Xor(a, b)
         | InstKind::Shl(a, b)
+        | InstKind::LShr(a, b)
+        | InstKind::AShr(a, b)
         | InstKind::FAdd(a, b)
         | InstKind::FSub(a, b)
         | InstKind::FMul(a, b)
@@ -1841,7 +1872,7 @@ fn unsigned_magic_abs(d: u32) -> (u32, u32) {
 /// then the sign correction `(q ^ mask) - mask` with
 /// `mask = x >> 31`. Remainder: `x - q*d`. Exact for every i32
 /// input (the unsigned magic is proven on `u <= 2^31`).
-fn emit_div_const(vb: &mut Emit, varg: Value, divisor: i32, remainder: bool, vty: Ty) -> Value {
+fn emit_div_const(vb: &mut Emit, varg: Value, divisor: u32, signed: bool, remainder: bool, vty: Ty) -> Value {
     use crate::ir::PackedIntOp;
     let splat32 = |vb: &mut Emit, c: i128| {
         let cst = vb.iconst(32, c);
@@ -1850,7 +1881,10 @@ fn emit_div_const(vb: &mut Emit, varg: Value, divisor: i32, remainder: bool, vty
     if divisor == 1 {
         return if remainder { splat32(vb, 0) } else { varg };
     }
-    let (magic, shift) = unsigned_magic_abs(divisor as u32);
+    if !signed {
+        return emit_udiv_const(vb, varg, divisor, remainder, vty);
+    }
+    let (magic, shift) = unsigned_magic_abs(divisor);
     let sh31 = splat32(vb, 31);
     let mask = vb.push(InstKind::AShr(varg, sh31), vty.clone());
     let ax = {
@@ -1890,6 +1924,103 @@ fn emit_div_const(vb: &mut Emit, varg: Value, divisor: i32, remainder: bool, vty
         let x = vb.push(InstKind::Xor(qu, mask), vty.clone());
         vb.push(InstKind::Sub(x, mask), vty.clone())
     };
+    if remainder {
+        let dsplat = splat32(vb, divisor as i128);
+        let dq = vb.push(InstKind::Mul(q, dsplat), vty.clone());
+        vb.push(InstKind::Sub(varg, dq), vty)
+    } else {
+        q
+    }
+}
+
+/// Unsigned i32 division/remainder by a constant in `<4 x i32>`:
+/// `q = (x + ((x*e) >> 32)) >> shift` (see `unsigned_magic`), with
+/// the 32x32 products taken through `pmuludq` on the even/odd
+/// dword halves like the signed form. Remainder: `x - q*d`.
+fn emit_udiv_const(vb: &mut Emit, varg: Value, divisor: u32, remainder: bool, vty: Ty) -> Value {
+    use crate::ir::PackedIntOp;
+    let splat32 = |vb: &mut Emit, c: i128| {
+        let cst = vb.iconst(32, c);
+        vb.push(InstKind::Splat(cst), vty.clone())
+    };
+    if divisor.is_power_of_two() {
+        let sh = splat32(vb, divisor.trailing_zeros() as i128);
+        let q = vb.push(InstKind::LShr(varg, sh), vty.clone());
+        return if remainder {
+            let dsplat = splat32(vb, divisor as i128);
+            let dq = vb.push(InstKind::Mul(q, dsplat), vty.clone());
+            vb.push(InstKind::Sub(varg, dq), vty)
+        } else {
+            q
+        };
+    }
+    // Non-power-of-two divisors always have a magic with
+    // `0 < e < 2^32` (see `unsigned_magic`).
+    let (e, shift) = super::unsigned_magic(divisor as u128, 32).expect("unsigned magic exists for every non-power-of-two divisor");
+    let magic_splat = splat32(vb, e as i128);
+    let swapped = vb.push(
+        InstKind::PackedInt { op: PackedIntOp::Shuf { mode: crate::ir::PackedShufMode::D }, lhs: varg, rhs: None, imm: 0xB1 },
+        vty.clone(),
+    );
+    let wide_ty = Ty::vector(Ty::int(64), 2);
+    let prod_even = vb.push(
+        InstKind::PackedInt { op: PackedIntOp::MulLoDq, lhs: varg, rhs: Some(magic_splat), imm: 0 },
+        wide_ty.clone(),
+    );
+    let prod_odd = vb.push(
+        InstKind::PackedInt { op: PackedIntOp::MulLoDq, lhs: swapped, rhs: Some(magic_splat), imm: 0 },
+        wide_ty.clone(),
+    );
+    let sh32 = {
+        let cst = vb.iconst(64, 32);
+        vb.push(InstKind::Splat(cst), wide_ty.clone())
+    };
+    let hi_even = vb.push(InstKind::LShr(prod_even, sh32), wide_ty.clone());
+    let hi_odd = vb.push(InstKind::LShr(prod_odd, sh32), wide_ty.clone());
+    // The final add can carry out of u32 (`x + hi` for x near 2^32),
+    // so it runs in i64 lanes: zero-extend the dividend's even/odd
+    // dword pairs (pmovzxdq reads the low qword, hence the 0xB9
+    // shuffle pairing the odd lanes first), add, shift, and pack
+    // the low dwords back.
+    let zext = |vb: &mut Emit, v: Value| {
+        vb.push(
+            InstKind::Sse41 {
+                op: crate::ir::Sse41Op::PmovExt { signed: false, src_bits: 32, dst_bits: 64 },
+                lhs: v,
+                rhs: None,
+                aux: None,
+                imm: 0,
+            },
+            wide_ty.clone(),
+        )
+    };
+    let odd_pair = vb.push(
+        InstKind::PackedInt { op: PackedIntOp::Shuf { mode: crate::ir::PackedShufMode::D }, lhs: varg, rhs: None, imm: 0xDD },
+        vty.clone(),
+    );
+    // The pmuludq products pair lanes [0,2] and [1,3], so the
+    // zero-extensions pair the same way (pmovzxdq reads the low
+    // qword: dwords [0,2] via imm 0x88, [1,3] via 0xDD).
+    let even_pair = vb.push(
+        InstKind::PackedInt { op: PackedIntOp::Shuf { mode: crate::ir::PackedShufMode::D }, lhs: varg, rhs: None, imm: 0x88 },
+        vty.clone(),
+    );
+    let z_even = zext(vb, even_pair);
+    let z_odd = zext(vb, odd_pair);
+    let t_even = vb.push(InstKind::Add(z_even, hi_even), wide_ty.clone());
+    let t_odd = vb.push(InstKind::Add(z_odd, hi_odd), wide_ty.clone());
+    let sh_splat = {
+        let cst = vb.iconst(64, shift as i128);
+        vb.push(InstKind::Splat(cst), wide_ty.clone())
+    };
+    let q_even = vb.push(InstKind::LShr(t_even, sh_splat), wide_ty.clone());
+    let q_odd = vb.push(InstKind::LShr(t_odd, sh_splat.clone()), wide_ty.clone());
+    let ev = vb.push(InstKind::Bitcast(q_even), vty.clone());
+    let od = vb.push(InstKind::Bitcast(q_odd), vty.clone());
+    let q = vb.push(
+        InstKind::ShuffleVector { lhs: ev, rhs: od, lanes: smallvec![0, 4, 2, 6] },
+        vty.clone(),
+    );
     if remainder {
         let dsplat = splat32(vb, divisor as i128);
         let dq = vb.push(InstKind::Mul(q, dsplat), vty.clone());
@@ -2012,9 +2143,9 @@ fn emit_tree(
                 vty.clone(),
             )
         }
-        Some(VNode::DivConst { src, divisor, remainder }) => {
+        Some(VNode::DivConst { src, divisor, signed, remainder }) => {
             let varg = emit_tree(vb, *src, trees, loads, elem.clone(), vty.clone(), root_ints, swept, vectors, iv_ctx, copy, int_vectors);
-            emit_div_const(vb, varg, *divisor, *remainder, vty.clone())
+            emit_div_const(vb, varg, *divisor, *signed, *remainder, vty.clone())
         }
         Some(VNode::IV) => emit_tree_int(vb, value, trees, vty.clone(), iv_ctx, copy, int_vectors),
         Some(VNode::Sitof(src)) => {

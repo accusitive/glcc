@@ -339,6 +339,7 @@ pub fn emit(
             saved: mf.frame.saved_regs.iter().map(|p| p.hw).collect(),
             prologue_ends: tb.prologue_ends.clone(),
             stack_adjust: mf.frame.stack_adjust,
+            no_frame_pointer: mf.frame.no_frame_pointer,
             eh,
         });
     }
@@ -473,6 +474,9 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
         }
     }
     crate::peephole::fold_loads(&mut mf, isa);
+    // Scaled-address merging must claim `index << k` uses before
+    // lea_multiply rewrites those shifts into standalone leas.
+    while crate::peephole::fold_scaled_adds(&mut mf, isa) {}
     crate::peephole::lea_multiply(&mut mf, isa);
     crate::peephole::fold_rotates(&mut mf, isa);
     crate::peephole::fold_addresses(&mut mf, isa);
@@ -517,6 +521,7 @@ fn lower_function(isa: &'static dyn TargetIsa, mir: &glcc_mir::Module, fi: glcc_
     // no epilogue, no frame.
     if !f.naked {
         frame::expand(&mut mf, isa);
+        crate::peephole::tail_calls(&mut mf, isa);
     }
     if trace {
         eprintln!("TRACE: done {}", f.name);

@@ -340,9 +340,13 @@ pub enum Op {
     AndPD,
     /// Store an immediate to memory: `mov $imm, (%addr)`.
     MovIM,
+    /// Direct jump to a symbol (`jmp sym`): a tail call whose call
+    /// was rewritten after frame expansion, so the epilogue already
+    /// ran before it. Encodes like `Call` with the E9 opcode.
+    JmpSym,
 }
 
-pub const OP_COUNT: u32 = Op::MovIM as u32 + 1;
+pub const OP_COUNT: u32 = Op::JmpSym as u32 + 1;
 
 /// Translate a framework OpId into this table's opcode enum.
 pub fn op_of(id: OpId) -> Op {
@@ -891,6 +895,7 @@ pub static OPCODES: LazyLock<OpcodeTable> = LazyLock::new(|| {
         plain("andps", vec![vreg(true, Constraint::Reuse(1)), vreg(false, Constraint::Reg), mem_slot()]), // AndPS
         plain("andpd", vec![vreg(true, Constraint::Reuse(1)), vreg(false, Constraint::Reg), mem_slot()]), // AndPD
         plain("mov.mi", vec![mem_slot(), imm(Constraint::ImmRange(i32::MIN as i64, i32::MAX as i64))]), // MovIM
+        plain("jmp.sym", vec![sym()]),                                                                      // JmpSym
     ]);
     assert_eq!(ops.len() as u32, 16 + OP_COUNT, "opcode table out of sync with the Op enum");
     OpcodeTable { ops }
@@ -2927,5 +2932,6 @@ pub static ENCODINGS: LazyLock<Vec<Enc>> = LazyLock::new(|| {
             rm_slot: 0,
             imm_slot: 1,
         }, // MovIM
+        Enc::Rel32 { call: false }, // JmpSym
     ]
 });

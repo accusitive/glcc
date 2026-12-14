@@ -417,6 +417,23 @@ fn prologue(f: &mut MFunction, reginfo: &RegInfo, probe_stack: bool) {
     let saved = used_callee_saved(f, reginfo);
     let entry = &mut f.blocks[0];
     let mut pre = Vec::new();
+    if f.frame.no_frame_pointer {
+        // No frame pointer: push the callee-saved registers and pad
+        // rsp back to the body's 16-alignment invariant (an even
+        // push count leaves it off by 8).
+        for p in &saved {
+            pre.push(MInst::new(op_id(Op::Push), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(*p))]));
+        }
+        let sub = if (8 * saved.len() as u64) % 16 == 0 { 8 } else { 0 };
+        f.frame.stack_adjust = sub as u32;
+        if sub > 0 {
+            pre.push(rsp_sub(sub));
+        }
+        f.frame.saved_regs = saved.clone();
+        f.frame.prologue_len = pre.len() as u32;
+        entry.insts.splice(0..0, pre);
+        return;
+    }
     pre.push(MInst::new(op_id(Op::Push), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(PReg::gpr(regs::RBP)))]));
     pre.push(MInst::new(
         op_id(Op::MovRR),
@@ -499,6 +516,29 @@ fn epilogues(f: &mut MFunction, reginfo: &RegInfo) {
                 // directly below the frame pointer), pop them in
                 // reverse push order, then leave.
                 let mut restore: Vec<MInst> = Vec::new();
+                if f.frame.no_frame_pointer {
+                    // Undo the prologue's alignment pad, then pop the
+                    // callee-saved registers in reverse push order.
+                    if f.frame.stack_adjust > 0 {
+                        restore.push(MInst::new(
+                            op_id(Op::AddI),
+                            crate::machine::Width::W64,
+                            vec![
+                                Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
+                                Operand::Reg(Reg::P(PReg::gpr(regs::RSP))),
+                                Operand::Imm(f.frame.stack_adjust as i64),
+                            ],
+                        ));
+                    }
+                    restore.extend(
+                        saved
+                            .iter()
+                            .rev()
+                            .map(|p| MInst::new(op_id(Op::Pop), crate::machine::Width::W64, vec![Operand::Reg(Reg::P(*p))])),
+                    );
+                    block.insts.splice(i..i, restore);
+                    break;
+                }
                 if !saved.is_empty() {
                     restore.push(MInst::new(
                         op_id(Op::Lea),

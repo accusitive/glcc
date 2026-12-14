@@ -26,7 +26,10 @@ use crate::ir::{Block, Const, Def, FcmpPred, Function, Inst, InstKind, Terminato
 use crate::pass::FunctionPass;
 use crate::ty::{FloatKind, Ty};
 
-use super::{eval_icmp, fold_ashr_bits, fold_div_bits, fold_fcmp_bits, fold_int2_bits, fold_neg_bits, fold_not_bits, fold_shift_bits, int_ty_bits, mask, wrap};
+use super::{
+    eval_icmp, fold_ashr_bits, fold_bswap_bits, fold_clz_bits, fold_ctz_bits, fold_div_bits, fold_fcmp_bits, fold_int2_bits, fold_mulh_bits, fold_neg_bits,
+    fold_not_bits, fold_popcnt_bits, fold_shift_bits, int_ty_bits, mask, wrap,
+};
 
 /// One value's optimization status.
 #[derive(Debug, Clone, PartialEq)]
@@ -468,6 +471,12 @@ fn eval(kind: &InstKind, result_ty: &Ty, lats: &[Lat]) -> Lat {
         InstKind::Srem(a, b) => div_pair(&at(*a), &at(*b), true, true),
         InstKind::Neg(a) => folded(lat_int(&at(*a)).and_then(|(bits, x)| fold_neg_bits(bits, x))),
         InstKind::Not(a) => folded(lat_int(&at(*a)).and_then(|(bits, x)| fold_not_bits(bits, x))),
+        InstKind::Clz(a) => int_unary_lat(&at(*a), result_ty, fold_clz_bits),
+        InstKind::Ctz(a) => int_unary_lat(&at(*a), result_ty, fold_ctz_bits),
+        InstKind::Popcnt(a) => int_unary_lat(&at(*a), result_ty, fold_popcnt_bits),
+        InstKind::Bswap(a) => int_unary_lat(&at(*a), result_ty, fold_bswap_bits),
+        InstKind::Umulh(a, b) => mulh_lat(&at(*a), &at(*b), false),
+        InstKind::Smulh(a, b) => mulh_lat(&at(*a), &at(*b), true),
         InstKind::FNeg(a) => match at(*a) {
             Lat::Const(Const::Float { kind, bits }) => {
                 // F80 rides a 16-byte carrier with the x87 sign at bit
@@ -514,6 +523,28 @@ fn eval(kind: &InstKind, result_ty: &Ty, lats: &[Lat]) -> Lat {
             Lat::Const(Const::Int { value: 0, .. }) => at(*else_val),
             Lat::Const(_) => at(*then_val),
             Lat::Over => joined_lattice(at(*then_val), at(*else_val)),
+        },
+        _ => Lat::Over,
+    }
+}
+
+/// A width-taking unary fold (`clz`/`popcnt`/`bswap`) over one lattice.
+fn int_unary_lat(a: &Lat, result_ty: &Ty, f: fn(u32, i128, u32) -> Option<Const>) -> Lat {
+    match (lat_int(a), int_ty_bits(result_ty)) {
+        (Some((bits, x)), Some(result_bits)) => match f(bits, x, result_bits) {
+            Some(c) => Lat::Const(c),
+            None => Lat::Over,
+        },
+        _ => Lat::Over,
+    }
+}
+
+/// A widening-multiply high-half fold over two lattices.
+fn mulh_lat(a: &Lat, b: &Lat, signed: bool) -> Lat {
+    match (lat_int(a), lat_int(b)) {
+        (Some((bits, x)), Some((_, y))) => match fold_mulh_bits(bits, x, y, signed) {
+            Some(c) => Lat::Const(c),
+            None => Lat::Over,
         },
         _ => Lat::Over,
     }

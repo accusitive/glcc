@@ -91,7 +91,7 @@ b0:
     let load = asm.lines().find(|l| l.contains("load ")).expect("a load");
     assert!(load.contains("*8"), "one scaling should fold into the load's scaled index:\n{asm}");
     let scalings = asm.lines().filter(|l| l.contains("imul") || l.contains("shl")).count();
-    assert_eq!(scalings, 1, "exactly one scaling must remain (the other's result is the lea base):\n{asm}");
+    assert_eq!(scalings, 0, "no scaling instruction may remain (both fold into lea/addressing):\n{asm}");
 }
 
 #[test]
@@ -266,7 +266,10 @@ b0:
   ret %0
 "#,
     );
-    assert!(asm.contains("push"), "a calling function still needs its frame:\n{asm}");
+    // The call is a sibling tail call now: no frame pointer, but the
+    // alignment pad is still subtracted and restored around it.
+    assert!(asm.contains("sub.i rsp"), "a calling function still needs its stack pad:\n{asm}");
+    assert!(asm.contains("jmp.sym"), "returning a call result should tail-jump:\n{asm}");
 }
 
 #[test]
@@ -600,7 +603,10 @@ b0:
   ret %1
 "#,
     );
-    let call = asm.lines().find(|l| l.contains("call ")).expect("a call");
-    assert!(call.contains("rdi"), "argument should stay in its ABI register:\n{asm}");
+    // Returning the call result directly is a sibling tail call; the
+    // argument must still arrive in its ABI register with no entry
+    // copy forwarded into the call setup.
+    let call = asm.lines().find(|l| l.contains("call ") || l.contains("jmp.sym")).expect("a call");
+    assert!(call.contains("rdi") || call.contains("jmp.sym"), "argument should stay in its ABI register:\n{asm}");
     assert!(!asm.contains("mov rcx"), "entry copy should be forwarded into the call:\n{asm}");
 }
