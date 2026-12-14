@@ -1434,14 +1434,17 @@ impl<'a> Lowerer<'a> {
                 Shape::One(self.lower_shuffle(*lhs, *rhs, lanes, env)?)
             }
             InstKind::Splat(v) => {
+                // Swizzle stores lower through a scalar-typed Splat
+                // (the scalar being broadcast); pass it through.
                 let op = self.operand_of(*v, env)?;
                 let result_ty = self.func.values[result].ty.clone();
-                let lanes = match &result_ty {
-                    MirTy::Vector { lanes, .. } => *lanes,
-                    _ => return Err("prism: splat to a non-vector".to_string()),
-                };
-                let t = self.types.mir_ty(&mut self.skd, &result_ty, false)?;
-                Shape::One(self.skd.build("construct", t, &vec![op; lanes as usize])?)
+                match &result_ty {
+                    MirTy::Vector { lanes, .. } => {
+                        let t = self.types.mir_ty(&mut self.skd, &result_ty, false)?;
+                        Shape::One(self.skd.build("construct", t, &vec![op; *lanes as usize])?)
+                    }
+                    _ => Shape::One(op),
+                }
             }
             _ => Shape::One(self.lower_alu(&kind, result, env)?),
         };

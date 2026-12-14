@@ -4,7 +4,7 @@
  * second) whose brightness falls off toward the disc edge; outside
  * it, the plain texture via an early return.
  *
- *   make      # compiles to build/rings.isa
+ *   make      # compiles to build/rings.sll
  */
 #include <prism.h>
 

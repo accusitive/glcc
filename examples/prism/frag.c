@@ -4,7 +4,7 @@
  * (detail_strength shares a c-register with nothing — it starts a
  * fresh register after the tint vector).
  *
- *   make      # compiles to build/frag.isa
+ *   make      # compiles to build/frag.sll
  */
 #include <prism.h>
 

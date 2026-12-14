@@ -5,7 +5,7 @@
 # Prefers the repo's build tree; falls back to an installed glcc.
 GLCC ?= $(firstword $(wildcard ../../target/debug/glcc) glcc)
 
-SHADERS := vs frag rings
+SHADERS := vs frag rings tri_vs tri_fs lit_vs lit_fs sky_fs checker_fs wave_vs wave_fs toon_vs toon_fs
 SLL := $(SHADERS:%=build/%.sll)
 SBC := $(SHADERS:%=build/%.sbc)
 SPV := $(SHADERS:%=build/%.spv)
