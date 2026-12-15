@@ -541,6 +541,7 @@ enum ValueClass {
 fn classify_value(target: Target, ty: &mir::Ty, counters: &mut Counters, is_ret: bool, variadic: bool) -> ValueClass {
     match ty {
         mir::Ty::Void => ValueClass::Skip,
+        mir::Ty::WasmGcStruct { .. } | mir::Ty::WasmGcArray { .. } | mir::Ty::WasmGcRef { .. } => panic!("WasmGC types/instructions are only supported by the wasm backend"),
         mir::Ty::Bool => {
             counters.gp += 1;
             ValueClass::Regs(vec![(0, int_cover(target, 1))])
@@ -671,6 +672,7 @@ fn mir_align(ty: &mir::Ty) -> u64 {
         },
         mir::Ty::Ptr { bits, .. } => ((*bits as u64).max(8) / 8).min(16),
         mir::Ty::BuiltinVaList { align, .. } => *align,
+        mir::Ty::WasmGcStruct { .. } | mir::Ty::WasmGcArray { .. } | mir::Ty::WasmGcRef { .. } => panic!("WasmGC types/instructions are only supported by the wasm backend"),
         // A vector's C alignment is its total size up to 16 (GCC), not
         // the lane's own — load-bearing for stack classification.
         mir::Ty::Vector { .. } => ty.size_bytes().min(16),
@@ -691,6 +693,7 @@ enum LeafClass {
 
 fn aggregate_leaves(ty: &mir::Ty, base: u64, out: &mut Vec<(u64, u64, LeafClass)>) {
     match ty {
+        mir::Ty::WasmGcStruct { .. } | mir::Ty::WasmGcArray { .. } | mir::Ty::WasmGcRef { .. } => panic!("WasmGC types/instructions are only supported by the wasm backend"),
         mir::Ty::Bool | mir::Ty::Int { .. } | mir::Ty::WideInt { .. } | mir::Ty::Ptr { .. } => out.push((base, ty.size_bytes(), LeafClass::Int)),
         // Legalized to a 16-bit integer before codegen.
         mir::Ty::Float(mir::FloatKind::F16) => out.push((base, 2, LeafClass::Int)),

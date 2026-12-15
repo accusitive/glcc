@@ -646,6 +646,7 @@ pub(crate) fn struct_pieces(ty: &Ty) -> Option<Vec<(crate::machine::RegClass, u6
     }
     fn leaves(ty: &Ty, base: u64, out: &mut Vec<(u64, u64, Leaf)>) {
         match ty {
+            Ty::WasmGcStruct { .. } | Ty::WasmGcArray { .. } | Ty::WasmGcRef { .. } => panic!("WasmGC types/instructions are only supported by the wasm backend"),
             Ty::Bool | Ty::Int { .. } | Ty::WideInt { .. } | Ty::Ptr { .. } => out.push((base, ty.size_bytes(), Leaf::Int)),
             Ty::Float(glcc_mir::FloatKind::F32) | Ty::Float(glcc_mir::FloatKind::F64) => out.push((base, ty.size_bytes(), Leaf::Sse)),
             Ty::Float(glcc_mir::FloatKind::F128) => out.push((base, 16, Leaf::Quad)),

@@ -32,6 +32,36 @@ fn ty_str(ty: &Ty) -> String {
             s.push('}');
             s
         }
+        Ty::WasmGcStruct { fields } => {
+            let inner: Vec<String> = fields.iter().map(ty_str).collect();
+            format!("wasm.gc.struct<{}>", inner.join(","))
+        }
+        Ty::WasmGcArray { elem } => format!("wasm.gc.array<{}>", ty_str(elem)),
+        Ty::WasmGcRef { heap, nullable } => {
+            if *nullable {
+                format!("wasm.gc.ref.null({})", heap_str(heap))
+            } else {
+                format!("wasm.gc.ref({})", heap_str(heap))
+            }
+        }
+    }
+}
+
+fn heap_str(heap: &crate::ty::WasmGcHeapTy) -> String {
+    use crate::ty::WasmGcHeapTy as H;
+    match heap {
+        H::Func => "func".to_string(),
+        H::Extern => "extern".to_string(),
+        H::Any => "any".to_string(),
+        H::Eq => "eq".to_string(),
+        H::I31 => "i31".to_string(),
+        H::Array => "array".to_string(),
+        H::Struct => "struct".to_string(),
+        H::None => "none".to_string(),
+        H::NoFunc => "nofunc".to_string(),
+        H::NoExtern => "noextern".to_string(),
+        H::StructOf(t) => ty_str(t),
+        H::ArrayOf(t) => ty_str(t),
     }
 }
 
@@ -170,6 +200,30 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
         InstKind::AtomicRmw { op, addr, val } => format!("atomic.rmw.{op:?} {} {}", val_name(func, *addr), val_name(func, *val)),
         InstKind::AtomicCas { addr, expected, replacement } => format!("atomic.cas {} {} {}", val_name(func, *addr), val_name(func, *expected), val_name(func, *replacement)),
         InstKind::AtomicFence => "atomic.fence".to_string(),
+        InstKind::WasmGcStructNew { ty, args } => {
+            let list: Vec<_> = args.iter().map(|a| val_name(func, *a)).collect();
+            format!("wasm.gc.struct.new {} [{}]", ty_str(ty), list.join(", "))
+        }
+        InstKind::WasmGcStructNewDefault { ty } => format!("wasm.gc.struct.new_default {}", ty_str(ty)),
+        InstKind::WasmGcStructGet { obj, field } => format!("wasm.gc.struct.get {} {}", val_name(func, *obj), field),
+        InstKind::WasmGcStructGetS { obj, field } => format!("wasm.gc.struct.get_s {} {}", val_name(func, *obj), field),
+        InstKind::WasmGcStructGetU { obj, field } => format!("wasm.gc.struct.get_u {} {}", val_name(func, *obj), field),
+        InstKind::WasmGcStructSet { obj, field, val } => format!("wasm.gc.struct.set {} {} {}", val_name(func, *obj), field, val_name(func, *val)),
+        InstKind::WasmGcArrayNew { elem, init, len } => format!("wasm.gc.array.new {} {} {}", ty_str(elem), val_name(func, *init), val_name(func, *len)),
+        InstKind::WasmGcArrayNewDefault { elem, len } => format!("wasm.gc.array.new_default {} {}", ty_str(elem), val_name(func, *len)),
+        InstKind::WasmGcArrayNewFixed { elem, args } => {
+            let list: Vec<_> = args.iter().map(|a| val_name(func, *a)).collect();
+            format!("wasm.gc.array.new_fixed {} [{}]", ty_str(elem), list.join(", "))
+        }
+        InstKind::WasmGcArrayLen { arr } => format!("wasm.gc.array.len {}", val_name(func, *arr)),
+        InstKind::WasmGcArrayGet { arr, idx } => format!("wasm.gc.array.get {} {}", val_name(func, *arr), val_name(func, *idx)),
+        InstKind::WasmGcArrayGetS { arr, idx } => format!("wasm.gc.array.get_s {} {}", val_name(func, *arr), val_name(func, *idx)),
+        InstKind::WasmGcArrayGetU { arr, idx } => format!("wasm.gc.array.get_u {} {}", val_name(func, *arr), val_name(func, *idx)),
+        InstKind::WasmGcArraySet { arr, idx, val } => format!("wasm.gc.array.set {} {} {}", val_name(func, *arr), val_name(func, *idx), val_name(func, *val)),
+        InstKind::WasmGcRefNull { heap } => format!("wasm.gc.ref.null {}", heap_str(heap)),
+        InstKind::WasmGcRefIsNull { val } => format!("wasm.gc.ref.is_null {}", val_name(func, *val)),
+        InstKind::WasmGcRefTest { val, heap, nullable } => format!("wasm.gc.ref.test{} {} {}", if *nullable { ".null" } else { "" }, val_name(func, *val), heap_str(heap)),
+        InstKind::WasmGcRefCast { val, heap, nullable } => format!("wasm.gc.ref.cast{} {} {}", if *nullable { ".null" } else { "" }, val_name(func, *val), heap_str(heap)),
         // Grammar (also accepted by `parse.rs`):
         //   inline.asm "T" out=N ops=["C" TY VAL [tie=N] [name="N"], ...]
         //            clobbers=["C", ...] labels=["L", ...] [volatile] [basic]

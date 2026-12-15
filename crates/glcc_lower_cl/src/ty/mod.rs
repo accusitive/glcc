@@ -9,6 +9,7 @@ use glcc_mir as mir;
 pub fn clif_ty(ty: &mir::Ty) -> Option<Type> {
     match ty {
         mir::Ty::Void => None,
+        mir::Ty::WasmGcStruct { .. } | mir::Ty::WasmGcArray { .. } | mir::Ty::WasmGcRef { .. } => panic!("WasmGC types/instructions are only supported by the wasm backend"),
         mir::Ty::Bool => Some(types::I8),
         mir::Ty::Int { bits } => Some(match bits {
             0..=8 => types::I8,

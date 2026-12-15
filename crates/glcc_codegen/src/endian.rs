@@ -13,6 +13,7 @@ pub fn image_to_big(ty: &Ty, bytes: &mut [u8]) {
         Ty::Int { bits } => reverse(bytes, (*bits as usize).div_ceil(8)),
         Ty::Ptr { bits, .. } => reverse(bytes, (*bits as usize).div_ceil(8)),
         Ty::Bool => {}
+        Ty::WasmGcStruct { .. } | Ty::WasmGcArray { .. } | Ty::WasmGcRef { .. } => panic!("WasmGC types/instructions are only supported by the wasm backend"),
         Ty::Float(kind) => {
             let width = match kind {
                 FloatKind::F16 => 2,
