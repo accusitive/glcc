@@ -57,7 +57,11 @@
 //! nesting is what makes this work), bodies end by setting the
 //! state and branching back to the loop, and `Return` branches to
 //! the outer block, past the loop, to a small epilogue that
-//! restores the stack pointer. Block-parameter copies go through
+//! restores the stack pointer. Fallthrough chains (a block whose
+//! only predecessor branches to it unconditionally) merge into a
+//! single dispatch body, so e.g. a Duff's-device case chain
+//! executes straight-line instead of dispatching per element;
+//! backward branches go directly to the enclosing label. Block-parameter copies go through
 //! scratch locals/frame slots first, so parallel-copy edges are
 //! safe. Locals and frame slots are allocated only for values
 //! defined in reachable blocks (orphaned instructions from passes
@@ -2169,13 +2173,61 @@ impl<'a> Emitter<'a> {
 
         // Prologue: carve the frame out of the stack, initialize
         // constants, set the initial dispatch state.
-        // Dispatch over reachable blocks only (unreachable ones
-        // get no label, body, or state value at all).
+        // Merge fallthrough chains into single dispatch bodies:
+        // a block whose only predecessor ends in an unconditional
+        // branch to it executes inline right after that
+        // predecessor (Duff's case chain becomes straight-line
+        // instead of one dispatch per element). Chains are over
+        // reachable blocks; every terminator target is a leader.
+        let mut pred_count = vec![0u32; self.func.blocks.len()];
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            if !self.reachable[bidx.index()] {
+                continue;
+            }
+            match &block.term {
+                Some(Terminator::Br { dest, .. }) => pred_count[dest.index()] += 1,
+                Some(Terminator::CondBr { then_block, else_block, .. }) => {
+                    pred_count[then_block.index()] += 1;
+                    pred_count[else_block.index()] += 1;
+                }
+                Some(Terminator::Switch { cases, default, .. }) => {
+                    for (_, dest) in cases {
+                        pred_count[dest.index()] += 1;
+                    }
+                    pred_count[default.index()] += 1;
+                }
+                _ => {}
+            }
+        }
+        let mut merged_away = vec![false; self.func.blocks.len()];
+        let mut chains: std::collections::HashMap<Block, Vec<Block>> = std::collections::HashMap::new();
+        for (bidx, _) in self.func.blocks.iter_enumerated() {
+            if !self.reachable[bidx.index()] || merged_away[bidx.index()] {
+                continue;
+            }
+            let mut chain = vec![bidx];
+            let mut seen = std::collections::HashSet::from([bidx]);
+            loop {
+                let last = *chain.last().unwrap();
+                let Some(Terminator::Br { dest, .. }) = &self.func.blocks[last].term else {
+                    break;
+                };
+                let dest = *dest;
+                if dest == self.func.entry || !self.reachable[dest.index()] || pred_count[dest.index()] != 1 || !seen.insert(dest) {
+                    break;
+                }
+                merged_away[dest.index()] = true;
+                chain.push(dest);
+            }
+            chains.insert(bidx, chain);
+        }
+        // Dispatch over chain leaders only (unreachable and
+        // merged-away blocks get no label, body, or state value).
         let order: Vec<Block> = self
             .func
             .blocks
             .iter_enumerated()
-            .filter(|(bidx, _)| self.reachable[bidx.index()])
+            .filter(|(bidx, _)| self.reachable[bidx.index()] && !merged_away[bidx.index()])
             .map(|(bidx, _)| bidx)
             .collect();
         for (pos, &block) in order.iter().enumerate() {
@@ -2209,10 +2261,27 @@ impl<'a> Emitter<'a> {
         }
         self.leb((n + 1) as u64); // default: $exit
         // Bodies in reverse order, closing each block first.
-        for (pos, &block) in order.iter().enumerate().rev() {
+        // A leader's body is its whole fallthrough chain: inner
+        // blocks end with their edge copies and fall into the
+        // next block's instructions.
+        for (pos, &leader) in order.iter().enumerate().rev() {
             self.op(0x0B); // end b_pos
-            self.emit_block_insts(block)?;
-            self.emit_term_at(block, pos as u32)?;
+            let chain = chains.get(&leader).cloned().unwrap_or_else(|| vec![leader]);
+            let last_ix = chain.len() - 1;
+            for (ci, &block) in chain.iter().enumerate() {
+                self.emit_block_insts(block)?;
+                if ci < last_ix {
+                    match &self.func.blocks[block].term.clone() {
+                        Some(Terminator::Br { dest, args }) => {
+                            debug_assert_eq!(*dest, chain[ci + 1]);
+                            self.emit_edge(args, *dest)?;
+                        }
+                        _ => unreachable!("chain links are unconditional branches by construction"),
+                    }
+                } else {
+                    self.emit_term_at(block, pos as u32)?;
+                }
+            }
         }
         // After body0: unreachable in practice (every body
         // branches back), but the loop body must end balanced.
@@ -2651,8 +2720,12 @@ impl<'a> Emitter<'a> {
                 // `inttoptr(add(ptrtoint p, k))` is just i32
                 // pointer arithmetic on wasm32 — the i64 round
                 // trip through extend/wrap is pure waste.
-                if let Some((base, delta)) = ptr_base_and_delta(self, a) {
+                if let Some((base, delta, var)) = ptr_base_and_delta(self, a) {
                     self.push_val_as(base, WT::I32)?;
+                    if let Some((var_value, sign)) = var {
+                        self.push_val_as(var_value, WT::I32)?;
+                        self.op(if sign > 0 { 0x6A } else { 0x6B }); // i32.add/sub
+                    }
                     if delta != 0 {
                         self.i32_const(delta as i32);
                         self.op(0x6A); // i32.add
@@ -4188,10 +4261,8 @@ fn first_pushed_operand(em: &Emitter<'_>, inst: Inst) -> Option<Value> {
         | InstKind::FSub(a, _)
         | InstKind::FMul(a, _)
         | InstKind::FDiv(a, _) => Some(*a),
-        InstKind::Neg(a)
-        | InstKind::Not(a)
+        InstKind::Not(a)
         | InstKind::FNeg(a)
-        | InstKind::Trunc(a)
         | InstKind::Zext(a)
         | InstKind::Sext(a)
         | InstKind::Bitcast(a)
@@ -4208,7 +4279,6 @@ fn first_pushed_operand(em: &Emitter<'_>, inst: Inst) -> Option<Value> {
         | InstKind::Ctz(a)
         | InstKind::Popcnt(a)
         | InstKind::Bswap(a)
-        | InstKind::Splat(a)
         | InstKind::DynamicAlloca { size: a } => Some(*a),
         InstKind::Icmp { lhs, .. } | InstKind::Fcmp { lhs, .. } => Some(*lhs),
         // An aggregate load pushes the result slot address
@@ -4221,6 +4291,21 @@ fn first_pushed_operand(em: &Emitter<'_>, inst: Inst) -> Option<Value> {
         InstKind::Store { addr, .. } => Some(*addr),
         InstKind::GetElementPtr { base, .. } => Some(*base),
         InstKind::Select { then_val, .. } => Some(*then_val),
+        InstKind::Trunc(a) => {
+            if let Def::Inst(src_inst) = &em.func.values[*a].def {
+                match &em.func.insts[*src_inst].kind {
+                    InstKind::Zext(src) => return Some(*src),
+                    InstKind::Sext(src) => {
+                        let dst_bits = em.func.insts[inst].result.and_then(|r| int_bits(&em.ty_of(r)));
+                        if dst_bits.is_some_and(|d| int_bits(&em.ty_of(*src)).is_some_and(|sb| d <= sb)) {
+                            return Some(*src);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Some(*a)
+        }
         InstKind::Call { args, .. } | InstKind::CallIndirect { args, .. } => args.first().copied(),
         InstKind::CallExtern { target, args } => {
             // The inlined `free` pushes nothing at all.
@@ -4243,30 +4328,82 @@ fn const_int_value(em: &Emitter<'_>, v: Value) -> Option<i128> {
     }
 }
 
-/// Unwrap `PtrToInt(p) +/- constant` chains: returns the pointer
-/// value and the accumulated byte delta.
-fn ptr_base_and_delta(em: &Emitter<'_>, mut v: Value) -> Option<(Value, i128)> {
+/// Unwrap `PtrToInt(p) +/- constants [/+/- one variable]` chains:
+/// returns the pointer value, the accumulated constant byte
+/// delta, and at most one variable term with its sign.
+type PtrArith = (Value, i128, Option<(Value, i8)>);
+
+fn ptr_base_and_delta(em: &Emitter<'_>, mut v: Value) -> Option<PtrArith> {
     let mut delta: i128 = 0;
+    let mut var: Option<(Value, i8)> = None;
     loop {
         let Def::Inst(inst) = &em.func.values[v].def else {
             return None;
         };
         match &em.func.insts[*inst].kind {
-            InstKind::PtrToInt(p) => return Some((*p, delta)),
+            InstKind::PtrToInt(p) => return Some((*p, delta, var)),
             InstKind::Add(x, y) => {
-                let (src, c) = match (const_int_value(em, *y), const_int_value(em, *x)) {
-                    (Some(c), _) => (*x, c),
-                    (None, Some(c)) => (*y, c),
-                    (None, None) => return None,
-                };
-                delta += c;
-                v = src;
+                if let Some(c) = const_int_value(em, *y) {
+                    delta += c;
+                    v = *x;
+                } else if let Some(c) = const_int_value(em, *x) {
+                    delta += c;
+                    v = *y;
+                } else if var.is_none() {
+                    // One side is the pointer chain, the other
+                    // the variable term (either order).
+                    if ptr_chain_contains(em, *x) {
+                        var = Some((*y, 1));
+                        v = *x;
+                    } else {
+                        var = Some((*x, 1));
+                        v = *y;
+                    }
+                } else {
+                    return None;
+                }
             }
             InstKind::Sub(x, y) => {
-                delta -= const_int_value(em, *y)?;
-                v = *x;
+                if let Some(c) = const_int_value(em, *y) {
+                    delta -= c;
+                    v = *x;
+                } else if var.is_none() {
+                    var = Some((*y, -1));
+                    v = *x;
+                } else {
+                    return None;
+                }
             }
             _ => return None,
+        }
+    }
+}
+
+/// Whether unwrapping `v` as a pointer-arithmetic chain reaches
+/// a `PtrToInt` (used to pick the variable side of an `Add`).
+fn ptr_chain_contains(em: &Emitter<'_>, mut v: Value) -> bool {
+    loop {
+        let Def::Inst(inst) = &em.func.values[v].def else {
+            return false;
+        };
+        match &em.func.insts[*inst].kind {
+            InstKind::PtrToInt(_) => return true,
+            InstKind::Add(x, y) => {
+                if const_int_value(em, *y).is_some() {
+                    v = *x;
+                } else if const_int_value(em, *x).is_some() {
+                    v = *y;
+                } else {
+                    return false;
+                }
+            }
+            InstKind::Sub(x, y) => {
+                if const_int_value(em, *y).is_none() {
+                    return false;
+                }
+                v = *x;
+            }
+            _ => return false,
         }
     }
 }
