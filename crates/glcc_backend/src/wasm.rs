@@ -3918,7 +3918,8 @@ const imports = {};
 for (const imp of WebAssembly.Module.imports(mod)) {
   (imports[imp.module] ??= {})[imp.name] = () => 0;
 }
-const { instance } = await WebAssembly.instantiate(mod, imports);
+const inst = await WebAssembly.instantiate(mod, imports);
+const instance = inst.instance ?? inst;
 const ex = instance.exports;
 if (ex.add(20, 22) !== 42) { console.error('add mismatch', ex.add(20, 22)); process.exit(1); }
 if (ex.main() !== 42) { console.error('main mismatch', ex.main()); process.exit(1); }
