@@ -714,22 +714,33 @@ fn alu_shifted(inst: &MInst, out: &mut EncOut, base: u32) {
 }
 
 /// Forward `DecodeBitMasks`: the value a logical-immediate encoding
-/// (n, immr, imms) produces at `width` bits.
-fn decode_bitmask(n: u32, immr: u32, imms: u32, width: Width) -> u64 {
+/// (n, immr, imms) produces at `width` bits. Encodings the ARM ARM
+/// marks UNDEFINED (no set bit in `n:~imms`, N set in the 32-bit
+/// variant, or an all-ones element) yield `None`.
+fn decode_bitmask(n: u32, immr: u32, imms: u32, width: Width) -> Option<u64> {
     let bits = match width {
         Width::W32 => 32,
         _ => 64,
     };
+    if bits == 32 && n == 1 {
+        return None;
+    }
     let x = (n << 6) | ((!imms) & 0x3F);
     if x == 0 {
-        return 0;
+        return None;
     }
     let len = 31 - x.leading_zeros();
+    if len < 1 {
+        return None;
+    }
     let esize = 1u32 << len;
     let levels = esize - 1;
     let s = imms & levels;
+    if s == levels {
+        return None;
+    }
     let r = immr & levels;
-    let ones: u64 = if s + 1 >= esize { u64::MAX } else { (1u64 << (s + 1)) - 1 };
+    let ones: u64 = (1u64 << (s + 1)) - 1;
     let elem = if esize == 64 {
         ones.rotate_right(r)
     } else {
@@ -742,7 +753,7 @@ fn decode_bitmask(n: u32, immr: u32, imms: u32, width: Width) -> u64 {
         v |= elem << i;
         i += esize;
     }
-    v
+    Some(v)
 }
 
 /// The logical-immediate encoding of `value` at `width`, found by
@@ -760,7 +771,7 @@ pub(super) fn logical_imm(value: u64, width: Width) -> Option<(u32, u32, u32)> {
     for n in [0u32, 1] {
         for immr in 0..64u32 {
             for imms in 0..64u32 {
-                if decode_bitmask(n, immr, imms, width) == masked {
+                if decode_bitmask(n, immr, imms, width) == Some(masked) {
                     return Some((n, immr, imms));
                 }
             }
@@ -1208,6 +1219,8 @@ mod tests {
         expect(&enc1(m(Op::OrI, Width::W64, vec![g(0), g(0), imm(0x8000)])), &[0xB271_0000]);
         expect(&enc1(m(Op::EorI, Width::W32, vec![g(0), g(0), imm(0xFF)])), &[0x5200_1C00]);
         expect(&enc1(m(Op::TstI, Width::W64, vec![g(0), imm(8)])), &[0xF27D_001F]);
+        // and w0, w0, #0xefffffff (verified against GNU as)
+        expect(&enc1(m(Op::AndI, Width::W32, vec![g(0), g(0), imm(0xEFFF_FFFF)])), &[0x1203_7800]);
         expect(&enc1(m(Op::TstRR, Width::W64, vec![g(0), g(1)])), &[0xEA01_001F]);
         expect(&enc1(m(Op::TstRR, Width::W32, vec![g(0), g(1)])), &[0x6A01_001F]);
         expect(&enc1(m(Op::Cset, Width::W64, vec![g(0), imm(cc::NE as i64)])), &[0x9A9F_07E0]);
@@ -1218,6 +1231,42 @@ mod tests {
         expect(&enc1(m(Op::Cneg, Width::W64, vec![g(0), g(1), g(2), imm(cc::LT as i64)])), &[0xDA82_A420]);
         expect(&enc1(m(Op::Csinc, Width::W64, vec![g(0), g(1), g(2), imm(cc::GE as i64)])), &[0x9A82_B420]);
         expect(&enc1(m(Op::Csel, Width::W32, vec![g(0), g(1), g(2), imm(cc::GT as i64)])), &[0x1A82_C020]);
+    }
+
+    #[test]
+    fn logical_imm_matches_glasm_encoder() {
+        // glasm's `encode_logical_imm` builds the encoding directly;
+        // the search here must agree on which masks are encodable,
+        // and every encoding it returns must decode (per the ARM ARM)
+        // to the mask.
+        let mut values: Vec<u64> = vec![0, u64::MAX, 0xFFFF_FFFF, 0xAAAA_AAAA_AAAA_AAAA, 0x5555_5555_5555_5555, 0x0F0F_0F0F_0F0F_0F0F, 0xFF00_FF00_FF00_FF00];
+        for len in 1..64u32 {
+            let ones = (1u64 << len) - 1;
+            for rot in 0..64 {
+                values.push(ones.rotate_right(rot));
+            }
+        }
+        for v in values {
+            for (width, wide) in [(Width::W32, false), (Width::W64, true)] {
+                let masked = if wide { v } else { v & 0xFFFF_FFFF };
+                let ours = logical_imm(v, width);
+                assert_eq!(ours.is_some(), glasm::aarch64::encode_logical_imm(v, wide).is_some(), "{v:#x} width {width:?}");
+                if let Some((n, immr, imms)) = ours {
+                    assert_eq!(decode_bitmask(n, immr, imms, width), Some(masked), "{v:#x} width {width:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn logical_imm_rejects_undefined_masks() {
+        // An all-ones element is UNDEFINED in DecodeBitMasks, so the
+        // all-ones masks have no logical-immediate encoding (GNU as
+        // rejects `and w0, w0, #0xffffffff` likewise); callers fall
+        // back to the register form.
+        assert_eq!(logical_imm(0xFFFF_FFFF, Width::W32), None);
+        assert_eq!(logical_imm(u64::MAX, Width::W64), None);
+        assert_eq!(logical_imm(0xEFFF_FFFF, Width::W32), Some((0, 3, 30)));
     }
 
     #[test]
