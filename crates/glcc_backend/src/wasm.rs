@@ -2836,6 +2836,24 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    /// If `value` is pending on the stack, spill everything
+    /// above it to locals and remove it from the pending list
+    /// (its physical stack slot remains, now on top). Returns
+    /// whether it was pending. Used by commutative binops to
+    /// consume a forwarded second operand in place.
+    fn take_pending_top(&mut self, value: Value) -> Result<bool, String> {
+        if let Some(pos) = self.on_stack.iter().rposition(|&v| v == value) {
+            while self.on_stack.len() > pos + 1 {
+                let above = self.on_stack.pop().unwrap();
+                let local = self.local_of[above.index()].ok_or_else(|| self.error("pending value has no local"))?;
+                self.local_set(local);
+            }
+            self.on_stack.pop();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn set_result(&mut self, id: Inst) -> Result<(), String> {
         let (value, _) = self.result(id)?;
         if self.pending_stack == Some(value) {
@@ -3329,7 +3347,17 @@ impl<'a> Emitter<'a> {
                     let mut uses = false;
                     self.func.insts[next].kind.for_each_operand(&mut |v| uses |= v == result);
                     if uses {
-                        if self.first_pushed_operand(next) == Some(result) {
+                        let commutative_second = match &self.func.insts[next].kind {
+                            InstKind::Add(x, y)
+                            | InstKind::Mul(x, y)
+                            | InstKind::And(x, y)
+                            | InstKind::Or(x, y)
+                            | InstKind::Xor(x, y)
+                            | InstKind::FAdd(x, y)
+                            | InstKind::FMul(x, y) => *y == result && *x != result,
+                            _ => false,
+                        };
+                        if self.first_pushed_operand(next) == Some(result) || commutative_second {
                             self.pending_stack = Some(result);
                         }
                         break;
@@ -3935,10 +3963,10 @@ impl<'a> Emitter<'a> {
                 self.set_result(id)?;
                 let _ = out;
             }
-            InstKind::FAdd(a, b) => self.float_binop(id, a, b, 0x92, 0xA0)?,
-            InstKind::FSub(a, b) => self.float_binop(id, a, b, 0x93, 0xA1)?,
-            InstKind::FMul(a, b) => self.float_binop(id, a, b, 0x94, 0xA2)?,
-            InstKind::FDiv(a, b) => self.float_binop(id, a, b, 0x95, 0xA3)?,
+            InstKind::FAdd(a, b) => self.float_binop(id, a, b, 0x92, 0xA0, true)?,
+            InstKind::FSub(a, b) => self.float_binop(id, a, b, 0x93, 0xA1, false)?,
+            InstKind::FMul(a, b) => self.float_binop(id, a, b, 0x94, 0xA2, true)?,
+            InstKind::FDiv(a, b) => self.float_binop(id, a, b, 0x95, 0xA3, false)?,
             InstKind::FNeg(a) => {
                 let (out, ty) = self.result(id)?;
                 let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("fneg of void"))?;
@@ -4380,8 +4408,14 @@ impl<'a> Emitter<'a> {
                 }
             }
             _ => {
+                // Commutative ops can consume a forwarded
+                // second operand in place (it sits below the
+                // first operand we push; the op pops both).
+                let committed = matches!(op, IntOp::Add | IntOp::Mul | IntOp::And | IntOp::Or | IntOp::Xor) && a != b && self.take_pending_top(b)?;
                 self.push_val_as(a, wt)?;
-                self.push_val_as(b, wt)?;
+                if !committed {
+                    self.push_val_as(b, wt)?;
+                }
             }
         }
         let opcode: u8 = match (wt, op) {
@@ -4433,11 +4467,14 @@ impl<'a> Emitter<'a> {
         self.set_result(id)
     }
 
-    fn float_binop(&mut self, id: Inst, a: Value, b: Value, f32_op: u8, f64_op: u8) -> Result<(), String> {
+    fn float_binop(&mut self, id: Inst, a: Value, b: Value, f32_op: u8, f64_op: u8, commutative: bool) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
         let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("float arithmetic on void"))?;
+        let committed = commutative && a != b && self.take_pending_top(b)?;
         self.push_val_as(a, wt)?;
-        self.push_val_as(b, wt)?;
+        if !committed {
+            self.push_val_as(b, wt)?;
+        }
         self.op(if wt == WT::F32 { f32_op } else { f64_op });
         self.set_result(id)
     }
