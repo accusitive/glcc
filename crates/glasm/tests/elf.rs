@@ -96,3 +96,22 @@ _start: mov rax, 60
     std::fs::remove_file(&epath).ok();
     assert_eq!(run.code(), Some(42));
 }
+
+#[test]
+fn riscv_attributes_section_is_non_alloc_metadata() {
+    // Regression: the section went out as allocatable data at LMA 0,
+    // overlapping .text when the kernel linked. It must carry
+    // SHT_RISCV_ATTRIBUTES with no SHF_ALLOC, like GNU as emits.
+    let bytes = glasm::gas::assemble_to_elf(".text\n.globl f\nf:\n ret\n", glasm::Arch::Riscv64).expect("assemble");
+    let obj = object::File::parse(&*bytes).expect("parse object");
+    let sec = obj.section_by_name(".riscv.attributes").expect(".riscv.attributes");
+    assert_eq!(
+        sec.flags(),
+        object::SectionFlags::Elf {
+            sh_type: object::elf::SectionType(0x7000_0003), // SHT_RISCV_ATTRIBUTES
+            sh_flags: object::elf::SectionFlags(0),
+        }
+    );
+    assert_ne!(sec.kind(), object::SectionKind::Data);
+    assert_ne!(sec.kind(), object::SectionKind::Text);
+}

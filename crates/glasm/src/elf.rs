@@ -229,7 +229,7 @@ fn patch_riscv_attributes_type(out: &mut [u8]) {
             u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize
         })
     };
-    let (Some(shoff), Some(shentsize)) = (rd64(32), rd16(58)) else { return };
+    let (Some(shoff), Some(shentsize)) = (rd64(40), rd16(58)) else { return };
     if shoff == 0 || shentsize < 64 {
         return;
     }
@@ -252,6 +252,13 @@ fn patch_riscv_attributes_type(out: &mut [u8]) {
             let v: [u8; 4] = if be { 0x7000_0003u32.to_be_bytes() } else { 0x7000_0003u32.to_le_bytes() };
             if let Some(slot) = out.get_mut(sec + 4..sec + 8) {
                 slot.copy_from_slice(&v);
+            }
+            // GNU as emits the section with no flags; the writer
+            // above used SectionKind::Data (SHF_ALLOC|SHF_WRITE),
+            // which makes linkers place it in the load image at
+            // LMA 0, overlapping .text. Clear sh_flags too.
+            if let Some(slot) = out.get_mut(sec + 8..sec + 16) {
+                slot.copy_from_slice(&[0u8; 8]);
             }
             return;
         }
