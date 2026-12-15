@@ -1671,7 +1671,9 @@ struct Emitter<'a> {
     /// A result to leave on the stack for the next instruction
     /// (single-use forwarding; see `emit_block_insts`).
     pending_stack: Option<Value>,
-    on_stack: Option<Value>,
+    /// Single-use values currently held on the wasm operand
+    /// stack (bottom..top) instead of in their locals.
+    on_stack: Vec<Value>,
     /// Per-value "clean" facts: the value's representation is
     /// zero-extended to its type's bit width (below that width's
     /// mask). Lets emitters skip redundant masking.
@@ -1721,7 +1723,7 @@ impl<'a> Emitter<'a> {
             va_buf_off: vec![None; func.insts.len()],
             va_stage_off: None,
             pending_stack: None,
-            on_stack: None,
+            on_stack: Vec::new(),
             value_clean: vec![false; func.values.len()],
             dead_chain: vec![false; func.insts.len()],
             inline_stack: Vec::new(),
@@ -2646,8 +2648,15 @@ impl<'a> Emitter<'a> {
         if Self::is_agg_ty(&ty) {
             return Err(self.error(format!("aggregate value %{:?} used where a scalar was expected", value.index())));
         }
-        if self.on_stack == Some(value) {
-            self.on_stack = None;
+        if let Some(pos) = self.on_stack.iter().rposition(|&v| v == value) {
+            // Spill pendings above it to their locals, then
+            // consume it (now on top of the stack).
+            while self.on_stack.len() > pos + 1 {
+                let above = self.on_stack.pop().unwrap();
+                let local = self.local_of[above.index()].ok_or_else(|| self.error("pending value has no local"))?;
+                self.local_set(local);
+            }
+            self.on_stack.pop();
             return wasm_ty(&ty)?.ok_or_else(|| self.error("void value pushed"));
         }
         if let Def::Const(c) = &self.func.values[value].def {
@@ -2812,14 +2821,29 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Discard a pending stack value (promoted load/store
+    /// address paths): spill anything above it, pop it, drop.
+    fn drop_pending(&mut self, value: Value) -> Result<(), String> {
+        if let Some(pos) = self.on_stack.iter().rposition(|&v| v == value) {
+            while self.on_stack.len() > pos + 1 {
+                let above = self.on_stack.pop().unwrap();
+                let local = self.local_of[above.index()].ok_or_else(|| self.error("pending value has no local"))?;
+                self.local_set(local);
+            }
+            self.on_stack.pop();
+            self.op(0x1A); // drop
+        }
+        Ok(())
+    }
+
     fn set_result(&mut self, id: Inst) -> Result<(), String> {
         let (value, _) = self.result(id)?;
         if self.pending_stack == Some(value) {
             self.pending_stack = None;
-            assert!(self.on_stack.is_none(), "stack-forwarded value was not consumed by the next instruction");
-            // Leave the just-computed value on the stack; the
-            // next instruction's first push consumes it.
-            self.on_stack = Some(value);
+            // Leave the just-computed value on the stack as a
+            // pending single-use value; its consumer's first
+            // push consumes it (spilling anything above first).
+            self.on_stack.push(value);
             return Ok(());
         }
         let local = self.local_of[value.index()].ok_or_else(|| self.error("result has no local"))?;
@@ -3006,12 +3030,121 @@ impl<'a> Emitter<'a> {
             self.leb((n - 1 - k) as u64);
         }
         self.leb((n + 1) as u64); // default: $exit
+        // Leaders whose only incoming edge is structurally
+        // inlined at its site (CondBr arm via `can_inline_block`,
+        // Switch case via the nest) have unreachable dispatch
+        // bodies: the inline copies are the only entries.
+        // Sufficient conditions in all emission contexts: sole
+        // pred is such an edge, the leader's position is past
+        // its predecessor leader's position (inlining
+        // boundaries only move outward from there), and the
+        // leader cannot reach the predecessor leader through
+        // inline-capable edges (otherwise it may sit on the
+        // inline stack at the pred site, blocking inlining).
+        let dead_bodies: std::collections::HashSet<Block> = {
+            let mut leader_of = vec![usize::MAX; self.func.blocks.len()];
+            for (&leader, chain) in chains.iter() {
+                for &b in chain {
+                    leader_of[b.index()] = leader.index();
+                }
+            }
+            #[derive(PartialEq, Clone, Copy)]
+            enum PredKind {
+                CondBr,
+                Switch,
+                Other,
+            }
+            let mut sole_pred: std::collections::HashMap<Block, (Block, PredKind)> = std::collections::HashMap::new();
+            // Inline-capable edges (pred_count == 1 destinations
+            // via CondBr/Switch, plus Br chain links) for the
+            // reachability guard.
+            let mut adj: Vec<Vec<usize>> = vec![Vec::new(); self.func.blocks.len()];
+            for (bidx, block) in self.func.blocks.iter_enumerated() {
+                if !self.reachable[bidx.index()] {
+                    continue;
+                }
+                let mut dests: Vec<(Block, PredKind)> = Vec::new();
+                let link = |d: Block, adj: &mut Vec<Vec<usize>>| {
+                    if plan.pred_count[d.index()] == 1 {
+                        adj[bidx.index()].push(d.index());
+                    }
+                };
+                match &block.term {
+                    Some(Terminator::CondBr { then_block, else_block, .. }) => {
+                        dests.push((*then_block, PredKind::CondBr));
+                        dests.push((*else_block, PredKind::CondBr));
+                        link(*then_block, &mut adj);
+                        link(*else_block, &mut adj);
+                    }
+                    Some(Terminator::Br { dest, .. }) => {
+                        dests.push((*dest, PredKind::Other));
+                        adj[bidx.index()].push(dest.index());
+                    }
+                    Some(Terminator::Switch { cases, default, .. }) => {
+                        for (_, d) in cases {
+                            dests.push((*d, PredKind::Switch));
+                            link(*d, &mut adj);
+                        }
+                        dests.push((*default, PredKind::Switch));
+                        link(*default, &mut adj);
+                    }
+                    _ => {}
+                }
+                for (d, kind) in dests {
+                    sole_pred.insert(d, (bidx, kind));
+                }
+            }
+            let can_reach = |from: usize, to: usize, adj: &Vec<Vec<usize>>| -> bool {
+                let mut seen = vec![false; adj.len()];
+                let mut stack: Vec<usize> = adj[from].clone();
+                while let Some(n) = stack.pop() {
+                    if n == to {
+                        return true;
+                    }
+                    if seen[n] {
+                        continue;
+                    }
+                    seen[n] = true;
+                    stack.extend(adj[n].iter().copied());
+                }
+                false
+            };
+            let mut dead = std::collections::HashSet::new();
+            for &leader in order.iter() {
+                if leader == self.func.entry || plan.pred_count[leader.index()] != 1 {
+                    continue;
+                }
+                let Some(&(pred_block, kind)) = sole_pred.get(&leader) else {
+                    continue;
+                };
+                // Switch predecessors are excluded: the header
+                // inline path in `emit_branch` re-dispatches
+                // through the state loop, which needs the
+                // dispatch body regardless of nest inlining.
+                if kind != PredKind::CondBr || leader == pred_block {
+                    continue;
+                }
+                let pred_leader = leader_of[pred_block.index()];
+                if pred_leader == usize::MAX || plan.pos_of[leader.index()] <= plan.pos_of[pred_leader] {
+                    continue;
+                }
+                if leader.index() == pred_leader || can_reach(leader.index(), pred_leader, &adj) {
+                    continue;
+                }
+                dead.insert(leader);
+            }
+            dead
+        };
         // Bodies in reverse order, closing each block first.
         // A leader's body is its whole fallthrough chain: inner
         // blocks end with their edge copies and fall into the
         // next block's instructions.
         for (pos, &leader) in order.iter().enumerate().rev() {
             self.op(0x0B); // end b_pos
+            if dead_bodies.contains(&leader) {
+                self.op(0x00); // unreachable: body only entered via its inlined site
+                continue;
+            }
             let chain = chains.get(&leader).cloned().unwrap_or_else(|| vec![leader]);
             let last_ix = chain.len() - 1;
             for (ci, &block) in chain.iter().enumerate() {
@@ -3092,7 +3225,7 @@ impl<'a> Emitter<'a> {
     }
 
     fn emit_block_insts(&mut self, block: Block) -> Result<(), String> {
-        debug_assert!(self.on_stack.is_none() && self.pending_stack.is_none());
+        debug_assert!(self.on_stack.is_empty() && self.pending_stack.is_none());
         let insts = self.func.blocks[block].insts.clone();
         // Values a peephole re-reads from their local after their
         // single MIR use was already emitted (ptr-arith base/var
@@ -3159,15 +3292,29 @@ impl<'a> Emitter<'a> {
                 && self.local_of[result.index()].is_some()
                 && !self.promoted.contains_key(&result)
                 && self.reach_uses[result.index()] == 1
-                && let Some(next) = insts.get(i + 1)
-                && self.first_pushed_operand(*next) == Some(result)
             {
-                self.pending_stack = Some(result);
+                // Forward if the sole use is a later inst in
+                // this block consuming it as its first pushed
+                // operand (the value rides the stack meanwhile;
+                // intervening insts are stack-neutral).
+                for &next in &insts[i + 1..] {
+                    if self.dead_chain[next.index()] {
+                        continue;
+                    }
+                    let mut uses = false;
+                    self.func.insts[next].kind.for_each_operand(&mut |v| uses |= v == result);
+                    if uses {
+                        if self.first_pushed_operand(next) == Some(result) {
+                            self.pending_stack = Some(result);
+                        }
+                        break;
+                    }
+                }
             }
             self.emit_inst(inst)?;
             self.pending_stack = None;
         }
-        debug_assert!(self.on_stack.is_none());
+        debug_assert!(self.on_stack.is_empty());
         Ok(())
     }
 
@@ -3277,8 +3424,17 @@ impl<'a> Emitter<'a> {
         self.local_get(self.state_local);
         self.op(0x0E);
         self.leb((max_pos + 1) as u64);
+        let default_pos = self.dispatch_pos[default.index()];
         for p in 0..=max_pos {
-            let depth = case_levels.iter().position(|&(cp, _)| cp == p).map(|i| (i + 1) as u64).unwrap_or((nlevels + 1) as u64);
+            // The default destination's dispatch position also
+            // falls in range (the switch computation sets it
+            // explicitly), so it must route to $c_dflt like the
+            // overflow target when the default body is inlined.
+            let depth = if p == default_pos && inlinable(*default) {
+                0
+            } else {
+                case_levels.iter().position(|&(cp, _)| cp == p).map(|i| (i + 1) as u64).unwrap_or((nlevels + 1) as u64)
+            };
             self.leb(depth);
         }
         self.leb(0); // default -> $c_dflt
@@ -4505,10 +4661,7 @@ impl<'a> Emitter<'a> {
     fn load(&mut self, id: Inst, addr: Value) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
         if let Some(&local) = self.promoted.get(&addr) {
-            if self.on_stack == Some(addr) {
-                self.on_stack = None;
-                self.op(0x1A); // drop the forwarded slot address
-            }
+            self.drop_pending(addr)?;
             let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("load of void"))?;
             self.local_get(local);
             self.convert_stack(self.locals[local as usize], wt)?;
@@ -4517,7 +4670,7 @@ impl<'a> Emitter<'a> {
             }
             return self.set_result(id);
         }
-        if self.on_stack.is_none()
+        if !self.on_stack.contains(&addr)
             && let Some(&src) = self.load_cse.get(&id)
         {
             let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("load of void"))?;
@@ -4550,10 +4703,7 @@ impl<'a> Emitter<'a> {
 
     fn store(&mut self, addr: Value, val: Value) -> Result<(), String> {
         if let Some(&local) = self.promoted.get(&addr) {
-            if self.on_stack == Some(addr) {
-                self.on_stack = None;
-                self.op(0x1A); // drop the forwarded slot address
-            }
+            self.drop_pending(addr)?;
             let wt = self.locals[local as usize];
             self.push_val_as(val, wt)?;
             self.local_set(local);
