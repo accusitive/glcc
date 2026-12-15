@@ -72,6 +72,9 @@ for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64'], [2, 'riscv64'], [3,
     check('wasm module add(20, 22) runs', instance.exports.add(20, 22) === 42, `add = ${instance.exports.add(20, 22)}`);
     const names = WebAssembly.Module.exports(mod).filter((e) => e.kind === 'function').map((e) => e.name);
     check('wasm module exports add+main', names.includes('add') && names.includes('main'), names.join(','));
+    const { disassembleWasm } = createRequire(import.meta.url)('./src/disasm.js');
+    const wat = disassembleWasm(object);
+    check('wasm module disassembles to wat', wat.startsWith('(module') && wat.includes('(func $main') && wat.includes('call $add'), wat.slice(0, 200));
   } catch (e) {
     check('wasm module instantiates and runs', false, String(e));
   }

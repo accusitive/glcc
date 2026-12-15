@@ -595,8 +595,575 @@
     }
   }
 
+  // ------------------------------------------------------------------------
+  // WebAssembly -> WAT text (the wasm backend's panel view).
+  //
+  // A small disassembler for the modules glcc emits (MVP + bulk
+  // memory): sections are decoded into WAT declarations with
+  // resolved names (exports, env imports, types), and function
+  // bodies are printed one instruction per line, indented by
+  // block nesting. Anything outside that subset throws, and the
+  // page falls back to its section summary.
+  // ------------------------------------------------------------------------
+
+  const WASM_VALTYPES = { 0x7f: 'i32', 0x7e: 'i64', 0x7d: 'f32', 0x7c: 'f64', 0x7b: 'v128', 0x70: 'funcref', 0x6f: 'externref' };
+  const WASM_SIMPLE_OPS = {
+    0x00: 'unreachable', 0x01: 'nop', 0x0f: 'return', 0x1a: 'drop', 0x1b: 'select',
+    0x45: 'i32.eqz', 0x46: 'i32.eq', 0x47: 'i32.ne', 0x48: 'i32.lt_s', 0x49: 'i32.lt_u',
+    0x4a: 'i32.gt_s', 0x4b: 'i32.gt_u', 0x4c: 'i32.le_s', 0x4d: 'i32.le_u', 0x4e: 'i32.ge_s', 0x4f: 'i32.ge_u',
+    0x50: 'i64.eqz', 0x51: 'i64.eq', 0x52: 'i64.ne', 0x53: 'i64.lt_s', 0x54: 'i64.lt_u',
+    0x55: 'i64.gt_s', 0x56: 'i64.gt_u', 0x57: 'i64.le_s', 0x58: 'i64.le_u', 0x59: 'i64.ge_s', 0x5a: 'i64.ge_u',
+    0x5b: 'f32.eq', 0x5c: 'f32.ne', 0x5d: 'f32.lt', 0x5e: 'f32.gt', 0x5f: 'f32.le', 0x60: 'f32.ge',
+    0x61: 'f64.eq', 0x62: 'f64.ne', 0x63: 'f64.lt', 0x64: 'f64.gt', 0x65: 'f64.le', 0x66: 'f64.ge',
+    0x67: 'i32.clz', 0x68: 'i32.ctz', 0x69: 'i32.popcnt', 0x6a: 'i32.add', 0x6b: 'i32.sub', 0x6c: 'i32.mul',
+    0x6d: 'i32.div_s', 0x6e: 'i32.div_u', 0x6f: 'i32.rem_s', 0x70: 'i32.rem_u', 0x71: 'i32.and', 0x72: 'i32.or',
+    0x73: 'i32.xor', 0x74: 'i32.shl', 0x75: 'i32.shr_s', 0x76: 'i32.shr_u', 0x77: 'i32.rotl', 0x78: 'i32.rotr',
+    0x79: 'i64.clz', 0x7a: 'i64.ctz', 0x7b: 'i64.popcnt', 0x7c: 'i64.add', 0x7d: 'i64.sub', 0x7e: 'i64.mul',
+    0x7f: 'i64.div_s', 0x80: 'i64.div_u', 0x81: 'i64.rem_s', 0x82: 'i64.rem_u', 0x83: 'i64.and', 0x84: 'i64.or',
+    0x85: 'i64.xor', 0x86: 'i64.shl', 0x87: 'i64.shr_s', 0x88: 'i64.shr_u', 0x89: 'i64.rotl', 0x8a: 'i64.rotr',
+    0x8b: 'f32.abs', 0x8c: 'f32.neg', 0x8d: 'f32.ceil', 0x8e: 'f32.floor', 0x8f: 'f32.trunc', 0x90: 'f32.nearest',
+    0x91: 'f32.sqrt', 0x92: 'f32.add', 0x93: 'f32.sub', 0x94: 'f32.mul', 0x95: 'f32.div', 0x96: 'f32.min',
+    0x97: 'f32.max', 0x98: 'f32.copysign',
+    0x99: 'f64.abs', 0x9a: 'f64.neg', 0x9b: 'f64.ceil', 0x9c: 'f64.floor', 0x9d: 'f64.trunc', 0x9e: 'f64.nearest',
+    0x9f: 'f64.sqrt', 0xa0: 'f64.add', 0xa1: 'f64.sub', 0xa2: 'f64.mul', 0xa3: 'f64.div', 0xa4: 'f64.min',
+    0xa5: 'f64.max', 0xa6: 'f64.copysign',
+    0xa7: 'i32.wrap_i64', 0xa8: 'i32.trunc_f32_s', 0xa9: 'i32.trunc_f32_u', 0xaa: 'i32.trunc_f64_s',
+    0xab: 'i32.trunc_f64_u', 0xac: 'i64.extend_i32_s', 0xad: 'i64.extend_i32_u', 0xae: 'i64.trunc_f32_s',
+    0xaf: 'i64.trunc_f32_u', 0xb0: 'i64.trunc_f64_s', 0xb1: 'i64.trunc_f64_u', 0xb2: 'f32.convert_i32_s',
+    0xb3: 'f32.convert_i32_u', 0xb4: 'f32.convert_i64_s', 0xb5: 'f32.convert_i64_u', 0xb6: 'f32.demote_f64',
+    0xb7: 'f64.convert_i32_s', 0xb8: 'f64.convert_i32_u', 0xb9: 'f64.convert_i64_s', 0xba: 'f64.convert_i64_u',
+    0xbb: 'f64.promote_f32', 0xbc: 'i32.reinterpret_f32', 0xbd: 'i64.reinterpret_f64', 0xbe: 'f32.reinterpret_i32',
+    0xbf: 'f64.reinterpret_i64', 0xc0: 'i32.extend8_s', 0xc1: 'i32.extend16_s', 0xc2: 'i64.extend8_s',
+    0xc3: 'i64.extend16_s', 0xc4: 'i64.extend32_s',
+  };
+  // Load/store opcodes 0x28..0x3e: [name, natural align log2].
+  const WASM_MEM_OPS = {
+    0x28: ['i32.load', 2], 0x29: ['i64.load', 3], 0x2a: ['f32.load', 2], 0x2b: ['f64.load', 3],
+    0x2c: ['i32.load8_s', 0], 0x2d: ['i32.load8_u', 0], 0x2e: ['i32.load16_s', 1], 0x2f: ['i32.load16_u', 1],
+    0x30: ['i64.load8_s', 0], 0x31: ['i64.load8_u', 0], 0x32: ['i64.load16_s', 1], 0x33: ['i64.load16_u', 1],
+    0x34: ['i64.load32_s', 2], 0x35: ['i64.load32_u', 2],
+    0x36: ['i32.store', 2], 0x37: ['i64.store', 3], 0x38: ['f32.store', 2], 0x39: ['f64.store', 3],
+    0x3a: ['i32.store8', 0], 0x3b: ['i32.store16', 1], 0x3c: ['i64.store8', 0], 0x3d: ['i64.store16', 1],
+    0x3e: ['i64.store32', 2],
+  };
+  const WASM_FC_OPS = {
+    0: 'i32.trunc_sat_f32_s', 1: 'i32.trunc_sat_f32_u', 2: 'i32.trunc_sat_f64_s', 3: 'i32.trunc_sat_f64_u',
+    4: 'i64.trunc_sat_f32_s', 5: 'i64.trunc_sat_f32_u', 6: 'i64.trunc_sat_f64_s', 7: 'i64.trunc_sat_f64_u',
+  };
+
+  function wasmReader(bytes, start, end) {
+    let pos = start;
+    const need = (n) => {
+      if (pos + n > end) fail('truncated wasm module');
+    };
+    return {
+      get pos() { return pos; },
+      set pos(v) { pos = v; },
+      get end() { return end; },
+      byte() {
+        need(1);
+        return bytes[pos++];
+      },
+      bytes(n) {
+        need(n);
+        const out = bytes.subarray(pos, pos + n);
+        pos += n;
+        return out;
+      },
+      uleb() {
+        let result = 0n;
+        let shift = 0n;
+        for (;;) {
+          const b = this.byte();
+          result |= BigInt(b & 0x7f) << shift;
+          shift += 7n;
+          if (!(b & 0x80)) break;
+          if (shift > 64n) fail('oversized LEB128 in wasm module');
+        }
+        return result;
+      },
+      sleb() {
+        let result = 0n;
+        let shift = 0n;
+        let b = 0;
+        for (;;) {
+          b = this.byte();
+          result |= BigInt(b & 0x7f) << shift;
+          shift += 7n;
+          if (!(b & 0x80)) break;
+          if (shift > 64n) fail('oversized LEB128 in wasm module');
+        }
+        if (b & 0x40) result -= 1n << shift;
+        return result;
+      },
+      num() {
+        return Number(this.uleb());
+      },
+      name() {
+        const n = this.num();
+        return new TextDecoder().decode(this.bytes(n));
+      },
+      valtype() {
+        const b = this.byte();
+        const t = WASM_VALTYPES[b];
+        if (!t) fail('unknown wasm value type 0x' + hex(b, 2));
+        return t;
+      },
+      limits() {
+        const flag = this.byte();
+        const min = this.num();
+        const max = flag & 1 ? this.num() : null;
+        return max === null ? String(min) : `${min} ${max}`;
+      },
+      done() {
+        return pos >= end;
+      },
+    };
+  }
+
+  function wasmFloatText(v) {
+    if (Number.isNaN(v)) return 'nan';
+    if (v === Infinity) return 'inf';
+    if (v === -Infinity) return '-inf';
+    return Number.isInteger(v) ? v.toFixed(1) : String(v);
+  }
+
+  function wasmStringText(bytes) {
+    let out = '';
+    for (const b of bytes) {
+      if (b === 0x22) out += '\\22';
+      else if (b === 0x5c) out += '\\\\';
+      else if (b >= 0x20 && b < 0x7f) out += String.fromCharCode(b);
+      else out += '\\' + hex(b, 2);
+    }
+    return out;
+  }
+
+  function disassembleWasm(input) {
+    const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+    if (bytes.length < 8 || bytes[0] !== 0 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+      fail('not a WebAssembly module');
+    }
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const top = wasmReader(bytes, 8, bytes.length);
+
+    const types = []; // {params:[], results:[]}
+    const funcTypes = []; // defined+imported func index -> type index
+    const funcNames = new Map(); // func index -> display name (no $)
+    const imports = []; // {module,name,kind,...}
+    const globals = []; // {type,mut,init:[lines]}
+    const exports = []; // {name,kind,index}
+    const exportName = (kind, index) => {
+      const hit = exports.find((e) => e.kind === kind && e.index === index);
+      return hit ? hit.name : null;
+    };
+    const funcRef = (index) => '$' + (funcNames.get(index) || 'f' + index);
+    const typeRef = (index) => '$t' + index;
+
+    let startFunc = null;
+    const elemLines = [];
+    const dataLines = [];
+    const tableLines = [];
+    const memoryLines = [];
+    let codeBodies = []; // raw {start,end} per defined func, filled in section 10
+
+    // Decode one instruction at the reader; returns its WAT text
+    // or special markers for block structure handled by caller.
+    function decodeInstr(r) {
+      const op = r.byte();
+      const memarg = (natural) => {
+        const align = r.num();
+        const offset = r.num();
+        const parts = [];
+        if (offset) parts.push('offset=' + offset);
+        if (align !== natural) parts.push('align=' + 2 ** align);
+        return parts.length ? ' ' + parts.join(' ') : '';
+      };
+      switch (op) {
+        case 0x02:
+        case 0x03:
+        case 0x04: {
+          const kind = op === 0x02 ? 'block' : op === 0x03 ? 'loop' : 'if';
+          const bt = r.sleb();
+          let suffix = '';
+          if (bt === -64n) {
+            // empty blocktype
+          } else if (bt < 0n) {
+            const t = WASM_VALTYPES[Number(bt + 128n)];
+            if (!t) fail('unknown blocktype in wasm module');
+            suffix = ` (result ${t})`;
+          } else {
+            suffix = ` (type ${typeRef(Number(bt))})`;
+          }
+          return { text: kind + suffix, open: true };
+        }
+        case 0x05:
+          return { text: 'else', else_: true };
+        case 0x0b:
+          return { text: 'end', close: true };
+        case 0x0c:
+          return { text: 'br ' + r.num() };
+        case 0x0d:
+          return { text: 'br_if ' + r.num() };
+        case 0x0e: {
+          const n = r.num();
+          const targets = [];
+          for (let i = 0; i < n; i++) targets.push(r.num());
+          targets.push(r.num());
+          return { text: 'br_table ' + targets.join(' ') };
+        }
+        case 0x10: {
+          const idx = r.num();
+          return { text: 'call ' + funcRef(idx) };
+        }
+        case 0x11: {
+          const t = r.num();
+          r.byte(); // table index
+          return { text: `call_indirect (type ${typeRef(t)})` };
+        }
+        case 0x1c: {
+          const n = r.num();
+          const ts = [];
+          for (let i = 0; i < n; i++) ts.push(r.valtype());
+          return { text: 'select (result ' + ts.join(' ') + ')' };
+        }
+        case 0x20:
+          return { text: 'local.get ' + r.num() };
+        case 0x21:
+          return { text: 'local.set ' + r.num() };
+        case 0x22:
+          return { text: 'local.tee ' + r.num() };
+        case 0x23:
+          return { text: 'global.get ' + r.num() };
+        case 0x24:
+          return { text: 'global.set ' + r.num() };
+        case 0x3f:
+          r.byte();
+          return { text: 'memory.size' };
+        case 0x40:
+          r.byte();
+          return { text: 'memory.grow' };
+        case 0x41:
+          return { text: 'i32.const ' + Number(r.sleb()) };
+        case 0x42:
+          return { text: 'i64.const ' + r.sleb().toString() };
+        case 0x43: {
+          const at = r.pos;
+          r.bytes(4);
+          return { text: 'f32.const ' + wasmFloatText(view.getFloat32(at, true)) };
+        }
+        case 0x44: {
+          const at = r.pos;
+          r.bytes(8);
+          return { text: 'f64.const ' + wasmFloatText(view.getFloat64(at, true)) };
+        }
+        case 0xfc: {
+          const sub = r.num();
+          if (sub === 8) {
+            const dataIdx = r.num();
+            r.byte();
+            return { text: `memory.init ${dataIdx}` };
+          }
+          if (sub === 9) return { text: 'data.drop ' + r.num() };
+          if (sub === 10) {
+            r.byte();
+            r.byte();
+            return { text: 'memory.copy' };
+          }
+          if (sub === 11) {
+            r.byte();
+            return { text: 'memory.fill' };
+          }
+          const name = WASM_FC_OPS[sub];
+          if (!name) fail('unsupported 0xfc opcode ' + sub + ' in wasm module');
+          return { text: name };
+        }
+        default: {
+          const mem = WASM_MEM_OPS[op];
+          if (mem) return { text: mem[0] + memarg(mem[1]) };
+          const simple = WASM_SIMPLE_OPS[op];
+          if (simple) return { text: simple };
+          fail('unsupported wasm opcode 0x' + hex(op, 2));
+        }
+      }
+    }
+
+    // Decode a flat instruction sequence (global init exprs) to
+    // depth 0; returns the instruction texts.
+    function decodeExpr(r) {
+      const out = [];
+      let depth = 0;
+      for (;;) {
+        const ins = decodeInstr(r);
+        if (ins.close) {
+          depth--;
+          if (depth < 0) break;
+          out.push(ins.text);
+          continue;
+        }
+        if (ins.open) depth++;
+        out.push(ins.text);
+      }
+      return out;
+    }
+
+    const lines = ['(module'];
+    const sectionLines = { 1: [], 2: [], 3: [], 4: [], 5: [], 6: [], 10: [], 11: [] };
+    let funcSection = [];
+    let codeSection = null;
+
+    while (!top.done()) {
+      const id = top.byte();
+      const size = top.num();
+      const secEnd = top.pos + size;
+      if (secEnd > bytes.length) fail('truncated wasm section');
+      const r = wasmReader(bytes, top.pos, secEnd);
+      switch (id) {
+        case 1: {
+          const n = r.num();
+          for (let i = 0; i < n; i++) {
+            if (r.byte() !== 0x60) fail('unsupported wasm type form');
+            const readVec = () => {
+              const c = r.num();
+              const ts = [];
+              for (let j = 0; j < c; j++) ts.push(r.valtype());
+              return ts;
+            };
+            const params = readVec();
+            const results = readVec();
+            types.push({ params, results });
+            const ptxt = params.length ? ' (param' + params.map((t) => ' ' + t).join('') + ')' : '';
+            const rtxt = results.length ? ' (result' + results.map((t) => ' ' + t).join('') + ')' : '';
+            sectionLines[1].push(`  (type ${typeRef(i)} (func${ptxt}${rtxt}))`);
+          }
+          break;
+        }
+        case 2: {
+          const n = r.num();
+          for (let i = 0; i < n; i++) {
+            const mod = r.name();
+            const nm = r.name();
+            const kind = r.byte();
+            if (kind === 0) {
+              const t = r.num();
+              funcTypes.push(t);
+              funcNames.set(funcTypes.length - 1, nm);
+              imports.push({ module: mod, name: nm, kind, type: t });
+              sectionLines[2].push(`  (import "${wasmStringText(new TextEncoder().encode(mod))}" "${wasmStringText(new TextEncoder().encode(nm))}" (func $${nm} (type ${typeRef(t)})))`);
+            } else if (kind === 1) {
+              const et = r.valtype();
+              const lim = r.limits();
+              imports.push({ module: mod, name: nm, kind });
+              sectionLines[2].push(`  (import "${mod}" "${nm}" (table ${lim} ${et}))`);
+            } else if (kind === 2) {
+              const lim = r.limits();
+              imports.push({ module: mod, name: nm, kind });
+              sectionLines[2].push(`  (import "${mod}" "${nm}" (memory ${lim}))`);
+            } else if (kind === 3) {
+              const t = r.valtype();
+              const mut = r.byte() ? ' (mut ' + t + ')' : ' ' + t;
+              imports.push({ module: mod, name: nm, kind });
+              sectionLines[2].push(`  (import "${mod}" "${nm}" (global${mut}))`);
+            } else {
+              fail('unsupported wasm import kind ' + kind);
+            }
+          }
+          break;
+        }
+        case 3: {
+          const n = r.num();
+          for (let i = 0; i < n; i++) funcSection.push(r.num());
+          break;
+        }
+        case 4: {
+          const n = r.num();
+          for (let i = 0; i < n; i++) {
+            const et = r.valtype();
+            const lim = r.limits();
+            tableLines.push(`  (table ${lim} ${et})`);
+          }
+          break;
+        }
+        case 5: {
+          const n = r.num();
+          for (let i = 0; i < n; i++) memoryLines.push(`  (memory ${r.limits()})`);
+          break;
+        }
+        case 6: {
+          const n = r.num();
+          for (let i = 0; i < n; i++) {
+            const t = r.valtype();
+            const mut = r.byte();
+            const init = decodeExpr(r);
+            globals.push({ type: t, mut: !!mut, init });
+          }
+          break;
+        }
+        case 7: {
+          const n = r.num();
+          for (let i = 0; i < n; i++) {
+            const nm = r.name();
+            const kind = r.byte();
+            const index = r.num();
+            exports.push({ name: nm, kind, index });
+            if (kind === 0 && !funcNames.has(index)) funcNames.set(index, nm);
+          }
+          break;
+        }
+        case 8:
+          startFunc = r.num();
+          break;
+        case 9: {
+          const n = r.num();
+          const readFuncVec = () => {
+            const c = r.num();
+            const fns = [];
+            for (let i = 0; i < c; i++) fns.push(funcRef(r.num()));
+            return fns;
+          };
+          for (let i = 0; i < n; i++) {
+            const flag = r.num();
+            if (flag === 0) {
+              const off = decodeExpr(r);
+              const fns = readFuncVec();
+              elemLines.push(`  (elem (${off.join(' ')}) func ${fns.join(' ')})`);
+            } else if (flag === 1 || flag === 3) {
+              r.byte(); // elemkind
+              const fns = readFuncVec();
+              elemLines.push(`  (elem func ${fns.join(' ')})`);
+            } else if (flag === 2 || flag === 5 || flag === 6 || flag === 7) {
+              const tableIdx = flag === 2 || flag === 6 ? r.num() : 0;
+              const off = flag === 2 || flag === 6 || flag === 7 ? decodeExpr(r) : [];
+              r.byte(); // elemkind funcref
+              const fns = readFuncVec();
+              elemLines.push(`  (elem (table ${tableIdx}) (${off.join(' ')}) func ${fns.join(' ')})`);
+            } else if (flag === 4) {
+              const off = decodeExpr(r);
+              const fns = readFuncVec();
+              elemLines.push(`  (elem (${off.join(' ')}) func ${fns.join(' ')})`);
+            } else {
+              fail('unsupported wasm elem segment flag ' + flag);
+            }
+          }
+          break;
+        }
+        case 10: {
+          const n = r.num();
+          codeSection = [];
+          for (let i = 0; i < n; i++) {
+            const bodySize = r.num();
+            const bodyStart = r.pos;
+            codeSection.push({ start: bodyStart, end: bodyStart + bodySize });
+            r.pos = bodyStart + bodySize;
+          }
+          break;
+        }
+        case 11: {
+          const n = r.num();
+          for (let i = 0; i < n; i++) {
+            const flag = r.num();
+            if (flag === 0) {
+              const off = decodeExpr(r);
+              const len = r.num();
+              const data = r.bytes(len);
+              dataLines.push(wasmDataLine(off, data));
+            } else if (flag === 1) {
+              const len = r.num();
+              dataLines.push(wasmDataLine(null, r.bytes(len)));
+            } else if (flag === 2) {
+              r.num(); // memory index
+              const off = decodeExpr(r);
+              const len = r.num();
+              dataLines.push(wasmDataLine(off, r.bytes(len)));
+            } else {
+              fail('unsupported wasm data segment flag ' + flag);
+            }
+          }
+          break;
+        }
+        default:
+          break; // custom/other sections: skipped for display
+      }
+      top.pos = secEnd;
+    }
+
+    function wasmDataLine(off, data) {
+      const shown = data.length > 64 ? data.subarray(0, 64) : data;
+      const text = wasmStringText(shown) + (data.length > 64 ? '...' : '');
+      const note = data.length > shown.length ? ` ;; ${data.length} bytes total` : '';
+      return off ? `  (data (${off.join(' ')}) "${text}")${note}` : `  (data "${text}")${note}`;
+    }
+
+    for (const line of sectionLines[1]) lines.push(line);
+    for (const line of sectionLines[2]) lines.push(line);
+    for (const line of tableLines) lines.push(line);
+    // Inline-exported memory/global declarations (wasm2wat style).
+    const memExport = exportName(2, 0);
+    memoryLines.forEach((line, i) => {
+      lines.push(memExport && i === 0 ? line.replace('(memory ', `(memory (export "${memExport}") `) : line);
+    });
+    globals.forEach((g, i) => {
+      const nm = exportName(3, i);
+      const locked = g.mut ? `(mut ${g.type})` : g.type;
+      lines.push(`  (global${nm ? ` (export "${nm}")` : ''} ${locked} (${g.init.join(' ')}))`);
+    });
+    for (const line of elemLines) lines.push(line);
+
+    const nImports = funcTypes.length;
+    funcSection.forEach((t) => funcTypes.push(t));
+
+    if (codeSection) {
+      codeSection.forEach((body, i) => {
+        const funcIdx = nImports + i;
+        const typeIdx = funcSection[i];
+        const type = types[typeIdx] || { params: [], results: [] };
+        const nm = funcNames.get(funcIdx);
+        const exp = exportName(0, funcIdx);
+        let header = `  (func $${nm || 'f' + funcIdx}`;
+        if (exp) header += ` (export "${exp}")`;
+        header += ` (type ${typeRef(typeIdx)})`;
+        type.params.forEach((t, p) => {
+          header += ` (param $p${p} ${t})`;
+        });
+        if (type.results.length) header += ` (result ${type.results.join(' ')})`;
+        lines.push(header);
+
+        const r = wasmReader(bytes, body.start, body.end);
+        const localRuns = r.num();
+        for (let runI = 0; runI < localRuns; runI++) {
+          const count = r.num();
+          const t = r.valtype();
+          lines.push(`    (local ${Array(count).fill(t).join(' ')})`);
+        }
+        let depth = 0;
+        while (!r.done()) {
+          const ins = decodeInstr(r);
+          if (ins.close) {
+            depth--;
+            if (depth < 0) break;
+            lines.push('    ' + '  '.repeat(depth) + 'end');
+            continue;
+          }
+          if (ins.else_) {
+            lines.push('    ' + '  '.repeat(Math.max(depth - 1, 0)) + 'else');
+            continue;
+          }
+          lines.push('    ' + '  '.repeat(depth) + ins.text);
+          if (ins.open) depth++;
+        }
+        lines.push('  )');
+      });
+    }
+
+    for (const line of dataLines) lines.push(line);
+    if (startFunc !== null) lines.push(`  (start ${funcRef(startFunc)})`);
+    lines.push(')');
+    return lines.join('\n') + '\n';
+  }
+
   return {
     disassembleObject,
+    disassembleWasm,
     parseElf,
   };
 });
