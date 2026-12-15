@@ -214,6 +214,23 @@ pub struct EmitOptions {
     /// optimized by the driver's pipeline; this selects the backend's
     /// own machine-level tuning where it has any.
     pub opt_level: OptLevel,
+    /// Wasm only: import `env.memory` instead of defining linear
+    /// memory, for linking separately compiled modules that share
+    /// one memory (the host instantiates a defining module first
+    /// and hands its memory export to the importers).
+    pub wasm_import_memory: bool,
+    /// Wasm only: import `env.__stack_pointer` (and the heap
+    /// cursor / free-list head globals when the allocator helpers
+    /// are present) instead of defining them, so linked modules
+    /// share one stack and one heap. Requires the defining module
+    /// to export them (it does when it defines them).
+    pub wasm_import_globals: bool,
+    /// Wasm only: byte offset where this module's data layout
+    /// starts in linear memory (0 = the default 1024). Linked
+    /// modules sharing memory must use disjoint bases that also
+    /// do not collide with the defining module's stack/heap
+    /// growth region.
+    pub wasm_data_base: u64,
     /// The translation unit's file-scope assembler text (top-level
     /// `asm(...)` statements and, on backends without in-place naked
     /// functions, naked function bodies). Empty unless the backend's
@@ -233,6 +250,9 @@ impl EmitOptions {
             riscv_soft_float: false,
             aarch64_soft_float: false,
             opt_level: OptLevel::None,
+            wasm_import_memory: false,
+            wasm_import_globals: false,
+            wasm_data_base: 0,
             asm_text: String::new(),
         }
     }
