@@ -991,6 +991,7 @@ pub(crate) fn ty_size(ty: &mir::Ty) -> u64 {
         mir::Ty::Array { .. } | mir::Ty::Struct { .. } | mir::Ty::Vector { .. } => ty.size_bytes(),
         mir::Ty::BuiltinVaList { size, .. } => *size,
         mir::Ty::Void => panic!("void asm operand"),
+        mir::Ty::WasmGcStruct { .. } | mir::Ty::WasmGcArray { .. } | mir::Ty::WasmGcRef { .. } => panic!("WasmGC types/instructions are only supported by the wasm backend"),
     }
 }
 

@@ -80,6 +80,45 @@ pub enum Ty {
         offsets: Vec<u64>,
         size: u64,
     },
+    /// WasmGC struct heap type: the layout of a GC-managed object.
+    /// Never a value type by itself — objects are referenced
+    /// through [`Ty::WasmGcRef`]. Only the wasm backend can
+    /// materialize it (per the `WasmGc` naming: native targets
+    /// have no GC heap, and their backends panic on it).
+    WasmGcStruct {
+        fields: Vec<Ty>,
+    },
+    /// WasmGC array heap type; see [`Ty::WasmGcStruct`].
+    WasmGcArray {
+        elem: Box<Ty>,
+    },
+    /// WasmGC reference: a (possibly null) reference to a heap
+    /// object of `heap` kind. The only GC type that flows as an
+    /// SSA value.
+    WasmGcRef {
+        heap: WasmGcHeapTy,
+        nullable: bool,
+    },
+}
+
+/// Heap kind of a [`Ty::WasmGcRef`]. Abstract kinds use the
+/// WebAssembly GC spec's negative codes; `StructOf`/`ArrayOf`
+/// carry the concrete heap type (structural identity — the wasm
+/// backend deduplicates them into type-section indices).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum WasmGcHeapTy {
+    Func,
+    Extern,
+    Any,
+    Eq,
+    I31,
+    Array,
+    Struct,
+    None,
+    NoFunc,
+    NoExtern,
+    StructOf(Box<Ty>),
+    ArrayOf(Box<Ty>),
 }
 
 impl Ty {
@@ -96,6 +135,26 @@ impl Ty {
 
     pub fn ptr_bits(pointee: Ty, bits: u32) -> Self {
         Ty::Ptr { pointee: Box::new(pointee), bits }
+    }
+
+    /// WasmGC struct heap type from its field types.
+    pub fn wasm_gc_struct(fields: Vec<Ty>) -> Self {
+        Ty::WasmGcStruct { fields }
+    }
+
+    /// WasmGC array heap type over `elem`.
+    pub fn wasm_gc_array(elem: Ty) -> Self {
+        Ty::WasmGcArray { elem: Box::new(elem) }
+    }
+
+    /// Non-null WasmGC reference to `heap`.
+    pub fn wasm_gc_ref(heap: WasmGcHeapTy) -> Self {
+        Ty::WasmGcRef { heap, nullable: false }
+    }
+
+    /// Nullable WasmGC reference to `heap`.
+    pub fn wasm_gc_ref_null(heap: WasmGcHeapTy) -> Self {
+        Ty::WasmGcRef { heap, nullable: true }
     }
 
     /// Total width in bits of every [`Ty::Vector`] (one xmm register).
@@ -202,6 +261,12 @@ impl Ty {
             Ty::Vector { elem, lanes } => elem.size_bytes() * (*lanes as u64),
             Ty::Array { elem, len } => elem.size_bytes() * len,
             Ty::Struct { size, .. } => *size,
+            // GC heap types are never sized as values; report a
+            // layout-flavored size so stray size queries stay
+            // total (the wasm backend rejects them as values).
+            Ty::WasmGcStruct { fields } => fields.iter().map(|f| f.size_bytes()).sum(),
+            Ty::WasmGcArray { elem } => elem.size_bytes(),
+            Ty::WasmGcRef { .. } => 8,
         }
     }
 }
@@ -298,6 +363,9 @@ pub fn ty_align(ty: &Ty) -> u64 {
             FloatKind::F128 | FloatKind::F80 => 16,
         },
         Ty::Ptr { bits, .. } => ((*bits as u64).max(8) / 8).min(16),
+        Ty::WasmGcStruct { fields } => fields.iter().map(ty_align).max().unwrap_or(1),
+        Ty::WasmGcArray { elem } => ty_align(elem),
+        Ty::WasmGcRef { .. } => 8,
         Ty::BuiltinVaList { align, .. } => *align,
         // A vector is a C object when a struct or array contains one,
         // and it keeps its full-width (capped at 16-byte) alignment, as

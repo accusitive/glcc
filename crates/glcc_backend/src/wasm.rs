@@ -175,6 +175,7 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
     let mut init_list: Vec<Func> = module.init_funcs.clone();
     init_list.extend(hook_ctors);
 
+    let (gc_list, gc_index) = collect_gc_types(module);
     let referenced = referenced_imports(module);
     let addr_refs = extern_addr_refs(module);
     let defined_names: std::collections::HashSet<&str> = module.funcs.iter().map(|f| f.name.as_str()).collect();
@@ -194,7 +195,7 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
             // e.g. `malloc`'s size `i64` even on this ILP32
             // target. Call sites convert to the helper's
             // canonical types (see `ModuleCtx::helper_sigs`).
-            if let Ok((params, results)) = wasm_sig(&ext.sig, &ext.name) {
+            if let Ok((params, results)) = wasm_sig(&ext.sig, &ext.name, &gc_index) {
                 let (cp, cr) = kind.canonical();
                 if params.len() == cp.len() && results.len() == cr.len() && params.iter().all(|p| !p.is_float()) && results.iter().all(|r| !r.is_float()) {
                     helpers.push(HelperEntry { extern_idx: Some(ei), kind });
@@ -233,13 +234,28 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
     // not inlineable/helper-backed names.
     let plans: Vec<DispatchPlan> = module.funcs.iter().map(|f| dispatch_plan(f, &f.reachable_blocks())).collect();
     let data_base = if options.wasm_data_base == 0 { DATA_BASE } else { options.wasm_data_base };
-    let layout = layout_globals(module, &imports, &helpers, &plans, data_base)?;
-    let mut types: Vec<(Vec<WT>, Vec<WT>)> = Vec::new();
-    let type_index = |params: Vec<WT>, results: Vec<WT>, types: &mut Vec<(Vec<WT>, Vec<WT>)>| -> u32 {
-        if let Some(pos) = types.iter().position(|(p, r)| *p == params && *r == results) {
-            pos as u32
+    let layout = layout_globals(module, &imports, &helpers, &plans, data_base, &gc_index)?;
+    let mut types: Vec<TypeEntry> = Vec::new();
+    for gc_ty in &gc_list {
+        let entry = match gc_ty {
+            Ty::WasmGcStruct { fields } => {
+                let mut fts = Vec::with_capacity(fields.len());
+                for f in fields {
+                    fts.push(wasm_ty_gc(f, &gc_index)?.ok_or("GC struct field has no wasm type")?);
+                }
+                TypeEntry::GcStruct(fts)
+            }
+            Ty::WasmGcArray { elem } => TypeEntry::GcArray(wasm_ty_gc(elem, &gc_index)?.ok_or("GC array element has no wasm type")?),
+            _ => unreachable!("collect_gc_types only registers GC heap types"),
+        };
+        types.push(entry);
+    }
+    let gc_type_count = types.len();
+    let type_index = |params: Vec<WT>, results: Vec<WT>, types: &mut Vec<TypeEntry>| -> u32 {
+        if let Some(pos) = types.iter().skip(gc_type_count).position(|entry| matches!(entry, TypeEntry::Func(p, r) if *p == params && *r == results)) {
+            (pos + gc_type_count) as u32
         } else {
-            types.push((params, results));
+            types.push(TypeEntry::Func(params, results));
             (types.len() - 1) as u32
         }
     };
@@ -256,7 +272,7 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         if !imports.contains(&extern_idx.index()) {
             continue;
         }
-        let (params, results) = wasm_sig(&ext.sig, &format!("extern '{}'", ext.name))?;
+        let (params, results) = wasm_sig(&ext.sig, &format!("extern '{}'", ext.name), &gc_index)?;
         let tidx = type_index(params, results, &mut types);
         let func_idx = import_entries.len() as u32;
         import_func[extern_idx.index()] = Some(func_idx);
@@ -319,7 +335,7 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
     // constructor runner, if any, goes last).
     let mut func_typeidx: Vec<u32> = Vec::with_capacity(n_defined as usize);
     for func in module.funcs.iter() {
-        let (params, results) = wasm_sig(&func.sig, &format!("function '{}'", func.name))?;
+        let (params, results) = wasm_sig(&func.sig, &format!("function '{}'", func.name), &gc_index)?;
         func_typeidx.push(type_index(params, results, &mut types));
     }
     for helper in &helpers {
@@ -347,6 +363,7 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         helper_sigs: &helper_sigs,
         n_imports,
         types: &types,
+        gc_types: &gc_index,
         plans: &plans,
     };
     let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(n_defined as usize + 1);
@@ -378,13 +395,58 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
     // Type section (1).
     {
         let mut body = Vec::new();
-        leb_u(&mut body, types.len() as u64);
-        for (params, results) in &types {
-            body.push(0x60);
-            leb_u(&mut body, params.len() as u64);
-            body.extend(params.iter().map(|t| t.byte()));
-            leb_u(&mut body, results.len() as u64);
-            body.extend(results.iter().map(|t| t.byte()));
+        // The section count is in rectypes: the GC rec group is one.
+        leb_u(&mut body, (types.len() - gc_type_count + usize::from(gc_type_count > 0)) as u64);
+        if gc_type_count > 0 {
+            // One rec group for all GC types (mutual references
+            // legal), each a plain subtype with no supertypes.
+            body.push(0x4E);
+            leb_u(&mut body, gc_type_count as u64);
+            for entry in &types[..gc_type_count] {
+                body.push(0x50); // sub
+                leb_u(&mut body, 0); // no supertypes
+                match entry {
+                    TypeEntry::GcStruct(fields) => {
+                        body.push(0x5F);
+                        leb_u(&mut body, fields.len() as u64);
+                        for f in fields {
+                            f.encode(&mut body);
+                            body.push(0x01); // mutable
+                        }
+                    }
+                    TypeEntry::GcArray(elem) => {
+                        body.push(0x5E);
+                        elem.encode(&mut body);
+                        body.push(0x01);
+                    }
+                    TypeEntry::Func(..) => unreachable!("GC prefix holds only GC entries"),
+                }
+            }
+            for entry in &types[gc_type_count..] {
+                let TypeEntry::Func(params, results) = entry else { unreachable!("GC entries come first") };
+                body.push(0x60);
+                leb_u(&mut body, params.len() as u64);
+                for t in params {
+                    t.encode(&mut body);
+                }
+                leb_u(&mut body, results.len() as u64);
+                for t in results {
+                    t.encode(&mut body);
+                }
+            }
+        } else {
+            for entry in &types {
+                let TypeEntry::Func(params, results) = entry else { unreachable!("no GC types") };
+                body.push(0x60);
+                leb_u(&mut body, params.len() as u64);
+                for t in params {
+                    t.encode(&mut body);
+                }
+                leb_u(&mut body, results.len() as u64);
+                for t in results {
+                    t.encode(&mut body);
+                }
+            }
         }
         section(&mut out, 1, &body);
     }
@@ -595,7 +657,9 @@ struct ModuleCtx<'a> {
     /// arguments to these types).
     helper_sigs: &'a [Option<(Vec<WT>, Vec<WT>)>],
     n_imports: u32,
-    types: &'a [(Vec<WT>, Vec<WT>)],
+    types: &'a [TypeEntry],
+    /// Structural GC heap types -> type-section indices.
+    gc_types: &'a std::collections::HashMap<Ty, u32>,
     plans: &'a [DispatchPlan],
 }
 
@@ -604,8 +668,11 @@ impl ModuleCtx<'_> {
         self.n_imports + func.index() as u32
     }
     fn type_index_of_sig(&self, sig: &Signature) -> Option<u32> {
-        let (params, results) = wasm_sig(sig, "indirect call").ok()?;
-        self.types.iter().position(|(p, r)| *p == params && *r == results).map(|i| i as u32)
+        let (params, results) = wasm_sig(sig, "indirect call", self.gc_types).ok()?;
+        self.types
+            .iter()
+            .position(|entry| matches!(entry, TypeEntry::Func(p, r) if *p == params && *r == results))
+            .map(|i| i as u32)
     }
 }
 
@@ -652,7 +719,69 @@ struct GlobalLayout {
     switch_tables: std::collections::HashMap<(usize, usize), (u64, u64, u64, u32)>,
 }
 
-fn layout_globals(module: &Module, import_order: &[usize], helpers: &[HelperEntry], plans: &[DispatchPlan], data_base: u64) -> Result<GlobalLayout, String> {
+/// Collect the module's GC heap types (structural `Ty::WasmGcStruct`
+/// / `Ty::WasmGcArray`) in encounter order, deduplicated, so the
+/// backend can assign type-section indices before signatures.
+fn collect_gc_types(module: &Module) -> (Vec<Ty>, std::collections::HashMap<Ty, u32>) {
+    fn register(ty: &Ty, list: &mut Vec<Ty>, map: &mut std::collections::HashMap<Ty, u32>) {
+        if !map.contains_key(ty) {
+            map.insert(ty.clone(), list.len() as u32);
+            list.push(ty.clone());
+        }
+    }
+    fn walk(ty: &Ty, list: &mut Vec<Ty>, map: &mut std::collections::HashMap<Ty, u32>) {
+        match ty {
+            Ty::WasmGcStruct { fields } => {
+                register(ty, list, map);
+                for f in fields {
+                    walk(f, list, map);
+                }
+            }
+            Ty::WasmGcArray { elem } => {
+                register(ty, list, map);
+                walk(elem, list, map);
+            }
+            Ty::WasmGcRef { heap, .. } => match heap {
+                glcc_mir::ty::WasmGcHeapTy::StructOf(t) | glcc_mir::ty::WasmGcHeapTy::ArrayOf(t) => walk(t, list, map),
+                _ => {}
+            },
+            Ty::Ptr { pointee, .. } => walk(pointee, list, map),
+            Ty::Struct { fields, .. } => {
+                for f in fields {
+                    walk(f, list, map);
+                }
+            }
+            Ty::Array { elem, .. } | Ty::Vector { elem, .. } => walk(elem, list, map),
+            _ => {}
+        }
+    }
+    let mut list = Vec::new();
+    let mut map = std::collections::HashMap::new();
+    for func in module.funcs.iter() {
+        for t in func.sig.params.iter().chain(std::iter::once(&func.sig.ret)) {
+            walk(t, &mut list, &mut map);
+        }
+        for v in func.values.iter() {
+            walk(&v.ty, &mut list, &mut map);
+        }
+        for inst in func.insts.iter() {
+            match &inst.kind {
+                InstKind::WasmGcStructNew { ty, .. } | InstKind::WasmGcStructNewDefault { ty } => walk(ty, &mut list, &mut map),
+                InstKind::WasmGcArrayNew { elem, .. } | InstKind::WasmGcArrayNewDefault { elem, .. } | InstKind::WasmGcArrayNewFixed { elem, .. } => {
+                    walk(&Ty::WasmGcArray { elem: Box::new(elem.clone()) }, &mut list, &mut map);
+                }
+                InstKind::WasmGcRefNull { heap } | InstKind::WasmGcRefTest { heap, .. } | InstKind::WasmGcRefCast { heap, .. } => match heap {
+                    glcc_mir::ty::WasmGcHeapTy::StructOf(t) | glcc_mir::ty::WasmGcHeapTy::ArrayOf(t) => walk(t, &mut list, &mut map),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+    (list, map)
+}
+
+fn layout_globals(module: &Module, import_order: &[usize], helpers: &[HelperEntry], plans: &[DispatchPlan], data_base: u64, gc: &std::collections::HashMap<Ty, u32>) -> Result<GlobalLayout, String> {
     // External globals nobody references (e.g. libc `stdin`
     // declarations pulled in by headers) need no import at all.
     let mut referenced_globals = vec![false; module.globals.len()];
@@ -745,7 +874,7 @@ fn layout_globals(module: &Module, import_order: &[usize], helpers: &[HelperEntr
                 continue;
             };
             let sty = &func.values[*scrutinee].ty;
-            let Ok(Some(_wt)) = wasm_ty(sty) else { continue };
+            let Ok(Some(_wt)) = wasm_ty_gc(sty, gc) else { continue };
             let bits = int_bits(sty).unwrap_or(32);
             let mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
             let masked = |v: i128| (v as u128) & mask;
@@ -1619,6 +1748,23 @@ fn global_image(_module: &Module, global: &glcc_mir::GlobalData, size: usize) ->
     Ok(image)
 }
 
+/// Heap-type encoding for [`WT::GcRef`]: an abstract kind by its
+/// spec negative code, or a concrete GC type-section index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum GcHeapEnc {
+    Abstract(i64),
+    Type(u32),
+}
+
+/// Type-section entry: a function signature or a GC composite
+/// type (struct/array forms live in the same index space).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TypeEntry {
+    Func(Vec<WT>, Vec<WT>),
+    GcStruct(Vec<WT>),
+    GcArray(WT),
+}
+
 /// Wasm value types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum WT {
@@ -1626,6 +1772,7 @@ enum WT {
     I64,
     F32,
     F64,
+    GcRef { heap: GcHeapEnc, nullable: bool },
 }
 
 impl WT {
@@ -1635,12 +1782,27 @@ impl WT {
             WT::I64 => 0x7E,
             WT::F32 => 0x7D,
             WT::F64 => 0x7C,
+            WT::GcRef { .. } => panic!("GcRef types encode via WT::encode, not byte()"),
+        }
+    }
+    /// Append this type's binary encoding (ref types are
+    /// two-or-more bytes: `0x63`/`0x64` + heap type).
+    fn encode(self, out: &mut Vec<u8>) {
+        match self {
+            WT::GcRef { heap, nullable } => {
+                out.push(if nullable { 0x63 } else { 0x64 });
+                match heap {
+                    GcHeapEnc::Abstract(code) => leb_s(out, code as i128),
+                    GcHeapEnc::Type(idx) => leb_u(out, idx as u64),
+                }
+            }
+            _ => out.push(self.byte()),
         }
     }
     fn bits(self) -> u32 {
         match self {
             WT::I32 | WT::F32 => 32,
-            WT::I64 | WT::F64 => 64,
+            WT::I64 | WT::F64 | WT::GcRef { .. } => 64,
         }
     }
     fn is_float(self) -> bool {
@@ -1651,7 +1813,7 @@ impl WT {
 /// The wasm type of a MIR scalar type, `None` for `Void`. Pointers
 /// are always `i32` (wasm32 memory); everything the backend
 /// cannot represent is a named error.
-fn wasm_ty(ty: &Ty) -> Result<Option<WT>, String> {
+fn wasm_ty_gc(ty: &Ty, gc: &std::collections::HashMap<Ty, u32>) -> Result<Option<WT>, String> {
     match ty {
         Ty::Void => Ok(None),
         Ty::Bool => Ok(Some(WT::I32)),
@@ -1667,7 +1829,31 @@ fn wasm_ty(ty: &Ty) -> Result<Option<WT>, String> {
         Ty::BuiltinVaList { .. } => Err("variadic argument lists are not supported".into()),
         Ty::Vector { .. } => Err("vector values are not supported".into()),
         Ty::Array { .. } | Ty::Struct { .. } => Err("aggregate values have no scalar WebAssembly type".into()),
+        Ty::WasmGcRef { heap, nullable } => Ok(Some(WT::GcRef {
+            heap: gc_heap_enc(heap, gc)?,
+            nullable: *nullable,
+        })),
+        Ty::WasmGcStruct { .. } | Ty::WasmGcArray { .. } => Err("WasmGC heap types have no value representation".into()),
     }
+}
+
+/// Resolve a MIR GC heap kind to its binary encoding.
+fn gc_heap_enc(heap: &glcc_mir::ty::WasmGcHeapTy, gc: &std::collections::HashMap<Ty, u32>) -> Result<GcHeapEnc, String> {
+    use glcc_mir::ty::WasmGcHeapTy as H;
+    Ok(match heap {
+        H::Func => GcHeapEnc::Abstract(-16),
+        H::Extern => GcHeapEnc::Abstract(-17),
+        H::Any => GcHeapEnc::Abstract(-18),
+        H::Eq => GcHeapEnc::Abstract(-19),
+        H::I31 => GcHeapEnc::Abstract(-20),
+        H::Array => GcHeapEnc::Abstract(-21),
+        H::Struct => GcHeapEnc::Abstract(-22),
+        H::None => GcHeapEnc::Abstract(-23),
+        H::NoFunc => GcHeapEnc::Abstract(-24),
+        H::NoExtern => GcHeapEnc::Abstract(-25),
+        H::StructOf(t) => GcHeapEnc::Type(*gc.get(t).ok_or("unregistered GC struct type")?),
+        H::ArrayOf(t) => GcHeapEnc::Type(*gc.get(t).ok_or("unregistered GC array type")?),
+    })
 }
 
 /// Bit width of an integer/pointer/bool type as stored in a wasm
@@ -1696,6 +1882,9 @@ fn layout_align(ty: &Ty) -> u64 {
         Ty::Vector { elem, lanes } => (elem.size_bytes() * (*lanes as u64)).clamp(1, 16),
         Ty::Array { elem, .. } => layout_align(elem),
         Ty::Struct { fields, .. } => fields.iter().map(layout_align).max().unwrap_or(1),
+        Ty::WasmGcStruct { fields } => fields.iter().map(layout_align).max().unwrap_or(1),
+        Ty::WasmGcArray { elem } => layout_align(elem),
+        Ty::WasmGcRef { .. } => 4,
     }
 }
 
@@ -1730,7 +1919,7 @@ fn va_pack(tys: &[Ty]) -> (Vec<u64>, u64) {
 
 /// Map a MIR signature to wasm parameter/result types, rejecting
 /// variadics, aggregates, and `sret`.
-fn wasm_sig(sig: &Signature, ctx: &str) -> Result<(Vec<WT>, Vec<WT>), String> {
+fn wasm_sig(sig: &Signature, ctx: &str, gc: &std::collections::HashMap<Ty, u32>) -> Result<(Vec<WT>, Vec<WT>), String> {
     if sig.sret {
         return Err(format!("{ctx}: struct-return (sret) signatures are not supported"));
     }
@@ -1743,7 +1932,7 @@ fn wasm_sig(sig: &Signature, ctx: &str) -> Result<(Vec<WT>, Vec<WT>), String> {
             params.push(WT::I32);
             continue;
         }
-        match wasm_ty(ty) {
+        match wasm_ty_gc(ty, gc) {
             Ok(Some(wt)) => params.push(wt),
             Ok(None) => return Err(format!("{ctx}: parameter {i} has no WebAssembly type")),
             Err(e) => return Err(format!("{ctx}: parameter {i}: {e}")),
@@ -1761,7 +1950,7 @@ fn wasm_sig(sig: &Signature, ctx: &str) -> Result<(Vec<WT>, Vec<WT>), String> {
     let results = if sig.ret.is_aggregate() || matches!(sig.ret, Ty::Vector { .. }) {
         vec![WT::I32]
     } else {
-        match wasm_ty(&sig.ret) {
+        match wasm_ty_gc(&sig.ret, gc) {
             Ok(Some(wt)) => vec![wt],
             Ok(None) => Vec::new(),
             Err(e) => return Err(format!("{ctx}: return value: {e}")),
@@ -1842,7 +2031,7 @@ fn emit_function(module: &Module, func: &Function, ctx: &ModuleCtx<'_>, func_idx
     if func.naked {
         return Err(function_error(name, "naked functions are not supported"));
     }
-    let (param_tys, result_tys) = wasm_sig(&func.sig, &format!("function '{name}'"))?;
+    let (param_tys, result_tys) = wasm_sig(&func.sig, &format!("function '{name}'"), &ctx.gc_types)?;
     let ret_wt = result_tys.first().copied();
 
     let entry = func.entry;
@@ -1873,7 +2062,7 @@ fn emit_function(module: &Module, func: &Function, ctx: &ModuleCtx<'_>, func_idx
     leb_u(&mut locals, runs.len() as u64);
     for (count, wt) in &runs {
         leb_u(&mut locals, *count as u64);
-        locals.push(wt.byte());
+        wt.encode(&mut locals);
     }
     let mut out = locals;
     out.extend_from_slice(&em.code);
@@ -2086,7 +2275,7 @@ impl<'a> Emitter<'a> {
                             if let Some(result) = result
                                 && !self.promoted.contains_key(addr)
                                 && !Self::is_agg_ty(&self.ty_of(result))
-                                && wasm_ty(&self.ty_of(result)).ok().flatten().is_some()
+                                && self.wasm_ty(&self.ty_of(result)).ok().flatten().is_some()
                             {
                                 let key = addr_key(self, *addr);
                                 let ty = self.ty_of(result);
@@ -2205,7 +2394,7 @@ impl<'a> Emitter<'a> {
                 self.local_of[param.index()] = Some(i as u32);
                 continue;
             }
-            let want = wasm_ty(&ty).map_err(|e| self.error(e))?.ok_or_else(|| self.error(format!("parameter {i} has no type")))?;
+            let want = self.wasm_ty(&ty).map_err(|e| self.error(e))?.ok_or_else(|| self.error(format!("parameter {i} has no type")))?;
             if Some(want) != param_tys.get(i).copied() {
                 return Err(self.error(format!("parameter {i} type does not match the signature")));
             }
@@ -2227,7 +2416,7 @@ impl<'a> Emitter<'a> {
             }
             if matches!(data.def, Def::Const(_)) {
                 if used[id.index()]
-                    && let Err(e) = wasm_ty(ty)
+                    && let Err(e) = self.wasm_ty(ty)
                 {
                     return Err(self.error(e));
                 }
@@ -2236,7 +2425,7 @@ impl<'a> Emitter<'a> {
             if !defined_in_reachable(self, id) || self.promoted.contains_key(&id) {
                 continue;
             }
-            match wasm_ty(ty) {
+            match self.wasm_ty(ty) {
                 Ok(Some(wt)) => scalar_locals.push((id, wt)),
                 Ok(None) => return Err(self.error(format!("value {id:?} has void type"))),
                 Err(e) => return Err(self.error(e)),
@@ -2257,7 +2446,7 @@ impl<'a> Emitter<'a> {
             if *count != 1 || Self::is_agg_ty(pointee) {
                 continue;
             }
-            let Ok(Some(wt)) = wasm_ty(pointee) else {
+            let Ok(Some(wt)) = self.wasm_ty(pointee) else {
                 continue;
             };
             let Some(result) = inst.result else { continue };
@@ -2475,7 +2664,7 @@ impl<'a> Emitter<'a> {
         let mut nodes: Vec<ColorNode> = Vec::new();
         let mut node_of: Vec<Option<usize>> = vec![None; nvalues];
         for (pi, param) in self.func.blocks[self.func.entry].params.iter().enumerate() {
-            if let Ok(Some(wt)) = wasm_ty(&self.ty_of(*param)) {
+            if let Ok(Some(wt)) = self.wasm_ty(&self.ty_of(*param)) {
                 node_of[param.index()] = Some(nodes.len());
                 nodes.push(ColorNode {
                     value: *param,
@@ -2706,7 +2895,7 @@ impl<'a> Emitter<'a> {
             }
             for (i, param) in block.params.iter().enumerate() {
                 let ty = self.ty_of(*param);
-                if let Ok(Some(wt)) = wasm_ty(&ty)
+                if let Ok(Some(wt)) = self.wasm_ty(&ty)
                     && !edge_temp_kinds.contains(&(i, wt))
                 {
                     edge_temp_kinds.push((i, wt));
@@ -2718,6 +2907,7 @@ impl<'a> Emitter<'a> {
             WT::I64 => 1,
             WT::F32 => 2,
             WT::F64 => 3,
+            WT::GcRef { .. } => 4,
         });
         for (i, wt) in edge_temp_kinds {
             let local = self.alloc_local(wt);
@@ -2773,7 +2963,7 @@ impl<'a> Emitter<'a> {
                     InstKind::DynamicAlloca { .. } | InstKind::Bswap(_) | InstKind::VaArg { .. } => needs_tmp32 = true,
                     InstKind::AtomicRmw { op, val, .. } if matches!(op, AtomicRmwOp::Nand | AtomicRmwOp::Umin | AtomicRmwOp::Umax | AtomicRmwOp::Smin | AtomicRmwOp::Smax) => {
                         needs_tmp32 = true;
-                        if wasm_ty(&self.ty_of(*val)) == Ok(Some(WT::I64)) {
+                        if self.wasm_ty(&self.ty_of(*val)) == Ok(Some(WT::I64)) {
                             needs_tmp64 = needs_tmp64.max(2);
                         }
                     }
@@ -2812,6 +3002,49 @@ impl<'a> Emitter<'a> {
         }
         self.tmp64 = (0..needs_tmp64).map(|_| self.alloc_local(WT::I64)).collect();
         Ok(())
+    }
+
+    fn wasm_ty(&self, ty: &Ty) -> Result<Option<WT>, String> {
+        wasm_ty_gc(ty, &self.ctx.gc_types)
+    }
+
+    /// GC type-section index for a concrete heap type.
+    fn gc_index(&self, ty: &Ty) -> Result<u32, String> {
+        self.ctx.gc_types.get(ty).copied().ok_or_else(|| self.error("unregistered GC type"))
+    }
+
+    /// GC type-section index of the struct type behind a reference
+    /// value's type.
+    fn gc_struct_index(&self, obj: Value) -> Result<u32, String> {
+        match self.ty_of(obj) {
+            Ty::WasmGcRef { heap: glcc_mir::ty::WasmGcHeapTy::StructOf(t), .. } => self.gc_index(&t),
+            other => Err(self.error(format!("struct access on non-struct reference {other:?}"))),
+        }
+    }
+
+    /// GC type-section index of the array type behind a reference
+    /// value's type.
+    fn gc_array_index(&self, arr: Value) -> Result<u32, String> {
+        match self.ty_of(arr) {
+            Ty::WasmGcRef { heap: glcc_mir::ty::WasmGcHeapTy::ArrayOf(t), .. } => self.gc_index(&t),
+            other => Err(self.error(format!("array access on non-array reference {other:?}"))),
+        }
+    }
+
+    /// Emit a GC heap-type encoding (abstract code or type index).
+    fn gc_heap_enc(&mut self, heap: &GcHeapEnc) {
+        match heap {
+            GcHeapEnc::Abstract(code) => {
+                let mut out = Vec::new();
+                leb_s(&mut out, *code as i128);
+                self.code.extend_from_slice(&out);
+            }
+            GcHeapEnc::Type(idx) => self.leb(*idx as u64),
+        }
+    }
+
+    fn gc_heap_of(&self, heap: &glcc_mir::ty::WasmGcHeapTy) -> Result<GcHeapEnc, String> {
+        gc_heap_enc(heap, &self.ctx.gc_types)
     }
 
     fn ty_of(&self, value: Value) -> Ty {
@@ -2865,6 +3098,7 @@ impl<'a> Emitter<'a> {
                 self.op(0x44);
                 self.code.extend_from_slice(&(value as f64).to_bits().to_le_bytes());
             }
+            WT::GcRef { .. } => panic!("const_wt on a GC reference type"),
         }
     }
 
@@ -2922,18 +3156,18 @@ impl<'a> Emitter<'a> {
                 self.local_set(local);
             }
             self.on_stack.pop();
-            return wasm_ty(&ty)?.ok_or_else(|| self.error("void value pushed"));
+            return self.wasm_ty(&ty)?.ok_or_else(|| self.error("void value pushed"));
         }
         if let Def::Const(c) = &self.func.values[value].def {
             return self.push_const(c, &ty);
         }
         let local = self.local_of[value.index()].ok_or_else(|| self.error(format!("value %{:?} has no local", value.index())))?;
         self.local_get(local);
-        wasm_ty(&ty)?.ok_or_else(|| self.error("void value pushed"))
+        self.wasm_ty(&ty)?.ok_or_else(|| self.error("void value pushed"))
     }
 
     fn push_const(&mut self, constant: &Const, ty: &Ty) -> Result<WT, String> {
-        let wt = wasm_ty(ty)?.ok_or_else(|| self.error("void constant"))?;
+        let wt = self.wasm_ty(ty)?.ok_or_else(|| self.error("void constant"))?;
         match constant {
             Const::Int { value, .. } => match wt {
                 WT::I32 => self.i32_const(*value as i32),
@@ -2950,6 +3184,17 @@ impl<'a> Emitter<'a> {
                 WT::I64 => self.i64_const(0),
                 WT::F32 => self.f32_const(0),
                 WT::F64 => self.f64_const(0),
+                WT::GcRef { heap, .. } => {
+                    self.op(0xD0); // ref.null
+                    match heap {
+                        GcHeapEnc::Abstract(code) => {
+                            let mut out = Vec::new();
+                            leb_s(&mut out, code as i128);
+                            self.code.extend_from_slice(&out);
+                        }
+                        GcHeapEnc::Type(idx) => self.leb(idx as u64),
+                    }
+                }
             },
             Const::Bytes(_) => return Err(self.error("byte-image constant used as a scalar")),
         }
@@ -2972,7 +3217,7 @@ impl<'a> Emitter<'a> {
     /// skipping the wrap/extend pair (GEP indices arrive as i64
     /// constants on this ILP32 target).
     fn push_val_as(&mut self, value: Value, want: WT) -> Result<(), String> {
-        let const_ty_wt = wasm_ty(&self.ty_of(value)).ok().flatten();
+        let const_ty_wt = self.wasm_ty(&self.ty_of(value)).ok().flatten();
         if let Def::Const(c) = &self.func.values[value].def {
             match c {
                 Const::Int { value, .. } => match want {
@@ -3019,7 +3264,7 @@ impl<'a> Emitter<'a> {
     /// Push `value` normalized to its type's bit width in `wt`:
     /// sign-extended (`signed`) or zero-extended from `bits`.
     fn push_int_normalized(&mut self, value: Value, ty: &Ty, signed: bool) -> Result<WT, String> {
-        let wt = wasm_ty(ty)?.ok_or_else(|| self.error("void operand"))?;
+        let wt = self.wasm_ty(ty)?.ok_or_else(|| self.error("void operand"))?;
         self.push_val_as(value, wt)?;
         if signed && matches!(&self.func.values[value].def, Def::Const(Const::Int { .. })) {
             // Canonical constants already carry the correctly
@@ -3787,7 +4032,7 @@ impl<'a> Emitter<'a> {
             return Err(self.error("switch state for a non-switch block"));
         };
         let sty = self.ty_of(*scrutinee);
-        let wt = wasm_ty(&sty)?.ok_or_else(|| self.error("switch on a void value"))?;
+        let wt = self.wasm_ty(&sty)?.ok_or_else(|| self.error("switch on a void value"))?;
         if wt.is_float() {
             return Err(self.error("switch on a float value"));
         }
@@ -4065,7 +4310,7 @@ impl<'a> Emitter<'a> {
                 }
                 continue;
             }
-            let wt = wasm_ty(&pty)?.ok_or_else(|| self.error("void block parameter"))?;
+            let wt = self.wasm_ty(&pty)?.ok_or_else(|| self.error("void block parameter"))?;
             let dst = self.local_of[param.index()].ok_or_else(|| self.error("block parameter has no local"))?;
             match self.local_of[arg.index()] {
                 Some(src) if src != dst => tasks.push((i, wt, src, dst)),
@@ -4186,6 +4431,158 @@ impl<'a> Emitter<'a> {
         }
 
         match kind {
+            InstKind::WasmGcStructNew { ty, args } => {
+                for a in args.iter() {
+                    self.push_val(*a)?;
+                }
+                let idx = self.gc_index(&ty)?;
+                self.op(0xFB);
+                self.op(0x00); // struct.new
+                self.leb(idx as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcStructNewDefault { ty } => {
+                let idx = self.gc_index(&ty)?;
+                self.op(0xFB);
+                self.op(0x01); // struct.new_default
+                self.leb(idx as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcStructGet { obj, field } => {
+                let idx = self.gc_struct_index(obj)?;
+                self.push_val(obj)?;
+                self.op(0xFB);
+                self.op(0x02); // struct.get
+                self.leb(idx as u64);
+                self.leb(field as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcStructGetS { obj, field } => {
+                let idx = self.gc_struct_index(obj)?;
+                self.push_val(obj)?;
+                self.op(0xFB);
+                self.op(0x03); // struct.get_s
+                self.leb(idx as u64);
+                self.leb(field as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcStructGetU { obj, field } => {
+                let idx = self.gc_struct_index(obj)?;
+                self.push_val(obj)?;
+                self.op(0xFB);
+                self.op(0x04); // struct.get_u
+                self.leb(idx as u64);
+                self.leb(field as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcStructSet { obj, field, val } => {
+                let idx = self.gc_struct_index(obj)?;
+                self.push_val(obj)?;
+                self.push_val(val)?;
+                self.op(0xFB);
+                self.op(0x05); // struct.set
+                self.leb(idx as u64);
+                self.leb(field as u64);
+            }
+            InstKind::WasmGcArrayNew { elem, init, len } => {
+                let idx = self.gc_index(&Ty::WasmGcArray { elem: Box::new(elem.clone()) })?;
+                self.push_val(init)?;
+                self.push_val(len)?;
+                self.op(0xFB);
+                self.op(0x06); // array.new
+                self.leb(idx as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcArrayNewDefault { elem, len } => {
+                let idx = self.gc_index(&Ty::WasmGcArray { elem: Box::new(elem.clone()) })?;
+                self.push_val(len)?;
+                self.op(0xFB);
+                self.op(0x07); // array.new_default
+                self.leb(idx as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcArrayNewFixed { elem, args } => {
+                let idx = self.gc_index(&Ty::WasmGcArray { elem: Box::new(elem.clone()) })?;
+                for a in args.iter() {
+                    self.push_val(*a)?;
+                }
+                self.op(0xFB);
+                self.op(0x08); // array.new_fixed
+                self.leb(idx as u64);
+                self.leb(args.len() as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcArrayLen { arr } => {
+                let idx = self.gc_array_index(arr)?;
+                self.push_val(arr)?;
+                self.op(0xFB);
+                self.op(0x0F); // array.len
+                self.leb(idx as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcArrayGet { arr, idx: ix } => {
+                let tidx = self.gc_array_index(arr)?;
+                self.push_val(arr)?;
+                self.push_val(ix)?;
+                self.op(0xFB);
+                self.op(0x0B); // array.get
+                self.leb(tidx as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcArrayGetS { arr, idx: ix } => {
+                let tidx = self.gc_array_index(arr)?;
+                self.push_val(arr)?;
+                self.push_val(ix)?;
+                self.op(0xFB);
+                self.op(0x0C); // array.get_s
+                self.leb(tidx as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcArrayGetU { arr, idx: ix } => {
+                let tidx = self.gc_array_index(arr)?;
+                self.push_val(arr)?;
+                self.push_val(ix)?;
+                self.op(0xFB);
+                self.op(0x0D); // array.get_u
+                self.leb(tidx as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcArraySet { arr, idx: ix, val } => {
+                let tidx = self.gc_array_index(arr)?;
+                self.push_val(arr)?;
+                self.push_val(ix)?;
+                self.push_val(val)?;
+                self.op(0xFB);
+                self.op(0x0E); // array.set
+                self.leb(tidx as u64);
+            }
+            InstKind::WasmGcRefNull { heap } => {
+                let enc = self.gc_heap_of(&heap)?;
+                self.op(0xD0); // ref.null
+                self.gc_heap_enc(&enc);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcRefIsNull { val } => {
+                self.push_val(val)?;
+                self.op(0xD1); // ref.is_null
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcRefTest { val, heap, nullable } => {
+                let enc = self.gc_heap_of(&heap)?;
+                self.push_val(val)?;
+                self.op(0xFB);
+                self.op(if nullable { 0x15 } else { 0x14 }); // ref.test
+                self.gc_heap_enc(&enc);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcRefCast { val, heap, nullable } => {
+                let enc = self.gc_heap_of(&heap)?;
+                self.push_val(val)?;
+                self.op(0xFB);
+                self.op(if nullable { 0x17 } else { 0x16 }); // ref.cast
+                self.gc_heap_enc(&enc);
+                self.set_result(id)?;
+            }
             InstKind::Add(a, b) => self.int_binop(id, a, b, IntOp::Add)?,
             InstKind::Sub(a, b) => self.int_binop(id, a, b, IntOp::Sub)?,
             InstKind::Mul(a, b) => self.int_binop(id, a, b, IntOp::Mul)?,
@@ -4203,7 +4600,7 @@ impl<'a> Emitter<'a> {
             InstKind::Smulh(a, b) => self.mulh(id, a, b, true)?,
             InstKind::Neg(a) => {
                 let (out, ty) = self.result(id)?;
-                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("neg of void"))?;
+                let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("neg of void"))?;
                 if wt.is_float() {
                     return Err(not_supported("integer negation of a float"));
                 }
@@ -4218,7 +4615,7 @@ impl<'a> Emitter<'a> {
             }
             InstKind::Not(a) => {
                 let (out, ty) = self.result(id)?;
-                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("not of void"))?;
+                let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("not of void"))?;
                 self.push_val_as(a, wt)?;
                 self.const_wt(wt, -1);
                 self.op(if wt == WT::I32 { 0x73 } else { 0x85 }); // xor
@@ -4234,7 +4631,7 @@ impl<'a> Emitter<'a> {
             InstKind::FDiv(a, b) => self.float_binop(id, a, b, 0x95, 0xA3, false)?,
             InstKind::FNeg(a) => {
                 let (out, ty) = self.result(id)?;
-                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("fneg of void"))?;
+                let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("fneg of void"))?;
                 self.push_val(a)?;
                 self.op(if wt == WT::F32 { 0x8C } else { 0x9A });
                 self.set_result(id)?;
@@ -4244,7 +4641,7 @@ impl<'a> Emitter<'a> {
             InstKind::Fcmp { pred, lhs, rhs } => self.fcmp(id, pred, lhs, rhs)?,
             InstKind::Trunc(a) => {
                 let (_, ty) = self.result(id)?;
-                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("trunc to void"))?;
+                let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("trunc to void"))?;
                 // Truncating an extend back down is just the
                 // source truncated (for Sext only when the
                 // destination is no wider than the source).
@@ -4259,7 +4656,7 @@ impl<'a> Emitter<'a> {
                 };
                 match unwrapped {
                     Some(src) if matches!(&self.func.values[a].def, Def::Inst(si) if matches!(&self.func.insts[*si].kind, InstKind::Zext(_))) => {
-                        let swt = wasm_ty(&self.ty_of(src))?.ok_or_else(|| self.error("void operand"))?;
+                        let swt = self.wasm_ty(&self.ty_of(src))?.ok_or_else(|| self.error("void operand"))?;
                         self.push_val(src)?;
                         if let Some(sbits) = int_bits(&self.ty_of(src)) {
                             self.mask_to_bits(swt, sbits);
@@ -4279,7 +4676,7 @@ impl<'a> Emitter<'a> {
             InstKind::Bitcast(a) => self.bitcast(id, a)?,
             InstKind::PtrToInt(a) => {
                 let (_, ty) = self.result(id)?;
-                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("ptrtoint to void"))?;
+                let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("ptrtoint to void"))?;
                 self.push_val_as(a, wt)?;
                 if let Some(bits) = int_bits(&ty) {
                     self.mask_to_bits(wt, bits);
@@ -4313,7 +4710,7 @@ impl<'a> Emitter<'a> {
             InstKind::UFtoI(a) => self.float_to_int(id, a, false)?,
             InstKind::Fptrunc(a) => {
                 let (_, ty) = self.result(id)?;
-                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("fptrunc to void"))?;
+                let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("fptrunc to void"))?;
                 self.push_val(a)?;
                 if wt == WT::F32 {
                     self.op(0xB6); // f32.demote_f64
@@ -4322,8 +4719,8 @@ impl<'a> Emitter<'a> {
             }
             InstKind::Fpext(a) => {
                 let (_, ty) = self.result(id)?;
-                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("fpext to void"))?;
-                let src = wasm_ty(&self.ty_of(a))?.ok_or_else(|| self.error("void operand"))?;
+                let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("fpext to void"))?;
+                let src = self.wasm_ty(&self.ty_of(a))?.ok_or_else(|| self.error("void operand"))?;
                 if src != wt {
                     self.push_val(a)?;
                     if wt == WT::F64 {
@@ -4448,7 +4845,7 @@ impl<'a> Emitter<'a> {
                 self.call_with_params(id, &sig, &symbol, func_idx, &args, helper_params)?;
             }
             InstKind::CallIndirect { callee, args, sig } => {
-                let (param_tys, result_tys) = wasm_sig(&sig, "indirect call")?;
+                let (param_tys, result_tys) = wasm_sig(&sig, "indirect call", &self.ctx.gc_types)?;
                 let type_idx = self.ctx.type_index_of_sig(&sig).ok_or_else(|| self.error("indirect signature has no wasm type"))?;
                 if !(sig.variadic && args.len() >= sig.params.len()) && args.len() != param_tys.len() {
                     return Err(self.error(format!("indirect call passes {} arguments but the signature has {}", args.len(), param_tys.len())));
@@ -4461,7 +4858,7 @@ impl<'a> Emitter<'a> {
                         self.push_agg_addr_wrapped(*arg)?;
                         continue;
                     }
-                    self.push_val_as(*arg, wasm_ty(pty)?.ok_or_else(|| self.error("void argument"))?)?;
+                    self.push_val_as(*arg, self.wasm_ty(pty)?.ok_or_else(|| self.error("void argument"))?)?;
                 }
                 if sig.variadic {
                     self.push_va_buffer_addr(id)?;
@@ -4518,7 +4915,7 @@ impl<'a> Emitter<'a> {
                 let (_, ty) = self.result(id)?;
                 self.push_val_as(addr, WT::I32)?;
                 self.atomic_op(AtomicGroup::Load, &ty)?;
-                if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+                if let (Some(bits), Some(wt)) = (int_bits(&ty), self.wasm_ty(&ty)?) {
                     self.mask_to_bits(wt, bits);
                 }
                 self.set_result(id)?;
@@ -4532,10 +4929,10 @@ impl<'a> Emitter<'a> {
             InstKind::AtomicCas { addr, expected, replacement } => {
                 let (_, ty) = self.result(id)?;
                 self.push_val_as(addr, WT::I32)?;
-                self.push_val_as(expected, wasm_ty(&ty)?.ok_or_else(|| self.error("void cas operand"))?)?;
-                self.push_val_as(replacement, wasm_ty(&ty)?.ok_or_else(|| self.error("void cas operand"))?)?;
+                self.push_val_as(expected, self.wasm_ty(&ty)?.ok_or_else(|| self.error("void cas operand"))?)?;
+                self.push_val_as(replacement, self.wasm_ty(&ty)?.ok_or_else(|| self.error("void cas operand"))?)?;
                 self.atomic_op(AtomicGroup::Cmpxchg, &ty)?;
-                if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+                if let (Some(bits), Some(wt)) = (int_bits(&ty), self.wasm_ty(&ty)?) {
                     self.mask_to_bits(wt, bits);
                 }
                 self.set_result(id)?;
@@ -4581,7 +4978,7 @@ impl<'a> Emitter<'a> {
             InstKind::Splat(a) => {
                 let (out, ty) = self.result(id)?;
                 let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
-                let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+                let wt = self.wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
                 let esize = elem.size_bytes();
                 for lane in 0..lanes {
                     self.push_slot_plus(out, lane as u64 * esize)?;
@@ -4597,7 +4994,7 @@ impl<'a> Emitter<'a> {
             InstKind::ShuffleVector { lhs, rhs, lanes } => {
                 let (out, ty) = self.result(id)?;
                 let (elem, _) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
-                let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+                let wt = self.wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
                 let lty = self.ty_of(lhs);
                 let lhs_lanes = match Self::vector_lanes(&lty) {
                     Ok((_, n)) => n,
@@ -4632,7 +5029,7 @@ impl<'a> Emitter<'a> {
 
     fn int_binop(&mut self, id: Inst, a: Value, b: Value, op: IntOp) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
-        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("arithmetic on void"))?;
+        let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("arithmetic on void"))?;
         if wt.is_float() {
             return Err(self.error("integer operation on a float type"));
         }
@@ -4725,7 +5122,7 @@ impl<'a> Emitter<'a> {
 
     fn float_binop(&mut self, id: Inst, a: Value, b: Value, f32_op: u8, f64_op: u8, commutative: bool) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
-        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("float arithmetic on void"))?;
+        let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("float arithmetic on void"))?;
         let committed = commutative && a != b && self.take_pending_top(b)?;
         self.push_val_as(a, wt)?;
         if !committed {
@@ -4737,7 +5134,7 @@ impl<'a> Emitter<'a> {
 
     fn float_unary(&mut self, id: Inst, a: Value, f32_op: u8, f64_op: u8) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
-        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("float unary on void"))?;
+        let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("float unary on void"))?;
         self.push_val_as(a, wt)?;
         self.op(if wt == WT::F32 { f32_op } else { f64_op });
         self.set_result(id)
@@ -4745,7 +5142,7 @@ impl<'a> Emitter<'a> {
 
     fn icmp(&mut self, id: Inst, pred: IcmpPred, lhs: Value, rhs: Value) -> Result<(), String> {
         let lty = self.ty_of(lhs);
-        let wt = wasm_ty(&lty)?.ok_or_else(|| self.error("comparison of void"))?;
+        let wt = self.wasm_ty(&lty)?.ok_or_else(|| self.error("comparison of void"))?;
         let signed = matches!(pred, IcmpPred::Slt | IcmpPred::Sle | IcmpPred::Sgt | IcmpPred::Sge);
         self.push_int_normalized(lhs, &lty, signed)?;
         self.push_int_normalized(rhs, &lty, signed)?;
@@ -4778,7 +5175,7 @@ impl<'a> Emitter<'a> {
 
     fn fcmp(&mut self, id: Inst, pred: FcmpPred, lhs: Value, rhs: Value) -> Result<(), String> {
         let lty = self.ty_of(lhs);
-        let wt = wasm_ty(&lty)?.ok_or_else(|| self.error("float comparison of void"))?;
+        let wt = self.wasm_ty(&lty)?.ok_or_else(|| self.error("float comparison of void"))?;
         match pred {
             FcmpPred::Uno | FcmpPred::Ord => {
                 // (a != a) | (b != b), negated for Ord.
@@ -4820,8 +5217,8 @@ impl<'a> Emitter<'a> {
     fn extend_op(&mut self, id: Inst, a: Value, signed: bool) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
         let sty = self.ty_of(a);
-        let dst_wt = wasm_ty(&ty)?.ok_or_else(|| self.error("extension to void"))?;
-        let src_wt = wasm_ty(&sty)?.ok_or_else(|| self.error("extension of void"))?;
+        let dst_wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("extension to void"))?;
+        let src_wt = self.wasm_ty(&sty)?.ok_or_else(|| self.error("extension of void"))?;
         let src_bits = int_bits(&sty).ok_or_else(|| self.error("extension of a non-integer"))?;
         // Normalize in the source width first, then widen the
         // wasm type if needed.
@@ -4842,8 +5239,8 @@ impl<'a> Emitter<'a> {
     fn bitcast(&mut self, id: Inst, a: Value) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
         let sty = self.ty_of(a);
-        let dst = wasm_ty(&ty)?.ok_or_else(|| self.error("bitcast to void"))?;
-        let src = wasm_ty(&sty)?.ok_or_else(|| self.error("bitcast of void"))?;
+        let dst = self.wasm_ty(&ty)?.ok_or_else(|| self.error("bitcast to void"))?;
+        let src = self.wasm_ty(&sty)?.ok_or_else(|| self.error("bitcast of void"))?;
         if src == dst {
             self.push_val(a)?;
         } else {
@@ -4882,8 +5279,8 @@ impl<'a> Emitter<'a> {
     fn int_to_float(&mut self, id: Inst, a: Value, signed: bool) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
         let sty = self.ty_of(a);
-        let dst = wasm_ty(&ty)?.ok_or_else(|| self.error("conversion to void"))?;
-        let swt = wasm_ty(&sty)?.ok_or_else(|| self.error("conversion of void"))?;
+        let dst = self.wasm_ty(&ty)?.ok_or_else(|| self.error("conversion to void"))?;
+        let swt = self.wasm_ty(&sty)?.ok_or_else(|| self.error("conversion of void"))?;
         self.push_int_normalized(a, &sty, signed)?;
         let opcode: u8 = match (dst, swt, signed) {
             (WT::F32, WT::I32, true) => 0xB2,
@@ -4903,8 +5300,8 @@ impl<'a> Emitter<'a> {
     fn float_to_int(&mut self, id: Inst, a: Value, signed: bool) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
         let sty = self.ty_of(a);
-        let dst = wasm_ty(&ty)?.ok_or_else(|| self.error("conversion to void"))?;
-        let swt = wasm_ty(&sty)?.ok_or_else(|| self.error("conversion of void"))?;
+        let dst = self.wasm_ty(&ty)?.ok_or_else(|| self.error("conversion to void"))?;
+        let swt = self.wasm_ty(&sty)?.ok_or_else(|| self.error("conversion of void"))?;
         self.push_val(a)?;
         let opcode: u8 = match (dst, swt, signed) {
             (WT::I32, WT::F32, true) => 0xA8,
@@ -4950,7 +5347,7 @@ impl<'a> Emitter<'a> {
             self.op(0x0B); // end $else
             return Ok(());
         }
-        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("select of void"))?;
+        let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("select of void"))?;
         self.push_val_as(then_val, wt)?;
         self.push_val_as(else_val, wt)?;
         self.push_val_as(cond, WT::I32)?;
@@ -4980,7 +5377,7 @@ impl<'a> Emitter<'a> {
         let (_, ty) = self.result(id)?;
         if let Some(&local) = self.promoted.get(&addr) {
             self.drop_pending(addr)?;
-            let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("load of void"))?;
+            let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("load of void"))?;
             self.local_get(local);
             self.convert_stack(self.locals[local as usize], wt)?;
             if let Some(bits) = int_bits(&ty) {
@@ -4991,7 +5388,7 @@ impl<'a> Emitter<'a> {
         if !self.on_stack.contains(&addr)
             && let Some(&src) = self.load_cse.get(&id)
         {
-            let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("load of void"))?;
+            let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("load of void"))?;
             self.push_val_as(src, wt)?;
             if let Some(bits) = int_bits(&ty) {
                 self.mask_to_bits(wt, bits);
@@ -5005,7 +5402,7 @@ impl<'a> Emitter<'a> {
             self.memory_copy();
             return Ok(());
         }
-        if wasm_ty(&ty)?.is_none() {
+        if self.wasm_ty(&ty)?.is_none() {
             return Err(self.error("load of void"));
         }
         self.push_val_as(addr, WT::I32)?;
@@ -5013,7 +5410,7 @@ impl<'a> Emitter<'a> {
         self.op(opcode);
         self.op(0x00); // align 0
         self.leb(0); // offset 0
-        if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+        if let (Some(bits), Some(wt)) = (int_bits(&ty), self.wasm_ty(&ty)?) {
             self.mask_to_bits(wt, bits);
         }
         self.set_result(id)
@@ -5076,10 +5473,10 @@ impl<'a> Emitter<'a> {
         self.op(self.load_opcode(elem)?);
         self.op(0x00);
         self.leb(0);
-        if let (Some(bits), Some(wt)) = (int_bits(elem), wasm_ty(elem)?) {
+        if let (Some(bits), Some(wt)) = (int_bits(elem), self.wasm_ty(elem)?) {
             self.mask_to_bits(wt, bits);
         }
-        wasm_ty(elem)?.ok_or_else(|| self.error("void vector element"))
+        self.wasm_ty(elem)?.ok_or_else(|| self.error("void vector element"))
     }
 
     /// Emit a store of the element type on top of `[addr, value]`.
@@ -5093,7 +5490,7 @@ impl<'a> Emitter<'a> {
     fn vector_int_binop(&mut self, id: Inst, a: Value, b: Value, op: IntOp) -> Result<(), String> {
         let (out, ty) = self.result(id)?;
         let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
-        let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+        let wt = self.wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
         if wt.is_float() {
             return Err(self.error("integer operation on a float vector"));
         }
@@ -5150,7 +5547,7 @@ impl<'a> Emitter<'a> {
     fn vector_float_binop(&mut self, id: Inst, a: Value, b: Value, f32_op: u8, f64_op: u8) -> Result<(), String> {
         let (out, ty) = self.result(id)?;
         let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
-        let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+        let wt = self.wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
         let esize = elem.size_bytes();
         for lane in 0..lanes {
             self.push_slot_plus(out, lane as u64 * esize)?;
@@ -5165,7 +5562,7 @@ impl<'a> Emitter<'a> {
     fn vector_unary(&mut self, id: Inst, a: Value, kind: &str) -> Result<(), String> {
         let (out, ty) = self.result(id)?;
         let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
-        let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+        let wt = self.wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
         let esize = elem.size_bytes();
         for lane in 0..lanes {
             self.push_slot_plus(out, lane as u64 * esize)?;
@@ -5202,7 +5599,7 @@ impl<'a> Emitter<'a> {
         let bool_ty = Ty::Bool;
         let lty = self.ty_of(lhs);
         let (lelem, _) = Self::vector_lanes(&lty).map_err(|e| self.error(e))?;
-        let wt = wasm_ty(&lelem)?.ok_or_else(|| self.error("void vector element"))?;
+        let wt = self.wasm_ty(&lelem)?.ok_or_else(|| self.error("void vector element"))?;
         let signed = matches!(pred, IcmpPred::Slt | IcmpPred::Sle | IcmpPred::Sgt | IcmpPred::Sge);
         let opcode = icmp_opcode(wt, pred).ok_or_else(|| self.error("comparison on a float vector"))?;
         let esize = bool_ty.size_bytes();
@@ -5228,7 +5625,7 @@ impl<'a> Emitter<'a> {
         let bool_ty = Ty::Bool;
         let lty = self.ty_of(lhs);
         let (lelem, _) = Self::vector_lanes(&lty).map_err(|e| self.error(e))?;
-        let wt = wasm_ty(&lelem)?.ok_or_else(|| self.error("void vector element"))?;
+        let wt = self.wasm_ty(&lelem)?.ok_or_else(|| self.error("void vector element"))?;
         let esize = bool_ty.size_bytes();
         for lane in 0..lanes {
             self.push_slot_plus(out, lane as u64 * esize)?;
@@ -5261,8 +5658,8 @@ impl<'a> Emitter<'a> {
         let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
         let sty = self.ty_of(a);
         let (selem, _) = Self::vector_lanes(&sty).map_err(|e| self.error(e))?;
-        let swt = wasm_ty(&selem)?.ok_or_else(|| self.error("void vector element"))?;
-        let dwt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+        let swt = self.wasm_ty(&selem)?.ok_or_else(|| self.error("void vector element"))?;
+        let dwt = self.wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
         let s_bits = int_bits(&selem);
         let d_bits = int_bits(&elem);
         let esize = elem.size_bytes();
@@ -5322,7 +5719,7 @@ impl<'a> Emitter<'a> {
     fn vector_min_max(&mut self, id: Inst, a: Value, b: Value, is_min: bool) -> Result<(), String> {
         let (out, ty) = self.result(id)?;
         let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
-        let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+        let wt = self.wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
         let esize = elem.size_bytes();
         for lane in 0..lanes {
             self.push_slot_plus(out, lane as u64 * esize)?;
@@ -5448,7 +5845,7 @@ impl<'a> Emitter<'a> {
         self.op(self.load_opcode(&ty)?);
         self.op(0x00);
         self.leb(0);
-        if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+        if let (Some(bits), Some(wt)) = (int_bits(&ty), self.wasm_ty(&ty)?) {
             self.mask_to_bits(wt, bits);
         }
         self.set_result(id)
@@ -5546,7 +5943,7 @@ impl<'a> Emitter<'a> {
                     self.push_agg_addr_wrapped(*arg)?;
                     continue;
                 }
-                let wt = wasm_ty(pty)?.ok_or_else(|| self.error("void argument"))?;
+                let wt = self.wasm_ty(pty)?.ok_or_else(|| self.error("void argument"))?;
                 self.push_val_as(*arg, wt)?;
             }
             if sig.variadic {
@@ -5623,7 +6020,7 @@ impl<'a> Emitter<'a> {
             self.op(self.load_opcode(&ty)?);
             self.op(0x00);
             self.leb(0);
-            if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+            if let (Some(bits), Some(wt)) = (int_bits(&ty), self.wasm_ty(&ty)?) {
                 self.mask_to_bits(wt, bits);
             }
             self.op(self.store_opcode(&ty)?);
@@ -5647,7 +6044,7 @@ impl<'a> Emitter<'a> {
             self.op(self.load_opcode(&ty)?);
             self.op(0x00);
             self.leb(0);
-            if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+            if let (Some(bits), Some(wt)) = (int_bits(&ty), self.wasm_ty(&ty)?) {
                 self.mask_to_bits(wt, bits);
             }
             self.set_result(id)?;
@@ -5658,7 +6055,7 @@ impl<'a> Emitter<'a> {
     /// Emit one atomic op (`0xfe` prefix + subopcode + memarg)
     /// for the value type. Operands are already on the stack.
     fn atomic_op(&mut self, group: AtomicGroup, ty: &Ty) -> Result<(), String> {
-        let wt = wasm_ty(ty)?.ok_or_else(|| self.error("void atomic operand"))?;
+        let wt = self.wasm_ty(ty)?.ok_or_else(|| self.error("void atomic operand"))?;
         if wt.is_float() {
             return Err(self.error("atomic operation on a float type"));
         }
@@ -5688,7 +6085,7 @@ impl<'a> Emitter<'a> {
 
     fn atomic_rmw(&mut self, id: Inst, op: AtomicRmwOp, addr: Value, val: Value) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
-        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("void atomic operand"))?;
+        let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("void atomic operand"))?;
         let bits = int_bits(&ty).ok_or_else(|| self.error("atomic operation on a non-integer"))?;
         let group = match op {
             AtomicRmwOp::Add => Some(AtomicGroup::Add),
@@ -5770,7 +6167,7 @@ impl<'a> Emitter<'a> {
         if Self::is_vector_ty(&ty) {
             return self.vector_min_max(id, a, b, is_min);
         }
-        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("min/max of void"))?;
+        let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("min/max of void"))?;
         if wt.is_float() {
             self.push_val_as(a, wt)?;
             self.push_val_as(b, wt)?;
@@ -5808,7 +6205,7 @@ impl<'a> Emitter<'a> {
     fn count_bits(&mut self, id: Inst, a: Value, kind: CountKind) -> Result<(), String> {
         let (_, _ty) = self.result(id)?;
         let oty = self.ty_of(a);
-        let wt = wasm_ty(&oty)?.ok_or_else(|| self.error("bit count of void"))?;
+        let wt = self.wasm_ty(&oty)?.ok_or_else(|| self.error("bit count of void"))?;
         if wt.is_float() {
             return Err(self.error("bit count of a float"));
         }
@@ -5843,7 +6240,7 @@ impl<'a> Emitter<'a> {
 
     fn bswap(&mut self, id: Inst, a: Value) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
-        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("bswap of void"))?;
+        let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("bswap of void"))?;
         if wt.is_float() {
             return Err(self.error("bswap of a float"));
         }
@@ -5880,7 +6277,7 @@ impl<'a> Emitter<'a> {
     /// split into halves and add the cross terms' carries.
     fn mulh(&mut self, id: Inst, a: Value, b: Value, signed: bool) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
-        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("wide multiply of void"))?;
+        let wt = self.wasm_ty(&ty)?.ok_or_else(|| self.error("wide multiply of void"))?;
         if wt.is_float() {
             return Err(self.error("wide multiply of a float"));
         }
@@ -6604,6 +7001,77 @@ mod tests {
 
     fn emit(module: &Module) -> Emitted {
         WasmBackend.emit(module, &EmitOptions::new(Target::WASM32)).expect("wasm emit")
+    }
+
+    /// WasmGC struct/array allocation, field and element access,
+    /// and ref.test/cast/null round-trip through the backend.
+    /// Expected result when run: 41 (f0) + 9 (f1) + 11 (arr[2])
+    /// + 3 (len) + 0 (is_null) + 1 (test) + 41 (cast get) = 106.
+    #[test]
+    fn gc_struct_and_array_round_trip() {
+        use glcc_mir::ty::WasmGcHeapTy;
+        use glcc_mir::{InstData};
+        let struct_ty = Ty::WasmGcStruct { fields: vec![Ty::int(32), Ty::int(64)] };
+        let ref_ty = Ty::WasmGcRef { heap: WasmGcHeapTy::StructOf(Box::new(struct_ty.clone())), nullable: false };
+        let arr_ty = Ty::WasmGcRef { heap: WasmGcHeapTy::ArrayOf(Box::new(Ty::WasmGcArray { elem: Box::new(Ty::int(32)) })), nullable: false };
+        let mut builder = ModuleBuilder::new();
+        let (main, entry) = builder.declare("main", Signature::new(vec![], Ty::int(32)));
+        {
+            let func = builder.func_mut(main);
+            let mut emit_inst = |func: &mut glcc_mir::Function, kind: InstKind, ty: Ty| -> Value {
+                let v = func.values.push(ValueData { ty, def: Def::Inst(Inst::from_usize(func.insts.len())) });
+                let inst = func.insts.push(InstData { block: entry, kind, result: Some(v), loc: None });
+                func.values[v].def = Def::Inst(inst);
+                func.blocks[entry].insts.push(inst);
+                v
+            };
+            let mut fb = FunctionBuilder::new(func, entry);
+            let c41 = fb.iconst(32, 41);
+            let c7 = fb.iconst(64, 7);
+            let c9 = fb.iconst(64, 9);
+            let obj = emit_inst(fb.func, InstKind::WasmGcStructNew { ty: struct_ty.clone(), args: vec![c41, c7].into() }, ref_ty.clone());
+            // struct.set obj.f1 = 9 (void inst: push without result)
+            {
+                let inst = fb.func.insts.push(InstData { block: entry, kind: InstKind::WasmGcStructSet { obj, field: 1, val: c9 }, result: None, loc: None });
+                fb.func.blocks[entry].insts.push(inst);
+            }
+            let f0 = emit_inst(fb.func, InstKind::WasmGcStructGet { obj, field: 0 }, Ty::int(32));
+            let f1 = emit_inst(fb.func, InstKind::WasmGcStructGet { obj, field: 1 }, Ty::int(64));
+            let f1_32 = {
+                let v = emit_inst(fb.func, InstKind::Trunc(f1), Ty::int(32));
+                v
+            };
+            let init = fb.iconst(32, 5);
+            let len = fb.iconst(32, 3);
+            let arr = emit_inst(fb.func, InstKind::WasmGcArrayNew { elem: Ty::int(32), init, len }, arr_ty.clone());
+            let idx2 = fb.iconst(32, 2);
+            let c11 = fb.iconst(32, 11);
+            {
+                let inst = fb.func.insts.push(InstData { block: entry, kind: InstKind::WasmGcArraySet { arr, idx: idx2, val: c11 }, result: None, loc: None });
+                fb.func.blocks[entry].insts.push(inst);
+            }
+            let elem = emit_inst(fb.func, InstKind::WasmGcArrayGet { arr, idx: idx2 }, Ty::int(32));
+            let alen = emit_inst(fb.func, InstKind::WasmGcArrayLen { arr }, Ty::int(32));
+            let isn = emit_inst(fb.func, InstKind::WasmGcRefIsNull { val: obj }, Ty::int(32));
+            let tst = emit_inst(fb.func, InstKind::WasmGcRefTest { val: obj, heap: WasmGcHeapTy::StructOf(Box::new(struct_ty.clone())), nullable: false }, Ty::int(32));
+            let cast = emit_inst(fb.func, InstKind::WasmGcRefCast { val: obj, heap: WasmGcHeapTy::StructOf(Box::new(struct_ty.clone())), nullable: false }, ref_ty.clone());
+            let f0b = emit_inst(fb.func, InstKind::WasmGcStructGet { obj: cast, field: 0 }, Ty::int(32));
+            let s1 = fb.add(Ty::int(32), f0, f1_32);
+            let s2 = fb.add(Ty::int(32), s1, elem);
+            let s3 = fb.add(Ty::int(32), s2, alen);
+            let s4 = fb.add(Ty::int(32), s3, isn);
+            let s5 = fb.add(Ty::int(32), s4, tst);
+            let s6 = fb.add(Ty::int(32), s5, f0b);
+            fb.ret(Some(s6));
+        }
+        let module = builder.finish();
+        let errors = glcc_mir::verify::verify_module(&module);
+        assert!(errors.is_empty(), "verifier: {errors:?}");
+        let emitted = emit(&module);
+        assert!(emitted.object.windows(2).any(|w| w == [0xFB, 0x00]), "struct.new opcode present");
+        if let Ok(path) = std::env::var("GLCC_GC_TEST_WASM") {
+            std::fs::write(path, &emitted.object).expect("write gc test module");
+        }
     }
 
     #[test]

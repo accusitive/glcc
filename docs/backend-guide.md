@@ -35,7 +35,9 @@ The in-tree adapters are:
   convention with aggregates by pointer, a state-dispatch lowering
   of MIR block parameters, elementwise vectors over frame slots,
   `.init_array` constructors run from a start function, and
-  synthesized `malloc`/`calloc`/`realloc`/`free` (free-list heap)
+  synthesized `malloc`/`calloc`/`realloc`/`free` (free-list heap),
+  WasmGC heap types (`Ty::WasmGcStruct`/`WasmGcArray`/`WasmGcRef`
+  with `WasmGc*` instructions; other backends panic on them),
   and `strlen`/`memcpy`-family helpers. With
   `EmitOptions::wasm_import_memory`/`wasm_import_globals`/
   `wasm_data_base` (driver flags `--wasm-import-memory`,

@@ -2,7 +2,7 @@ use index_vec::IndexVec;
 use smallvec::SmallVec;
 
 use crate::debug::{DebugType, File, FunctionDebug, GlobalDebug, Location};
-use crate::ty::{FloatKind, GepIndex, Signature, Ty};
+use crate::ty::{FloatKind, GepIndex, Signature, Ty, WasmGcHeapTy};
 
 index_vec::define_index_type! {
     pub struct Value = u32;
@@ -489,6 +489,50 @@ pub enum InstKind {
     },
     /// Full memory fence.
     AtomicFence,
+    /// WasmGC struct allocation: operands are the field values
+    /// in field order; `ty` is the `Ty::WasmGcStruct` heap type
+    /// and the result is a non-null reference to it. Wasm-only
+    /// (other backends panic).
+    WasmGcStructNew { ty: Ty, args: SmallVec<[Value; 4]> },
+    /// WasmGC struct allocation with default field values.
+    WasmGcStructNewDefault { ty: Ty },
+    /// WasmGC struct field read (unpackaged storage types).
+    WasmGcStructGet { obj: Value, field: u32 },
+    /// WasmGC struct field read, sign-extended from packed storage.
+    WasmGcStructGetS { obj: Value, field: u32 },
+    /// WasmGC struct field read, zero-extended from packed storage.
+    WasmGcStructGetU { obj: Value, field: u32 },
+    /// WasmGC struct field write.
+    WasmGcStructSet { obj: Value, field: u32, val: Value },
+    /// WasmGC array allocation: operands are `[init, len]`
+    /// (`init` pushed first); `elem` is the element type.
+    WasmGcArrayNew { elem: Ty, init: Value, len: Value },
+    /// WasmGC array allocation with default elements; operand is
+    /// the length.
+    WasmGcArrayNewDefault { elem: Ty, len: Value },
+    /// WasmGC array allocation from `len` element operands in
+    /// order.
+    WasmGcArrayNewFixed { elem: Ty, args: SmallVec<[Value; 8]> },
+    /// WasmGC array length.
+    WasmGcArrayLen { arr: Value },
+    /// WasmGC array element read (unpackaged element types).
+    WasmGcArrayGet { arr: Value, idx: Value },
+    /// WasmGC array element read, sign-extended from packed storage.
+    WasmGcArrayGetS { arr: Value, idx: Value },
+    /// WasmGC array element read, zero-extended from packed storage.
+    WasmGcArrayGetU { arr: Value, idx: Value },
+    /// WasmGC array element write.
+    WasmGcArraySet { arr: Value, idx: Value, val: Value },
+    /// WasmGC null reference for `heap`.
+    WasmGcRefNull { heap: WasmGcHeapTy },
+    /// WasmGC null test (result compares equal to zero when null).
+    WasmGcRefIsNull { val: Value },
+    /// WasmGC type test against `heap` (result is 0/1).
+    WasmGcRefTest { val: Value, heap: WasmGcHeapTy, nullable: bool },
+    /// WasmGC type cast to `heap`; traps unless the operand's
+    /// runtime type is a subtype (with `nullable`, null casts to
+    /// null instead of trapping).
+    WasmGcRefCast { val: Value, heap: WasmGcHeapTy, nullable: bool },
     /// Inline assembler block. Operand values are the block's inputs
     /// and its outputs' addresses; the instruction is side-effecting
     /// and produces no value (outputs land in memory). Lowered as a
@@ -1243,6 +1287,43 @@ impl InstKind {
                 f(*expected);
                 f(*replacement);
             }
+            InstKind::WasmGcStructNew { args, .. } => {
+                for &a in args.iter() {
+                    f(a);
+                }
+            }
+            InstKind::WasmGcStructNewDefault { .. } => {}
+            InstKind::WasmGcStructGet { obj, .. } | InstKind::WasmGcStructGetS { obj, .. } | InstKind::WasmGcStructGetU { obj, .. } => {
+                f(*obj);
+            }
+            InstKind::WasmGcStructSet { obj, val, .. } => {
+                f(*obj);
+                f(*val);
+            }
+            InstKind::WasmGcArrayNew { init, len, .. } => {
+                f(*init);
+                f(*len);
+            }
+            InstKind::WasmGcArrayNewDefault { len, .. } => f(*len),
+            InstKind::WasmGcArrayNewFixed { args, .. } => {
+                for &a in args.iter() {
+                    f(a);
+                }
+            }
+            InstKind::WasmGcArrayLen { arr } => f(*arr),
+            InstKind::WasmGcArrayGet { arr, idx } | InstKind::WasmGcArrayGetS { arr, idx } | InstKind::WasmGcArrayGetU { arr, idx } => {
+                f(*arr);
+                f(*idx);
+            }
+            InstKind::WasmGcArraySet { arr, idx, val } => {
+                f(*arr);
+                f(*idx);
+                f(*val);
+            }
+            InstKind::WasmGcRefNull { .. } => {}
+            InstKind::WasmGcRefIsNull { val } => f(*val),
+            InstKind::WasmGcRefTest { val, .. } => f(*val),
+            InstKind::WasmGcRefCast { val, .. } => f(*val),
             InstKind::InlineAsm { block } => {
                 for operand in &block.operands {
                     f(operand.value);
@@ -1324,6 +1405,16 @@ impl InstKind {
                 | InstKind::Min { .. }
                 | InstKind::Max { .. }
                 | InstKind::EhTypeId { .. }
+                | InstKind::WasmGcStructGet { .. }
+                | InstKind::WasmGcStructGetS { .. }
+                | InstKind::WasmGcStructGetU { .. }
+                | InstKind::WasmGcArrayLen { .. }
+                | InstKind::WasmGcArrayGet { .. }
+                | InstKind::WasmGcArrayGetS { .. }
+                | InstKind::WasmGcArrayGetU { .. }
+                | InstKind::WasmGcRefNull { .. }
+                | InstKind::WasmGcRefIsNull { .. }
+                | InstKind::WasmGcRefTest { .. }
         )
     }
 }
@@ -1926,6 +2017,53 @@ pub(crate) fn remap_inst(kind: &InstKind, swap: impl Fn(Value) -> Value) -> Inst
         },
         InstKind::Await { fut } => InstKind::Await { fut: swap(*fut) },
         InstKind::AtomicLoad { addr } => InstKind::AtomicLoad { addr: swap(*addr) },
+        InstKind::WasmGcStructNew { ty, args } => InstKind::WasmGcStructNew {
+            ty: ty.clone(),
+            args: args.iter().map(|&a| swap(a)).collect(),
+        },
+        InstKind::WasmGcStructNewDefault { ty } => InstKind::WasmGcStructNewDefault { ty: ty.clone() },
+        InstKind::WasmGcStructGet { obj, field } => InstKind::WasmGcStructGet { obj: swap(*obj), field: *field },
+        InstKind::WasmGcStructGetS { obj, field } => InstKind::WasmGcStructGetS { obj: swap(*obj), field: *field },
+        InstKind::WasmGcStructGetU { obj, field } => InstKind::WasmGcStructGetU { obj: swap(*obj), field: *field },
+        InstKind::WasmGcStructSet { obj, field, val } => InstKind::WasmGcStructSet {
+            obj: swap(*obj),
+            field: *field,
+            val: swap(*val),
+        },
+        InstKind::WasmGcArrayNew { elem, init, len } => InstKind::WasmGcArrayNew {
+            elem: elem.clone(),
+            init: swap(*init),
+            len: swap(*len),
+        },
+        InstKind::WasmGcArrayNewDefault { elem, len } => InstKind::WasmGcArrayNewDefault {
+            elem: elem.clone(),
+            len: swap(*len),
+        },
+        InstKind::WasmGcArrayNewFixed { elem, args } => InstKind::WasmGcArrayNewFixed {
+            elem: elem.clone(),
+            args: args.iter().map(|&a| swap(a)).collect(),
+        },
+        InstKind::WasmGcArrayLen { arr } => InstKind::WasmGcArrayLen { arr: swap(*arr) },
+        InstKind::WasmGcArrayGet { arr, idx } => InstKind::WasmGcArrayGet { arr: swap(*arr), idx: swap(*idx) },
+        InstKind::WasmGcArrayGetS { arr, idx } => InstKind::WasmGcArrayGetS { arr: swap(*arr), idx: swap(*idx) },
+        InstKind::WasmGcArrayGetU { arr, idx } => InstKind::WasmGcArrayGetU { arr: swap(*arr), idx: swap(*idx) },
+        InstKind::WasmGcArraySet { arr, idx, val } => InstKind::WasmGcArraySet {
+            arr: swap(*arr),
+            idx: swap(*idx),
+            val: swap(*val),
+        },
+        InstKind::WasmGcRefNull { heap } => InstKind::WasmGcRefNull { heap: heap.clone() },
+        InstKind::WasmGcRefIsNull { val } => InstKind::WasmGcRefIsNull { val: swap(*val) },
+        InstKind::WasmGcRefTest { val, heap, nullable } => InstKind::WasmGcRefTest {
+            val: swap(*val),
+            heap: heap.clone(),
+            nullable: *nullable,
+        },
+        InstKind::WasmGcRefCast { val, heap, nullable } => InstKind::WasmGcRefCast {
+            val: swap(*val),
+            heap: heap.clone(),
+            nullable: *nullable,
+        },
         InstKind::InlineAsm { block } => {
             let mut next = block.clone();
             for operand in &mut next.operands {
