@@ -45,7 +45,11 @@ The in-tree adapters are:
   imports `env.memory` and the stack/heap globals and lays its
   data out at the given base, so separately compiled modules can
   share one memory/stack/heap when instantiated in dependency
-  order by the host. The object is already a final module (no linker step; the driver
+  order by the host (see the `gc_link_demo_modules` test in
+  `wasm.rs` for a runnable two-module GC linking demo: generate
+  both modules with `GLCC_GC_DEMO_DIR` set, then instantiate the
+  runtime first and wire its exports into the app's imports).
+  The object is already a final module (no linker step; the driver
   copies it to `-o`). Cranelift has no WebAssembly lowering and
   panics on this target; the explorer page instantiates its output
   with `WebAssembly.instantiate` and calls the exports in-browser.
