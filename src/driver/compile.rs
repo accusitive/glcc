@@ -128,6 +128,10 @@ pub(crate) fn lower_source_to_mir(
     let mut config = match backend {
         Backend::Native if target.arch == glcc_frontend::target::Arch::X86_64 => glcc_mir::OptConfig::native_with_vectors(),
         Backend::Native => glcc_mir::OptConfig::native(),
+        // The wasm backend rejects packed/vector values the
+        // vectorizers mint (scalarizing them is backend work it
+        // does not do), so keep the MIR scalar for wasm.
+        Backend::Wasm => glcc_mir::OptConfig { vectorize: false, ..glcc_mir::OptConfig::default() },
         _ => glcc_mir::OptConfig::default(),
     };
     config.memcpy_idiom = memcpy_idiom;
