@@ -3117,18 +3117,43 @@ impl<'a> Emitter<'a> {
                 let Some(&(pred_block, kind)) = sole_pred.get(&leader) else {
                     continue;
                 };
-                // Switch predecessors are excluded: the header
-                // inline path in `emit_branch` re-dispatches
-                // through the state loop, which needs the
-                // dispatch body regardless of nest inlining.
-                if kind != PredKind::CondBr || leader == pred_block {
+                if kind == PredKind::Other || leader == pred_block {
                     continue;
                 }
                 let pred_leader = leader_of[pred_block.index()];
                 if pred_leader == usize::MAX || plan.pos_of[leader.index()] <= plan.pos_of[pred_leader] {
                     continue;
                 }
-                if leader.index() == pred_leader || can_reach(leader.index(), pred_leader, &adj) {
+                if kind == PredKind::Switch {
+                    // Sound only when the switch is never
+                    // header-inlined by `emit_branch` (that path
+                    // re-dispatches via the state loop and needs
+                    // dispatch bodies): require the gate there to
+                    // fail, the nest br_table to be in range, and
+                    // no merged-away case destinations. The
+                    // reachability guard targets the switch
+                    // block itself: the leader must not be an
+                    // inline ancestor of any emission of it.
+                    let Some(Terminator::Switch { cases, default, .. }) = &self.func.blocks[pred_block].term else {
+                        continue;
+                    };
+                    if cases.len() <= 4 || self.ctx.layout.switch_tables.contains_key(&(self.func_idx, pred_block.index())) {
+                        continue;
+                    }
+                    let mut bad = false;
+                    let mut max_pos = 0u32;
+                    for d in cases.iter().map(|(_, d)| *d).chain(std::iter::once(*default)) {
+                        let pos = plan.pos_of[d.index()];
+                        if pos == u32::MAX {
+                            bad = true;
+                            break;
+                        }
+                        max_pos = max_pos.max(pos);
+                    }
+                    if bad || max_pos > 8191 || can_reach(leader.index(), pred_block.index(), &adj) {
+                        continue;
+                    }
+                } else if leader.index() == pred_leader || can_reach(leader.index(), pred_leader, &adj) {
                     continue;
                 }
                 dead.insert(leader);
