@@ -64,7 +64,10 @@ for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64'], [2, 'riscv64'], [3,
     for (const imp of WebAssembly.Module.imports(mod)) {
       (imports[imp.module] ??= {})[imp.name] = () => 0;
     }
-    const { instance } = await WebAssembly.instantiate(mod, imports);
+    // instantiate(module) resolves to the Instance itself (the
+    // bytes form resolves to {module, instance}); accept both.
+    const inst = await WebAssembly.instantiate(mod, imports);
+    const instance = inst.instance ?? inst;
     check('wasm module instantiates and main() runs', instance.exports.main() === 42, `main() = ${instance.exports.main()}`);
     check('wasm module add(20, 22) runs', instance.exports.add(20, 22) === 42, `add = ${instance.exports.add(20, 22)}`);
     const names = WebAssembly.Module.exports(mod).filter((e) => e.kind === 'function').map((e) => e.name);
