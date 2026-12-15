@@ -45,18 +45,25 @@
 //! # Control flow
 //!
 //! MIR blocks have parameters and arbitrary edges; wasm is
-//! structured. Each function body is a state dispatch: a `loop`
-//! wrapped in a `block`, with one nested `block` per MIR block and
-//! a `br_table` on a state local at the top. Branching to block
+//! structured. When the reachable blocks form a straight-line
+//! chain ending in a return (the common case for the small
+//! functions MIR optimization leaves behind), the body is emitted
+//! directly with an early `return` — no dispatch, no state local,
+//! and no stack-pointer dance unless the function has a frame.
+//! Otherwise each body is a state dispatch: a `loop` wrapped in a
+//! `block`, with one nested `block` per MIR block and a
+//! `br_table` on a state local at the top. Branching to block
 //! *k*'s label lands directly on block *k*'s body (the label
 //! nesting is what makes this work), bodies end by setting the
 //! state and branching back to the loop, and `Return` branches to
 //! the outer block, past the loop, to a small epilogue that
 //! restores the stack pointer. Block-parameter copies go through
 //! scratch locals/frame slots first, so parallel-copy edges are
-//! safe. Every SSA scalar lives in its own wasm local (constants
-//! are initialized in the prologue); aggregate values live in
-//! frame slots and are manipulated with `memory.copy`.
+//! safe. Locals and frame slots are allocated only for values
+//! defined in reachable blocks (orphaned instructions from passes
+//! get nothing); scalar constants materialize inline at each use
+//! instead of occupying locals; aggregate values live in frame
+//! slots and are manipulated with `memory.copy`.
 //!
 //! # Supported subset
 //!
@@ -1384,6 +1391,12 @@ struct Emitter<'a> {
     /// Aggregate entry parameters: (value, wasm parameter local)
     /// to copy from the caller's pointer in the prologue.
     entry_agg_params: Vec<(Value, u32)>,
+    /// Blocks reachable from the entry (unreachable bodies and
+    /// their values get no locals, slots, or code).
+    reachable: Vec<bool>,
+    /// Whether the stack-pointer save/restore dance is emitted
+    /// (frame slots, dynamic alloca, frame-pointer/register access).
+    sp_dance: bool,
 }
 
 impl<'a> Emitter<'a> {
@@ -1408,6 +1421,8 @@ impl<'a> Emitter<'a> {
             edge_agg_temps: Vec::new(),
             edge_scalar_temps: Vec::new(),
             entry_agg_params: Vec::new(),
+            reachable: Vec::new(),
+            sp_dance: false,
         }
     }
 
@@ -1421,6 +1436,37 @@ impl<'a> Emitter<'a> {
     }
 
     fn layout(&mut self, param_tys: &[WT]) -> Result<(), String> {
+        self.reachable = self.func.reachable_blocks();
+        let mut used = vec![false; self.func.values.len()];
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            if !self.reachable[bidx.index()] {
+                continue;
+            }
+            for &inst in &block.insts {
+                self.func.insts[inst].kind.for_each_operand(&mut |v| used[v.index()] = true);
+            }
+            if let Some(term) = &block.term {
+                term.for_each_operand(&mut |v| used[v.index()] = true);
+            }
+        }
+        // Residency, not just reachability: passes orphan
+        // instructions (unlinked from their blocks) whose values
+        // must not get locals either.
+        let mut resident = vec![false; self.func.insts.len()];
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            if self.reachable[bidx.index()] {
+                for &inst in &block.insts {
+                    resident[inst.index()] = true;
+                }
+            }
+        }
+        let defined_in_reachable = |em: &Self, id: Value| -> bool {
+            match &em.func.values[id].def {
+                Def::Inst(inst) => resident[inst.index()],
+                Def::Param(block, _) => em.reachable[block.index()],
+                Def::Const(_) => false,
+            }
+        };
         // Entry params are the wasm params, positionally.
         for wt in param_tys {
             self.alloc_local(*wt);
@@ -1430,8 +1476,11 @@ impl<'a> Emitter<'a> {
             let ty = self.ty_of(*param);
             if ty.is_aggregate() || matches!(ty, Ty::Vector { .. }) {
                 // The wasm parameter is a pointer (see wasm_sig);
-                // the prologue copies it into this value's slot.
-                self.entry_agg_params.push((*param, i as u32));
+                // the prologue copies it into this value's slot
+                // (only when the value is actually used).
+                if used[param.index()] {
+                    self.entry_agg_params.push((*param, i as u32));
+                }
                 self.local_of[param.index()] = Some(i as u32);
                 continue;
             }
@@ -1441,8 +1490,9 @@ impl<'a> Emitter<'a> {
             }
             self.local_of[param.index()] = Some(i as u32);
         }
-        // Every other scalar value gets a local; aggregates get a
-        // frame slot.
+        // Scalar values defined in reachable blocks get a local —
+        // except constants, which `push_val` materializes inline.
+        // Aggregates get a frame slot below.
         for (id, data) in self.func.values.iter_enumerated() {
             if self.local_of[id.index()].is_some() {
                 continue;
@@ -1451,29 +1501,31 @@ impl<'a> Emitter<'a> {
             if ty.is_aggregate() || matches!(ty, Ty::Vector { .. }) {
                 continue; // slotted below
             }
+            if matches!(data.def, Def::Const(_)) {
+                if used[id.index()]
+                    && let Err(e) = wasm_ty(ty)
+                {
+                    return Err(self.error(e));
+                }
+                continue;
+            }
+            if !defined_in_reachable(self, id) {
+                continue;
+            }
             match wasm_ty(ty) {
                 Ok(Some(wt)) => {
                     let local = self.alloc_local(wt);
                     self.local_of[id.index()] = Some(local);
                 }
                 Ok(None) => return Err(self.error(format!("value {id:?} has void type"))),
-                Err(e) => {
-                    // Constants of unsupported types (say F128) that
-                    // nothing uses still get rejected at the use
-                    // site; a local-less value is fine here. But a
-                    // used one will fail when pushed, so only
-                    // tolerate genuinely unused values.
-                    if self.func.use_count(id) > 0 {
-                        return Err(self.error(e));
-                    }
-                }
+                Err(e) => return Err(self.error(e)),
             }
         }
         // Frame slots for aggregate values and allocas share one
         // bump region.
         let mut frame = 0u64;
         for (id, data) in self.func.values.iter_enumerated() {
-            if data.ty.is_aggregate() || matches!(data.ty, Ty::Vector { .. }) {
+            if (data.ty.is_aggregate() || matches!(data.ty, Ty::Vector { .. })) && (defined_in_reachable(self, id) || used[id.index()]) {
                 let size = data.ty.size_bytes();
                 let align = layout_align(&data.ty).clamp(1, 16);
                 frame = align_up(frame, align);
@@ -1482,6 +1534,9 @@ impl<'a> Emitter<'a> {
             }
         }
         for (id, inst) in self.func.insts.iter_enumerated() {
+            if !resident[id.index()] {
+                continue;
+            }
             if let InstKind::Alloca { pointee, count } = &inst.kind {
                 let size = pointee.size_bytes().checked_mul(*count).ok_or_else(|| self.error("alloca is too large"))?;
                 let align = layout_align(pointee).clamp(1, 16);
@@ -1491,12 +1546,34 @@ impl<'a> Emitter<'a> {
             }
         }
         // Edge-copy aggregate temp slots, one per param position,
-        // sized for the largest aggregate at that position.
-        let max_params = self.func.blocks.iter().map(|b| b.params.len()).max().unwrap_or(0);
+        // sized for the largest aggregate at that position. The
+        // entry block only needs temps when something branches
+        // back to it.
+        let targets_entry = self
+            .func
+            .blocks
+            .iter_enumerated()
+            .filter(|(bidx, _)| self.reachable[bidx.index()])
+            .any(|(_, block)| match &block.term {
+                Some(Terminator::Br { dest, .. }) => *dest == self.func.entry,
+                Some(Terminator::CondBr { then_block, else_block, .. }) => *then_block == self.func.entry || *else_block == self.func.entry,
+                _ => false,
+            });
+        let max_params = self
+            .func
+            .blocks
+            .iter_enumerated()
+            .filter(|(bidx, _)| self.reachable[bidx.index()] && (*bidx != self.func.entry || targets_entry))
+            .map(|(_, b)| b.params.len())
+            .max()
+            .unwrap_or(0);
         self.edge_scalar_temps = vec![std::collections::HashMap::new(); max_params];
         self.edge_agg_temps = vec![None; max_params];
         let mut agg_temp_size = vec![0u64; max_params];
-        for block in self.func.blocks.iter() {
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            if !self.reachable[bidx.index()] || (bidx == self.func.entry && !targets_entry) {
+                continue;
+            }
             for (i, param) in block.params.iter().enumerate() {
                 let ty = self.ty_of(*param);
                 if Self::is_agg_ty(&ty) {
@@ -1512,7 +1589,10 @@ impl<'a> Emitter<'a> {
             }
         }
         // Scalar edge temps per (position, wasm type).
-        for block in self.func.blocks.iter() {
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            if !self.reachable[bidx.index()] || (bidx == self.func.entry && !targets_entry) {
+                continue;
+            }
             for (i, param) in block.params.iter().enumerate() {
                 let ty = self.ty_of(*param);
                 if let Ok(Some(wt)) = wasm_ty(&ty)
@@ -1524,14 +1604,46 @@ impl<'a> Emitter<'a> {
             }
         }
         self.frame = align_up(frame, 16);
-        // Fixed locals. `state` and friends are allocated last so
-        // the value locals keep their natural indices.
-        self.state_local = self.alloc_local(WT::I32);
-        self.sp_local = self.alloc_local(WT::I32);
-        self.base_local = self.alloc_local(WT::I32);
-        self.cond_local = self.alloc_local(WT::I32);
-        self.tmp32 = (0..4).map(|_| self.alloc_local(WT::I32)).collect();
-        self.tmp64 = (0..8).map(|_| self.alloc_local(WT::I64)).collect();
+        // What needs the stack-pointer dance, scratch temps, or
+        // edge temps is decided by scan, so leaf functions pay
+        // for none of it.
+        let mut needs_tmp32 = false;
+        let mut needs_tmp64 = 0usize;
+        let mut needs_sp = self.frame > 0;
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            if !self.reachable[bidx.index()] {
+                continue;
+            }
+            for &inst in &block.insts {
+                match &self.func.insts[inst].kind {
+                    InstKind::DynamicAlloca { .. } | InstKind::Bswap(_) => needs_tmp32 = true,
+                    InstKind::Umulh(..) | InstKind::Smulh(..) => needs_tmp64 = 8,
+                    InstKind::GetFramePointer | InstKind::ReadRegister { .. } | InstKind::WriteRegister { .. } => needs_sp = true,
+                    // Aggregate-return calls park the result
+                    // pointer in tmp32[0] before copying it out.
+                    InstKind::Call { callee, .. } if Self::is_agg_ty(&self.module.funcs[*callee].sig.ret) => needs_tmp32 = true,
+                    InstKind::CallExtern { target, .. } if Self::is_agg_ty(&self.module.externs[*target].sig.ret) => needs_tmp32 = true,
+                    InstKind::CallIndirect { sig, .. } if Self::is_agg_ty(&sig.ret) => needs_tmp32 = true,
+                    _ => {}
+                }
+            }
+        }
+        if needs_tmp32 && needs_tmp64 == 0 {
+            // Bswap on an i64 value needs one i64 scratch (index 1).
+            let has_bswap = self.func.insts.iter().any(|i| matches!(i.kind, InstKind::Bswap(_)));
+            if has_bswap {
+                needs_tmp64 = 2;
+            }
+        }
+        self.sp_dance = needs_sp;
+        if self.sp_dance {
+            self.sp_local = self.alloc_local(WT::I32);
+            self.base_local = self.alloc_local(WT::I32);
+        }
+        if needs_tmp32 {
+            self.tmp32 = (0..4).map(|_| self.alloc_local(WT::I32)).collect();
+        }
+        self.tmp64 = (0..needs_tmp64).map(|_| self.alloc_local(WT::I64)).collect();
         Ok(())
     }
 
@@ -1627,14 +1739,43 @@ impl<'a> Emitter<'a> {
     // -- value pushing ------------------------------------------------------
 
     /// Push a scalar value (its own wasm type on the stack).
+    /// Constants materialize inline; other values come from
+    /// their locals.
     fn push_val(&mut self, value: Value) -> Result<WT, String> {
         let ty = self.ty_of(value);
         if Self::is_agg_ty(&ty) {
             return Err(self.error(format!("aggregate value %{:?} used where a scalar was expected", value.index())));
         }
+        if let Def::Const(c) = &self.func.values[value].def {
+            return self.push_const(c, &ty);
+        }
         let local = self.local_of[value.index()].ok_or_else(|| self.error(format!("value %{:?} has no local", value.index())))?;
         self.local_get(local);
         wasm_ty(&ty)?.ok_or_else(|| self.error("void value pushed"))
+    }
+
+    fn push_const(&mut self, constant: &Const, ty: &Ty) -> Result<WT, String> {
+        let wt = wasm_ty(ty)?.ok_or_else(|| self.error("void constant"))?;
+        match constant {
+            Const::Int { value, .. } => match wt {
+                WT::I32 => self.i32_const(*value as i32),
+                WT::I64 => self.i64_const(*value as i64),
+                _ => return Err(self.error("integer constant for a float type")),
+            },
+            Const::Float { kind, bits } => match kind {
+                FloatKind::F32 => self.f32_const(*bits as u32),
+                FloatKind::F64 => self.f64_const(*bits as u64),
+                other => return Err(self.error(format!("{other:?} constants are not supported"))),
+            },
+            Const::Null | Const::Undef | Const::Zero => match wt {
+                WT::I32 => self.i32_const(0),
+                WT::I64 => self.i64_const(0),
+                WT::F32 => self.f32_const(0),
+                WT::F64 => self.f64_const(0),
+            },
+            Const::Bytes(_) => return Err(self.error("byte-image constant used as a scalar")),
+        }
+        Ok(wt)
     }
 
     /// Push an aggregate value's frame address (`i32`).
@@ -1779,21 +1920,20 @@ impl<'a> Emitter<'a> {
 
     // -- whole function -----------------------------------------------------
 
-    fn emit_body(&mut self, ret_wt: Option<WT>, _n_params: usize) -> Result<(), String> {
-        self.ret_local = ret_wt.map(|wt| self.alloc_local(wt));
-
-        // Prologue: carve the frame out of the stack, initialize
-        // constants, set the initial dispatch state.
-        self.global_get_sp();
-        self.local_set(self.sp_local);
-        self.global_get_sp();
-        self.i32_const(-(self.frame as i64) as i32);
-        self.op(0x6A); // add
-        self.local_tee(self.base_local);
-        self.global_set_sp();
+    /// Carve the frame (when the function has one), initialize
+    /// aggregate constant slots, and copy aggregate parameters
+    /// in from the caller's pointers.
+    fn prologue(&mut self) -> Result<(), String> {
+        if self.sp_dance {
+            self.global_get_sp();
+            self.local_set(self.sp_local);
+            self.global_get_sp();
+            self.i32_const(-(self.frame as i64) as i32);
+            self.op(0x6A); // add
+            self.local_tee(self.base_local);
+            self.global_set_sp();
+        }
         self.emit_constant_inits()?;
-        // Aggregate parameters arrive as pointers to caller
-        // slots; copy each into its own frame slot.
         for &(value, local) in &self.entry_agg_params.clone() {
             let ty = self.ty_of(value);
             self.push_agg_addr(value)?;
@@ -1801,6 +1941,86 @@ impl<'a> Emitter<'a> {
             self.i32_const(ty.size_bytes() as i32);
             self.memory_copy();
         }
+        Ok(())
+    }
+
+    fn restore_sp(&mut self) {
+        if self.sp_dance {
+            self.local_get(self.sp_local);
+            self.global_set_sp();
+        }
+    }
+
+    /// The reachable blocks as a straight-line chain (entry
+    /// first, each step an unconditional branch, ending in a
+    /// return/unreachable), or `None` when the CFG needs the
+    /// dispatch loop. Covers the small leaf functions MIR
+    /// optimization produces everywhere.
+    fn linear_chain(&self) -> Option<Vec<Block>> {
+        let reachable_count = self.reachable.iter().filter(|r| **r).count();
+        let mut chain = Vec::new();
+        let mut seen = vec![false; self.func.blocks.len()];
+        let mut cur = self.func.entry;
+        loop {
+            if seen[cur.index()] {
+                return None;
+            }
+            seen[cur.index()] = true;
+            chain.push(cur);
+            match &self.func.blocks[cur].term {
+                Some(Terminator::Br { dest, .. }) if self.reachable[dest.index()] => cur = *dest,
+                Some(Terminator::Return { .. }) | Some(Terminator::Unreachable) => break,
+                _ => return None,
+            }
+        }
+        (chain.len() == reachable_count).then_some(chain)
+    }
+
+    fn emit_body(&mut self, ret_wt: Option<WT>, _n_params: usize) -> Result<(), String> {
+        if let Some(chain) = self.linear_chain() {
+            self.prologue()?;
+            for &block in &chain {
+                self.emit_block_insts(block)?;
+                match self.func.blocks[block].term.clone() {
+                    Some(Terminator::Br { dest, args }) => {
+                        self.emit_edge(&args, dest)?;
+                    }
+                    Some(Terminator::Return { val }) => {
+                        self.restore_sp();
+                        match val {
+                            Some(value) => {
+                                let ret_wt = ret_wt.ok_or_else(|| self.error("return value in a void function"))?;
+                                if Self::is_agg_ty(&self.ty_of(value)) {
+                                    self.push_agg_addr(value)?;
+                                } else {
+                                    self.push_val_as(value, ret_wt)?;
+                                }
+                            }
+                            None => {
+                                if let Some(wt) = ret_wt {
+                                    self.const_wt(wt, 0);
+                                }
+                            }
+                        }
+                        self.op(0x0F); // return
+                    }
+                    Some(Terminator::Unreachable) => {
+                        self.op(0x00); // unreachable
+                    }
+                    _ => unreachable!("linear_chain only ends on Br/Return/Unreachable"),
+                }
+            }
+            self.op(0x0B); // end function
+            return Ok(());
+        }
+
+        self.state_local = self.alloc_local(WT::I32);
+        self.cond_local = self.alloc_local(WT::I32);
+        self.ret_local = ret_wt.map(|wt| self.alloc_local(wt));
+
+        // Prologue: carve the frame out of the stack, initialize
+        // constants, set the initial dispatch state.
+        self.prologue()?;
         self.i32_const(self.func.entry.index() as i32);
         self.local_set(self.state_local);
 
@@ -1826,8 +2046,16 @@ impl<'a> Emitter<'a> {
         }
         self.leb((n + 1) as u64); // default: $exit
         // Bodies in reverse order, closing each block first.
+        // Unreachable blocks get a stub body (their state values
+        // are never dispatched to).
         for k in (0..n).rev() {
             self.op(0x0B); // end b_k
+            if !self.reachable[k] {
+                self.op(0x00); // unreachable
+                self.op(0x0C); // br $top (depth k here)
+                self.leb(k as u64);
+                continue;
+            }
             let block = Block::from_usize(k);
             self.emit_block_insts(block)?;
             self.emit_term_at(block, k as u32)?;
@@ -1840,8 +2068,7 @@ impl<'a> Emitter<'a> {
         self.op(0x0B); // end $exit
 
         // Epilogue: restore the stack pointer and return.
-        self.local_get(self.sp_local);
-        self.global_set_sp();
+        self.restore_sp();
         if let Some(local) = self.ret_local {
             self.local_get(local);
         }
@@ -1856,6 +2083,9 @@ impl<'a> Emitter<'a> {
             };
             let ty = data.ty.clone();
             if Self::is_agg_ty(&ty) {
+                if self.agg_off[id.index()].is_none() {
+                    continue; // unused constant: no slot was laid out
+                }
                 // Fill the aggregate's frame slot with the image.
                 match constant {
                     Const::Zero | Const::Undef | Const::Null => {
@@ -1884,36 +2114,6 @@ impl<'a> Emitter<'a> {
                 }
                 continue;
             }
-            let Some(local) = self.local_of[id.index()] else {
-                continue;
-            };
-            let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("void constant"))?;
-            match constant {
-                Const::Int { value, .. } => match wt {
-                    WT::I32 => self.i32_const(*value as i32),
-                    WT::I64 => self.i64_const(*value as i64),
-                    _ => return Err(self.error("integer constant for a float type")),
-                },
-                Const::Float { kind, bits } => match kind {
-                    FloatKind::F32 => self.f32_const(*bits as u32),
-                    FloatKind::F64 => self.f64_const(*bits as u64),
-                    other => return Err(self.error(format!("{other:?} constants are not supported"))),
-                },
-                Const::Null | Const::Undef => match wt {
-                    WT::I32 => self.i32_const(0),
-                    WT::I64 => self.i64_const(0),
-                    WT::F32 => self.f32_const(0),
-                    WT::F64 => self.f64_const(0),
-                },
-                Const::Zero => match wt {
-                    WT::I32 => self.i32_const(0),
-                    WT::I64 => self.i64_const(0),
-                    WT::F32 => self.f32_const(0),
-                    WT::F64 => self.f64_const(0),
-                },
-                Const::Bytes(_) => return Err(self.error("byte-image constant used as a scalar")),
-            }
-            self.local_set(local);
         }
         Ok(())
     }
@@ -2039,6 +2239,9 @@ impl<'a> Emitter<'a> {
         }
         // Phase 1: arguments → temps.
         for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
+            if i >= self.edge_scalar_temps.len() {
+                return Err(self.error(format!("branch to block {} has an unsupported parameter count", dest.index())));
+            }
             let pty = self.ty_of(*param);
             if Self::is_agg_ty(&pty) {
                 let temp_off = self.edge_agg_temps[i].ok_or_else(|| self.error("missing edge temp slot"))?;
