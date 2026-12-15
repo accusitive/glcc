@@ -3078,6 +3078,36 @@ impl<'a> Emitter<'a> {
         gc_heap_enc(heap, &self.ctx.gc_types)
     }
 
+    /// Whether GC heap type `got` is a subtype of `want` (spec
+    /// hierarchy: any ⊇ eq ⊇ {i31, array, struct, none}; func and
+    /// extern are separate hierarchies). Concrete indices resolve
+    /// through this module's type entries (struct vs array kind).
+    fn gc_heap_subtype(&self, got: &GcHeapEnc, want: &GcHeapEnc) -> bool {
+        if got == want {
+            return true;
+        }
+        let is_concrete = |e: &GcHeapEnc, want_struct: bool| match e {
+            GcHeapEnc::Type(idx) => match self.ctx.types.get(*idx as usize) {
+                Some(TypeEntry::GcStruct(_)) => want_struct,
+                Some(TypeEntry::GcArray(_)) => !want_struct,
+                _ => false,
+            },
+            _ => false,
+        };
+        match want {
+            GcHeapEnc::Abstract(-18) => {
+                matches!(got, GcHeapEnc::Abstract(c) if [-18, -19, -20, -21, -22, -23].contains(c)) || matches!(got, GcHeapEnc::Type(_))
+            }
+            GcHeapEnc::Abstract(-19) => match got {
+                GcHeapEnc::Abstract(c) => [-19, -20, -21, -22, -23].contains(c),
+                GcHeapEnc::Type(_) => true,
+            },
+            GcHeapEnc::Abstract(-21) => matches!(got, GcHeapEnc::Abstract(-21 | -23)) || is_concrete(got, false),
+            GcHeapEnc::Abstract(-22) => matches!(got, GcHeapEnc::Abstract(-22 | -23)) || is_concrete(got, true),
+            _ => false,
+        }
+    }
+
     fn ty_of(&self, value: Value) -> Ty {
         self.func.values[value].ty.clone()
     }
@@ -3283,6 +3313,14 @@ impl<'a> Emitter<'a> {
     fn convert_stack(&mut self, got: WT, want: WT) -> Result<(), String> {
         if got == want {
             return Ok(());
+        }
+        // GC references are representation-identical across heap
+        // types: widening conversions (non-null to nullable, a
+        // concrete type to an abstract supertype) are free.
+        if let (WT::GcRef { heap: g, .. }, WT::GcRef { heap: w, .. }) = (got, want) {
+            if self.gc_heap_subtype(&g, &w) {
+                return Ok(());
+            }
         }
         match (got, want) {
             (WT::I32, WT::I64) => self.op(0xAD), // i64.extend_i32_u
@@ -7197,8 +7235,119 @@ mod tests {
         assert!(errors.is_empty(), "verifier: {errors:?}");
         let emitted = emit(&module);
         assert!(emitted.object.windows(2).any(|w| w == [0xFB, 0x00]), "struct.new opcode present");
+
         if let Ok(path) = std::env::var("GLCC_GC_TEST_WASM") {
             std::fs::write(path, &emitted.object).expect("write gc test module");
+        }
+    }
+
+    /// Dynamic-linking demo modules (env-gated file dump for manual
+    /// Node verification): a runtime module defining shared memory
+    /// and a GC struct factory, plus an app module importing that
+    /// memory/globals and the runtime's functions — the shape of a
+    /// per-class gradually compiled and linked program. Expected
+    /// app.main() = 10 (point.x) + 1 (first id) + 2*1000 = 2011,
+    /// after which rt_next_id() returns 3.
+    #[test]
+    fn gc_link_demo_modules() {
+        use glcc_mir::ty::WasmGcHeapTy;
+        use glcc_mir::InstData;
+        let point_ty = Ty::WasmGcStruct { fields: vec![Ty::int(32), Ty::int(32)] };
+        let point_ref = Ty::WasmGcRef { heap: WasmGcHeapTy::StructOf(Box::new(point_ty.clone())), nullable: true };
+        let point_ref_nn = Ty::WasmGcRef { heap: WasmGcHeapTy::StructOf(Box::new(point_ty.clone())), nullable: false };
+
+        // Runtime module: id counter + GC point factory/accessor.
+        let mut rt = ModuleBuilder::new();
+        let next_id = rt.module.push_global("next_id", Ty::int(32), Some(Const::Int { bits: 32, value: 0 }));
+        let (next_fn, next_entry) = rt.declare("rt_next_id", Signature::new(vec![], Ty::int(32)));
+        {
+            let func = rt.func_mut(next_fn);
+            let mut fb = FunctionBuilder::new(func, next_entry);
+            let addr = fb.global_addr(next_id, Ty::int(32));
+            let v = fb.load(addr, Ty::int(32));
+            let one = fb.iconst(32, 1);
+            let nv = fb.add(Ty::int(32), v, one);
+            fb.store(addr, nv);
+            fb.ret(Some(nv));
+        }
+        let (new_fn, new_entry) = rt.declare("rt_new_point", Signature::new(vec![Ty::int(32)], point_ref_nn.clone()));
+        {
+            let func = rt.func_mut(new_fn);
+            let x = func.values.push(ValueData { ty: Ty::int(32), def: Def::Param(new_entry, 0) });
+            func.blocks[new_entry].params.push(x);
+            let mut fb = FunctionBuilder::new(func, new_entry);
+            let zero = fb.iconst(32, 0);
+            let obj = {
+                let kind = InstKind::WasmGcStructNew { ty: point_ty.clone(), args: vec![x, zero].into() };
+                let v = fb.func.values.push(ValueData { ty: point_ref_nn.clone(), def: Def::Inst(Inst::from_usize(fb.func.insts.len())) });
+                let inst = fb.func.insts.push(InstData { block: new_entry, kind, result: Some(v), loc: None });
+                fb.func.values[v].def = Def::Inst(inst);
+                fb.func.blocks[new_entry].insts.push(inst);
+                v
+            };
+            fb.ret(Some(obj));
+        }
+        let (get_fn, get_entry) = rt.declare("rt_point_x", Signature::new(vec![point_ref.clone()], Ty::int(32)));
+        {
+            let func = rt.func_mut(get_fn);
+            let p = func.values.push(ValueData { ty: point_ref.clone(), def: Def::Param(get_entry, 0) });
+            func.blocks[get_entry].params.push(p);
+            let mut fb = FunctionBuilder::new(func, get_entry);
+            let x = {
+                let kind = InstKind::WasmGcStructGet { obj: p, field: 0 };
+                let v = fb.func.values.push(ValueData { ty: Ty::int(32), def: Def::Inst(Inst::from_usize(fb.func.insts.len())) });
+                let inst = fb.func.insts.push(InstData { block: get_entry, kind, result: Some(v), loc: None });
+                fb.func.values[v].def = Def::Inst(inst);
+                fb.func.blocks[get_entry].insts.push(inst);
+                v
+            };
+            fb.ret(Some(x));
+        }
+        let rt_module = rt.finish();
+
+        // App module: imports runtime memory/globals/functions.
+        let mut app = ModuleBuilder::new();
+        let ext_next = app.module.push_extern("rt_next_id", Signature::new(vec![], Ty::int(32)));
+        let ext_new = app.module.push_extern("rt_new_point", Signature::new(vec![Ty::int(32)], point_ref_nn.clone()));
+        let ext_get = app.module.push_extern("rt_point_x", Signature::new(vec![point_ref.clone()], Ty::int(32)));
+        let (main, entry) = app.declare("main", Signature::new(vec![], Ty::int(32)));
+        {
+            let func = app.func_mut(main);
+            let mut fb = FunctionBuilder::new(func, entry);
+            let mut call_ext = |fb: &mut FunctionBuilder<'_>, target: glcc_mir::Extern, args: Vec<Value>, ty: Ty| -> Value {
+                let v = fb.func.values.push(ValueData { ty, def: Def::Inst(Inst::from_usize(fb.func.insts.len())) });
+                let inst = fb.func.insts.push(InstData { block: entry, kind: InstKind::CallExtern { target, args: args.into_iter().collect() }, result: Some(v), loc: None });
+                fb.func.values[v].def = Def::Inst(inst);
+                fb.func.blocks[entry].insts.push(inst);
+                v
+            };
+            let id1 = call_ext(&mut fb, ext_next, vec![], Ty::int(32));
+            let ten = fb.iconst(32, 10);
+            let x10 = fb.mul(Ty::int(32), id1, ten);
+            let pt = call_ext(&mut fb, ext_new, vec![x10], point_ref_nn.clone());
+            let x = call_ext(&mut fb, ext_get, vec![pt], Ty::int(32));
+            let id2 = call_ext(&mut fb, ext_next, vec![], Ty::int(32));
+            let k1000 = fb.iconst(32, 1000);
+            let id2k = fb.mul(Ty::int(32), id2, k1000);
+            let s1 = fb.add(Ty::int(32), x, id1);
+            let s2 = fb.add(Ty::int(32), s1, id2k);
+            fb.ret(Some(s2));
+        }
+        let app_module = app.finish();
+        for modu in [&rt_module, &app_module] {
+            let errors = glcc_mir::verify::verify_module(modu);
+            assert!(errors.is_empty(), "verifier: {errors:?}");
+        }
+        let rt_emitted = emit(&rt_module);
+        let mut app_options = EmitOptions::new(Target::WASM32);
+        app_options.wasm_import_memory = true;
+        app_options.wasm_import_globals = true;
+        app_options.wasm_data_base = 1 << 22;
+        let app_emitted = WasmBackend.emit(&app_module, &app_options).expect("app emit");
+        assert!(rt_emitted.object.windows(2).any(|w| w == [0xFB, 0x00]), "rt struct.new present");
+        if let Ok(dir) = std::env::var("GLCC_GC_DEMO_DIR") {
+            std::fs::write(format!("{dir}/rt.wasm"), &rt_emitted.object).expect("write rt.wasm");
+            std::fs::write(format!("{dir}/app.wasm"), &app_emitted.object).expect("write app.wasm");
         }
     }
 
