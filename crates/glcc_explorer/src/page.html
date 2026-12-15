@@ -217,7 +217,8 @@ async function runWasm(bytes, fnName, argText) {
   for (const imp of WebAssembly.Module.imports(mod)) {
     (imports[imp.module] ??= {})[imp.name] = () => 0;
   }
-  const { instance } = await WebAssembly.instantiate(mod, imports);
+  const inst = await WebAssembly.instantiate(mod, imports);
+  const instance = inst.instance ?? inst;
   const fn = instance.exports[fnName];
   if (typeof fn !== 'function') throw new Error('no exported function ' + fnName);
   const raw = !argText || !argText.trim()

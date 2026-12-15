@@ -11,7 +11,8 @@ const imports = {};
 for (const imp of WebAssembly.Module.imports(mod)) {
   (imports[imp.module] ??= {})[imp.name] = () => 0;
 }
-const { instance } = await WebAssembly.instantiate(mod, imports);
+const inst = await WebAssembly.instantiate(mod, imports);
+const instance = inst.instance ?? inst;
 const ex = instance.exports;
 console.log(`fib(10)      = ${ex.fib(10)}`);
 console.log(`avg3(3, 6, 9) = ${ex.avg3(3, 6, 9)}`);
