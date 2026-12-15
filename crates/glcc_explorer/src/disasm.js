@@ -878,6 +878,23 @@
           if (!name) fail('unsupported 0xfc opcode ' + sub + ' in wasm module');
           return { text: name };
         }
+        case 0xfe: {
+          const sub = r.num();
+          if (sub === 3) {
+            r.byte();
+            return { text: 'atomic.fence' };
+          }
+          const groups = [
+            [0x10, 'load'], [0x17, 'store'], [0x1e, 'add'], [0x25, 'sub'], [0x2c, 'and'],
+            [0x33, 'or'], [0x3a, 'xor'], [0x41, 'xchg'], [0x48, 'cmpxchg'],
+          ];
+          const g = groups.find(([base]) => sub >= base && sub < base + 7);
+          if (!g) fail('unsupported 0xfe opcode ' + sub + ' in wasm module');
+          const variants = ['i32', 'i64', 'i32_8u', 'i32_16u', 'i64_8u', 'i64_16u', 'i64_32u'];
+          const align = r.num();
+          const offset = r.num();
+          return { text: `${variants[sub - g[0]]}.atomic.${g[1]} align=${2 ** align} offset=${offset}` };
+        }
         default: {
           const mem = WASM_MEM_OPS[op];
           if (mem) return { text: mem[0] + memarg(mem[1]) };

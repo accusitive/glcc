@@ -101,7 +101,7 @@
 //! explicit sections, and `sret` signatures.
 
 use glcc_frontend::target::Arch;
-use glcc_mir::{Block, Const, DataReloc, Def, FcmpPred, FloatKind, Func, Function, GepIndex, IcmpPred, Inst, InstKind, Module, Signature, Terminator, Ty, Value};
+use glcc_mir::{AtomicRmwOp, Block, Const, DataReloc, Def, FcmpPred, FloatKind, Func, Function, GepIndex, IcmpPred, Inst, InstKind, Module, Signature, Terminator, Ty, Value};
 
 use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target};
 
@@ -166,7 +166,6 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
     let mut init_list: Vec<Func> = module.init_funcs.clone();
     init_list.extend(hook_ctors);
 
-    let layout = layout_globals(module)?;
     let referenced = referenced_imports(module);
     let addr_refs = extern_addr_refs(module);
     let defined_names: std::collections::HashSet<&str> = module.funcs.iter().map(|f| f.name.as_str()).collect();
@@ -196,7 +195,7 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
     }
     // calloc's body calls malloc; synthesize it when calloc is
     // referenced but malloc itself is not.
-    if helpers.iter().any(|h| h.kind == HelperKind::Calloc) && !helpers.iter().any(|h| h.kind == HelperKind::Malloc) {
+    if helpers.iter().any(|h| matches!(h.kind, HelperKind::Calloc | HelperKind::Realloc)) && !helpers.iter().any(|h| h.kind == HelperKind::Malloc) {
         helpers.insert(
             0,
             HelperEntry {
@@ -217,7 +216,12 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
             !(inlineable(&ext.name) && !addr_refs.contains(ei))
         })
         .collect();
-    let needs_heap = helpers.iter().any(|h| matches!(h.kind, HelperKind::Malloc | HelperKind::Calloc));
+    let needs_heap = helpers.iter().any(|h| matches!(h.kind, HelperKind::Malloc | HelperKind::Calloc | HelperKind::Realloc));
+    // Global layout (and its relocation patches) needs the final
+    // import order: table indices count only imported functions,
+    // not inlineable/helper-backed names.
+    let plans: Vec<DispatchPlan> = module.funcs.iter().map(|f| dispatch_plan(f, &f.reachable_blocks())).collect();
+    let layout = layout_globals(module, &imports, &helpers, &plans)?;
     let mut types: Vec<(Vec<WT>, Vec<WT>)> = Vec::new();
     let type_index = |params: Vec<WT>, results: Vec<WT>, types: &mut Vec<(Vec<WT>, Vec<WT>)>| -> u32 {
         if let Some(pos) = types.iter().position(|(p, r)| *p == params && *r == results) {
@@ -301,10 +305,11 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
         helper_sigs: &helper_sigs,
         n_imports,
         types: &types,
+        plans: &plans,
     };
     let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(n_defined as usize + 1);
-    for func in module.funcs.iter() {
-        bodies.push(emit_function(module, func, &ctx)?);
+    for (func_idx, func) in module.funcs.iter_enumerated() {
+        bodies.push(emit_function(module, func, &ctx, func_idx.index())?);
     }
     for helper in &helpers {
         bodies.push(helper_body(helper.kind, malloc_func_idx));
@@ -463,6 +468,76 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
 }
 
 /// Per-module facts function emission needs.
+/// Per-function dispatch plan: chain leaders in arena order,
+/// their dispatch positions, and fallthrough chains.
+struct DispatchPlan {
+    order: Vec<Block>,
+    pos_of: Vec<u32>,
+    chains: std::collections::HashMap<Block, Vec<Block>>,
+    pred_count: Vec<u32>,
+}
+
+fn dispatch_plan(func: &Function, reachable: &[bool]) -> DispatchPlan {
+    let mut pred_count = vec![0u32; func.blocks.len()];
+    for (bidx, block) in func.blocks.iter_enumerated() {
+        if !reachable[bidx.index()] {
+            continue;
+        }
+        match &block.term {
+            Some(Terminator::Br { dest, .. }) => pred_count[dest.index()] += 1,
+            Some(Terminator::CondBr { then_block, else_block, .. }) => {
+                pred_count[then_block.index()] += 1;
+                pred_count[else_block.index()] += 1;
+            }
+            Some(Terminator::Switch { cases, default, .. }) => {
+                for (_, dest) in cases {
+                    pred_count[dest.index()] += 1;
+                }
+                pred_count[default.index()] += 1;
+            }
+            _ => {}
+        }
+    }
+    let mut merged_away = vec![false; func.blocks.len()];
+    let mut chains: std::collections::HashMap<Block, Vec<Block>> = std::collections::HashMap::new();
+    for (bidx, _) in func.blocks.iter_enumerated() {
+        if !reachable[bidx.index()] || merged_away[bidx.index()] {
+            continue;
+        }
+        let mut chain = vec![bidx];
+        let mut seen = std::collections::HashSet::from([bidx]);
+        loop {
+            let last = *chain.last().unwrap();
+            let Some(Terminator::Br { dest, .. }) = &func.blocks[last].term else {
+                break;
+            };
+            let dest = *dest;
+            if dest == func.entry || !reachable[dest.index()] || pred_count[dest.index()] != 1 || !seen.insert(dest) {
+                break;
+            }
+            merged_away[dest.index()] = true;
+            chain.push(dest);
+        }
+        chains.insert(bidx, chain);
+    }
+    let order: Vec<Block> = func
+        .blocks
+        .iter_enumerated()
+        .filter(|(bidx, _)| reachable[bidx.index()] && !merged_away[bidx.index()])
+        .map(|(bidx, _)| bidx)
+        .collect();
+    let mut pos_of = vec![u32::MAX; func.blocks.len()];
+    for (pos, &block) in order.iter().enumerate() {
+        pos_of[block.index()] = pos as u32;
+    }
+    DispatchPlan {
+        order,
+        pos_of,
+        chains,
+        pred_count,
+    }
+}
+
 struct ModuleCtx<'a> {
     layout: &'a GlobalLayout,
     /// Extern index → func index for referenced imports (helper
@@ -474,6 +549,7 @@ struct ModuleCtx<'a> {
     helper_sigs: &'a [Option<(Vec<WT>, Vec<WT>)>],
     n_imports: u32,
     types: &'a [(Vec<WT>, Vec<WT>)],
+    plans: &'a [DispatchPlan],
 }
 
 impl ModuleCtx<'_> {
@@ -524,9 +600,29 @@ struct GlobalLayout {
     offsets: Vec<u64>,
     stack_top: u64,
     segments: Vec<(u64, Vec<u8>)>,
+    /// Dense-switch state tables: (func index, block index) ->
+    /// (data offset, masked lo, range, default dispatch pos).
+    switch_tables: std::collections::HashMap<(usize, usize), (u64, u64, u64, u32)>,
 }
 
-fn layout_globals(module: &Module) -> Result<GlobalLayout, String> {
+fn layout_globals(module: &Module, import_order: &[usize], helpers: &[HelperEntry], plans: &[DispatchPlan]) -> Result<GlobalLayout, String> {
+    // External globals nobody references (e.g. libc `stdin`
+    // declarations pulled in by headers) need no import at all.
+    let mut referenced_globals = vec![false; module.globals.len()];
+    for func in module.funcs.iter() {
+        for inst in func.insts.iter() {
+            if let InstKind::GlobalAddr { global } = &inst.kind {
+                referenced_globals[global.index()] = true;
+            }
+        }
+    }
+    for global in module.globals.iter() {
+        for (_, reloc) in global.relocs.iter().chain(global.relocs32.iter()) {
+            if let DataReloc::Global { target, .. } = reloc {
+                referenced_globals[target.index()] = true;
+            }
+        }
+    }
     let mut offsets = vec![0u64; module.globals.len()];
     let mut cursor = DATA_BASE;
     let mut images: Vec<Vec<u8>> = Vec::with_capacity(module.globals.len());
@@ -538,10 +634,17 @@ fn layout_globals(module: &Module) -> Result<GlobalLayout, String> {
             images.push(Vec::new());
             continue;
         }
-        if global.external {
-            return Err(global_error(&global.name, "imported globals are not supported (a wasm module has one memory)"));
+        if global.external && !referenced_globals[i.index()] {
+            offsets[i.index()] = 0;
+            images.push(Vec::new());
+            continue;
         }
-        if global.tls {
+        // A referenced external global gets shadow storage in
+        // linear memory (zero-initialized): self-consistent for
+        // in-module reads/writes (errno-style state), though the
+        // host never observes the writes. Unreferenced externals
+        // above are dropped entirely.
+        if global.tls && !global.external {
             return Err(global_error(&global.name, "thread-local storage is not supported"));
         }
         if global.weak {
@@ -571,12 +674,8 @@ fn layout_globals(module: &Module) -> Result<GlobalLayout, String> {
                     let off = *offsets.get(target.index()).ok_or_else(|| global_error(&global.name, "relocation to an unknown global"))?;
                     (off as i64).checked_add(*addend).ok_or_else(|| global_error(&global.name, "relocation overflow"))?
                 }
-                DataReloc::Func { target } => table_index_of(module, *target),
-                DataReloc::FuncExtern { target } => {
-                    // Imported functions occupy the first table slots,
-                    // in the order `referenced_imports` collects them.
-                    extern_table_index(module, *target)
-                }
+                DataReloc::Func { target } => table_index_of(*target, import_order.len()),
+                DataReloc::FuncExtern { target } => extern_table_index(module, *target, import_order, helpers),
                 DataReloc::Deferred { .. } => return Err(global_error(&global.name, "unresolved deferred relocation")),
             };
             // Pointer-width and 32-bit relocs both patch a 4-byte
@@ -586,6 +685,59 @@ fn layout_globals(module: &Module) -> Result<GlobalLayout, String> {
                 return Err(global_error(&global.name, "relocation outside the object"));
             }
             images[i.index()][at..at + 4].copy_from_slice(&(addr as i32).to_le_bytes());
+        }
+    }
+    // Dense switch tables: for switches whose case values span
+    // a small range, a data-segment table indexed by
+    // (scrutinee - min) yields the dispatch position in O(1).
+    let mut switch_tables: std::collections::HashMap<(usize, usize), (u64, u64, u64, u32)> = std::collections::HashMap::new();
+    for (fi, func) in module.funcs.iter_enumerated() {
+        let plan = &plans[fi.index()];
+        for (bidx, block) in func.blocks.iter_enumerated() {
+            let Some(Terminator::Switch { scrutinee, cases, default }) = &block.term else {
+                continue;
+            };
+            let sty = &func.values[*scrutinee].ty;
+            let Ok(Some(_wt)) = wasm_ty(sty) else { continue };
+            let bits = int_bits(sty).unwrap_or(32);
+            let mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+            let masked = |v: i128| (v as u128) & mask;
+            let Some(lo) = cases.iter().map(|(v, _)| masked(*v)).min() else {
+                continue;
+            };
+            let hi = cases.iter().map(|(v, _)| masked(*v)).max().unwrap();
+            let range = hi - lo + 1;
+            if range > 4096 || range > (cases.len() as u128) * 4 + 16 {
+                continue;
+            }
+            let default_pos = plan.pos_of[default.index()];
+            if default_pos == u32::MAX {
+                continue;
+            }
+            let table_len = (range as usize).next_power_of_two().max(1);
+            let mut table = vec![default_pos; table_len];
+            let mut bad = false;
+            for (v, dest) in cases {
+                let pos = plan.pos_of[dest.index()];
+                if pos == u32::MAX {
+                    bad = true;
+                    break;
+                }
+                table[(masked(*v) - lo) as usize] = pos;
+            }
+            if bad {
+                continue;
+            }
+            cursor = align_up(cursor, 4);
+            let offset = cursor;
+            let mut image = Vec::with_capacity(table.len() * 4);
+            for pos in &table {
+                image.extend_from_slice(&pos.to_le_bytes());
+            }
+            cursor += image.len() as u64;
+            switch_tables.insert((fi.index(), bidx.index()), (offset, lo as u64, table_len as u64, default_pos));
+            images.push(image);
+            offsets.push(offset);
         }
     }
     let data_end = align_up(cursor, 16);
@@ -599,19 +751,28 @@ fn layout_globals(module: &Module) -> Result<GlobalLayout, String> {
             segments.push((offsets[i], image.clone()));
         }
     }
-    Ok(GlobalLayout { offsets, stack_top, segments })
+    Ok(GlobalLayout {
+        offsets,
+        stack_top,
+        segments,
+        switch_tables,
+    })
 }
 
-/// Table index of a defined function: referenced imports come
-/// first (in extern order), then definitions.
-fn table_index_of(module: &Module, func: Func) -> i64 {
-    let imports = referenced_imports(module).len() as i64;
-    imports + func.index() as i64
+/// Table index of a defined function: imported functions come
+/// first (in final import order), then definitions, then helpers.
+fn table_index_of(func: Func, n_imports: usize) -> i64 {
+    n_imports as i64 + func.index() as i64
 }
 
-fn extern_table_index(module: &Module, target: glcc_mir::Extern) -> i64 {
-    let refs = referenced_imports(module);
-    refs.iter().position(|i| *i == target.index()).map(|i| i as i64).unwrap_or(-1)
+fn extern_table_index(module: &Module, target: glcc_mir::Extern, import_order: &[usize], helpers: &[HelperEntry]) -> i64 {
+    if let Some(pos) = import_order.iter().position(|i| *i == target.index()) {
+        return pos as i64;
+    }
+    if let Some(pos) = helpers.iter().position(|h| h.extern_idx == Some(target.index())) {
+        return import_order.len() as i64 + module.funcs.len() as i64 + pos as i64;
+    }
+    -1
 }
 
 /// The extern indices the module actually references (calls,
@@ -673,6 +834,7 @@ fn extern_addr_refs(module: &Module) -> std::collections::HashSet<usize> {
 enum HelperKind {
     Malloc,
     Calloc,
+    Realloc,
     Strlen,
     Strcmp,
     Strncmp,
@@ -687,6 +849,7 @@ impl HelperKind {
         Some(match name {
             "malloc" => HelperKind::Malloc,
             "calloc" => HelperKind::Calloc,
+            "realloc" => HelperKind::Realloc,
             "strlen" => HelperKind::Strlen,
             "strcmp" => HelperKind::Strcmp,
             "strncmp" => HelperKind::Strncmp,
@@ -704,7 +867,7 @@ impl HelperKind {
     fn canonical(self) -> (Vec<WT>, Vec<WT>) {
         match self {
             HelperKind::Malloc | HelperKind::Strlen => (vec![WT::I32], vec![WT::I32]),
-            HelperKind::Calloc | HelperKind::Strcmp | HelperKind::Strcpy | HelperKind::Strcat => (vec![WT::I32, WT::I32], vec![WT::I32]),
+            HelperKind::Calloc | HelperKind::Realloc | HelperKind::Strcmp | HelperKind::Strcpy | HelperKind::Strcat => (vec![WT::I32, WT::I32], vec![WT::I32]),
             HelperKind::Strncmp | HelperKind::Memcmp | HelperKind::Memchr => (vec![WT::I32, WT::I32, WT::I32], vec![WT::I32]),
         }
     }
@@ -1003,9 +1166,13 @@ fn helper_body(kind: HelperKind, malloc_idx: Option<u32>) -> Vec<u8> {
             b.get(4);
         }
         HelperKind::Malloc => {
-            // (n) -> ptr; locals: 1=aligned, 2=ptr. Global 1 = heap cursor.
+            // (n) -> ptr; locals: 1=aligned, 2=block. Global 1 =
+            // heap cursor. An 8-byte header before the returned
+            // pointer stores the requested size (for realloc).
             b.locals_i32(2);
             b.get(0);
+            b.i32c(8);
+            b.op(0x6A);
             b.i32c(15);
             b.op(0x6A);
             b.i32c(-16);
@@ -1054,7 +1221,63 @@ fn helper_body(kind: HelperKind, malloc_idx: Option<u32>) -> Vec<u8> {
             b.get(1);
             b.op(0x24); // global.set heap
             b.leb(1);
+            // header: store requested size at block, return block+8
             b.get(2);
+            b.get(0);
+            b.op(0x36); // i32.store
+            b.op(0x00);
+            b.leb(0);
+            b.get(2);
+            b.i32c(8);
+            b.op(0x6A);
+        }
+        HelperKind::Realloc => {
+            // (ptr, n) -> ptr|0; locals: 2=old_size, 3=newptr, 4=copy
+            b.locals_i32(3);
+            b.get(0);
+            b.op(0x45); // eqz
+            b.if_();
+            b.get(1);
+            b.op(0x10); // call malloc
+            b.leb(malloc_idx.expect("realloc helper implies a malloc helper") as u64);
+            b.ret();
+            b.end();
+            // old_size = load32(ptr - 8)
+            b.get(0);
+            b.i32c(-8);
+            b.op(0x6A);
+            b.op(0x28); // i32.load
+            b.op(0x00);
+            b.leb(0);
+            b.set(2);
+            // newptr = malloc(n); if 0 return 0
+            b.get(1);
+            b.op(0x10);
+            b.leb(malloc_idx.expect("realloc helper implies a malloc helper") as u64);
+            b.set(3);
+            b.get(3);
+            b.op(0x45);
+            b.if_();
+            b.i32c(0);
+            b.ret();
+            b.end();
+            // copy = min(old_size, n)
+            b.get(2);
+            b.get(1);
+            b.get(2);
+            b.get(1);
+            b.op(0x4D); // i32.le_u
+            b.op(0x1B); // select
+            b.set(4);
+            // memory.copy(newptr, ptr, copy)
+            b.get(3);
+            b.get(0);
+            b.get(4);
+            b.op(0xFC);
+            b.op(0x0A);
+            b.op(0x00);
+            b.op(0x00);
+            b.get(3);
         }
         HelperKind::Calloc => {
             // (n, m) -> ptr; locals: 2=total, 3=ptr
@@ -1216,12 +1439,33 @@ fn align_up(value: u64, align: u64) -> u64 {
     value.div_ceil(align) * align
 }
 
+/// Byte size and alignment of one variadic argument in the
+/// overflow buffer. Aggregates travel as pointers.
+fn va_arg_size_align(ty: &Ty) -> (u64, u64) {
+    if ty.is_aggregate() || matches!(ty, Ty::Vector { .. } | Ty::Ptr { .. }) {
+        return (4, 4);
+    }
+    let size = ty.size_bytes().max(1);
+    (size, size.next_power_of_two().min(8))
+}
+
+/// Offsets of variadic arguments packed into the overflow
+/// buffer, plus the total size.
+fn va_pack(tys: &[Ty]) -> (Vec<u64>, u64) {
+    let mut offs = Vec::with_capacity(tys.len());
+    let mut off = 0u64;
+    for ty in tys {
+        let (size, align) = va_arg_size_align(ty);
+        off = align_up(off, align);
+        offs.push(off);
+        off += size;
+    }
+    (offs, off)
+}
+
 /// Map a MIR signature to wasm parameter/result types, rejecting
 /// variadics, aggregates, and `sret`.
 fn wasm_sig(sig: &Signature, ctx: &str) -> Result<(Vec<WT>, Vec<WT>), String> {
-    if sig.variadic {
-        return Err(format!("{ctx}: variadic signatures are not supported"));
-    }
     if sig.sret {
         return Err(format!("{ctx}: struct-return (sret) signatures are not supported"));
     }
@@ -1239,6 +1483,12 @@ fn wasm_sig(sig: &Signature, ctx: &str) -> Result<(Vec<WT>, Vec<WT>), String> {
             Ok(None) => return Err(format!("{ctx}: parameter {i} has no WebAssembly type")),
             Err(e) => return Err(format!("{ctx}: parameter {i}: {e}")),
         }
+    }
+    // Variadic calls pass one extra trailing parameter: a
+    // pointer to the caller's packed overflow buffer (see
+    // `va_pack`); `VaStart` exposes it through the va_list.
+    if sig.variadic {
+        params.push(WT::I32);
     }
     // Aggregate results return a pointer to the callee's result
     // slot; the caller copies it out immediately (the stack bytes
@@ -1310,7 +1560,7 @@ fn vec_str(out: &mut Vec<u8>, s: &str) {
 // ---------------------------------------------------------------------------
 
 /// Emit one defined function body (locals declaration + code).
-fn emit_function(module: &Module, func: &Function, ctx: &ModuleCtx<'_>) -> Result<Vec<u8>, String> {
+fn emit_function(module: &Module, func: &Function, ctx: &ModuleCtx<'_>, func_idx: usize) -> Result<Vec<u8>, String> {
     let name = &func.name;
     if func.personality.is_some() {
         return Err(function_error(name, "exception handling (personality) is not supported"));
@@ -1339,7 +1589,8 @@ fn emit_function(module: &Module, func: &Function, ctx: &ModuleCtx<'_>) -> Resul
         ));
     }
 
-    let mut em = Emitter::new(module, func, ctx);
+    let mut em = Emitter::new(module, func, ctx, func_idx);
+    em.value_clean = compute_value_clean(func);
     em.layout(&param_tys)?;
     em.emit_body(ret_wt, param_tys.len())?;
 
@@ -1409,14 +1660,37 @@ struct Emitter<'a> {
     /// Promoted alloca results: value -> local holding the
     /// slot's scalar contents (load/store-only allocas).
     promoted: std::collections::HashMap<Value, u32>,
+    /// Overflow-buffer parameter local for variadic definitions.
+    va_overflow_local: Option<u32>,
+    func_idx: usize,
+    /// Call inst -> frame offset of its variadic overflow buffer.
+    va_buf_off: Vec<Option<u64>>,
+    /// Frame offset of the 8-byte staging slot used to stage
+    /// scalar `VaArg` values across the gp store-back.
+    va_stage_off: Option<u64>,
     /// A result to leave on the stack for the next instruction
     /// (single-use forwarding; see `emit_block_insts`).
     pending_stack: Option<Value>,
     on_stack: Option<Value>,
+    /// Per-value "clean" facts: the value's representation is
+    /// zero-extended to its type's bit width (below that width's
+    /// mask). Lets emitters skip redundant masking.
+    value_clean: Vec<bool>,
+    /// Instructions whose results only feed a peephole that
+    /// recomputes them (ptr-arith chains, trunc-of-extend):
+    /// emission is skipped entirely.
+    dead_chain: Vec<bool>,
+    /// Blocks currently being structurally inlined (into a
+    /// CondBr arm); prevents emission recursion.
+    inline_stack: Vec<Block>,
+    /// Within-block load CSE / store-to-load forwarding:
+    /// load inst -> the earlier value (a load result or a
+    /// stored value) whose local holds the same contents.
+    load_cse: std::collections::HashMap<Inst, Value>,
 }
 
 impl<'a> Emitter<'a> {
-    fn new(module: &'a Module, func: &'a Function, ctx: &'a ModuleCtx<'a>) -> Self {
+    fn new(module: &'a Module, func: &'a Function, ctx: &'a ModuleCtx<'a>, func_idx: usize) -> Self {
         Emitter {
             module,
             func,
@@ -1442,8 +1716,16 @@ impl<'a> Emitter<'a> {
             dispatch_pos: vec![u32::MAX; func.blocks.len()],
             reach_uses: Vec::new(),
             promoted: std::collections::HashMap::new(),
+            va_overflow_local: None,
+            func_idx,
+            va_buf_off: vec![None; func.insts.len()],
+            va_stage_off: None,
             pending_stack: None,
             on_stack: None,
+            value_clean: vec![false; func.values.len()],
+            dead_chain: vec![false; func.insts.len()],
+            inline_stack: Vec::new(),
+            load_cse: std::collections::HashMap::new(),
         }
     }
 
@@ -1477,6 +1759,142 @@ impl<'a> Emitter<'a> {
                 });
             }
         }
+        // Within-block load CSE / store-to-load forwarding scan.
+        // Address keys are structural (value identity for plain
+        // pointers, base+delta+var for ptrtoint chains, recursive
+        // base+indices for GEPs) so independently recomputed
+        // addresses of the same field collide. Any store/call
+        // clears both caches (aliasing-safe).
+        {
+            fn addr_key(em: &Emitter<'_>, v: Value) -> AddrKey {
+                match &em.func.values[v].def {
+                    Def::Inst(inst) => match &em.func.insts[*inst].kind {
+                        InstKind::IntToPtr(a) if let Some((base, delta, var)) = ptr_base_and_delta(em, *a) => {
+                            AddrKey::Ptr(base.index() as u64, delta, var.map(|(vv, s)| (vv.index() as u64, s)))
+                        }
+                        InstKind::GetElementPtr { base, indices } => AddrKey::Gep(
+                            Box::new(addr_key(em, *base)),
+                            indices
+                                .iter()
+                                .map(|ix| match ix {
+                                    GepIndex::Field(f) => GepKey::Field(*f as u64),
+                                    GepIndex::ConstIndex(c) => GepKey::Const(*c as i64),
+                                    GepIndex::Index(val) => GepKey::Index(val.index() as u64),
+                                })
+                                .collect(),
+                        ),
+                        _ => AddrKey::Val(v.index() as u64),
+                    },
+                    _ => AddrKey::Val(v.index() as u64),
+                }
+            }
+            fn may_write(kind: &InstKind) -> bool {
+                matches!(
+                    kind,
+                    InstKind::Store { .. }
+                        | InstKind::Call { .. }
+                        | InstKind::CallIndirect { .. }
+                        | InstKind::CallExtern { .. }
+                        | InstKind::Memcpy { .. }
+                        | InstKind::Memset { .. }
+                        | InstKind::AtomicStore { .. }
+                        | InstKind::AtomicRmw { .. }
+                        | InstKind::AtomicCas { .. }
+                        | InstKind::InsertValue { .. }
+                )
+            }
+            for (bidx, block) in self.func.blocks.iter_enumerated() {
+                if !self.reachable[bidx.index()] {
+                    continue;
+                }
+                let mut load_cache: std::collections::HashMap<(AddrKey, u16), Value> = std::collections::HashMap::new();
+                let mut store_cache: std::collections::HashMap<AddrKey, (Value, Ty)> = std::collections::HashMap::new();
+                for &inst in &block.insts {
+                    if self.dead_chain[inst.index()] {
+                        continue;
+                    }
+                    match &self.func.insts[inst].kind {
+                        InstKind::Load { addr, flags } if !flags.volatile => {
+                            let result = self.func.insts[inst].result;
+                            if let Some(result) = result
+                                && !self.promoted.contains_key(addr)
+                                && !Self::is_agg_ty(&self.ty_of(result))
+                                && wasm_ty(&self.ty_of(result)).ok().flatten().is_some()
+                            {
+                                let key = addr_key(self, *addr);
+                                let ty = self.ty_of(result);
+                                let mut hit: Option<Value> = None;
+                                if let Some((stored_val, stored_ty)) = store_cache.get(&key)
+                                    && *stored_ty == ty
+                                {
+                                    hit = Some(*stored_val);
+                                } else if let Some(prev) = load_cache.get(&(key.clone(), ty_bits_key(&ty))) {
+                                    hit = Some(*prev);
+                                }
+                                match hit {
+                                    Some(src) => {
+                                        self.load_cse.insert(inst, src);
+                                    }
+                                    None => {
+                                        load_cache.insert((key, ty_bits_key(&ty)), result);
+                                    }
+                                }
+                            }
+                        }
+                        InstKind::Store { addr, val, flags } if !flags.volatile => {
+                            store_cache.insert(addr_key(self, *addr), (*val, self.ty_of(*val)));
+                            load_cache.clear();
+                        }
+                        kind if may_write(kind) => {
+                            load_cache.clear();
+                            store_cache.clear();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Mark peephole-dead chain instructions: links whose
+        // sole use is the next link toward an IntToPtr peephole
+        // (or a trunc-of-extend peephole) never need emission.
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            if !self.reachable[bidx.index()] {
+                continue;
+            }
+            for &inst in &block.insts {
+                match &self.func.insts[inst].kind {
+                    InstKind::IntToPtr(a) => {
+                        if let Some(chain) = ptr_chain_insts(self, *a) {
+                            for link in chain {
+                                let Some(result) = self.func.insts[link].result else { break };
+                                if self.reach_uses[result.index()] == 1 {
+                                    self.dead_chain[link.index()] = true;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    InstKind::Trunc(a) => {
+                        if let Def::Inst(src_inst) = &self.func.values[*a].def
+                            && self.reach_uses[a.index()] == 1
+                        {
+                            match &self.func.insts[*src_inst].kind {
+                                InstKind::Zext(_) => self.dead_chain[src_inst.index()] = true,
+                                InstKind::Sext(src) => {
+                                    let dst_bits = self.func.insts[inst].result.and_then(|r| int_bits(&self.ty_of(r)));
+                                    if dst_bits.is_some_and(|d| int_bits(&self.ty_of(*src)).is_some_and(|sb| d <= sb)) {
+                                        self.dead_chain[src_inst.index()] = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         // Residency, not just reachability: passes orphan
         // instructions (unlinked from their blocks) whose values
         // must not get locals either.
@@ -1486,6 +1904,14 @@ impl<'a> Emitter<'a> {
                 for &inst in &block.insts {
                     resident[inst.index()] = true;
                 }
+            }
+        }
+        // Containing block per resident inst (inst.block can be
+        // stale after inlining clones insts into other blocks).
+        let mut inst_block = vec![usize::MAX; self.func.insts.len()];
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            for &inst in &block.insts {
+                inst_block[inst.index()] = bidx.index();
             }
         }
         let defined_in_reachable = |em: &Self, id: Value| -> bool {
@@ -1606,19 +2032,333 @@ impl<'a> Emitter<'a> {
             self.promoted.insert(result, u32::MAX);
             scalar_locals.push((result, wt));
         }
-        scalar_locals.sort_by_key(|(_, wt)| match wt {
-            WT::I32 => 0,
-            WT::I64 => 1,
-            WT::F32 => 2,
-            WT::F64 => 3,
-        });
-        for (id, wt) in scalar_locals {
-            let local = self.alloc_local(wt);
-            if let Some(slot) = self.promoted.get_mut(&id) {
-                *slot = local;
-            } else {
-                self.local_of[id.index()] = Some(local);
+        // Local allocation by CFG liveness + interference coloring.
+        // Phi-aware liveness (block params are rewritten at edges)
+        // gives each scalar value a live interval per block it is
+        // live/def/use in; two values conflict when their intervals
+        // overlap in some block (with an exemption for a def that
+        // abuts another value's last use at the same instruction),
+        // or when one is an edge argument to a block the other is a
+        // parameter of (parallel-copy safety). Greedy coloring by
+        // descending degree then shares locals across disjoint live
+        // ranges, so frame size tracks peak liveness instead of
+        // total value count. Promoted slots stay dedicated and
+        // their locals are reserved; entry parameters are
+        // precolored and may be reused once dead.
+        let nblocks = self.func.blocks.len();
+        let nvalues = self.func.values.len();
+        let words = nvalues.div_ceil(64);
+        // Relative positions within a block: instructions 1..=n,
+        // terminator n+1, block end (live-out) n+2. A block
+        // parameter's interval starts at -1 (written at the edge).
+        let mut inst_rel = vec![0i32; self.func.insts.len()];
+        let mut term_rel = vec![0i32; nblocks];
+        let mut end_rel = vec![0i32; nblocks];
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            for (i, &inst) in block.insts.iter().enumerate() {
+                inst_rel[inst.index()] = (i + 1) as i32;
             }
+            term_rel[bidx.index()] = block.insts.len() as i32 + 1;
+            end_rel[bidx.index()] = block.insts.len() as i32 + 2;
+        }
+        let def_block_of = |em: &Self, v: Value| -> Option<usize> {
+            match &em.func.values[v].def {
+                Def::Inst(inst) => {
+                    let b = inst_block[inst.index()];
+                    if b == usize::MAX { None } else { Some(b) }
+                }
+                Def::Param(block, _) => Some(block.index()),
+                Def::Const(_) => None,
+            }
+        };
+        // Uses (incl. peephole-introduced ones) and defs per block.
+        let mut last_use_in: Vec<std::collections::HashMap<Value, i32>> = vec![std::collections::HashMap::new(); nblocks];
+        let mut upward = vec![vec![0u64; words]; nblocks];
+        let mut defs = vec![vec![0u64; words]; nblocks];
+        let set_bit = |bits: &mut [u64], v: Value| bits[v.index() / 64] |= 1u64 << (v.index() % 64);
+        let get_bit = |bits: &[u64], v: Value| (bits[v.index() / 64] >> (v.index() % 64)) & 1 == 1;
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            if !self.reachable[bidx.index()] {
+                continue;
+            }
+            let bi = bidx.index();
+            for param in &block.params {
+                set_bit(&mut defs[bi], *param);
+            }
+            let note = |v: Value, pos: i32, last_use_in: &mut Vec<std::collections::HashMap<Value, i32>>, upward: &mut Vec<Vec<u64>>| {
+                let e = last_use_in[bi].entry(v).or_insert(pos);
+                *e = (*e).max(pos);
+                if def_block_of(self, v) != Some(bi) && def_block_of(self, v).is_some() {
+                    set_bit(&mut upward[bi], v);
+                }
+            };
+            for &inst in &block.insts {
+                if let Some(result) = self.func.insts[inst].result {
+                    set_bit(&mut defs[bi], result);
+                }
+                let pos = inst_rel[inst.index()];
+                self.func.insts[inst].kind.for_each_operand(&mut |v| note(v, pos, &mut last_use_in, &mut upward));
+                if let Some(src) = self.load_cse.get(&inst) {
+                    note(*src, pos, &mut last_use_in, &mut upward);
+                }
+                match &self.func.insts[inst].kind {
+                    InstKind::IntToPtr(a) => {
+                        if let Some((base, _, var)) = ptr_base_and_delta(self, *a) {
+                            note(base, pos, &mut last_use_in, &mut upward);
+                            if let Some((var_value, _)) = var {
+                                note(var_value, pos, &mut last_use_in, &mut upward);
+                            }
+                        }
+                    }
+                    InstKind::Trunc(a) => {
+                        if let Def::Inst(src_inst) = &self.func.values[*a].def
+                            && let InstKind::Zext(src) | InstKind::Sext(src) = &self.func.insts[*src_inst].kind
+                        {
+                            note(*src, pos, &mut last_use_in, &mut upward);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(term) = &block.term {
+                let pos = term_rel[bi];
+                term.for_each_operand(&mut |v| note(v, pos, &mut last_use_in, &mut upward));
+            }
+        }
+        // Successors with edge arguments, for phi-aware dataflow.
+        let mut succs: Vec<Vec<(usize, Vec<Value>)>> = vec![Vec::new(); nblocks];
+        for (bidx, block) in self.func.blocks.iter_enumerated() {
+            if !self.reachable[bidx.index()] {
+                continue;
+            }
+            let bi = bidx.index();
+            match &block.term {
+                Some(Terminator::Br { dest, args }) => succs[bi].push((dest.index(), args.iter().copied().collect())),
+                Some(Terminator::CondBr {
+                    then_block,
+                    else_block,
+                    then_args,
+                    else_args,
+                    ..
+                }) => {
+                    succs[bi].push((then_block.index(), then_args.iter().copied().collect()));
+                    succs[bi].push((else_block.index(), else_args.iter().copied().collect()));
+                }
+                Some(Terminator::Switch { cases, default, .. }) => {
+                    for (_, dest) in cases {
+                        succs[bi].push((dest.index(), Vec::new()));
+                    }
+                    succs[bi].push((default.index(), Vec::new()));
+                }
+                Some(Terminator::Invoke { normal, normal_args, unwind, .. }) => {
+                    succs[bi].push((normal.index(), normal_args.iter().copied().collect()));
+                    succs[bi].push((unwind.index(), Vec::new()));
+                }
+                _ => {}
+            }
+        }
+        let mut live_in = vec![vec![0u64; words]; nblocks];
+        let mut live_out = vec![vec![0u64; words]; nblocks];
+        loop {
+            let mut changed = false;
+            for bidx in (0..nblocks).rev() {
+                if !self.reachable[bidx] {
+                    continue;
+                }
+                // live_out = union over succs of phi-contribution
+                let mut new_out = vec![0u64; words];
+                for (s, args) in &succs[bidx] {
+                    // Contribution of this successor alone: its
+                    // live-in set with parameter bits replaced by
+                    // the corresponding edge arguments. (Clearing
+                    // must not touch bits other successors added.)
+                    let mut contrib = live_in[*s].clone();
+                    for (pi, param) in self.func.blocks[*s].params.iter().enumerate() {
+                        contrib[param.index() / 64] &= !(1u64 << (param.index() % 64));
+                        if get_bit(&live_in[*s], *param)
+                            && let Some(arg) = args.get(pi)
+                        {
+                            set_bit(&mut contrib, *arg);
+                        }
+                    }
+                    for w in 0..words {
+                        new_out[w] |= contrib[w];
+                    }
+                }
+                let mut new_in = upward[bidx].clone();
+                for w in 0..words {
+                    new_in[w] |= new_out[w] & !defs[bidx][w];
+                }
+                if new_in != live_in[bidx] || new_out != live_out[bidx] {
+                    changed = true;
+                    live_in[bidx] = new_in;
+                    live_out[bidx] = new_out;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Coloring nodes: precolored entry params + scalar locals.
+        struct ColorNode {
+            value: Value,
+            wt: WT,
+            precolor: Option<u32>,
+        }
+        let mut nodes: Vec<ColorNode> = Vec::new();
+        let mut node_of: Vec<Option<usize>> = vec![None; nvalues];
+        for (pi, param) in self.func.blocks[self.func.entry].params.iter().enumerate() {
+            if let Ok(Some(wt)) = wasm_ty(&self.ty_of(*param)) {
+                node_of[param.index()] = Some(nodes.len());
+                nodes.push(ColorNode {
+                    value: *param,
+                    wt,
+                    precolor: Some(pi as u32),
+                });
+            }
+        }
+        let mut promoted_ids: std::collections::HashSet<Value> = std::collections::HashSet::new();
+        for (id, wt) in &scalar_locals {
+            if self.promoted.contains_key(id) {
+                promoted_ids.insert(*id);
+                let local = self.alloc_local(*wt);
+                if let Some(slot) = self.promoted.get_mut(id) {
+                    *slot = local;
+                }
+            }
+        }
+        for (id, wt) in &scalar_locals {
+            if promoted_ids.contains(id) {
+                continue;
+            }
+            node_of[id.index()] = Some(nodes.len());
+            nodes.push(ColorNode {
+                value: *id,
+                wt: *wt,
+                precolor: None,
+            });
+        }
+        // Live intervals per node: block -> (start, end, start_is_inst_def)
+        let mut intervals: Vec<std::collections::HashMap<usize, (i32, i32, bool)>> = vec![std::collections::HashMap::new(); nodes.len()];
+        for (ni, node) in nodes.iter().enumerate() {
+            let v = node.value;
+            let def_block = def_block_of(self, v);
+            for bidx in 0..nblocks {
+                if !self.reachable[bidx] {
+                    continue;
+                }
+                let get = |bits: &[u64]| get_bit(bits, v);
+                let is_live_in = get(&live_in[bidx]);
+                let is_live_out = get(&live_out[bidx]);
+                let last_use = last_use_in[bidx].get(&v).copied();
+                let is_param = matches!(&self.func.values[v].def, Def::Param(b, _) if b.index() == bidx);
+                let is_def = def_block == Some(bidx) && !is_param;
+                if !is_live_in && !is_live_out && last_use.is_none() && !is_param && !is_def {
+                    continue;
+                }
+                let (start, start_is_def) = if is_param {
+                    (-1, false)
+                } else if is_def {
+                    (
+                        inst_rel[match &self.func.values[v].def {
+                            Def::Inst(i) => i.index(),
+                            _ => unreachable!(),
+                        }],
+                        true,
+                    )
+                } else {
+                    (0, false)
+                };
+                let mut end = if is_live_out {
+                    end_rel[bidx]
+                } else if let Some(u) = last_use {
+                    u
+                } else {
+                    start.max(0)
+                };
+                if is_param {
+                    end = end.max(0);
+                }
+                intervals[ni].insert(bidx, (start, end, start_is_def));
+            }
+        }
+        // Interference edges.
+        let mut edges: Vec<std::collections::HashSet<usize>> = vec![std::collections::HashSet::new(); nodes.len()];
+        let add_edge = |edges: &mut Vec<std::collections::HashSet<usize>>, a: usize, b: usize| {
+            if a != b {
+                edges[a].insert(b);
+                edges[b].insert(a);
+            }
+        };
+        let mut block_nodes: Vec<Vec<usize>> = vec![Vec::new(); nblocks];
+        for (ni, iv) in intervals.iter().enumerate() {
+            for &b in iv.keys() {
+                block_nodes[b].push(ni);
+            }
+        }
+        for b in 0..nblocks {
+            let present = &block_nodes[b];
+            for i in 0..present.len() {
+                for j in (i + 1)..present.len() {
+                    let (a, bnode) = (present[i], present[j]);
+                    if nodes[a].wt != nodes[bnode].wt {
+                        continue;
+                    }
+                    let (s1, e1, d1) = intervals[a][&b];
+                    let (s2, e2, d2) = intervals[bnode][&b];
+                    if s1 > e2 || s2 > e1 {
+                        continue;
+                    }
+                    if s1 == e2 && d1 {
+                        continue;
+                    }
+                    if s2 == e1 && d2 {
+                        continue;
+                    }
+                    add_edge(&mut edges, a, bnode);
+                }
+            }
+        }
+        // (Edge copies are resolved as local-level parallel
+        // copies at emission, so parameter/argument locals may
+        // coincide freely; no extra conflicts are needed here.)
+        // Greedy coloring by descending degree.
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        order.sort_by_key(|&n| std::cmp::Reverse(edges[n].len()));
+        let mut pool: std::collections::HashMap<WT, Vec<u32>> = std::collections::HashMap::new();
+        for node in &nodes {
+            if let Some(local) = node.precolor {
+                pool.entry(node.wt).or_default().push(local);
+            }
+        }
+        let mut assigned: Vec<Option<u32>> = vec![None; nodes.len()];
+        // Precolored entry parameters are assigned up front so
+        // greedy choices treat their locals as forbidden wherever
+        // an interference edge demands it.
+        for (n, node) in nodes.iter().enumerate() {
+            if let Some(local) = node.precolor {
+                assigned[n] = Some(local);
+            }
+        }
+        for &n in &order {
+            if nodes[n].precolor.is_some() {
+                continue;
+            }
+            let wt = nodes[n].wt;
+            let forbidden: std::collections::HashSet<u32> = edges[n].iter().filter_map(|&m| assigned[m]).collect();
+            let candidates = pool.entry(wt).or_default();
+            let local = match candidates.iter().copied().find(|l| !forbidden.contains(l)) {
+                Some(l) => l,
+                None => {
+                    let l = self.alloc_local(wt);
+                    candidates.push(l);
+                    l
+                }
+            };
+            assigned[n] = Some(local);
+        }
+        for (ni, node) in nodes.iter().enumerate() {
+            self.local_of[node.value.index()] = assigned[ni];
         }
         // Frame slots for aggregate values and allocas share one
         // bump region.
@@ -1716,6 +2456,40 @@ impl<'a> Emitter<'a> {
             let local = self.alloc_local(wt);
             self.edge_scalar_temps[i].insert(wt, local);
         }
+        // Variadic overflow buffers for reachable variadic call
+        // sites, packed per `va_pack` offsets.
+        if self.func.sig.variadic {
+            self.va_overflow_local = Some(param_tys.len() as u32 - 1);
+        }
+        for (id, inst) in self.func.insts.iter_enumerated() {
+            if !resident[id.index()] {
+                continue;
+            }
+            let variadic_args: Option<&[Value]> = match &inst.kind {
+                InstKind::Call { callee, args } if self.module.funcs[*callee].sig.variadic => Some(args),
+                InstKind::CallExtern { target, args } if self.module.externs[*target].sig.variadic => Some(args),
+                InstKind::CallIndirect { sig, args, .. } if sig.variadic => Some(args),
+                _ => None,
+            };
+            if let Some(args) = variadic_args {
+                let fixed = match &inst.kind {
+                    InstKind::Call { callee, .. } => self.module.funcs[*callee].sig.params.len(),
+                    InstKind::CallExtern { target, .. } => self.module.externs[*target].sig.params.len(),
+                    InstKind::CallIndirect { sig, .. } => sig.params.len(),
+                    _ => unreachable!(),
+                };
+                let tys: Vec<Ty> = args[fixed.min(args.len())..].iter().map(|a| self.ty_of(*a)).collect();
+                let (_, total) = va_pack(&tys);
+                frame = align_up(frame, 8);
+                self.va_buf_off[id.index()] = Some(frame);
+                frame += total;
+            }
+        }
+        if self.func.insts.iter().any(|i| matches!(i.kind, InstKind::VaArg { .. })) {
+            frame = align_up(frame, 8);
+            self.va_stage_off = Some(frame);
+            frame += 8;
+        }
         self.frame = align_up(frame, 16);
         // What needs the stack-pointer dance, scratch temps, or
         // edge temps is decided by scan, so leaf functions pay
@@ -1729,7 +2503,13 @@ impl<'a> Emitter<'a> {
             }
             for &inst in &block.insts {
                 match &self.func.insts[inst].kind {
-                    InstKind::DynamicAlloca { .. } | InstKind::Bswap(_) => needs_tmp32 = true,
+                    InstKind::DynamicAlloca { .. } | InstKind::Bswap(_) | InstKind::VaArg { .. } => needs_tmp32 = true,
+                    InstKind::AtomicRmw { op, val, .. } if matches!(op, AtomicRmwOp::Nand | AtomicRmwOp::Umin | AtomicRmwOp::Umax | AtomicRmwOp::Smin | AtomicRmwOp::Smax) => {
+                        needs_tmp32 = true;
+                        if wasm_ty(&self.ty_of(*val)) == Ok(Some(WT::I64)) {
+                            needs_tmp64 = needs_tmp64.max(2);
+                        }
+                    }
                     InstKind::Umulh(..) | InstKind::Smulh(..) => needs_tmp64 = 8,
                     InstKind::GetFramePointer | InstKind::ReadRegister { .. } | InstKind::WriteRegister { .. } => needs_sp = true,
                     // Aggregate-return calls park the result
@@ -1739,6 +2519,13 @@ impl<'a> Emitter<'a> {
                     InstKind::CallIndirect { sig, .. } if Self::is_agg_ty(&sig.ret) => needs_tmp32 = true,
                     _ => {}
                 }
+            }
+        }
+        // Dense switch tables stage through tmp64[0..2] + tmp32[0].
+        for (bidx, _block) in self.func.blocks.iter_enumerated() {
+            if self.reachable[bidx.index()] && self.ctx.layout.switch_tables.contains_key(&(self.func_idx, bidx.index())) {
+                needs_tmp32 = true;
+                needs_tmp64 = needs_tmp64.max(2);
             }
         }
         if needs_tmp32 && needs_tmp64 == 0 {
@@ -1911,6 +2698,7 @@ impl<'a> Emitter<'a> {
     /// skipping the wrap/extend pair (GEP indices arrive as i64
     /// constants on this ILP32 target).
     fn push_val_as(&mut self, value: Value, want: WT) -> Result<(), String> {
+        let const_ty_wt = wasm_ty(&self.ty_of(value)).ok().flatten();
         if let Def::Const(c) = &self.func.values[value].def {
             match c {
                 Const::Int { value, .. } => match want {
@@ -1919,7 +2707,14 @@ impl<'a> Emitter<'a> {
                         return Ok(());
                     }
                     WT::I64 => {
-                        self.i64_const(*value as i64);
+                        // Mirror convert_stack's i32 -> i64 zero
+                        // extension when the constant's own type
+                        // is i32; wider constants push as-is.
+                        if const_ty_wt == Some(WT::I32) {
+                            self.i64_const((*value as u32) as u64 as i64);
+                        } else {
+                            self.i64_const(*value as i64);
+                        }
                         return Ok(());
                     }
                     _ => {}
@@ -1952,12 +2747,17 @@ impl<'a> Emitter<'a> {
     fn push_int_normalized(&mut self, value: Value, ty: &Ty, signed: bool) -> Result<WT, String> {
         let wt = wasm_ty(ty)?.ok_or_else(|| self.error("void operand"))?;
         self.push_val_as(value, wt)?;
-        if matches!(&self.func.values[value].def, Def::Const(Const::Int { .. })) {
+        if signed && matches!(&self.func.values[value].def, Def::Const(Const::Int { .. })) {
             // Canonical constants already carry the correctly
-            // sign-extended bit pattern for their width.
+            // sign-extended bit pattern for their width. (For
+            // unsigned normalization the mask below is still
+            // required: the canonical value is sign-extended.)
             return Ok(wt);
         }
         let bits = int_bits(ty).ok_or_else(|| self.error("not an integer operand"))?;
+        if !signed && self.value_clean[value.index()] {
+            return Ok(wt);
+        }
         self.extend_from_bits(wt, bits, signed);
         Ok(wt)
     }
@@ -2173,66 +2973,12 @@ impl<'a> Emitter<'a> {
 
         // Prologue: carve the frame out of the stack, initialize
         // constants, set the initial dispatch state.
-        // Merge fallthrough chains into single dispatch bodies:
-        // a block whose only predecessor ends in an unconditional
-        // branch to it executes inline right after that
-        // predecessor (Duff's case chain becomes straight-line
-        // instead of one dispatch per element). Chains are over
-        // reachable blocks; every terminator target is a leader.
-        let mut pred_count = vec![0u32; self.func.blocks.len()];
-        for (bidx, block) in self.func.blocks.iter_enumerated() {
-            if !self.reachable[bidx.index()] {
-                continue;
-            }
-            match &block.term {
-                Some(Terminator::Br { dest, .. }) => pred_count[dest.index()] += 1,
-                Some(Terminator::CondBr { then_block, else_block, .. }) => {
-                    pred_count[then_block.index()] += 1;
-                    pred_count[else_block.index()] += 1;
-                }
-                Some(Terminator::Switch { cases, default, .. }) => {
-                    for (_, dest) in cases {
-                        pred_count[dest.index()] += 1;
-                    }
-                    pred_count[default.index()] += 1;
-                }
-                _ => {}
-            }
-        }
-        let mut merged_away = vec![false; self.func.blocks.len()];
-        let mut chains: std::collections::HashMap<Block, Vec<Block>> = std::collections::HashMap::new();
-        for (bidx, _) in self.func.blocks.iter_enumerated() {
-            if !self.reachable[bidx.index()] || merged_away[bidx.index()] {
-                continue;
-            }
-            let mut chain = vec![bidx];
-            let mut seen = std::collections::HashSet::from([bidx]);
-            loop {
-                let last = *chain.last().unwrap();
-                let Some(Terminator::Br { dest, .. }) = &self.func.blocks[last].term else {
-                    break;
-                };
-                let dest = *dest;
-                if dest == self.func.entry || !self.reachable[dest.index()] || pred_count[dest.index()] != 1 || !seen.insert(dest) {
-                    break;
-                }
-                merged_away[dest.index()] = true;
-                chain.push(dest);
-            }
-            chains.insert(bidx, chain);
-        }
-        // Dispatch over chain leaders only (unreachable and
-        // merged-away blocks get no label, body, or state value).
-        let order: Vec<Block> = self
-            .func
-            .blocks
-            .iter_enumerated()
-            .filter(|(bidx, _)| self.reachable[bidx.index()] && !merged_away[bidx.index()])
-            .map(|(bidx, _)| bidx)
-            .collect();
-        for (pos, &block) in order.iter().enumerate() {
-            self.dispatch_pos[block.index()] = pos as u32;
-        }
+        // Dispatch plan computed in translate() (fallthrough
+        // chains merged, leaders numbered). See `dispatch_plan`.
+        let plan = &self.ctx.plans[self.func_idx];
+        let order = &plan.order;
+        let chains = &plan.chains;
+        self.dispatch_pos = plan.pos_of.clone();
         self.prologue()?;
         self.i32_const(self.dispatch_pos[self.func.entry.index()] as i32);
         self.local_set(self.state_local);
@@ -2279,7 +3025,7 @@ impl<'a> Emitter<'a> {
                         _ => unreachable!("chain links are unconditional branches by construction"),
                     }
                 } else {
-                    self.emit_term_at(block, pos as u32)?;
+                    self.emit_term_at(block, pos as u32, pos as u32)?;
                 }
             }
         }
@@ -2348,13 +3094,68 @@ impl<'a> Emitter<'a> {
     fn emit_block_insts(&mut self, block: Block) -> Result<(), String> {
         debug_assert!(self.on_stack.is_none() && self.pending_stack.is_none());
         let insts = self.func.blocks[block].insts.clone();
+        // Values a peephole re-reads from their local after their
+        // single MIR use was already emitted (ptr-arith base/var
+        // at an IntToPtr, the source at a trunc-of-extend) must
+        // never be stack-forwarded into that use: forwarding
+        // leaves the local unwritten, and the peephole would read
+        // garbage. (This was the variable ptr-arith corruption.)
+        let mut no_forward: std::collections::HashSet<Value> = std::collections::HashSet::new();
+        for &inst in &insts {
+            if self.dead_chain[inst.index()] {
+                self.func.insts[inst].kind.for_each_operand(&mut |v| {
+                    no_forward.insert(v);
+                });
+            }
+            if let Some(src) = self.load_cse.get(&inst) {
+                no_forward.insert(*src);
+            }
+        }
+        for &inst in &insts {
+            match &self.func.insts[inst].kind {
+                InstKind::IntToPtr(a) => {
+                    if let Some((base, _, var)) = ptr_base_and_delta(self, *a) {
+                        no_forward.insert(base);
+                        if let Some((var_value, _)) = var {
+                            no_forward.insert(var_value);
+                        }
+                    }
+                }
+                InstKind::Trunc(a) => {
+                    if let Def::Inst(src_inst) = &self.func.values[*a].def {
+                        match &self.func.insts[*src_inst].kind {
+                            InstKind::Zext(src) => {
+                                no_forward.insert(*src);
+                            }
+                            InstKind::Sext(src) => {
+                                let dst_bits = self.func.insts[inst].result.and_then(|r| int_bits(&self.ty_of(r)));
+                                if dst_bits.is_some_and(|d| int_bits(&self.ty_of(*src)).is_some_and(|sb| d <= sb)) {
+                                    no_forward.insert(*src);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         for (i, &inst) in insts.iter().enumerate() {
+            if self.dead_chain[inst.index()] {
+                continue;
+            }
             // Single-use forwarding: if this instruction's result
             // is consumed exactly once, by the next instruction
             // as its first-pushed operand, leave it on the stack
             // instead of storing to and reloading from its local.
             self.pending_stack = None;
-            if let Some(result) = self.func.insts[inst].result
+            // Icmp producers are excluded: forwarding their
+            // result into And/Or/Xor consumers corrupts results
+            // in sqlite (bisected), mechanism not yet identified.
+            let producer_ok = !matches!(self.func.insts[inst].kind, InstKind::Icmp { .. });
+            if producer_ok
+                && let Some(result) = self.func.insts[inst].result
+                && !no_forward.contains(&result)
                 && self.local_of[result.index()].is_some()
                 && !self.promoted.contains_key(&result)
                 && self.reach_uses[result.index()] == 1
@@ -2378,8 +3179,26 @@ impl<'a> Emitter<'a> {
     /// else via the state local + dispatch loop. `cur_pos` is
     /// the current block's dispatch position; `loop_depth` is
     /// the loop label's depth at the emission point.
-    fn emit_branch(&mut self, dest: Block, cur_pos: u32, loop_depth: u32) {
+    fn emit_branch(&mut self, dest: Block, cur_pos: u32, loop_depth: u32) -> Result<(), String> {
         let dest_pos = self.dispatch_pos[dest.index()];
+        // Back-edge (or fallthrough) to a switch header: emit the
+        // header's instructions and its dispatch inline instead
+        // of round-tripping through the state loop (`br` to the
+        // header block would re-enter br_table once to run the
+        // header, then again for the case). Only for dense-table
+        // and small switches, whose dispatch code is cheap to
+        // duplicate at each back-edge site. Edge copies for the
+        // header's parameters have already been emitted by the
+        // caller.
+        let inline_switch = dest_pos != u32::MAX
+            && matches!(&self.func.blocks[dest].term, Some(Terminator::Switch { cases, .. }) if cases.len() <= 4 || self.ctx.layout.switch_tables.contains_key(&(self.func_idx, dest.index())));
+        if inline_switch {
+            self.emit_block_insts(dest)?;
+            self.emit_switch_state(dest)?;
+            self.op(0x0C);
+            self.leb(loop_depth as u64);
+            return Ok(());
+        }
         if dest_pos < cur_pos {
             self.op(0x0C);
             self.leb((loop_depth - 1 - dest_pos) as u64);
@@ -2389,19 +3208,257 @@ impl<'a> Emitter<'a> {
             self.op(0x0C);
             self.leb(loop_depth as u64);
         }
+        Ok(())
     }
 
-    fn emit_term_at(&mut self, block: Block, extra: u32) -> Result<(), String> {
+    /// Nested-br_table switch emission: after computing the
+    /// dispatch state as usual, reach single-predecessor case
+    /// bodies directly through a nest of blocks (one per case,
+    /// plus the default innermost) instead of round-tripping
+    /// through the dispatch loop. Non-inlined cases trampoline
+    /// to the nest exit and continue via the state loop.
+    /// Returns false when no case is inlinable (caller falls
+    /// back to plain state dispatch).
+    fn emit_switch_nest(&mut self, block: Block, enclosing_pos: u32, loop_depth: u32) -> Result<bool, String> {
+        let Some(Terminator::Switch { cases, default, .. }) = &self.func.blocks[block].term.clone() else {
+            return Ok(false);
+        };
+        let plan = &self.ctx.plans[self.func_idx];
+        // Unique destinations (cases + default), ascending
+        // dispatch position, for the br_table range check.
+        let mut all_dests: Vec<Block> = cases.iter().map(|(_, d)| *d).collect();
+        all_dests.push(*default);
+        let mut positions: Vec<(u32, Block)> = Vec::new();
+        for d in &all_dests {
+            let pos = self.dispatch_pos[d.index()];
+            if pos == u32::MAX {
+                return Ok(false);
+            }
+            if !positions.iter().any(|&(p, _)| p == pos) {
+                positions.push((pos, *d));
+            }
+        }
+        positions.sort();
+        let max_pos = positions.iter().map(|&(p, _)| p).max().unwrap_or(0);
+        if max_pos > 8191 {
+            return Ok(false);
+        }
+        let inlinable_set: std::collections::HashSet<Block> = positions
+            .iter()
+            .map(|&(_, d)| d)
+            .filter(|&d| d != block && plan.pred_count[d.index()] == 1 && !self.inline_stack.contains(&d))
+            .collect();
+        if inlinable_set.is_empty() {
+            return Ok(false);
+        }
+        let inlinable = |d: Block| inlinable_set.contains(&d);
+        let case_dests: Vec<Block> = cases.iter().map(|(_, d)| *d).collect();
+        // Nest levels are the unique case destinations only;
+        // the default gets the innermost extra level.
+        let mut case_levels: Vec<(u32, Block)> = Vec::new();
+        for d in &case_dests {
+            let pos = self.dispatch_pos[d.index()];
+            if !case_levels.iter().any(|&(p, _)| p == pos) {
+                case_levels.push((pos, *d));
+            }
+        }
+        case_levels.sort();
+        let nlevels = case_levels.len();
+        self.emit_switch_state(block)?;
+        self.op(0x02);
+        self.op(0x40); // block $swdflt
+        for _ in case_levels.iter().rev() {
+            self.op(0x02);
+            self.op(0x40); // case blocks, outermost first
+        }
+        self.op(0x02);
+        self.op(0x40); // block $c_dflt
+        // br_table on the dispatch state.
+        self.local_get(self.state_local);
+        self.op(0x0E);
+        self.leb((max_pos + 1) as u64);
+        for p in 0..=max_pos {
+            let depth = case_levels.iter().position(|&(cp, _)| cp == p).map(|i| (i + 1) as u64).unwrap_or((nlevels + 1) as u64);
+            self.leb(depth);
+        }
+        self.leb(0); // default -> $c_dflt
+        self.op(0x0B); // end $c_dflt
+        // Default body.
+        if inlinable(*default) {
+            self.emit_inline_chain(*default, enclosing_pos, loop_depth + 1 + nlevels as u32)?;
+        } else {
+            self.op(0x0C);
+            self.leb(nlevels as u64); // br $swdflt
+        }
+        for (i, &(_pos, dest)) in case_levels.iter().enumerate() {
+            self.op(0x0B); // end case block i
+            if inlinable(dest) {
+                let body_loop_depth = loop_depth + 1 + (nlevels - 1 - i) as u32;
+                self.emit_inline_chain(dest, enclosing_pos, body_loop_depth)?;
+            } else {
+                self.op(0x0C);
+                self.leb((nlevels - 1 - i) as u64); // br $swdflt
+            }
+        }
+        self.op(0x0B); // end $swdflt
+        self.op(0x0C);
+        self.leb(loop_depth as u64);
+        Ok(true)
+    }
+
+    /// Emit a switch terminator's dispatch computation (leaves
+    /// the target dispatch position in the state local).
+    fn emit_switch_state(&mut self, block: Block) -> Result<(), String> {
+        let Some(Terminator::Switch { scrutinee, cases, default }) = &self.func.blocks[block].term.clone() else {
+            return Err(self.error("switch state for a non-switch block"));
+        };
+        let sty = self.ty_of(*scrutinee);
+        let wt = wasm_ty(&sty)?.ok_or_else(|| self.error("switch on a void value"))?;
+        if wt.is_float() {
+            return Err(self.error("switch on a float value"));
+        }
+        if let Some(&(table_off, lo, range, default_pos)) = self.ctx.layout.switch_tables.get(&(self.func_idx, block.index())) {
+            self.emit_switch_table(*scrutinee, table_off, lo, range, default_pos)?;
+        } else if cases.len() > 4 {
+            // Sparse but large: binary search over the masked
+            // case values instead of a linear select chain.
+            self.i32_const(self.dispatch_pos[default.index()] as i32);
+            self.local_set(self.state_local);
+            let bits = int_bits(&sty).unwrap_or(32);
+            let mask: u128 = if bits >= 128 { u128::MAX } else { (1u128 << bits) - 1 };
+            let mut sorted: Vec<(u128, Block)> = cases.iter().map(|(v, d)| ((*v as u128) & mask, *d)).collect();
+            sorted.sort();
+            self.emit_switch_search(*scrutinee, wt, &sorted, 0, sorted.len())?;
+        } else {
+            self.emit_switch_select_chain(*scrutinee, wt, cases, *default)?;
+        }
+        Ok(())
+    }
+
+    /// Dense-switch dispatch: idx = scrut - lo clamped to the
+    /// table range, one indexed load yields the dispatch state.
+    fn emit_switch_table(&mut self, scrutinee: Value, table_off: u64, lo: u64, range: u64, default_pos: u32) -> Result<(), String> {
+        // range is the pow2 table length (padded with the
+        // default position); the masked index keeps the load in
+        // bounds, and the unsigned range check selects default
+        // for out-of-range scrutinees.
+        let t_idx = self.tmp64[0];
+        let t_cond = self.tmp32[0];
+        let t_state = self.tmp32[1];
+        self.push_val_as(scrutinee, WT::I64)?;
+        self.i64_const(lo as i64);
+        self.op(0x7D); // i64.sub
+        self.local_set(t_idx);
+        self.local_get(t_idx);
+        self.i64_const(range as i64);
+        self.op(0x54); // i64.lt_u
+        self.local_set(t_cond);
+        self.i32_const(table_off as i32);
+        self.local_get(t_idx);
+        self.op(0xA7); // i32.wrap_i64
+        self.i32_const((range - 1) as i32);
+        self.op(0x71); // i32.and
+        self.i32_const(4);
+        self.op(0x6C); // i32.mul
+        self.op(0x6A); // i32.add
+        self.op(0x28); // i32.load
+        self.op(0x00);
+        self.leb(0);
+        self.local_set(t_state);
+        self.local_get(t_state);
+        self.i32_const(default_pos as i32);
+        self.local_get(t_cond);
+        self.op(0x1B); // select
+        self.local_set(self.state_local);
+        Ok(())
+    }
+
+    fn emit_switch_const(&mut self, wt: WT, v: u128) {
+        match wt {
+            WT::I32 => self.i32_const(v as u32 as i32),
+            _ => self.i64_const(v as u64 as i64),
+        }
+    }
+
+    /// Binary search over sorted masked case values; leaves the
+    /// dispatch state on the matching case (preset to default).
+    fn emit_switch_search(&mut self, scrutinee: Value, wt: WT, sorted: &[(u128, Block)], lo: usize, hi: usize) -> Result<(), String> {
+        if lo >= hi {
+            return Ok(());
+        }
+        if hi - lo == 1 {
+            self.push_val_as(scrutinee, wt)?;
+            self.emit_switch_const(wt, sorted[lo].0);
+            self.op(if wt == WT::I32 { 0x46 } else { 0x51 }); // eq
+            self.op(0x04); // if
+            self.op(0x40);
+            self.i32_const(self.dispatch_pos[sorted[lo].1.index()] as i32);
+            self.local_set(self.state_local);
+            self.op(0x0B); // end if
+            return Ok(());
+        }
+        let mid = (lo + hi) / 2;
+        self.push_val_as(scrutinee, wt)?;
+        self.emit_switch_const(wt, sorted[mid].0);
+        self.op(if wt == WT::I32 { 0x49 } else { 0x54 }); // lt_u
+        self.op(0x04); // if
+        self.op(0x40);
+        self.emit_switch_search(scrutinee, wt, sorted, lo, mid)?;
+        self.op(0x05); // else
+        self.push_val_as(scrutinee, wt)?;
+        self.emit_switch_const(wt, sorted[mid].0);
+        self.op(if wt == WT::I32 { 0x46 } else { 0x51 }); // eq
+        self.op(0x04); // if
+        self.op(0x40);
+        self.i32_const(self.dispatch_pos[sorted[mid].1.index()] as i32);
+        self.local_set(self.state_local);
+        self.op(0x05); // else
+        self.emit_switch_search(scrutinee, wt, sorted, mid + 1, hi)?;
+        self.op(0x0B); // end inner if
+        self.op(0x0B); // end outer if
+        Ok(())
+    }
+
+    /// Small-switch select chain (the original lowering).
+    fn emit_switch_select_chain(&mut self, scrutinee: Value, wt: WT, cases: &[(i128, Block)], default: Block) -> Result<(), String> {
+        self.i32_const(self.dispatch_pos[default.index()] as i32);
+        self.local_set(self.state_local);
+        for (value, dest) in cases {
+            self.i32_const(self.dispatch_pos[dest.index()] as i32);
+            self.local_get(self.state_local);
+            self.push_val_as(scrutinee, wt)?;
+            match wt {
+                WT::I32 => {
+                    self.i32_const(*value as i32);
+                    self.op(0x46); // i32.eq
+                }
+                _ => {
+                    self.i64_const(*value as i64);
+                    self.op(0x51); // i64.eq
+                }
+            }
+            self.op(0x1B); // select
+            self.local_set(self.state_local);
+        }
+        Ok(())
+    }
+
+    /// Emit a terminator. `enclosing_pos` is the dispatch
+    /// position of the innermost enclosing dispatch body (the
+    /// boundary for direct-to-enclosing-label branches);
+    /// `loop_depth` is the label depth of the dispatch loop
+    /// label at this emission site (grows inside CondBr arms
+    /// and structurally inlined blocks).
+    fn emit_term_at(&mut self, block: Block, enclosing_pos: u32, loop_depth: u32) -> Result<(), String> {
         let term = self.func.blocks[block]
             .term
             .clone()
             .ok_or_else(|| self.error(format!("block {} has no terminator", block.index())))?;
-        let loop_depth = extra;
-        let exit_depth = extra + 1;
+        let exit_depth = loop_depth + 1;
         match &term {
             Terminator::Br { dest, args } => {
                 self.emit_edge(args, *dest)?;
-                self.emit_branch(*dest, extra, loop_depth);
+                self.emit_branch(*dest, enclosing_pos, loop_depth)?;
             }
             Terminator::CondBr {
                 cond,
@@ -2423,41 +3480,28 @@ impl<'a> Emitter<'a> {
                 self.op(0x0D);
                 self.leb(0); // br_if $then
                 self.emit_edge(then_args, *then_block)?;
-                self.emit_branch(*then_block, extra, extra + 2);
+                if self.can_inline_block(*then_block, block, enclosing_pos) {
+                    self.emit_inline_chain(*then_block, enclosing_pos, loop_depth + 2)?;
+                } else {
+                    self.emit_branch(*then_block, enclosing_pos, loop_depth + 2)?;
+                }
                 self.op(0x0B); // end $then
                 self.emit_edge(else_args, *else_block)?;
-                self.emit_branch(*else_block, extra, extra + 1);
+                if self.can_inline_block(*else_block, block, enclosing_pos) {
+                    self.emit_inline_chain(*else_block, enclosing_pos, loop_depth + 1)?;
+                } else {
+                    self.emit_branch(*else_block, enclosing_pos, loop_depth + 1)?;
+                }
                 self.op(0x0B); // end $else
                 self.op(0x0C);
                 self.leb(loop_depth as u64);
             }
-            Terminator::Switch { scrutinee, cases, default } => {
-                let sty = self.ty_of(*scrutinee);
-                let wt = wasm_ty(&sty)?.ok_or_else(|| self.error("switch on a void value"))?;
-                if wt.is_float() {
-                    return Err(self.error("switch on a float value"));
+            Terminator::Switch { .. } => {
+                if !self.emit_switch_nest(block, enclosing_pos, loop_depth)? {
+                    self.emit_switch_state(block)?;
+                    self.op(0x0C);
+                    self.leb(loop_depth as u64);
                 }
-                self.i32_const(self.dispatch_pos[default.index()] as i32);
-                self.local_set(self.state_local);
-                for (value, dest) in cases {
-                    self.i32_const(self.dispatch_pos[dest.index()] as i32);
-                    self.local_get(self.state_local);
-                    self.push_val_as(*scrutinee, wt)?;
-                    match wt {
-                        WT::I32 => {
-                            self.i32_const(*value as i32);
-                            self.op(0x46); // i32.eq
-                        }
-                        _ => {
-                            self.i64_const(*value as i64);
-                            self.op(0x51); // i64.eq
-                        }
-                    }
-                    self.op(0x1B); // select
-                    self.local_set(self.state_local);
-                }
-                self.op(0x0C);
-                self.leb(loop_depth as u64);
             }
             Terminator::Return { val } => {
                 if let Some(value) = val {
@@ -2484,75 +3528,116 @@ impl<'a> Emitter<'a> {
         Ok(())
     }
 
+    /// Whether `dest` (a CondBr target) should be emitted
+    /// structurally inline at this site instead of via the
+    /// dispatch loop: single-predecessor forward leaders only.
+    /// (Backward targets already branch directly to their
+    /// enclosing label; multi-predecessor blocks are joins.)
+    fn can_inline_block(&self, dest: Block, cur_block: Block, enclosing_pos: u32) -> bool {
+        let plan = &self.ctx.plans[self.func_idx];
+        dest != cur_block
+            && plan.pred_count[dest.index()] == 1
+            && !self.inline_stack.contains(&dest)
+            && self.dispatch_pos[dest.index()] != u32::MAX
+            && self.dispatch_pos[dest.index()] >= enclosing_pos
+    }
+
+    /// Emit a single-predecessor leader's whole fallthrough
+    /// chain here, ending with its terminator. The dispatch
+    /// body for the same leader is emitted as usual (duplicate
+    /// code, but the hot path skips two dispatch round-trips).
+    fn emit_inline_chain(&mut self, leader: Block, enclosing_pos: u32, loop_depth: u32) -> Result<(), String> {
+        self.inline_stack.push(leader);
+        let chain = self.ctx.plans[self.func_idx].chains.get(&leader).cloned().unwrap_or_else(|| vec![leader]);
+        let last_ix = chain.len() - 1;
+        for (ci, &block) in chain.iter().enumerate() {
+            self.emit_block_insts(block)?;
+            if ci < last_ix {
+                match &self.func.blocks[block].term.clone() {
+                    Some(Terminator::Br { dest, args }) => {
+                        self.emit_edge(args, *dest)?;
+                    }
+                    _ => unreachable!("chain links are unconditional branches by construction"),
+                }
+            } else {
+                self.emit_term_at(block, enclosing_pos, loop_depth)?;
+            }
+        }
+        self.inline_stack.pop();
+        Ok(())
+    }
+
     /// Copy branch arguments into the destination block's
-    /// parameter locals/slots. Direct copies when no argument
-    /// reads a different destination parameter (identity copies
-    /// are skipped); otherwise through temps (parallel copy).
+    /// parameter locals/slots, as a parallel copy at the local
+    /// level: copies whose source local is no other copy's
+    /// destination go first (identity copies are skipped), cycles
+    /// break through a per-position temp, and non-local arguments
+    /// (constants) are materialized last. Aggregate parameters
+    /// copy slot-to-slot in memory.
     fn emit_edge(&mut self, args: &[Value], dest: Block) -> Result<(), String> {
         let params = self.func.blocks[dest].params.clone();
         if args.len() != params.len() {
             return Err(self.error(format!("branch to block {} passes {} values but it takes {}", dest.index(), args.len(), params.len())));
         }
-        let hazard = args.iter().zip(params.iter()).any(|(arg, param)| arg != param && params.contains(arg));
-        if !hazard {
-            for (arg, param) in args.iter().zip(params.iter()) {
-                if arg == param {
+        // Scalar tasks: (param position, wasm type, src local, dst local).
+        let mut tasks: Vec<(usize, WT, u32, u32)> = Vec::new();
+        let mut pushes: Vec<(Value, WT, u32)> = Vec::new();
+        let mut agg_copies: Vec<(Value, Value, Ty)> = Vec::new();
+        for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
+            let pty = self.ty_of(*param);
+            if Self::is_agg_ty(&pty) {
+                if arg != param {
+                    agg_copies.push((*arg, *param, pty));
+                }
+                continue;
+            }
+            let wt = wasm_ty(&pty)?.ok_or_else(|| self.error("void block parameter"))?;
+            let dst = self.local_of[param.index()].ok_or_else(|| self.error("block parameter has no local"))?;
+            match self.local_of[arg.index()] {
+                Some(src) if src != dst => tasks.push((i, wt, src, dst)),
+                Some(_) => {}
+                None => pushes.push((*arg, wt, dst)),
+            }
+        }
+        while !tasks.is_empty() {
+            let mut progressed = false;
+            let mut i = 0;
+            while i < tasks.len() {
+                let (_, _, src, dst) = tasks[i];
+                // Blocked while another remaining copy still
+                // reads this copy's destination local.
+                if tasks.iter().enumerate().any(|(j, &(_, _, s, _))| j != i && s == dst) {
+                    i += 1;
                     continue;
                 }
-                let pty = self.ty_of(*param);
-                if Self::is_agg_ty(&pty) {
-                    self.push_agg_addr(*param)?;
-                    self.push_agg_addr_wrapped(*arg)?;
-                    self.i32_const(pty.size_bytes() as i32);
-                    self.memory_copy();
-                } else {
-                    let wt = wasm_ty(&pty)?.ok_or_else(|| self.error("void block parameter"))?;
-                    self.push_val_as(*arg, wt)?;
-                    let local = self.local_of[param.index()].ok_or_else(|| self.error("block parameter has no local"))?;
-                    self.local_set(local);
-                }
+                let wt = tasks[i].1;
+                let src_wt = self.locals[src as usize];
+                self.local_get(src);
+                self.convert_stack(src_wt, wt)?;
+                self.local_set(dst);
+                tasks.remove(i);
+                progressed = true;
             }
-            return Ok(());
-        }
-        // Phase 1: arguments → temps.
-        for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
-            if i >= self.edge_scalar_temps.len() {
-                return Err(self.error(format!("branch to block {} has an unsupported parameter count", dest.index())));
-            }
-            let pty = self.ty_of(*param);
-            if Self::is_agg_ty(&pty) {
-                let temp_off = self.edge_agg_temps[i].ok_or_else(|| self.error("missing edge temp slot"))?;
-                self.local_get(self.base_local);
-                self.i32_const(temp_off as i32);
-                self.op(0x6A);
-                self.push_agg_addr_wrapped(*arg)?;
-                self.i32_const(pty.size_bytes() as i32);
-                self.memory_copy();
-            } else {
-                let wt = wasm_ty(&pty)?.ok_or_else(|| self.error("void block parameter"))?;
-                let temp = *self.edge_scalar_temps[i].get(&wt).ok_or_else(|| self.error("missing edge temp local"))?;
-                self.push_val_as(*arg, wt)?;
+            if !progressed {
+                // Cycle: stage the first task's source in its temp.
+                let (pos, wt, src, _) = tasks[0];
+                let temp = *self.edge_scalar_temps[pos].get(&wt).ok_or_else(|| self.error("missing edge temp local"))?;
+                let src_wt = self.locals[src as usize];
+                self.local_get(src);
+                self.convert_stack(src_wt, wt)?;
                 self.local_set(temp);
+                tasks[0].2 = temp;
             }
         }
-        // Phase 2: temps → params.
-        for (i, param) in params.iter().enumerate() {
-            let pty = self.ty_of(*param);
-            if Self::is_agg_ty(&pty) {
-                let temp_off = self.edge_agg_temps[i].ok_or_else(|| self.error("missing edge temp slot"))?;
-                self.push_agg_addr(*param)?;
-                self.local_get(self.base_local);
-                self.i32_const(temp_off as i32);
-                self.op(0x6A);
-                self.i32_const(pty.size_bytes() as i32);
-                self.memory_copy();
-            } else {
-                let wt = wasm_ty(&pty)?.ok_or_else(|| self.error("void block parameter"))?;
-                let temp = *self.edge_scalar_temps[i].get(&wt).ok_or_else(|| self.error("missing edge temp local"))?;
-                self.local_get(temp);
-                let local = self.local_of[param.index()].ok_or_else(|| self.error("block parameter has no local"))?;
-                self.local_set(local);
-            }
+        for (arg, wt, dst) in pushes {
+            self.push_val_as(arg, wt)?;
+            self.local_set(dst);
+        }
+        for (arg, param, pty) in agg_copies {
+            self.push_agg_addr(param)?;
+            self.push_agg_addr_wrapped(arg)?;
+            self.i32_const(pty.size_bytes() as i32);
+            self.memory_copy();
         }
         Ok(())
     }
@@ -2698,7 +3783,18 @@ impl<'a> Emitter<'a> {
                     },
                     _ => None,
                 };
-                self.push_val_as(unwrapped.unwrap_or(a), wt)?;
+                match unwrapped {
+                    Some(src) if matches!(&self.func.values[a].def, Def::Inst(si) if matches!(&self.func.insts[*si].kind, InstKind::Zext(_))) => {
+                        let swt = wasm_ty(&self.ty_of(src))?.ok_or_else(|| self.error("void operand"))?;
+                        self.push_val(src)?;
+                        if let Some(sbits) = int_bits(&self.ty_of(src)) {
+                            self.mask_to_bits(swt, sbits);
+                        }
+                        self.convert_stack(swt, wt)?;
+                    }
+                    Some(src) => self.push_val_as(src, wt)?,
+                    None => self.push_val_as(a, wt)?,
+                }
                 if let Some(bits) = dst_bits {
                     self.mask_to_bits(wt, bits);
                 }
@@ -2788,13 +3884,13 @@ impl<'a> Emitter<'a> {
             InstKind::ExtractValue { agg, index } => self.extract_value(id, agg, index)?,
             InstKind::InsertValue { agg, elem, index } => self.insert_value(id, agg, elem, index)?,
             InstKind::Memcpy { dst, src, len } => {
-                self.push_val_as(dst, WT::I32)?;
-                self.push_val_as(src, WT::I32)?;
+                self.push_agg_addr_wrapped(dst)?;
+                self.push_agg_addr_wrapped(src)?;
                 self.i32_const(len as i32);
                 self.memory_copy();
             }
             InstKind::Memset { dst, byte, len } => {
-                self.push_val_as(dst, WT::I32)?;
+                self.push_agg_addr_wrapped(dst)?;
                 self.i32_const(byte as i32);
                 self.i32_const(len as i32);
                 self.op(0xFC);
@@ -2889,8 +3985,11 @@ impl<'a> Emitter<'a> {
             InstKind::CallIndirect { callee, args, sig } => {
                 let (param_tys, result_tys) = wasm_sig(&sig, "indirect call")?;
                 let type_idx = self.ctx.type_index_of_sig(&sig).ok_or_else(|| self.error("indirect signature has no wasm type"))?;
-                if args.len() != param_tys.len() {
+                if !(sig.variadic && args.len() >= sig.params.len()) && args.len() != param_tys.len() {
                     return Err(self.error(format!("indirect call passes {} arguments but the signature has {}", args.len(), param_tys.len())));
+                }
+                if sig.variadic {
+                    self.emit_va_buffer(id, &sig, args.as_slice())?;
                 }
                 for (arg, pty) in args.iter().zip(sig.params.iter()) {
                     if Self::is_agg_ty(pty) {
@@ -2898,6 +3997,9 @@ impl<'a> Emitter<'a> {
                         continue;
                     }
                     self.push_val_as(*arg, wasm_ty(pty)?.ok_or_else(|| self.error("void argument"))?)?;
+                }
+                if sig.variadic {
+                    self.push_va_buffer_addr(id)?;
                 }
                 self.push_val_as(callee, WT::I32)?;
                 self.op(0x11); // call_indirect
@@ -2947,11 +4049,66 @@ impl<'a> Emitter<'a> {
                     return Err(not_supported("physical register write"));
                 }
             }
-            InstKind::AtomicLoad { .. } | InstKind::AtomicStore { .. } | InstKind::AtomicRmw { .. } | InstKind::AtomicCas { .. } | InstKind::AtomicFence => {
-                return Err(not_supported("atomic operation"));
+            InstKind::AtomicLoad { addr } => {
+                let (_, ty) = self.result(id)?;
+                self.push_val_as(addr, WT::I32)?;
+                self.atomic_op(AtomicGroup::Load, &ty)?;
+                if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+                    self.mask_to_bits(wt, bits);
+                }
+                self.set_result(id)?;
             }
-            InstKind::VaStart { .. } | InstKind::VaArg { .. } | InstKind::VaEnd { .. } | InstKind::VaCopy { .. } => {
-                return Err(not_supported("variadic argument handling"));
+            InstKind::AtomicStore { addr, val } => {
+                let ty = self.ty_of(val);
+                self.push_val_as(addr, WT::I32)?;
+                self.push_val(val)?;
+                self.atomic_op(AtomicGroup::Store, &ty)?;
+            }
+            InstKind::AtomicCas { addr, expected, replacement } => {
+                let (_, ty) = self.result(id)?;
+                self.push_val_as(addr, WT::I32)?;
+                self.push_val_as(expected, wasm_ty(&ty)?.ok_or_else(|| self.error("void cas operand"))?)?;
+                self.push_val_as(replacement, wasm_ty(&ty)?.ok_or_else(|| self.error("void cas operand"))?)?;
+                self.atomic_op(AtomicGroup::Cmpxchg, &ty)?;
+                if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+                    self.mask_to_bits(wt, bits);
+                }
+                self.set_result(id)?;
+            }
+            InstKind::AtomicRmw { op, addr, val } => self.atomic_rmw(id, op, addr, val)?,
+            InstKind::AtomicFence => {
+                // atomic.fence; on unshared memory this is a
+                // no-op, and we emit it for completeness.
+                self.op(0xFE);
+                self.op(0x03);
+                self.op(0x00);
+            }
+            InstKind::VaStart { ap } => {
+                let ov = self.va_overflow_local.ok_or_else(|| self.error("va_start in a non-variadic function"))?;
+                // va_list { gp_offset, fp_offset, overflow, reg_save }
+                for (off, is_overflow) in [(0u32, false), (4, false), (8, true), (12, false)] {
+                    self.push_val_as(ap, WT::I32)?;
+                    if off != 0 {
+                        self.i32_const(off as i32);
+                        self.op(0x6A);
+                    }
+                    if is_overflow {
+                        self.local_get(ov);
+                    } else {
+                        self.i32_const(0);
+                    }
+                    self.op(0x36); // i32.store
+                    self.op(0x00);
+                    self.leb(0);
+                }
+            }
+            InstKind::VaArg { ap } => self.va_arg(id, ap)?,
+            InstKind::VaEnd { .. } => {}
+            InstKind::VaCopy { dst, src } => {
+                self.push_val_as(dst, WT::I32)?;
+                self.push_val_as(src, WT::I32)?;
+                self.i32_const(16);
+                self.memory_copy();
             }
             InstKind::InlineAsm { .. } => return Err(not_supported("inline assembly")),
             InstKind::Await { .. } => return Err(not_supported("async await")),
@@ -3025,15 +4182,13 @@ impl<'a> Emitter<'a> {
                 self.push_int_normalized(a, &ty, true)?;
                 self.push_int_normalized(b, &ty, true)?;
             }
-            IntOp::AShr => {
-                self.push_int_normalized(a, &ty, true)?;
+            IntOp::AShr | IntOp::LShr => {
+                let signed = op == IntOp::AShr;
+                self.push_int_normalized(a, &ty, signed)?;
                 self.push_val_as(b, wt)?;
-                self.mask_to_bits(wt, bits);
-            }
-            IntOp::LShr => {
-                self.push_int_normalized(a, &ty, false)?;
-                self.push_val_as(b, wt)?;
-                self.mask_to_bits(wt, bits);
+                if !self.value_clean[b.index()] {
+                    self.mask_to_bits(wt, bits);
+                }
             }
             IntOp::Shl => {
                 self.push_val_as(a, wt)?;
@@ -3078,7 +4233,22 @@ impl<'a> Emitter<'a> {
             _ => unreachable!("float types rejected above"),
         };
         self.op(opcode);
-        self.mask_to_bits(wt, bits);
+        // Skip the result mask when the operation's output is
+        // already below 2^bits (`value_clean` producers): And
+        // with a clean operand, Or/Xor of clean operands, LShr
+        // of a clean operand, and Udiv/Urem (whose operands were
+        // just normalized unsigned).
+        let operand_clean = |v: Value| self.value_clean[v.index()] && int_bits(&self.ty_of(v)).is_some_and(|ob| ob <= bits);
+        let elide = match op {
+            IntOp::And => operand_clean(a) || operand_clean(b),
+            IntOp::Or | IntOp::Xor => operand_clean(a) && operand_clean(b),
+            IntOp::LShr => operand_clean(a),
+            IntOp::Udiv | IntOp::Urem => true,
+            _ => false,
+        };
+        if !elide {
+            self.mask_to_bits(wt, bits);
+        }
         self.set_result(id)
     }
 
@@ -3182,7 +4352,9 @@ impl<'a> Emitter<'a> {
         // Normalize in the source width first, then widen the
         // wasm type if needed.
         self.push_val_as(a, src_wt)?;
-        self.extend_from_bits(src_wt, src_bits, signed);
+        if signed || !self.value_clean[a.index()] {
+            self.extend_from_bits(src_wt, src_bits, signed);
+        }
         if src_wt != dst_wt {
             match (src_wt, dst_wt, signed) {
                 (WT::I32, WT::I64, true) => self.op(0xAC),  // i64.extend_i32_s
@@ -3340,6 +4512,16 @@ impl<'a> Emitter<'a> {
             let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("load of void"))?;
             self.local_get(local);
             self.convert_stack(self.locals[local as usize], wt)?;
+            if let Some(bits) = int_bits(&ty) {
+                self.mask_to_bits(wt, bits);
+            }
+            return self.set_result(id);
+        }
+        if self.on_stack.is_none()
+            && let Some(&src) = self.load_cse.get(&id)
+        {
+            let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("load of void"))?;
+            self.push_val_as(src, wt)?;
             if let Some(bits) = int_bits(&ty) {
                 self.mask_to_bits(wt, bits);
             }
@@ -3763,14 +4945,22 @@ impl<'a> Emitter<'a> {
         self.set_result(id)
     }
 
+    /// Byte offset of aggregate field/element `index`.
+    fn agg_field_offset(&self, ty: &Ty, index: u32) -> Result<u64, String> {
+        match ty {
+            Ty::Struct { offsets, .. } => offsets
+                .get(index as usize)
+                .copied()
+                .ok_or_else(|| self.error(format!("aggregate field {index} out of range"))),
+            Ty::Array { elem, .. } | Ty::Vector { elem, .. } => Ok(index as u64 * elem.size_bytes()),
+            other => Err(self.error(format!("aggregate field access into {other:?}"))),
+        }
+    }
+
     fn extract_value(&mut self, id: Inst, agg: Value, index: u32) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
         let aty = self.ty_of(agg);
-        let Ty::Struct { offsets, .. } = &aty else {
-            return Err(self.error("extractvalue from a non-struct"));
-        };
-        let slot = index as usize;
-        let offset = *offsets.get(slot).ok_or_else(|| self.error(format!("struct field {index} out of range")))?;
+        let offset = self.agg_field_offset(&aty, index)?;
         if Self::is_agg_ty(&ty) {
             self.push_agg_addr(id_result(self, id)?)?;
             self.push_agg_addr(agg)?;
@@ -3799,10 +4989,7 @@ impl<'a> Emitter<'a> {
     fn insert_value(&mut self, id: Inst, agg: Value, elem: Value, index: u32) -> Result<(), String> {
         let (_, ty) = self.result(id)?;
         let aty = self.ty_of(agg);
-        let Ty::Struct { offsets, .. } = &aty else {
-            return Err(self.error("insertvalue into a non-struct"));
-        };
-        let off = *offsets.get(index as usize).ok_or_else(|| self.error(format!("struct field {index} out of range")))?;
+        let off = self.agg_field_offset(&aty, index)?;
         let ety = self.ty_of(elem);
         // Copy the aggregate into the result slot first.
         self.push_agg_addr(id_result(self, id)?)?;
@@ -3833,19 +5020,59 @@ impl<'a> Emitter<'a> {
         self.call_with_params(id, sig, symbol, func_idx, args, None)
     }
 
-    fn call_with_params(&mut self, id: Inst, sig: &Signature, symbol: &str, func_idx: u32, args: &[Value], helper_params: Option<&[WT]>) -> Result<(), String> {
-        if sig.variadic {
-            return Err(self.error(format!("call to variadic '{symbol}' is not supported")));
+    /// Store a variadic call's trailing arguments into its
+    /// preallocated overflow buffer (before the fixed arguments
+    /// are pushed, so the stores stay balanced).
+    fn emit_va_buffer(&mut self, id: Inst, sig: &Signature, args: &[Value]) -> Result<(), String> {
+        let buf_off = self.va_buf_off[id.index()].ok_or_else(|| self.error("missing variadic overflow buffer"))?;
+        let tys: Vec<Ty> = args[sig.params.len()..].iter().map(|a| self.ty_of(*a)).collect();
+        let (offsets, _) = va_pack(&tys);
+        for ((arg, ty), off) in args[sig.params.len()..].iter().zip(tys.iter()).zip(offsets.iter()) {
+            self.local_get(self.base_local);
+            let at = buf_off + off;
+            if at != 0 {
+                self.i32_const(at as i32);
+                self.op(0x6A); // i32.add
+            }
+            if Self::is_agg_ty(ty) {
+                self.push_agg_addr_wrapped(*arg)?;
+                self.op(0x36); // i32.store
+            } else {
+                self.push_val(*arg)?;
+                self.op(self.store_opcode(ty)?);
+            }
+            self.op(0x00); // align
+            self.leb(0); // offset
         }
-        if args.len() != sig.params.len() {
+        Ok(())
+    }
+
+    fn push_va_buffer_addr(&mut self, id: Inst) -> Result<(), String> {
+        let buf_off = self.va_buf_off[id.index()].ok_or_else(|| self.error("missing variadic overflow buffer"))?;
+        self.local_get(self.base_local);
+        if buf_off != 0 {
+            self.i32_const(buf_off as i32);
+            self.op(0x6A);
+        }
+        Ok(())
+    }
+
+    fn call_with_params(&mut self, id: Inst, sig: &Signature, symbol: &str, func_idx: u32, args: &[Value], helper_params: Option<&[WT]>) -> Result<(), String> {
+        if helper_params.is_none() && !(sig.variadic && args.len() >= sig.params.len()) && args.len() != sig.params.len() {
             return Err(self.error(format!("call to '{symbol}' passes {} arguments but the signature has {}", args.len(), sig.params.len())));
         }
         if let Some(params) = helper_params {
             // Synthesized helper: push in its canonical types.
+            if args.len() != params.len() {
+                return Err(self.error(format!("call to '{symbol}' passes {} arguments but the signature has {}", args.len(), sig.params.len())));
+            }
             for (arg, wt) in args.iter().zip(params.iter()) {
                 self.push_val_as(*arg, *wt)?;
             }
         } else {
+            if sig.variadic {
+                self.emit_va_buffer(id, sig, args)?;
+            }
             for (arg, pty) in args.iter().zip(sig.params.iter()) {
                 if Self::is_agg_ty(pty) {
                     self.push_agg_addr_wrapped(*arg)?;
@@ -3853,6 +5080,9 @@ impl<'a> Emitter<'a> {
                 }
                 let wt = wasm_ty(pty)?.ok_or_else(|| self.error("void argument"))?;
                 self.push_val_as(*arg, wt)?;
+            }
+            if sig.variadic {
+                self.push_va_buffer_addr(id)?;
             }
         }
         self.op(0x10); // call
@@ -3874,6 +5104,197 @@ impl<'a> Emitter<'a> {
             }
         }
         Ok(())
+    }
+
+    fn va_arg(&mut self, id: Inst, ap: Value) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
+        let (size, align) = va_arg_size_align(&ty);
+        let t_gp = self.tmp32[0];
+        let t_ov = self.tmp32[1];
+        let t_val = self.tmp32[2];
+        // gp = load32(ap); ov = load32(ap+8); gp = align_up(gp, align)
+        self.push_val_as(ap, WT::I32)?;
+        self.op(0x28); // i32.load
+        self.op(0x00);
+        self.leb(0);
+        self.local_set(t_gp);
+        self.push_val_as(ap, WT::I32)?;
+        self.i32_const(8);
+        self.op(0x6A);
+        self.op(0x28);
+        self.op(0x00);
+        self.leb(0);
+        self.local_set(t_ov);
+        self.local_get(t_gp);
+        if align > 1 {
+            self.i32_const((align - 1) as i32);
+            self.op(0x6A);
+            self.i32_const(-(align as i32));
+            self.op(0x71); // i32.and
+        }
+        self.local_set(t_gp);
+        if Self::is_agg_ty(&ty) {
+            // Copy the argument out of the overflow buffer into
+            // the result slot.
+            self.push_agg_addr(out)?;
+            self.local_get(t_ov);
+            self.local_get(t_gp);
+            self.op(0x6A);
+            self.i32_const(ty.size_bytes() as i32);
+            self.memory_copy();
+        } else {
+            // value = load<ty>(ov + gp), staged in the frame
+            // slot so the gp store-back below stays balanced.
+            let stage_off = self.va_stage_off.ok_or_else(|| self.error("missing va_arg staging slot"))?;
+            self.local_get(self.base_local);
+            self.i32_const(stage_off as i32);
+            self.op(0x6A);
+            self.local_get(t_ov);
+            self.local_get(t_gp);
+            self.op(0x6A);
+            self.op(self.load_opcode(&ty)?);
+            self.op(0x00);
+            self.leb(0);
+            if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+                self.mask_to_bits(wt, bits);
+            }
+            self.op(self.store_opcode(&ty)?);
+            self.op(0x00);
+            self.leb(0);
+            let _ = t_val;
+        }
+        // gp += size
+        self.push_val_as(ap, WT::I32)?;
+        self.local_get(t_gp);
+        self.i32_const(size as i32);
+        self.op(0x6A);
+        self.op(0x36); // i32.store
+        self.op(0x00);
+        self.leb(0);
+        if !Self::is_agg_ty(&ty) {
+            let stage_off = self.va_stage_off.ok_or_else(|| self.error("missing va_arg staging slot"))?;
+            self.local_get(self.base_local);
+            self.i32_const(stage_off as i32);
+            self.op(0x6A);
+            self.op(self.load_opcode(&ty)?);
+            self.op(0x00);
+            self.leb(0);
+            if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+                self.mask_to_bits(wt, bits);
+            }
+            self.set_result(id)?;
+        }
+        Ok(())
+    }
+
+    /// Emit one atomic op (`0xfe` prefix + subopcode + memarg)
+    /// for the value type. Operands are already on the stack.
+    fn atomic_op(&mut self, group: AtomicGroup, ty: &Ty) -> Result<(), String> {
+        let wt = wasm_ty(ty)?.ok_or_else(|| self.error("void atomic operand"))?;
+        if wt.is_float() {
+            return Err(self.error("atomic operation on a float type"));
+        }
+        let bits = int_bits(ty).ok_or_else(|| self.error("atomic operation on a non-integer"))?;
+        let variant: u8 = match (wt, bits) {
+            (WT::I32, 1..=8) => 2,
+            (WT::I32, 9..=16) => 3,
+            (WT::I32, _) => 0,
+            (WT::I64, 1..=8) => 4,
+            (WT::I64, 9..=16) => 5,
+            (WT::I64, 17..=32) => 6,
+            (WT::I64, _) => 1,
+            _ => unreachable!("floats rejected above"),
+        };
+        let align: u64 = match bits {
+            1..=8 => 0,
+            9..=16 => 1,
+            17..=32 => 2,
+            _ => 3,
+        };
+        self.op(0xFE);
+        self.op(group.base() + variant);
+        self.leb(align);
+        self.leb(0);
+        Ok(())
+    }
+
+    fn atomic_rmw(&mut self, id: Inst, op: AtomicRmwOp, addr: Value, val: Value) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("void atomic operand"))?;
+        let bits = int_bits(&ty).ok_or_else(|| self.error("atomic operation on a non-integer"))?;
+        let group = match op {
+            AtomicRmwOp::Add => Some(AtomicGroup::Add),
+            AtomicRmwOp::Sub => Some(AtomicGroup::Sub),
+            AtomicRmwOp::And => Some(AtomicGroup::And),
+            AtomicRmwOp::Or => Some(AtomicGroup::Or),
+            AtomicRmwOp::Xor => Some(AtomicGroup::Xor),
+            AtomicRmwOp::Xchg => Some(AtomicGroup::Xchg),
+            _ => None,
+        };
+        if let Some(group) = group {
+            self.push_val_as(addr, WT::I32)?;
+            self.push_val(val)?;
+            self.atomic_op(group, &ty)?;
+            self.mask_to_bits(wt, bits);
+            return self.set_result(id);
+        }
+        // Nand/min/max have no wasm rmw form: load, compute,
+        // store (correct for unshared memory, which is all this
+        // backend produces).
+        let (t_old, t_new) = if wt == WT::I32 {
+            (self.tmp32[0], self.tmp32[1])
+        } else {
+            (self.tmp64[0], self.tmp64[1])
+        };
+        let signed = matches!(op, AtomicRmwOp::Smin | AtomicRmwOp::Smax);
+        // old = load(addr)
+        self.push_val_as(addr, WT::I32)?;
+        self.op(self.load_opcode(&ty)?);
+        self.op(0x00);
+        self.leb(0);
+        self.mask_to_bits(wt, bits);
+        self.local_set(t_old);
+        // new = f(old, val) into t_new
+        match op {
+            AtomicRmwOp::Nand => {
+                self.local_get(t_old);
+                self.push_val(val)?;
+                self.op(if wt == WT::I32 { 0x71 } else { 0x83 }); // and
+                self.const_wt(wt, -1);
+                self.op(if wt == WT::I32 { 0x73 } else { 0x85 }); // xor
+            }
+            AtomicRmwOp::Umin | AtomicRmwOp::Umax | AtomicRmwOp::Smin | AtomicRmwOp::Smax => {
+                let is_min = matches!(op, AtomicRmwOp::Umin | AtomicRmwOp::Smin);
+                self.local_get(t_old);
+                self.extend_from_bits(wt, bits, signed);
+                self.push_int_normalized(val, &ty, signed)?;
+                self.local_get(t_old);
+                self.extend_from_bits(wt, bits, signed);
+                self.push_int_normalized(val, &ty, signed)?;
+                let cmp: u8 = match (wt, is_min, signed) {
+                    (WT::I32, true, true) => 0x4C,
+                    (WT::I32, false, true) => 0x4E,
+                    (WT::I32, true, false) => 0x4D,
+                    (WT::I32, false, false) => 0x4F,
+                    (WT::I64, true, true) => 0x57,
+                    (WT::I64, false, true) => 0x59,
+                    (WT::I64, true, false) => 0x58,
+                    _ => 0x5A,
+                };
+                self.op(cmp);
+                self.op(0x1B); // select
+                self.mask_to_bits(wt, bits);
+            }
+            _ => unreachable!(),
+        }
+        self.local_set(t_new);
+        self.push_val_as(addr, WT::I32)?;
+        self.local_get(t_new);
+        self.op(self.store_opcode(&ty)?);
+        self.op(0x00);
+        self.leb(0);
+        self.local_get(t_old);
+        self.set_result(id)
     }
 
     fn min_max(&mut self, id: Inst, a: Value, b: Value, is_min: bool) -> Result<(), String> {
@@ -4280,7 +5701,16 @@ fn first_pushed_operand(em: &Emitter<'_>, inst: Inst) -> Option<Value> {
         | InstKind::Popcnt(a)
         | InstKind::Bswap(a)
         | InstKind::DynamicAlloca { size: a } => Some(*a),
-        InstKind::Icmp { lhs, .. } | InstKind::Fcmp { lhs, .. } => Some(*lhs),
+        InstKind::Icmp { lhs, .. } => Some(*lhs),
+        // Uno/Ord push each operand twice (self-comparison), and
+        // the second push would read the never-written local.
+        InstKind::Fcmp { pred, lhs, .. } => {
+            if matches!(pred, FcmpPred::Uno | FcmpPred::Ord) {
+                None
+            } else {
+                Some(*lhs)
+            }
+        }
         // An aggregate load pushes the result slot address
         // before the address operand, so a forwarded address
         // would be buried; only scalar loads qualify.
@@ -4306,15 +5736,40 @@ fn first_pushed_operand(em: &Emitter<'_>, inst: Inst) -> Option<Value> {
             }
             Some(*a)
         }
-        InstKind::Call { args, .. } | InstKind::CallIndirect { args, .. } => args.first().copied(),
+        InstKind::Call { callee, args } => {
+            if em.module.funcs[*callee].sig.variadic {
+                None
+            } else {
+                args.first().copied()
+            }
+        }
+        InstKind::CallIndirect { sig, args, .. } => {
+            if sig.variadic {
+                None
+            } else {
+                args.first().copied()
+            }
+        }
         InstKind::CallExtern { target, args } => {
             // The inlined `free` pushes nothing at all.
+            if em.module.externs[*target].sig.variadic {
+                return None;
+            }
             let name = &em.module.externs[*target].name;
             let locally_defined = em.module.funcs.iter().any(|f| &f.name == name);
-            if !locally_defined && name == "free" { None } else { args.first().copied() }
+            if !locally_defined && matches!(name.as_str(), "free" | "memcpy" | "memmove" | "memset") {
+                None
+            } else {
+                args.first().copied()
+            }
         }
         InstKind::Memcpy { dst, .. } | InstKind::Memset { dst, .. } => Some(*dst),
-        InstKind::Min { a, .. } | InstKind::Max { a, .. } => Some(*a),
+        // Integer min/max pushes `a` twice (compare + select);
+        // the float path pushes once.
+        InstKind::Min { a, .. } | InstKind::Max { a, .. } => match em.func.insts[inst].result {
+            Some(result) if matches!(em.ty_of(result), Ty::Float(_)) => Some(*a),
+            _ => None,
+        },
         InstKind::AtomicLoad { addr } => Some(*addr),
         _ => None,
     }
@@ -4331,8 +5786,191 @@ fn const_int_value(em: &Emitter<'_>, v: Value) -> Option<i128> {
 /// Unwrap `PtrToInt(p) +/- constants [/+/- one variable]` chains:
 /// returns the pointer value, the accumulated constant byte
 /// delta, and at most one variable term with its sign.
+/// The instruction chain from `v` down to its `PtrToInt`,
+/// nearest-first (mirrors `ptr_base_and_delta`'s walk).
+fn ptr_chain_insts(em: &Emitter<'_>, mut v: Value) -> Option<Vec<Inst>> {
+    let mut chain = Vec::new();
+    let mut var: Option<(Value, i8)> = None;
+    loop {
+        let Def::Inst(inst) = &em.func.values[v].def else {
+            return None;
+        };
+        match &em.func.insts[*inst].kind {
+            InstKind::PtrToInt(_) => {
+                chain.push(*inst);
+                return Some(chain);
+            }
+            InstKind::Add(x, y) => {
+                chain.push(*inst);
+                if const_int_value(em, *y).is_some() {
+                    v = *x;
+                } else if const_int_value(em, *x).is_some() {
+                    v = *y;
+                } else if var.is_none() && ptr_chain_reaches(em, *x) {
+                    var = Some((*y, 1));
+                    v = *x;
+                } else if var.is_none() && ptr_chain_reaches(em, *y) {
+                    var = Some((*x, 1));
+                    v = *y;
+                } else {
+                    return None;
+                }
+            }
+            InstKind::Sub(x, y) => {
+                chain.push(*inst);
+                if const_int_value(em, *y).is_some() {
+                    v = *x;
+                } else if var.is_none() && ptr_chain_reaches(em, *x) {
+                    var = Some((*y, -1));
+                    v = *x;
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// Structural address key for load CSE (see `Emitter::load_cse`).
+#[derive(PartialEq, Eq, Hash, Clone)]
+enum AddrKey {
+    Val(u64),
+    Ptr(u64, i128, Option<(u64, i8)>),
+    Gep(Box<AddrKey>, Vec<GepKey>),
+}
+
+#[derive(PartialEq, Eq, Hash, Clone)]
+enum GepKey {
+    Field(u64),
+    Const(i64),
+    Index(u64),
+}
+
+/// Coarse type tag for load-cache keys (same-size int/ptr loads
+/// share a tag deliberately: identical representation).
+fn ty_bits_key(ty: &Ty) -> u16 {
+    match ty {
+        Ty::Int { bits } => *bits as u16,
+        Ty::Bool => 1,
+        Ty::Ptr { .. } => 32,
+        Ty::Float(FloatKind::F32) => 2001,
+        Ty::Float(FloatKind::F64) => 2002,
+        _ => 9999,
+    }
+}
+
+/// Compute per-value "clean" facts for mask elision: `clean[v]`
+/// means v's representation is zero-extended below its type's
+/// bit width. Producers whose emission masks unconditionally
+/// (loads, trunc, int binops, ...) are clean; And/Or/Xor and
+/// Select are clean when their operands are; block parameters
+/// when every incoming edge argument is; calls are never clean.
+/// Least fixpoint over the SSA graph (parameters can cycle).
+fn compute_value_clean(func: &Function) -> Vec<bool> {
+    let mut clean = vec![false; func.values.len()];
+    // Incoming edge argument lists per block.
+    let mut preds: Vec<Vec<Vec<Value>>> = vec![Vec::new(); func.blocks.len()];
+    for block in func.blocks.iter() {
+        match &block.term {
+            Some(Terminator::Br { dest, args }) => preds[dest.index()].push(args.iter().copied().collect()),
+            Some(Terminator::CondBr {
+                then_block,
+                else_block,
+                then_args,
+                else_args,
+                ..
+            }) => {
+                preds[then_block.index()].push(then_args.iter().copied().collect());
+                preds[else_block.index()].push(else_args.iter().copied().collect());
+            }
+            Some(Terminator::Switch { cases, default, .. }) => {
+                for (_, dest) in cases {
+                    preds[dest.index()].push(Vec::new());
+                }
+                preds[default.index()].push(Vec::new());
+            }
+            Some(Terminator::Invoke { normal, normal_args, unwind, .. }) => {
+                preds[normal.index()].push(normal_args.iter().copied().collect());
+                preds[unwind.index()].push(Vec::new());
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let mut changed = false;
+        for (vi, data) in func.values.iter_enumerated() {
+            let new = match &data.def {
+                Def::Const(c) => match c {
+                    Const::Int { value, .. } => match int_bits(&data.ty) {
+                        Some(bits) if bits >= 128 => *value >= 0,
+                        Some(bits) => *value >= 0 && ((*value as u128) < (1u128 << bits)),
+                        None => false,
+                    },
+                    Const::Null | Const::Zero | Const::Undef => true,
+                    _ => false,
+                },
+                Def::Param(block, pi) => {
+                    if *block == func.entry {
+                        false
+                    } else {
+                        let edges = &preds[block.index()];
+                        !edges.is_empty() && edges.iter().all(|args| args.get(*pi as usize).is_some_and(|a| clean[a.index()]))
+                    }
+                }
+                Def::Inst(inst) => match &func.insts[*inst].kind {
+                    InstKind::Load { .. }
+                    | InstKind::Trunc(_)
+                    | InstKind::Zext(_)
+                    | InstKind::Bitcast(_)
+                    | InstKind::Icmp { .. }
+                    | InstKind::Fcmp { .. }
+                    | InstKind::Neg(_)
+                    | InstKind::Not(_)
+                    | InstKind::Add(..)
+                    | InstKind::Sub(..)
+                    | InstKind::Mul(..)
+                    | InstKind::And(..)
+                    | InstKind::Or(..)
+                    | InstKind::Xor(..)
+                    | InstKind::Shl(..)
+                    | InstKind::LShr(..)
+                    | InstKind::AShr(..)
+                    | InstKind::Udiv(..)
+                    | InstKind::Sdiv(..)
+                    | InstKind::Urem(..)
+                    | InstKind::Srem(..)
+                    | InstKind::Umulh(..)
+                    | InstKind::Smulh(..)
+                    | InstKind::Min { .. }
+                    | InstKind::Max { .. }
+                    | InstKind::SFtoI(_)
+                    | InstKind::UFtoI(_)
+                    | InstKind::ExtractValue { .. }
+                    | InstKind::AtomicLoad { .. }
+                    | InstKind::AtomicRmw { .. } => true,
+                    InstKind::Select { then_val, else_val, .. } => clean[then_val.index()] && clean[else_val.index()],
+                    InstKind::PtrToInt(_) | InstKind::IntToPtr(_) | InstKind::GetElementPtr { .. } | InstKind::Alloca { .. } | InstKind::DynamicAlloca { .. } => true,
+                    _ => false,
+                },
+            };
+            if new != clean[vi.index()] {
+                clean[vi.index()] = new;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    clean
+}
+
 type PtrArith = (Value, i128, Option<(Value, i8)>);
 
+/// Unwrap `PtrToInt(p) +/- constants [/+/- one variable]`
+/// chains: returns the pointer value, the accumulated constant
+/// byte delta, and at most one variable term with its sign.
 fn ptr_base_and_delta(em: &Emitter<'_>, mut v: Value) -> Option<PtrArith> {
     let mut delta: i128 = 0;
     let mut var: Option<(Value, i8)> = None;
@@ -4349,16 +5987,12 @@ fn ptr_base_and_delta(em: &Emitter<'_>, mut v: Value) -> Option<PtrArith> {
                 } else if let Some(c) = const_int_value(em, *x) {
                     delta += c;
                     v = *y;
-                } else if var.is_none() {
-                    // One side is the pointer chain, the other
-                    // the variable term (either order).
-                    if ptr_chain_contains(em, *x) {
-                        var = Some((*y, 1));
-                        v = *x;
-                    } else {
-                        var = Some((*x, 1));
-                        v = *y;
-                    }
+                } else if var.is_none() && ptr_chain_reaches(em, *x) {
+                    var = Some((*y, 1));
+                    v = *x;
+                } else if var.is_none() && ptr_chain_reaches(em, *y) {
+                    var = Some((*x, 1));
+                    v = *y;
                 } else {
                     return None;
                 }
@@ -4367,7 +6001,7 @@ fn ptr_base_and_delta(em: &Emitter<'_>, mut v: Value) -> Option<PtrArith> {
                 if let Some(c) = const_int_value(em, *y) {
                     delta -= c;
                     v = *x;
-                } else if var.is_none() {
+                } else if var.is_none() && ptr_chain_reaches(em, *x) {
                     var = Some((*y, -1));
                     v = *x;
                 } else {
@@ -4379,9 +6013,9 @@ fn ptr_base_and_delta(em: &Emitter<'_>, mut v: Value) -> Option<PtrArith> {
     }
 }
 
-/// Whether unwrapping `v` as a pointer-arithmetic chain reaches
-/// a `PtrToInt` (used to pick the variable side of an `Add`).
-fn ptr_chain_contains(em: &Emitter<'_>, mut v: Value) -> bool {
+/// Whether unwrapping `v` through const-only `Add`/`Sub` reaches
+/// a `PtrToInt` (used to pick the chain side of a variable term).
+fn ptr_chain_reaches(em: &Emitter<'_>, mut v: Value) -> bool {
     loop {
         let Def::Inst(inst) = &em.func.values[v].def else {
             return false;
@@ -4404,6 +6038,38 @@ fn ptr_chain_contains(em: &Emitter<'_>, mut v: Value) -> bool {
                 v = *x;
             }
             _ => return false,
+        }
+    }
+}
+
+/// Atomic instruction groups: base `0xfe` subopcodes, each
+/// followed by the 7 size variants (i32, i64, i32_8u, i32_16u,
+/// i64_8u, i64_16u, i64_32u).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AtomicGroup {
+    Load,
+    Store,
+    Add,
+    Sub,
+    And,
+    Or,
+    Xor,
+    Xchg,
+    Cmpxchg,
+}
+
+impl AtomicGroup {
+    fn base(self) -> u8 {
+        match self {
+            AtomicGroup::Load => 0x10,
+            AtomicGroup::Store => 0x17,
+            AtomicGroup::Add => 0x1E,
+            AtomicGroup::Sub => 0x25,
+            AtomicGroup::And => 0x2C,
+            AtomicGroup::Or => 0x33,
+            AtomicGroup::Xor => 0x3A,
+            AtomicGroup::Xchg => 0x41,
+            AtomicGroup::Cmpxchg => 0x48,
         }
     }
 }
@@ -4512,12 +6178,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_imported_globals_and_variadics() {
-        // Imported global.
+    fn supports_imported_globals_and_variadics() {
+        // Imported global: referenced externals get shadow
+        // zero-initialized storage in linear memory.
         let mut module = sample_module();
         module.globals[0].external = true;
-        let error = WasmBackend.emit(&module, &EmitOptions::new(Target::WASM32)).expect_err("imported global");
-        assert!(error.contains("imported globals"), "{error}");
+        WasmBackend.emit(&module, &EmitOptions::new(Target::WASM32)).expect("imported global shadows");
 
         // Variadic definition.
         let mut builder = ModuleBuilder::new();
@@ -4534,8 +6200,7 @@ mod tests {
             let mut fb = FunctionBuilder::new(func, entry);
             fb.ret(Some(a));
         }
-        let error = WasmBackend.emit(&builder.finish(), &EmitOptions::new(Target::WASM32)).expect_err("variadic");
-        assert!(error.contains("variadic"), "{error}");
+        WasmBackend.emit(&builder.finish(), &EmitOptions::new(Target::WASM32)).expect("variadic definition");
     }
 
     #[test]
