@@ -91,13 +91,29 @@ fn options_map_to_target_and_std_flags() {
 fn backend_names_and_the_wasm_flag_map_to_backends() {
     assert_eq!(Backend::from_name("cranelift"), Some(Backend::Cranelift));
     assert_eq!(Backend::from_name("native"), Some(Backend::Native));
+    assert_eq!(Backend::from_name("wasm"), Some(Backend::Wasm));
     assert_eq!(Backend::from_name("template"), None);
     assert_eq!(Backend::default(), Backend::Cranelift);
     assert_eq!(Backend::Native.name(), "native");
+    assert_eq!(Backend::Wasm.name(), "wasm");
     assert_eq!(backend_from_flag(0), Backend::Cranelift);
     assert_eq!(backend_from_flag(1), Backend::Cranelift);
     assert_eq!(backend_from_flag(1 << 4), Backend::Native);
     assert_eq!(backend_from_flag((1 << 4) | 1 | (5 << 1)), Backend::Native);
+    assert_eq!(backend_from_flag(1 << 5), Backend::Wasm);
+    assert_eq!(target_from_code(4), FrontendTarget::WASM32);
+}
+
+#[test]
+fn wasm_backend_emits_a_module() {
+    let opts = Options {
+        target: Some(FrontendTarget::WASM32),
+        backend: Backend::Wasm,
+        ..Options::default()
+    };
+    let out = compile_object("int add(int a, int b) { return a + b; } int main(void) { return add(19, 23); }", &opts);
+    assert!(out.success, "wasm compile failed: {:?}", out.errors);
+    assert!(out.object.starts_with(b"\x00asm\x01\x00\x00\x00"), "expected a wasm module");
 }
 
 #[test]

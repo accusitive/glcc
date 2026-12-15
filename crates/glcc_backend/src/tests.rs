@@ -188,6 +188,8 @@ fn builtins_expose_enabled_adapters_in_preference_order() {
         "cranelift",
         #[cfg(feature = "native")]
         "native",
+        #[cfg(feature = "wasm")]
+        "wasm",
         #[cfg(feature = "template")]
         "template",
     ];
@@ -353,6 +355,15 @@ mod cranelift_adapter {
         }
         assert!(!backend.supports(&Target::PPC64));
         assert!(!backend.supports(&Target::PS3));
+        // WebAssembly belongs to the `wasm` backend; Cranelift has no
+        // lowering for it at all.
+        assert!(!backend.supports(&Target::WASM32));
+    }
+
+    #[test]
+    #[should_panic(expected = "no WebAssembly lowering")]
+    fn wasm_target_is_a_hard_panic() {
+        let _ = CraneliftBackend.emit(&trivial_module(), &EmitOptions::new(Target::WASM32));
     }
 
     #[test]

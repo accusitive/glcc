@@ -34,16 +34,19 @@ pub use glcc_mir::OptLevel;
 
 /// Which in-tree code generator turns MIR into an object.
 ///
-/// Mirrors the driver's `-fbackend=<name>` for the two backends this
+/// Mirrors the driver's `-fbackend=<name>` for the backends this
 /// crate links. Cranelift is the production backend and the default;
 /// the native backend is the in-repo machine-code path (x86-64,
 /// AArch64, and ppc64 Linux, plus x86-64 Windows; not RISC-V, and
-/// Cranelift has no ppc64).
+/// Cranelift has no ppc64). The wasm backend emits a WebAssembly
+/// module for the wasm32 target, which the browser page then
+/// instantiates and runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Backend {
     #[default]
     Cranelift,
     Native,
+    Wasm,
 }
 
 impl Backend {
@@ -52,6 +55,7 @@ impl Backend {
         match self {
             Backend::Cranelift => "cranelift",
             Backend::Native => "native",
+            Backend::Wasm => "wasm",
         }
     }
 
@@ -60,6 +64,7 @@ impl Backend {
         match name {
             "cranelift" => Some(Backend::Cranelift),
             "native" => Some(Backend::Native),
+            "wasm" => Some(Backend::Wasm),
             _ => None,
         }
     }
@@ -259,20 +264,28 @@ pub fn compile_object(source: &str, opts: &Options) -> Output {
 
 /// Target code used across the wasm ABI (`glcc_compile` argument):
 /// 0 = x86_64, 1 = aarch64, 2 = riscv64, 3 = ppc64 (big-endian
-/// PowerPC64 Linux; the native backend only, Cranelift has no ppc64).
+/// PowerPC64 Linux; the native backend only, Cranelift has no ppc64),
+/// 4 = wasm32 (the wasm backend only).
 pub fn target_from_code(code: u32) -> FrontendTarget {
     match code {
         1 => FrontendTarget::AARCH64,
         2 => FrontendTarget::RISCV64,
         3 => FrontendTarget::PPC64,
+        4 => FrontendTarget::WASM32,
         _ => FrontendTarget::X86_64,
     }
 }
 
-/// Backend carried in bit 4 of `glcc_compile`'s `flags`: 0 = Cranelift,
-/// 1 = native.
+/// Backend carried in `glcc_compile`'s `flags`: bit 5 = wasm,
+/// bit 4 = native, neither = Cranelift.
 pub fn backend_from_flag(flags: u32) -> Backend {
-    if flags & (1 << 4) != 0 { Backend::Native } else { Backend::Cranelift }
+    if flags & (1 << 5) != 0 {
+        Backend::Wasm
+    } else if flags & (1 << 4) != 0 {
+        Backend::Native
+    } else {
+        Backend::Cranelift
+    }
 }
 
 /// Optimization code used across the wasm ABI: 0 = -O0, 1 = -O2,

@@ -27,6 +27,8 @@ impl Backend {
     pub const Cranelift: Backend = Backend("cranelift");
     /// The in-repo native machine-code backend (default in this build).
     pub const Native: Backend = Backend("native");
+    /// The WebAssembly backend (wasm32 target only).
+    pub const Wasm: Backend = Backend("wasm");
 
     /// The backend's `-fbackend=` name.
     pub const fn name(self) -> &'static str {
@@ -88,6 +90,17 @@ fn cranelift_hint() -> &'static str {
     }
 }
 
+/// The remedy named when the selected backend refuses the target:
+/// the wasm backend's only target is wasm32, so say that instead
+/// of suggesting Cranelift.
+fn unsupported_hint(backend: Backend) -> String {
+    if backend == Backend::Wasm {
+        "; use --target=wasm32-unknown-unknown".to_string()
+    } else {
+        cranelift_hint().to_string()
+    }
+}
+
 /// Lower a finished MIR module to object bytes through the selected
 /// backend. `asm_text` is the translation unit's file-scope assembly.
 /// Backends that opt in via `takes_asm_prefix` receive it in
@@ -115,7 +128,7 @@ pub(crate) fn emit_object(
         return Err(());
     };
     if !mir_backend.supports(&target) {
-        eprintln!("glcc: error: the {} backend does not yet support this target{}", backend.name(), cranelift_hint());
+        eprintln!("glcc: error: the {} backend does not yet support this target{}", backend.name(), unsupported_hint(backend));
         return Err(());
     }
     let takes_asm = mir_backend.takes_asm_prefix();

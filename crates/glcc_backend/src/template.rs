@@ -649,6 +649,7 @@ impl<'a> Emitter<'a> {
             InstKind::Umulh(..) | InstKind::Smulh(..) => return Err(not_supported("wide multiply")),
             InstKind::EhTypeId { .. } => return Err(not_supported("exception-handling type id")),
             InstKind::DynamicAlloca { .. } => return Err(not_supported("dynamic alloca")),
+            InstKind::ReadRegister { .. } | InstKind::WriteRegister { .. } => return Err(not_supported("physical register access")),
         }
         Ok(())
     }

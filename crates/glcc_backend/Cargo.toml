@@ -11,7 +11,7 @@ license = "MIT OR Apache-2.0"
 # independent: a build can carry native only, Cranelift only, or both.
 
 [features]
-default = ["native", "inline-asm"]
+default = ["native", "inline-asm", "wasm"]
 native = ["dep:glcc_codegen"]
 # Forwarded to the native backend: without it, MIR containing inline
 # asm (and file-scope asm text) is rejected by `glcc_codegen`, and
@@ -22,6 +22,9 @@ inline-asm = ["glcc_codegen/inline-asm"]
 # default; `-fbackend=template` becomes available when enabled. It
 # emits assembly text, so it always carries glasm's text assemblers.
 template = ["dep:glasm", "glasm/text-asm"]
+# The WebAssembly backend in `src/wasm.rs` (`-fbackend=wasm`): pure
+# Rust, no dependencies beyond the frontend/MIR types.
+wasm = []
 cranelift = [
     "dep:glcc_lower_cl",
     "dep:glcc_dwarf",

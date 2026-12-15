@@ -50,6 +50,30 @@ for (const [target, name] of [[0, 'x86_64'], [1, 'aarch64'], [2, 'riscv64'], [3,
   check(`native ${name} compile succeeds`, json.success, JSON.stringify(json.errors));
   check(`native ${name} emits object bytes`, object.length === json.object_len && object.length > 0, `${object.length} bytes`);
 }
+// The wasm backend (flags bit 5, target 4): the object is a
+// WebAssembly module; compile it with WebAssembly.compile,
+// instantiate with env stubs, and call the exports — the same
+// thing the page's run bar does.
+{
+  const { json, object } = compile('int add(int a, int b) { return a + b; }\nint main(void) { return add(19, 23); }', 0, 4, 1 << 5);
+  check('wasm backend compile succeeds', json.success, JSON.stringify(json.errors));
+  check('wasm backend emits a module', object[0] === 0 && String.fromCharCode(...object.slice(1, 4)) === 'asm' && object[4] === 1, `${object.length} bytes`);
+  try {
+    const mod = await WebAssembly.compile(object);
+    const imports = {};
+    for (const imp of WebAssembly.Module.imports(mod)) {
+      (imports[imp.module] ??= {})[imp.name] = () => 0;
+    }
+    const { instance } = await WebAssembly.instantiate(mod, imports);
+    check('wasm module instantiates and main() runs', instance.exports.main() === 42, `main() = ${instance.exports.main()}`);
+    check('wasm module add(20, 22) runs', instance.exports.add(20, 22) === 42, `add = ${instance.exports.add(20, 22)}`);
+    const names = WebAssembly.Module.exports(mod).filter((e) => e.kind === 'function').map((e) => e.name);
+    check('wasm module exports add+main', names.includes('add') && names.includes('main'), names.join(','));
+  } catch (e) {
+    check('wasm module instantiates and runs', false, String(e));
+  }
+}
+
 // Cranelift has no ppc64: the page disables that pairing, and the
 // compiler still reports it cleanly when asked directly.
 const { json: craneliftPpcJson } = compile('int add(int a, int b) { return a + b; }', 0, 3);

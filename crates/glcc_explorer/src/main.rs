@@ -91,7 +91,7 @@ fn main() {
                 match Backend::from_name(name) {
                     Some(v) => backend = v,
                     None => {
-                        eprintln!("glcc-explorer: unsupported backend '{name}' (expected cranelift or native)");
+                        eprintln!("glcc-explorer: unsupported backend '{name}' (expected cranelift, native, or wasm)");
                         std::process::exit(1);
                     }
                 }
@@ -234,10 +234,13 @@ Godbolt-like inspector: C source in, MIR and assembly out.
                     (default: no flag, C17 with every extension family)
   --target=T        a Rust triple: x86_64-unknown-linux-gnu,
                     aarch64-unknown-linux-gnu,
-                    riscv64gc-unknown-linux-gnu, or
-                    powerpc64-unknown-linux-gnu (default native)
-  -fbackend=NAME    cranelift (default; no ppc64) or native (no
-                    riscv64; not all source constructs are supported yet)
+                    riscv64gc-unknown-linux-gnu,
+                    powerpc64-unknown-linux-gnu, or
+                    wasm32-unknown-unknown (default native)
+  -fbackend=NAME    cranelift (default; no ppc64), native (no
+                    riscv64; not all source constructs are supported
+                    yet), or wasm (WebAssembly module; needs the
+                    wasm32 target)
   --serve [--port N]  serve the browser page on 0.0.0.0:N (default 7666)
   --wasm FILE       wasm compiler module to serve (default: {WASM_NAME} next
                     to the crate or in target/wasm32-unknown-unknown/wasm)

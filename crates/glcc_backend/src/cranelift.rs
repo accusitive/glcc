@@ -44,8 +44,9 @@ impl MirBackend for CraneliftBackend {
     }
 
     fn supports(&self, target: &Target) -> bool {
-        // Cranelift has no big-endian PowerPC64 backend.
-        !matches!(target.arch, Arch::Ppc64)
+        // Cranelift has no big-endian PowerPC64 backend and no
+        // WebAssembly lowering (that is the `wasm` backend's target).
+        !matches!(target.arch, Arch::Ppc64 | Arch::Wasm32)
     }
 
     fn takes_asm_prefix(&self) -> bool {
@@ -60,11 +61,16 @@ impl MirBackend for CraneliftBackend {
                 Arch::Aarch64 => glcc_lower_cl::Arch::Aarch64,
                 Arch::Riscv64 => glcc_lower_cl::Arch::Riscv64,
                 Arch::Ppc64 => return Err("cranelift does not support big-endian PowerPC64".into()),
+                // WebAssembly is not a Cranelift ISA here; `supports`
+                // already refuses the target, so reaching this is a
+                // caller bug.
+                Arch::Wasm32 => panic!("cranelift backend has no WebAssembly lowering; use -fbackend=wasm"),
             },
             os: match target.os {
                 Os::Linux => glcc_lower_cl::Os::Linux,
                 Os::Windows => glcc_lower_cl::Os::Windows,
                 Os::Ps3 | Os::Xenon => return Err("cranelift does not support big-endian PowerPC64".into()),
+                Os::Wasm => panic!("cranelift backend has no WebAssembly lowering; use -fbackend=wasm"),
             },
             env: match target.env {
                 Env::Msvc => glcc_lower_cl::Env::Msvc,
@@ -220,6 +226,7 @@ fn emit_init_array(product: &mut ObjectProduct, module: &Module, ids: &HashMap<g
             eprintln!("glcc: warning: cannot emit .init_array: no .CRT$XCU emission for MSVC objects");
             return;
         }
+        (Os::Wasm, _) => panic!("cranelift backend has no WebAssembly lowering; use -fbackend=wasm"),
     };
     let mapped: Vec<cranelift_module::FuncId> = module.init_funcs.iter().map(|func| ids[func]).collect();
     if let Err(error) = glcc_lower_cl::emit_init_table(product, &mapped, table) {

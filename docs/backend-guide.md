@@ -28,6 +28,18 @@ The in-tree adapters are:
   the worked example: slot-based codegen, SysV integer calling convention,
   text assembled through `glasm`, and clear errors for everything outside
   its subset. Off by default; `-fbackend=template` when enabled.
+- `WasmBackend` (`crates/glcc_backend/src/wasm.rs`, feature `wasm`, on
+  by default) — MIR → WebAssembly binary module for the
+  `wasm32-unknown-unknown` ILP32 target: one linear memory (globals,
+  then a down-growing stack, then a bump heap), wasm's own calling
+  convention with aggregates by pointer, a state-dispatch lowering
+  of MIR block parameters, elementwise vectors over frame slots,
+  `.init_array` constructors run from a start function, and
+  synthesized `malloc`/`calloc`/`strlen`/`memcpy`-family helpers.
+  The object is already a final module (no linker step; the driver
+  copies it to `-o`). Cranelift has no WebAssembly lowering and
+  panics on this target; the explorer page instantiates its output
+  with `WebAssembly.instantiate` and calls the exports in-browser.
 
 No adapter is privileged by the interface. A new backend is another
 `MirBackend` value.
@@ -101,7 +113,9 @@ The driver never matches on a backend enum. The path is:
    third-party backend with one `registry.register(&MyBackend);` line.
 4. `Registry::with_builtins()` registers `CraneliftBackend` first (when the
    `cranelift` feature is on), then `NativeBackend` (when `native` is on),
-   then `TemplateBackend` (when `template` is on). Registration order is
+   then `WasmBackend` (when `wasm` is on; it supports only the wasm32
+   target, so it never shadows a machine-code default), then
+   `TemplateBackend` (when `template` is on). Registration order is
    preference order: `default_for(target)` returns the first backend that
    supports the target, and the template backend is deliberately last so it
    never becomes the default.

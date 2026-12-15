@@ -37,6 +37,11 @@ impl Registry {
         registry.register(&crate::cranelift::CraneliftBackend);
         #[cfg(feature = "native")]
         registry.register(&crate::native::NativeBackend);
+        // WebAssembly supports only `wasm32-unknown-unknown`, which
+        // no other adapter handles, so its position cannot shadow
+        // a machine-code default.
+        #[cfg(feature = "wasm")]
+        registry.register(&crate::wasm::WasmBackend);
         // Last, so it is never the default for a target another backend
         // already handles.
         #[cfg(feature = "template")]
