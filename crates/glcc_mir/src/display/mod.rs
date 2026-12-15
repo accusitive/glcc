@@ -224,6 +224,14 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
         InstKind::WasmGcRefIsNull { val } => format!("wasm.gc.ref.is_null {}", val_name(func, *val)),
         InstKind::WasmGcRefTest { val, heap, nullable } => format!("wasm.gc.ref.test{} {} {}", if *nullable { ".null" } else { "" }, val_name(func, *val), heap_str(heap)),
         InstKind::WasmGcRefCast { val, heap, nullable } => format!("wasm.gc.ref.cast{} {} {}", if *nullable { ".null" } else { "" }, val_name(func, *val), heap_str(heap)),
+        InstKind::WasmGcArrayFill { arr, off, val, len } => format!("wasm.gc.array.fill {} {} {} {}", val_name(func, *arr), val_name(func, *off), val_name(func, *val), val_name(func, *len)),
+        InstKind::WasmGcArrayCopy { dst, dst_off, src, src_off, len } => format!("wasm.gc.array.copy {} {} {} {} {}", val_name(func, *dst), val_name(func, *dst_off), val_name(func, *src), val_name(func, *src_off), val_name(func, *len)),
+        InstKind::WasmGcRefFunc { func } => format!("wasm.gc.ref.func f{}", func.index()),
+        InstKind::WasmGcRefI31 { val } => format!("wasm.gc.ref.i31 {}", val_name(func, *val)),
+        InstKind::WasmGcI31GetS { val } => format!("wasm.gc.i31.get_s {}", val_name(func, *val)),
+        InstKind::WasmGcI31GetU { val } => format!("wasm.gc.i31.get_u {}", val_name(func, *val)),
+        InstKind::WasmGcAnyConvertExtern { val } => format!("wasm.gc.any.convert_extern {}", val_name(func, *val)),
+        InstKind::WasmGcExternConvertAny { val } => format!("wasm.gc.extern.convert_any {}", val_name(func, *val)),
         // Grammar (also accepted by `parse.rs`):
         //   inline.asm "T" out=N ops=["C" TY VAL [tie=N] [name="N"], ...]
         //            clobbers=["C", ...] labels=["L", ...] [volatile] [basic]
