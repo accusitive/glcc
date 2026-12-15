@@ -17,6 +17,7 @@ are not part of `cargo test`: each builds with `make`, cleans with
 | `parser-only/` | embedding `glcc_pp` + `glcc_frontend`: parse/check a C file and summarize the `Sema` IR |
 | `brainfuck/` | a std-only Rust transpiler: brainfuck → C, then the `glcc` driver compiles it to a binary |
 | `mir-only/` | generating MIR with `glcc_mir`, verifying/optimizing it, and emitting+linking a binary via `glcc_backend` (no inline-asm feature) |
+| `wasm/` | the WebAssembly backend: C compiled to a `.wasm` module (`--target=wasm32-unknown-unknown -fbackend=wasm`), instantiated and called by `run.mjs` under node (the explorer page does the same dance in the browser) |
 
 The last four are Rust embedding demos (see `docs/embedding.md`):
 each is a standalone cargo package with its own `Makefile`

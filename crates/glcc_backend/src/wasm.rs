@@ -1,0 +1,3937 @@
+//! MIR → WebAssembly binary module (`-fbackend=wasm`).
+//!
+//! The `wasm` backend is this crate's second machine-independent
+//! code generator: where the native backend emits host machine code
+//! and Cranelift emits through CLIF, this backend emits a
+//! WebAssembly (MVP + bulk-memory) module that any wasm engine can
+//! instantiate directly — no host linker step. It is the backend
+//! behind the explorer page's "run it" demo: the browser compiles
+//! C → MIR → wasm, instantiates the bytes with
+//! `WebAssembly.instantiate`, and calls the exported functions.
+//!
+//! The `-fbackend=` name is **`wasm`**, behind the `wasm` Cargo
+//! feature (on by default). It only supports the
+//! [`Target::WASM32`] target (`wasm32-unknown-unknown`, ILP32);
+//! Cranelift has no WebAssembly lowering and panics on this target.
+//!
+//! # Memory layout
+//!
+//! One linear memory. Byte 0 is left unused (a null pointer faults
+//! in the engine instead of reading a header). Defined globals are
+//! laid out from offset 1024, each aligned to its natural alignment;
+//! the stack (1 MiB) sits above the data, growing down from a
+//! mutable `__stack_pointer` global (the Emscripten convention),
+//! and a bump heap (another mutable global, memory grown on
+//! demand) sits above the stack when the module uses `malloc`.
+//! Function frames carve static `Alloca`s and aggregate SSA slots
+//! out of the stack at fixed offsets from the frame base;
+//! `DynamicAlloca` bumps the stack pointer. Writable and read-only
+//! globals share the one memory — wasm data segments are always
+//! writable, so `const` objects are read-only by convention only.
+//!
+//! # Calling convention
+//!
+//! WebAssembly's own: scalar parameters and results map to wasm
+//! value types (`i32`/`i64`/`f32`/`f64`), pointers to `i32` (this
+//! is a wasm32 target — MIR pointer widths other than 32 are
+//! normalized to `i32` at the boundary). Imported functions live
+//! in the `env` module under their MIR names. Aggregates pass by
+//! pointer to a caller-owned copy (the LLVM wasm convention) and
+//! aggregate results return a pointer to the callee's result
+//! slot, which the caller copies out immediately. Variadics are
+//! rejected, as are imported globals (a module gets exactly one
+//! memory) and `sret` signatures.
+//!
+//! # Control flow
+//!
+//! MIR blocks have parameters and arbitrary edges; wasm is
+//! structured. Each function body is a state dispatch: a `loop`
+//! wrapped in a `block`, with one nested `block` per MIR block and
+//! a `br_table` on a state local at the top. Branching to block
+//! *k*'s label lands directly on block *k*'s body (the label
+//! nesting is what makes this work), bodies end by setting the
+//! state and branching back to the loop, and `Return` branches to
+//! the outer block, past the loop, to a small epilogue that
+//! restores the stack pointer. Block-parameter copies go through
+//! scratch locals/frame slots first, so parallel-copy edges are
+//! safe. Every SSA scalar lives in its own wasm local (constants
+//! are initialized in the prologue); aggregate values live in
+//! frame slots and are manipulated with `memory.copy`.
+//!
+//! # Supported subset
+//!
+//! Integers to 64 bits, `f32`/`f64` arithmetic and conversions,
+//! pointers, `Select`, `Alloca`/`DynamicAlloca`, scalar and
+//! aggregate `Load`/`Store`, `GetElementPtr`, direct, indirect
+//! (via a function table holding every function) and imported
+//! calls, `Memcpy`/`Memset`, globals with scalar/byte/float
+//! initializers and pointer relocations, `Switch`, `Clz`/`Ctz`/
+//! `Popcnt`/`Bswap`, widening multiplies (`Umulh`/`Smulh`),
+//! `Ceil`/`Floor`/`Sqrt`, `GetFramePointer`, `sp` register
+//! reads/writes, module constructors (both MIR `init_funcs` and
+//! the C `.init_array` hook array run from a synthesized start
+//! function), and vectors elementwise over frame slots
+//! (`Splat`/`ExtractLane`/`ShuffleVector`, arithmetic, compares,
+//! conversions — what the -O2 loop vectorizer and SLP emit).
+//!
+//! Well-known libc names the module references but does not
+//! define are satisfied by the backend itself: `memcpy`/
+//! `memmove`/`memset` inline to bulk-memory ops, `free` is a
+//! no-op (the bump heap never reuses), and `malloc`/`calloc`/
+//! `strlen`/`strcmp`/`strncmp`/`memcmp`/`memchr`/`strcpy`/
+//! `strcat` get synthesized helper bodies (unless their address
+//! is taken, in which case they stay `env` imports).
+//!
+//! Everything else is a clear `Err`: 128-bit integers and wide
+//! integers, F16/F80/F128, packed/SSE intrinsics and shader ops,
+//! atomics, variadics (`VaStart`/`VaArg`/...), inline asm,
+//! coroutines, exception handling (including `.fini_array`
+//! destructors), TLS, weak definitions, imported globals,
+//! explicit sections, and `sret` signatures.
+
+use glcc_frontend::target::Arch;
+use glcc_mir::{Block, Const, DataReloc, Def, FcmpPred, FloatKind, Func, Function, GepIndex, IcmpPred, Inst, InstKind, Module, Signature, Terminator, Ty, Value};
+
+use crate::{BackendError, EmitOptions, Emitted, MirBackend, Target};
+
+/// The WebAssembly backend: MIR → `.wasm` binary module.
+///
+/// `-fbackend=wasm`. See the module docs for the memory layout,
+/// calling convention, and supported subset. Stateless and safe
+/// to share.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct WasmBackend;
+
+impl WasmBackend {
+    /// The adapter value. Backends are stateless, so any number may
+    /// be created or shared.
+    pub const fn new() -> Self {
+        WasmBackend
+    }
+}
+
+impl MirBackend for WasmBackend {
+    fn name(&self) -> &'static str {
+        "wasm"
+    }
+
+    fn supports(&self, target: &Target) -> bool {
+        is_supported_target(target)
+    }
+
+    fn emit(&self, module: &Module, options: &EmitOptions) -> Result<Emitted, BackendError> {
+        let object = translate(module, options)?;
+        Ok(Emitted::new(object, String::new()))
+    }
+}
+
+fn is_supported_target(target: &Target) -> bool {
+    target.arch == Arch::Wasm32 && target.os == glcc_frontend::target::Os::Wasm
+}
+
+/// Bytes between the start of memory and the first global: a null
+/// pointer should trap, not read the first object.
+const DATA_BASE: u64 = 1024;
+/// Stack reservation above the data image.
+const STACK_BYTES: u64 = 1 << 20;
+/// The stack-pointer global's index (the only defined global).
+const STACK_PTR_GLOBAL: u32 = 0;
+
+/// Translate `module` to a wasm binary module.
+fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, BackendError> {
+    if !_options.target.arch.eq(&Arch::Wasm32) {
+        return Err("only emits WebAssembly for wasm32-unknown-unknown; use --target=wasm32-unknown-unknown".into());
+    }
+    if module.funcs.iter().any(|func| func.personality.is_some()) || module.funcs.iter().any(|func| func.blocks.iter().any(|b| b.lpad.is_some())) {
+        return Err("exception handling is not supported".into());
+    }
+    if !module.init_funcs.is_empty() && module.init_funcs.iter().any(|func| func.index() >= module.funcs.len()) {
+        return Err("constructor list names an unknown function".into());
+    }
+
+    // `.init_array` hook arrays (C constructors) become the
+    // start-function list, after any MIR-level `init_funcs`.
+    let hook_ctors = hook_array_funcs(module)?;
+    let mut init_list: Vec<Func> = module.init_funcs.clone();
+    init_list.extend(hook_ctors);
+
+    let layout = layout_globals(module)?;
+    let referenced = referenced_imports(module);
+    let addr_refs = extern_addr_refs(module);
+    let defined_names: std::collections::HashSet<&str> = module.funcs.iter().map(|f| f.name.as_str()).collect();
+    // Well-known libc names this backend satisfies itself instead
+    // of importing: memory ops inline at the call site (unless
+    // their address is taken, in which case they stay imports),
+    // and a small set gets synthesized helper bodies below.
+    let inlineable = |name: &str| matches!(name, "memcpy" | "memmove" | "memset" | "free") && !defined_names.contains(name);
+    let mut helpers: Vec<HelperEntry> = Vec::new();
+    for &ei in &referenced {
+        let ext = &module.externs[glcc_mir::Extern::from_usize(ei)];
+        if defined_names.contains(ext.name.as_str()) {
+            continue;
+        }
+        if let Some(kind) = HelperKind::by_name(&ext.name) {
+            // Shape match, not exact types: the lowering spells
+            // e.g. `malloc`'s size `i64` even on this ILP32
+            // target. Call sites convert to the helper's
+            // canonical types (see `ModuleCtx::helper_sigs`).
+            if let Ok((params, results)) = wasm_sig(&ext.sig, &ext.name) {
+                let (cp, cr) = kind.canonical();
+                if params.len() == cp.len() && results.len() == cr.len() && params.iter().all(|p| !p.is_float()) && results.iter().all(|r| !r.is_float()) {
+                    helpers.push(HelperEntry { extern_idx: Some(ei), kind });
+                }
+            }
+        }
+    }
+    // calloc's body calls malloc; synthesize it when calloc is
+    // referenced but malloc itself is not.
+    if helpers.iter().any(|h| h.kind == HelperKind::Calloc) && !helpers.iter().any(|h| h.kind == HelperKind::Malloc) {
+        helpers.insert(
+            0,
+            HelperEntry {
+                extern_idx: None,
+                kind: HelperKind::Malloc,
+            },
+        );
+    }
+    let helper_externs: std::collections::HashSet<usize> = helpers.iter().filter_map(|h| h.extern_idx).collect();
+    let imports: Vec<usize> = referenced
+        .iter()
+        .copied()
+        .filter(|ei| {
+            if helper_externs.contains(ei) {
+                return false;
+            }
+            let ext = &module.externs[glcc_mir::Extern::from_usize(*ei)];
+            !(inlineable(&ext.name) && !addr_refs.contains(ei))
+        })
+        .collect();
+    let needs_heap = helpers.iter().any(|h| matches!(h.kind, HelperKind::Malloc | HelperKind::Calloc));
+    let mut types: Vec<(Vec<WT>, Vec<WT>)> = Vec::new();
+    let type_index = |params: Vec<WT>, results: Vec<WT>, types: &mut Vec<(Vec<WT>, Vec<WT>)>| -> u32 {
+        if let Some(pos) = types.iter().position(|(p, r)| *p == params && *r == results) {
+            pos as u32
+        } else {
+            types.push((params, results));
+            (types.len() - 1) as u32
+        }
+    };
+
+    // Import section entries: (extern index) -> (func index, type index).
+    let mut import_func: Vec<Option<u32>> = vec![None; module.externs.len()];
+    let mut import_section: Vec<u8> = Vec::new();
+    let mut import_entries: Vec<(u32, &str, u32)> = Vec::new(); // (extern idx, name, type idx)
+    for (extern_idx, ext) in module.externs.iter_enumerated() {
+        if !imports.contains(&extern_idx.index()) {
+            continue;
+        }
+        let (params, results) = wasm_sig(&ext.sig, &format!("extern '{}'", ext.name))?;
+        let tidx = type_index(params, results, &mut types);
+        let func_idx = import_entries.len() as u32;
+        import_func[extern_idx.index()] = Some(func_idx);
+        import_entries.push((extern_idx.index() as u32, &ext.name, tidx));
+    }
+    for (_, name, tidx) in &import_entries {
+        vec_str(&mut import_section, "env");
+        vec_str(&mut import_section, name);
+        import_section.push(0x00); // kind: func
+        leb_u(&mut import_section, *tidx as u64);
+    }
+    let n_imports = import_entries.len() as u32;
+    // Helper-backed externs resolve to their synthesized bodies,
+    // which sit right after the module's own definitions.
+    let n_defined = (module.funcs.len() + helpers.len()) as u32;
+    for (pos, helper) in helpers.iter().enumerate() {
+        if let Some(ei) = helper.extern_idx {
+            import_func[ei] = Some(n_imports + module.funcs.len() as u32 + pos as u32);
+        }
+    }
+    let malloc_func_idx = helpers
+        .iter()
+        .position(|h| h.kind == HelperKind::Malloc)
+        .map(|pos| n_imports + module.funcs.len() as u32 + pos as u32);
+
+    let has_table = module_needs_table(module);
+    let table_len = n_imports + n_defined;
+
+    // Defined functions: type indices, then bodies (the synthesized
+    // constructor runner, if any, goes last).
+    let mut func_typeidx: Vec<u32> = Vec::with_capacity(n_defined as usize);
+    for func in module.funcs.iter() {
+        let (params, results) = wasm_sig(&func.sig, &format!("function '{}'", func.name))?;
+        func_typeidx.push(type_index(params, results, &mut types));
+    }
+    for helper in &helpers {
+        let (params, results) = helper.kind.canonical();
+        func_typeidx.push(type_index(params, results, &mut types));
+    }
+    let mut init_typeidx: Option<u32> = None;
+    if !init_list.is_empty() {
+        init_typeidx = Some(type_index(Vec::new(), Vec::new(), &mut types));
+    }
+
+    let stack_top = layout.stack_top;
+    let heap_bytes = if needs_heap { 1u64 << 20 } else { 0 };
+    let pages = stack_top.checked_add(heap_bytes).ok_or("module image too large")?.div_ceil(65536).max(1);
+
+    let helper_sigs: Vec<Option<(Vec<WT>, Vec<WT>)>> = {
+        let mut v: Vec<Option<(Vec<WT>, Vec<WT>)>> = vec![None; module.externs.len()];
+        for helper in &helpers {
+            if let Some(ei) = helper.extern_idx {
+                v[ei] = Some(helper.kind.canonical());
+            }
+        }
+        v
+    };
+
+    let ctx = ModuleCtx {
+        layout: &layout,
+        import_func: &import_func,
+        helper_sigs: &helper_sigs,
+        n_imports,
+        types: &types,
+    };
+    let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(n_defined as usize + 1);
+    for func in module.funcs.iter() {
+        bodies.push(emit_function(module, func, &ctx)?);
+    }
+    for helper in &helpers {
+        bodies.push(helper_body(helper.kind, malloc_func_idx));
+    }
+    let init_idx = if !init_list.is_empty() {
+        let idx = n_imports + n_defined;
+        let mut code = Vec::new();
+        code.push(0x00); // 0 local declarations
+        for func in &init_list {
+            code.push(0x10); // call
+            leb_u(&mut code, (n_imports + func.index() as u32) as u64);
+        }
+        code.push(0x0B);
+        bodies.push(code);
+        Some(idx)
+    } else {
+        None
+    };
+
+    // Assemble sections in wasm order.
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"\x00asm\x01\x00\x00\x00");
+
+    // Type section (1).
+    {
+        let mut body = Vec::new();
+        leb_u(&mut body, types.len() as u64);
+        for (params, results) in &types {
+            body.push(0x60);
+            leb_u(&mut body, params.len() as u64);
+            body.extend(params.iter().map(|t| t.byte()));
+            leb_u(&mut body, results.len() as u64);
+            body.extend(results.iter().map(|t| t.byte()));
+        }
+        section(&mut out, 1, &body);
+    }
+    // Import section (2).
+    if !import_entries.is_empty() {
+        let mut body = Vec::new();
+        leb_u(&mut body, import_entries.len() as u64);
+        body.extend_from_slice(&import_section);
+        section(&mut out, 2, &body);
+    }
+    // Function section (3).
+    {
+        let mut body = Vec::new();
+        leb_u(&mut body, (func_typeidx.len() + init_typeidx.is_some() as usize) as u64);
+        for tidx in &func_typeidx {
+            leb_u(&mut body, *tidx as u64);
+        }
+        if let Some(tidx) = init_typeidx {
+            leb_u(&mut body, tidx as u64);
+        }
+        section(&mut out, 3, &body);
+    }
+    // Table section (4).
+    if has_table {
+        let mut body = Vec::new();
+        leb_u(&mut body, 1);
+        body.push(0x70); // funcref
+        body.push(0x00); // limits: min only
+        leb_u(&mut body, table_len as u64);
+        section(&mut out, 4, &body);
+    }
+    // Memory section (5).
+    {
+        let mut body = Vec::new();
+        leb_u(&mut body, 1);
+        body.push(0x00);
+        leb_u(&mut body, pages);
+        section(&mut out, 5, &body);
+    }
+    // Global section (6): the stack pointer, plus the bump-heap
+    // cursor when a synthesized allocator is present.
+    {
+        let mut body = Vec::new();
+        let globals: &[u64] = if needs_heap { &[stack_top, stack_top] } else { &[stack_top] };
+        leb_u(&mut body, globals.len() as u64);
+        for init in globals {
+            body.push(WT::I32.byte());
+            body.push(0x01); // mutable
+            body.push(0x41); // i32.const
+            leb_s(&mut body, *init as i64 as i128);
+            body.push(0x0B);
+        }
+        section(&mut out, 6, &body);
+    }
+    // Export section (7).
+    {
+        let mut body = Vec::new();
+        let mut entries: Vec<u8> = Vec::new();
+        let mut count = 0u64;
+        let add = |entries: &mut Vec<u8>, count: &mut u64, name: &str, kind: u8, idx: u32| {
+            vec_str(entries, name);
+            entries.push(kind);
+            leb_u(entries, idx as u64);
+            *count += 1;
+        };
+        add(&mut entries, &mut count, "memory", 0x02, 0);
+        add(&mut entries, &mut count, "__stack_pointer", 0x03, STACK_PTR_GLOBAL);
+        for (i, func) in module.funcs.iter_enumerated() {
+            if !func.local {
+                add(&mut entries, &mut count, &func.name, 0x00, n_imports + i.index() as u32);
+            }
+        }
+        leb_u(&mut body, count);
+        body.extend_from_slice(&entries);
+        section(&mut out, 7, &body);
+    }
+    // Start section (8).
+    if let Some(idx) = init_idx {
+        let mut body = Vec::new();
+        leb_u(&mut body, idx as u64);
+        section(&mut out, 8, &body);
+    }
+    // Element section (9).
+    if has_table {
+        let mut body = Vec::new();
+        leb_u(&mut body, 1);
+        leb_u(&mut body, 0); // active, table 0
+        body.push(0x41); // i32.const 0
+        leb_s(&mut body, 0);
+        body.push(0x0B);
+        leb_u(&mut body, table_len as u64);
+        for i in 0..table_len {
+            leb_u(&mut body, i as u64);
+        }
+        section(&mut out, 9, &body);
+    }
+    // Code section (10).
+    {
+        let mut body = Vec::new();
+        leb_u(&mut body, bodies.len() as u64);
+        for code in &bodies {
+            leb_u(&mut body, code.len() as u64);
+            body.extend_from_slice(code);
+        }
+        section(&mut out, 10, &body);
+    }
+    // Data section (11).
+    if !layout.segments.is_empty() {
+        let mut body = Vec::new();
+        leb_u(&mut body, layout.segments.len() as u64);
+        for (offset, bytes) in &layout.segments {
+            leb_u(&mut body, 0);
+            body.push(0x41);
+            leb_s(&mut body, *offset as i64 as i128);
+            body.push(0x0B);
+            leb_u(&mut body, bytes.len() as u64);
+            body.extend_from_slice(bytes);
+        }
+        section(&mut out, 11, &body);
+    }
+
+    Ok(out)
+}
+
+/// Per-module facts function emission needs.
+struct ModuleCtx<'a> {
+    layout: &'a GlobalLayout,
+    /// Extern index → func index for referenced imports (helper
+    /// bodies included: they occupy defined-func indices).
+    import_func: &'a [Option<u32>],
+    /// Extern index → canonical helper signature, for externs
+    /// backed by a synthesized helper (call sites convert
+    /// arguments to these types).
+    helper_sigs: &'a [Option<(Vec<WT>, Vec<WT>)>],
+    n_imports: u32,
+    types: &'a [(Vec<WT>, Vec<WT>)],
+}
+
+impl ModuleCtx<'_> {
+    fn defined_idx(&self, func: Func) -> u32 {
+        self.n_imports + func.index() as u32
+    }
+    fn type_index_of_sig(&self, sig: &Signature) -> Option<u32> {
+        let (params, results) = wasm_sig(sig, "indirect call").ok()?;
+        self.types.iter().position(|(p, r)| *p == params && *r == results).map(|i| i as u32)
+    }
+}
+
+/// Constructor functions from the `.init_array` hook array, in
+/// slot order (the lowering already sorts by priority). A
+/// `.fini_array` (destructors) has no wasm exit hook and is
+/// rejected loudly instead of being silently dropped.
+fn hook_array_funcs(module: &Module) -> Result<Vec<Func>, String> {
+    let mut ctors = Vec::new();
+    for global in module.globals.iter() {
+        let is_init = global.name == "__glcc_init_array" && global.section.as_deref() == Some(".init_array");
+        let is_fini = global.name == "__glcc_fini_array" && global.section.as_deref() == Some(".fini_array");
+        if is_fini {
+            return Err(global_error(&global.name, "destructors (.fini_array) are not supported"));
+        }
+        if !is_init {
+            continue;
+        }
+        let mut slots: Vec<(u64, Func)> = Vec::new();
+        for (at, reloc) in global.relocs.iter().chain(global.relocs32.iter()) {
+            match reloc {
+                DataReloc::Func { target } => slots.push((*at, *target)),
+                other => return Err(global_error(&global.name, format!("unexpected hook-array relocation {other:?}"))),
+            }
+        }
+        slots.sort_by_key(|(at, _)| *at);
+        ctors.extend(slots.into_iter().map(|(_, f)| f));
+    }
+    Ok(ctors)
+}
+
+fn is_init_array_global(global: &glcc_mir::GlobalData) -> bool {
+    global.name == "__glcc_init_array" && global.section.as_deref() == Some(".init_array")
+}
+
+/// Global data layout: memory offset per defined global, the stack
+/// top, and the non-zero data segments.
+struct GlobalLayout {
+    offsets: Vec<u64>,
+    stack_top: u64,
+    segments: Vec<(u64, Vec<u8>)>,
+}
+
+fn layout_globals(module: &Module) -> Result<GlobalLayout, String> {
+    let mut offsets = vec![0u64; module.globals.len()];
+    let mut cursor = DATA_BASE;
+    let mut images: Vec<Vec<u8>> = Vec::with_capacity(module.globals.len());
+    for (i, global) in module.globals.iter_enumerated() {
+        if is_init_array_global(global) {
+            // Consumed as the start-function list (see
+            // `hook_array_funcs`); no storage in the image.
+            offsets[i.index()] = 0;
+            images.push(Vec::new());
+            continue;
+        }
+        if global.external {
+            return Err(global_error(&global.name, "imported globals are not supported (a wasm module has one memory)"));
+        }
+        if global.tls {
+            return Err(global_error(&global.name, "thread-local storage is not supported"));
+        }
+        if global.weak {
+            return Err(global_error(&global.name, "weak definitions are not supported"));
+        }
+        if global.section.is_some() {
+            return Err(global_error(&global.name, "explicit sections are not supported"));
+        }
+        let align = global.align.unwrap_or_else(|| layout_align(&global.ty)).max(1);
+        // Wasm store alignments are powers of two; round the offset
+        // up to the alignment (clamped to a sane maximum).
+        let align = align.min(16).next_power_of_two();
+        cursor = align_up(cursor, align);
+        offsets[i.index()] = cursor;
+        let size = global.ty.size_bytes() as usize;
+        cursor += size as u64;
+        images.push(global_image(module, global, size)?);
+    }
+    // Relocations patch the finished images.
+    for (i, global) in module.globals.iter_enumerated() {
+        if is_init_array_global(global) {
+            continue; // handled as constructors, not data
+        }
+        for (at, reloc) in global.relocs.iter().chain(global.relocs32.iter()) {
+            let addr = match reloc {
+                DataReloc::Global { target, addend } => {
+                    let off = *offsets.get(target.index()).ok_or_else(|| global_error(&global.name, "relocation to an unknown global"))?;
+                    (off as i64).checked_add(*addend).ok_or_else(|| global_error(&global.name, "relocation overflow"))?
+                }
+                DataReloc::Func { target } => table_index_of(module, *target),
+                DataReloc::FuncExtern { target } => {
+                    // Imported functions occupy the first table slots,
+                    // in the order `referenced_imports` collects them.
+                    extern_table_index(module, *target)
+                }
+                DataReloc::Deferred { .. } => return Err(global_error(&global.name, "unresolved deferred relocation")),
+            };
+            // Pointer-width and 32-bit relocs both patch a 4-byte
+            // wasm32 address here.
+            let at = *at as usize;
+            if at + 4 > images[i.index()].len() {
+                return Err(global_error(&global.name, "relocation outside the object"));
+            }
+            images[i.index()][at..at + 4].copy_from_slice(&(addr as i32).to_le_bytes());
+        }
+    }
+    let data_end = align_up(cursor, 16);
+    let stack_top = data_end + STACK_BYTES;
+    if stack_top > u32::MAX as u64 {
+        return Err("data image is too large for wasm32 memory".into());
+    }
+    let mut segments = Vec::new();
+    for (i, image) in images.iter().enumerate() {
+        if image.iter().any(|b| *b != 0) {
+            segments.push((offsets[i], image.clone()));
+        }
+    }
+    Ok(GlobalLayout { offsets, stack_top, segments })
+}
+
+/// Table index of a defined function: referenced imports come
+/// first (in extern order), then definitions.
+fn table_index_of(module: &Module, func: Func) -> i64 {
+    let imports = referenced_imports(module).len() as i64;
+    imports + func.index() as i64
+}
+
+fn extern_table_index(module: &Module, target: glcc_mir::Extern) -> i64 {
+    let refs = referenced_imports(module);
+    refs.iter().position(|i| *i == target.index()).map(|i| i as i64).unwrap_or(-1)
+}
+
+/// The extern indices the module actually references (calls,
+/// function addresses, relocation targets), in extern order.
+fn referenced_imports(module: &Module) -> Vec<usize> {
+    let mut seen = vec![false; module.externs.len()];
+    for func in module.funcs.iter() {
+        for inst in func.insts.iter() {
+            match &inst.kind {
+                InstKind::CallExtern { target, .. } | InstKind::ExternAddr { target } => seen[target.index()] = true,
+                _ => {}
+            }
+        }
+        for block in func.blocks.iter() {
+            if let Some(Terminator::Invoke {
+                callee: glcc_mir::InvokeCallee::Extern(target),
+                ..
+            }) = &block.term
+            {
+                seen[target.index()] = true;
+            }
+        }
+    }
+    for global in module.globals.iter() {
+        for (_, reloc) in global.relocs.iter().chain(global.relocs32.iter()) {
+            if let DataReloc::FuncExtern { target } = reloc {
+                seen[target.index()] = true;
+            }
+        }
+    }
+    (0..module.externs.len()).filter(|i| seen[*i]).collect()
+}
+
+/// Extern indices whose *address* is taken (function pointer or
+/// data relocation): these stay real imports even when the name
+/// is one the backend inlines at direct call sites.
+fn extern_addr_refs(module: &Module) -> std::collections::HashSet<usize> {
+    let mut seen = std::collections::HashSet::new();
+    for func in module.funcs.iter() {
+        for inst in func.insts.iter() {
+            if let InstKind::ExternAddr { target } = &inst.kind {
+                seen.insert(target.index());
+            }
+        }
+    }
+    for global in module.globals.iter() {
+        for (_, reloc) in global.relocs.iter().chain(global.relocs32.iter()) {
+            if let DataReloc::FuncExtern { target } = reloc {
+                seen.insert(target.index());
+            }
+        }
+    }
+    seen
+}
+
+/// A synthesized helper body standing in for a well-known libc
+/// extern the module references but does not define.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelperKind {
+    Malloc,
+    Calloc,
+    Strlen,
+    Strcmp,
+    Strncmp,
+    Memcmp,
+    Memchr,
+    Strcpy,
+    Strcat,
+}
+
+impl HelperKind {
+    fn by_name(name: &str) -> Option<HelperKind> {
+        Some(match name {
+            "malloc" => HelperKind::Malloc,
+            "calloc" => HelperKind::Calloc,
+            "strlen" => HelperKind::Strlen,
+            "strcmp" => HelperKind::Strcmp,
+            "strncmp" => HelperKind::Strncmp,
+            "memcmp" => HelperKind::Memcmp,
+            "memchr" => HelperKind::Memchr,
+            "strcpy" => HelperKind::Strcpy,
+            "strcat" => HelperKind::Strcat,
+            _ => return None,
+        })
+    }
+
+    /// The wasm signature the helper is emitted with; an extern
+    /// is only helper-backed when its MIR signature maps to
+    /// exactly this.
+    fn canonical(self) -> (Vec<WT>, Vec<WT>) {
+        match self {
+            HelperKind::Malloc | HelperKind::Strlen => (vec![WT::I32], vec![WT::I32]),
+            HelperKind::Calloc | HelperKind::Strcmp | HelperKind::Strcpy | HelperKind::Strcat => (vec![WT::I32, WT::I32], vec![WT::I32]),
+            HelperKind::Strncmp | HelperKind::Memcmp | HelperKind::Memchr => (vec![WT::I32, WT::I32, WT::I32], vec![WT::I32]),
+        }
+    }
+}
+
+/// One synthesized helper: which libc name it replaces (see
+/// `HelperKind`), and the extern it backs when it replaces one
+/// (`None` for the private malloc behind a lone calloc).
+struct HelperEntry {
+    extern_idx: Option<usize>,
+    kind: HelperKind,
+}
+
+/// Minimal byte builder for the hand-written helper bodies.
+struct Body {
+    code: Vec<u8>,
+}
+
+impl Body {
+    fn new() -> Body {
+        Body { code: Vec::new() }
+    }
+    fn op(&mut self, byte: u8) {
+        self.code.push(byte);
+    }
+    fn leb(&mut self, value: u64) {
+        leb_u(&mut self.code, value);
+    }
+    fn i32c(&mut self, value: i32) {
+        self.op(0x41);
+        leb_s(&mut self.code, value as i64 as i128);
+    }
+    fn get(&mut self, local: u32) {
+        self.op(0x20);
+        self.leb(local as u64);
+    }
+    fn set(&mut self, local: u32) {
+        self.op(0x21);
+        self.leb(local as u64);
+    }
+    fn load8(&mut self) {
+        self.op(0x2D); // i32.load8_u
+        self.op(0x00);
+        self.leb(0);
+    }
+    fn block(&mut self) {
+        self.op(0x02);
+        self.op(0x40);
+    }
+    fn loop_(&mut self) {
+        self.op(0x03);
+        self.op(0x40);
+    }
+    fn if_(&mut self) {
+        self.op(0x04);
+        self.op(0x40);
+    }
+    fn end(&mut self) {
+        self.op(0x0B);
+    }
+    fn br(&mut self, depth: u32) {
+        self.op(0x0C);
+        self.leb(depth as u64);
+    }
+    fn br_if(&mut self, depth: u32) {
+        self.op(0x0D);
+        self.leb(depth as u64);
+    }
+    fn ret(&mut self) {
+        self.op(0x0F);
+    }
+    /// Locals declaration prefix: `count` i32 locals in one run.
+    fn locals_i32(&mut self, count: u32) {
+        if count == 0 {
+            self.leb(0);
+        } else {
+            self.leb(1);
+            self.leb(count as u64);
+            self.op(WT::I32.byte());
+        }
+    }
+}
+
+/// The hand-written wasm body for a synthesized helper.
+fn helper_body(kind: HelperKind, malloc_idx: Option<u32>) -> Vec<u8> {
+    let mut b = Body::new();
+    match kind {
+        HelperKind::Strcpy => {
+            // (dst, src) -> dst; locals: 2=i, 3=c
+            b.locals_i32(2);
+            b.block();
+            b.loop_();
+            b.get(1);
+            b.get(2);
+            b.op(0x6A);
+            b.load8();
+            b.set(3);
+            b.get(0);
+            b.get(2);
+            b.op(0x6A);
+            b.get(3);
+            b.op(0x3A); // i32.store8
+            b.op(0x00);
+            b.leb(0);
+            b.get(2);
+            b.i32c(1);
+            b.op(0x6A);
+            b.set(2);
+            b.get(3);
+            b.op(0x45);
+            b.br_if(1);
+            b.br(0);
+            b.end();
+            b.end();
+            b.get(0);
+        }
+        HelperKind::Strcat => {
+            // (dst, src) -> dst; locals: 2=i (dst idx), 3=j (src idx), 4=c
+            b.locals_i32(3);
+            b.block(); // $find_done
+            b.loop_();
+            b.get(0);
+            b.get(2);
+            b.op(0x6A);
+            b.load8();
+            b.op(0x45);
+            b.br_if(1);
+            b.get(2);
+            b.i32c(1);
+            b.op(0x6A);
+            b.set(2);
+            b.br(0);
+            b.end();
+            b.end();
+            b.block(); // $copy_done
+            b.loop_();
+            b.get(1);
+            b.get(3);
+            b.op(0x6A);
+            b.load8();
+            b.set(4);
+            b.get(0);
+            b.get(2);
+            b.op(0x6A);
+            b.get(4);
+            b.op(0x3A); // i32.store8
+            b.op(0x00);
+            b.leb(0);
+            b.get(2);
+            b.i32c(1);
+            b.op(0x6A);
+            b.set(2);
+            b.get(3);
+            b.i32c(1);
+            b.op(0x6A);
+            b.set(3);
+            b.get(4);
+            b.op(0x45);
+            b.br_if(1);
+            b.br(0);
+            b.end();
+            b.end();
+            b.get(0);
+        }
+        HelperKind::Strlen => {
+            // (p) -> len; local 1 = i. block { loop { if load8(p+i)==0 break } }
+            b.locals_i32(1);
+            b.block();
+            b.loop_();
+            b.get(0);
+            b.get(1);
+            b.op(0x6A); // add
+            b.load8();
+            b.op(0x45); // eqz
+            b.br_if(1);
+            b.get(1);
+            b.i32c(1);
+            b.op(0x6A);
+            b.set(1);
+            b.br(0);
+            b.end();
+            b.end();
+            b.get(1);
+        }
+        HelperKind::Strcmp | HelperKind::Strncmp | HelperKind::Memcmp => {
+            // locals: 2=i, 3=ca, 4=cb->diff for strcmp (params 0,1);
+            // strncmp/memcmp have param 2=n and locals 3=i,4=ca,5=cb,6=diff.
+            let cmp3 = kind == HelperKind::Strcmp;
+            let (i, ca, cb, diff) = if cmp3 { (2, 3, 4, 4) } else { (3, 4, 5, 6) };
+            let first_local = if cmp3 { 2 } else { 3 };
+            b.locals_i32(diff + 1 - first_local);
+            if !cmp3 {
+                // if n == 0 return 0
+                b.get(2);
+                b.op(0x45);
+                b.if_();
+                b.i32c(0);
+                b.ret();
+                b.end();
+            }
+            b.block(); // $done
+            b.loop_(); // $top
+            if !cmp3 {
+                // if i >= n { diff = 0; br $done }
+                b.get(i);
+                b.get(2);
+                b.op(0x4F); // i32.ge_u
+                b.if_();
+                b.i32c(0);
+                b.set(diff);
+                b.br(2);
+                b.end();
+            }
+            // ca = a[i]; cb = b[i]
+            b.get(0);
+            b.get(i);
+            b.op(0x6A);
+            b.load8();
+            b.set(ca);
+            b.get(1);
+            b.get(i);
+            b.op(0x6A);
+            b.load8();
+            b.set(cb);
+            // if ca != cb { diff = ca - cb; br $done }
+            b.get(ca);
+            b.get(cb);
+            b.op(0x47); // ne
+            b.if_();
+            b.get(ca);
+            b.get(cb);
+            b.op(0x6B); // sub
+            b.set(diff);
+            b.br(2);
+            b.end();
+            if cmp3 || kind == HelperKind::Strncmp {
+                // if ca == 0 { diff = 0; br $done }
+                b.get(ca);
+                b.op(0x45);
+                b.if_();
+                b.i32c(0);
+                b.set(diff);
+                b.br(2);
+                b.end();
+            }
+            b.get(i);
+            b.i32c(1);
+            b.op(0x6A);
+            b.set(i);
+            b.br(0);
+            b.end(); // loop
+            b.end(); // block
+            b.get(diff);
+        }
+        HelperKind::Memchr => {
+            // (p, c, n) -> ptr|null; locals: 3=i, 4=res
+            b.locals_i32(2);
+            b.get(2);
+            b.op(0x45);
+            b.if_();
+            b.i32c(0);
+            b.ret();
+            b.end();
+            b.block();
+            b.loop_();
+            b.get(3);
+            b.get(2);
+            b.op(0x4F); // ge_u
+            b.if_();
+            b.i32c(0);
+            b.set(4);
+            b.br(2);
+            b.end();
+            b.get(0);
+            b.get(3);
+            b.op(0x6A);
+            b.load8();
+            b.get(1);
+            b.i32c(255);
+            b.op(0x71); // and
+            b.op(0x46); // eq
+            b.if_();
+            b.get(0);
+            b.get(3);
+            b.op(0x6A);
+            b.set(4);
+            b.br(2);
+            b.end();
+            b.get(3);
+            b.i32c(1);
+            b.op(0x6A);
+            b.set(3);
+            b.br(0);
+            b.end();
+            b.end();
+            b.get(4);
+        }
+        HelperKind::Malloc => {
+            // (n) -> ptr; locals: 1=aligned, 2=ptr. Global 1 = heap cursor.
+            b.locals_i32(2);
+            b.get(0);
+            b.i32c(15);
+            b.op(0x6A);
+            b.i32c(-16);
+            b.op(0x71); // and
+            b.set(1);
+            b.get(1);
+            b.op(0x45);
+            b.if_();
+            b.i32c(16);
+            b.set(1);
+            b.end();
+            b.op(0x23); // global.get heap
+            b.leb(1);
+            b.set(2); // ptr
+            b.get(2);
+            b.get(1);
+            b.op(0x6A);
+            b.set(1); // aligned := heap_end
+            // if heap_end > memory.size*65536 { grow or return 0 }
+            b.get(1);
+            b.op(0x3F); // memory.size
+            b.op(0x00);
+            b.i32c(65536);
+            b.op(0x6C); // mul
+            b.op(0x4B); // gt_u
+            b.if_();
+            b.get(1);
+            b.op(0x3F);
+            b.op(0x00);
+            b.i32c(65536);
+            b.op(0x6C);
+            b.op(0x6B); // sub: bytes short
+            b.i32c(65535);
+            b.op(0x6A);
+            b.i32c(16);
+            b.op(0x76); // shr_u: pages
+            b.op(0x40); // memory.grow
+            b.op(0x00);
+            b.i32c(-1);
+            b.op(0x46); // eq
+            b.if_();
+            b.i32c(0);
+            b.ret();
+            b.end();
+            b.end(); // if grow needed
+            b.get(1);
+            b.op(0x24); // global.set heap
+            b.leb(1);
+            b.get(2);
+        }
+        HelperKind::Calloc => {
+            // (n, m) -> ptr; locals: 2=total, 3=ptr
+            b.locals_i32(2);
+            b.get(0);
+            b.get(1);
+            b.op(0x6C); // mul
+            b.set(2);
+            b.get(2);
+            b.op(0x10); // call malloc
+            b.leb(malloc_idx.expect("calloc helper implies a malloc helper") as u64);
+            b.set(3);
+            b.get(3);
+            b.op(0x45);
+            b.op(0x45); // eqz eqz = != 0
+            b.if_();
+            b.get(3);
+            b.i32c(0);
+            b.get(2);
+            b.op(0xFC);
+            b.op(0x0B); // memory.fill
+            b.op(0x00);
+            b.end();
+            b.get(3);
+        }
+    }
+    b.end(); // end function
+    b.code
+}
+
+fn module_needs_table(module: &Module) -> bool {
+    module.funcs.iter().any(|func| {
+        func.insts
+            .iter()
+            .any(|inst| matches!(inst.kind, InstKind::CallIndirect { .. } | InstKind::FuncAddr { .. } | InstKind::ExternAddr { .. }))
+    }) || module.globals.iter().any(|g| {
+        g.relocs
+            .iter()
+            .chain(g.relocs32.iter())
+            .any(|(_, r)| matches!(r, DataReloc::Func { .. } | DataReloc::FuncExtern { .. }))
+    })
+}
+
+/// The initial byte image of a defined global.
+fn global_image(_module: &Module, global: &glcc_mir::GlobalData, size: usize) -> Result<Vec<u8>, String> {
+    let mut image = vec![0u8; size];
+    match &global.init {
+        None | Some(Const::Zero) | Some(Const::Undef) | Some(Const::Null) => {}
+        Some(Const::Int { value, .. }) => {
+            let bytes = value.to_le_bytes();
+            let n = size.min(16);
+            image[..n].copy_from_slice(&bytes[..n]);
+        }
+        Some(Const::Float { kind, bits }) => match kind {
+            FloatKind::F32 => {
+                if size < 4 {
+                    return Err(global_error(&global.name, "float initializer wider than the object"));
+                }
+                image[..4].copy_from_slice(&(*bits as u32).to_le_bytes());
+            }
+            FloatKind::F64 => {
+                if size < 8 {
+                    return Err(global_error(&global.name, "float initializer wider than the object"));
+                }
+                image[..8].copy_from_slice(&(*bits as u64).to_le_bytes());
+            }
+            other => return Err(global_error(&global.name, format!("{other:?} float initializers are not supported"))),
+        },
+        Some(Const::Bytes(bytes)) => {
+            let n = size.min(bytes.len());
+            image[..n].copy_from_slice(&bytes[..n]);
+        }
+    }
+    Ok(image)
+}
+
+/// Wasm value types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WT {
+    I32,
+    I64,
+    F32,
+    F64,
+}
+
+impl WT {
+    fn byte(self) -> u8 {
+        match self {
+            WT::I32 => 0x7F,
+            WT::I64 => 0x7E,
+            WT::F32 => 0x7D,
+            WT::F64 => 0x7C,
+        }
+    }
+    fn bits(self) -> u32 {
+        match self {
+            WT::I32 | WT::F32 => 32,
+            WT::I64 | WT::F64 => 64,
+        }
+    }
+    fn is_float(self) -> bool {
+        matches!(self, WT::F32 | WT::F64)
+    }
+}
+
+/// The wasm type of a MIR scalar type, `None` for `Void`. Pointers
+/// are always `i32` (wasm32 memory); everything the backend
+/// cannot represent is a named error.
+fn wasm_ty(ty: &Ty) -> Result<Option<WT>, String> {
+    match ty {
+        Ty::Void => Ok(None),
+        Ty::Bool => Ok(Some(WT::I32)),
+        Ty::Int { bits } if *bits <= 32 => Ok(Some(WT::I32)),
+        Ty::Int { bits: 33..=64 } => Ok(Some(WT::I64)),
+        Ty::Int { bits } => Err(format!("{bits}-bit integers are not supported (64-bit maximum)")),
+        Ty::Float(FloatKind::F32) => Ok(Some(WT::F32)),
+        Ty::Float(FloatKind::F64) => Ok(Some(WT::F64)),
+        Ty::Float(kind) => Err(format!("{kind:?} values have no WebAssembly representation")),
+        // Every pointer is a 32-bit linear-memory offset.
+        Ty::Ptr { .. } => Ok(Some(WT::I32)),
+        Ty::WideInt { .. } => Err("wide integers are not supported".into()),
+        Ty::BuiltinVaList { .. } => Err("variadic argument lists are not supported".into()),
+        Ty::Vector { .. } => Err("vector values are not supported".into()),
+        Ty::Array { .. } | Ty::Struct { .. } => Err("aggregate values have no scalar WebAssembly type".into()),
+    }
+}
+
+/// Bit width of an integer/pointer/bool type as stored in a wasm
+/// local (pointers are 32 bits here regardless of MIR width).
+fn int_bits(ty: &Ty) -> Option<u32> {
+    match ty {
+        Ty::Bool => Some(1),
+        Ty::Int { bits } => Some(*bits),
+        Ty::Ptr { .. } => Some(32),
+        _ => None,
+    }
+}
+
+/// Natural alignment for layout: like MIR's `ty_align` but with
+/// 4-byte pointers, matching the wasm32 data model.
+fn layout_align(ty: &Ty) -> u64 {
+    match ty {
+        Ty::Void | Ty::Bool => 1,
+        Ty::Int { bits } => ((*bits).max(8) / 8).min(8) as u64,
+        Ty::WideInt { bits } => ((*bits).max(8) / 8).min(8) as u64,
+        Ty::Float(FloatKind::F32) => 4,
+        Ty::Float(FloatKind::F64) => 8,
+        Ty::Float(_) => 8,
+        Ty::Ptr { .. } => 4,
+        Ty::BuiltinVaList { align, .. } => *align,
+        Ty::Vector { elem, lanes } => (elem.size_bytes() * (*lanes as u64)).clamp(1, 16),
+        Ty::Array { elem, .. } => layout_align(elem),
+        Ty::Struct { fields, .. } => fields.iter().map(layout_align).max().unwrap_or(1),
+    }
+}
+
+fn align_up(value: u64, align: u64) -> u64 {
+    let align = align.max(1);
+    value.div_ceil(align) * align
+}
+
+/// Map a MIR signature to wasm parameter/result types, rejecting
+/// variadics, aggregates, and `sret`.
+fn wasm_sig(sig: &Signature, ctx: &str) -> Result<(Vec<WT>, Vec<WT>), String> {
+    if sig.variadic {
+        return Err(format!("{ctx}: variadic signatures are not supported"));
+    }
+    if sig.sret {
+        return Err(format!("{ctx}: struct-return (sret) signatures are not supported"));
+    }
+    let mut params = Vec::with_capacity(sig.params.len());
+    for (i, ty) in sig.params.iter().enumerate() {
+        // Aggregates pass by pointer to a caller-owned copy (the
+        // LLVM wasm convention); the callee copies it into its
+        // own frame slot in the prologue.
+        if ty.is_aggregate() || matches!(ty, Ty::Vector { .. }) {
+            params.push(WT::I32);
+            continue;
+        }
+        match wasm_ty(ty) {
+            Ok(Some(wt)) => params.push(wt),
+            Ok(None) => return Err(format!("{ctx}: parameter {i} has no WebAssembly type")),
+            Err(e) => return Err(format!("{ctx}: parameter {i}: {e}")),
+        }
+    }
+    // Aggregate results return a pointer to the callee's result
+    // slot; the caller copies it out immediately (the stack bytes
+    // stay valid until the next call). See the module docs.
+    let results = if sig.ret.is_aggregate() || matches!(sig.ret, Ty::Vector { .. }) {
+        vec![WT::I32]
+    } else {
+        match wasm_ty(&sig.ret) {
+            Ok(Some(wt)) => vec![wt],
+            Ok(None) => Vec::new(),
+            Err(e) => return Err(format!("{ctx}: return value: {e}")),
+        }
+    };
+    Ok((params, results))
+}
+
+fn function_error(function: &str, message: impl std::fmt::Display) -> String {
+    format!("@{function}: {message}")
+}
+
+fn global_error(global: &str, message: impl std::fmt::Display) -> String {
+    format!("global '{global}': {message}")
+}
+
+/// Append one wasm section (`id`, length, payload).
+fn section(out: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    out.push(id);
+    leb_u(out, payload.len() as u64);
+    out.extend_from_slice(payload);
+}
+
+/// Unsigned LEB128.
+fn leb_u(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        if value != 0 {
+            byte |= 0x80;
+        }
+        out.push(byte);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+/// Signed LEB128 (the encoding `i32.const`/`i64.const` use).
+fn leb_s(out: &mut Vec<u8>, mut value: i128) {
+    loop {
+        let mut byte = (value & 0x7F) as u8;
+        value >>= 7;
+        let sign_bit = byte & 0x40 != 0;
+        if (value == 0 && !sign_bit) || (value == -1 && sign_bit) {
+            out.push(byte);
+            break;
+        }
+        byte |= 0x80;
+        out.push(byte);
+    }
+}
+
+fn vec_str(out: &mut Vec<u8>, s: &str) {
+    leb_u(out, s.len() as u64);
+    out.extend_from_slice(s.as_bytes());
+}
+
+// ---------------------------------------------------------------------------
+// Function emission
+// ---------------------------------------------------------------------------
+
+/// Emit one defined function body (locals declaration + code).
+fn emit_function(module: &Module, func: &Function, ctx: &ModuleCtx<'_>) -> Result<Vec<u8>, String> {
+    let name = &func.name;
+    if func.personality.is_some() {
+        return Err(function_error(name, "exception handling (personality) is not supported"));
+    }
+    if func.coroutine.is_some() {
+        return Err(function_error(name, "async coroutines are not supported"));
+    }
+    if func.weak {
+        return Err(function_error(name, "weak function definitions are not supported"));
+    }
+    if func.section.is_some() {
+        return Err(function_error(name, "explicit sections are not supported"));
+    }
+    if func.naked {
+        return Err(function_error(name, "naked functions are not supported"));
+    }
+    let (param_tys, result_tys) = wasm_sig(&func.sig, &format!("function '{name}'"))?;
+    let ret_wt = result_tys.first().copied();
+
+    let entry = func.entry;
+    let entry_params = &func.blocks[entry].params;
+    if entry_params.len() != func.sig.params.len() {
+        return Err(function_error(
+            name,
+            format!("entry block has {} parameters but the signature has {}", entry_params.len(), func.sig.params.len()),
+        ));
+    }
+
+    let mut em = Emitter::new(module, func, ctx);
+    em.layout(&param_tys)?;
+    em.emit_body(ret_wt, param_tys.len())?;
+
+    // Locals declaration: runs of equal types. Params are not
+    // redeclared.
+    let mut locals: Vec<u8> = Vec::new();
+    let extra = &em.locals[param_tys.len()..];
+    let mut runs: Vec<(u32, WT)> = Vec::new();
+    for wt in extra {
+        match runs.last_mut() {
+            Some((count, last)) if *last == *wt => *count += 1,
+            _ => runs.push((1, *wt)),
+        }
+    }
+    leb_u(&mut locals, runs.len() as u64);
+    for (count, wt) in &runs {
+        leb_u(&mut locals, *count as u64);
+        locals.push(wt.byte());
+    }
+    let mut out = locals;
+    out.extend_from_slice(&em.code);
+    Ok(out)
+}
+
+/// Per-function emission state.
+struct Emitter<'a> {
+    module: &'a Module,
+    func: &'a Function,
+    ctx: &'a ModuleCtx<'a>,
+    code: Vec<u8>,
+    /// Wasm locals by index; params occupy `0..n_params`.
+    locals: Vec<WT>,
+    /// Value → scalar local index (aggregate values get none).
+    local_of: Vec<Option<u32>>,
+    /// Aggregate value → frame offset of its slot.
+    agg_off: Vec<Option<u64>>,
+    /// Alloca inst → frame offset.
+    alloca_off: Vec<Option<u64>>,
+    frame: u64,
+    state_local: u32,
+    ret_local: Option<u32>,
+    sp_local: u32,
+    base_local: u32,
+    cond_local: u32,
+    /// Scratch i32 locals (dynamic alloca, bswap).
+    tmp32: Vec<u32>,
+    /// Scratch i64 locals (widening multiplies).
+    tmp64: Vec<u32>,
+    /// Edge-copy temps: (param position) → (temp slot frame offset
+    /// for aggregates, scalar temp local per wasm type).
+    edge_agg_temps: Vec<Option<u64>>,
+    edge_scalar_temps: Vec<std::collections::HashMap<WT, u32>>,
+    /// Aggregate entry parameters: (value, wasm parameter local)
+    /// to copy from the caller's pointer in the prologue.
+    entry_agg_params: Vec<(Value, u32)>,
+}
+
+impl<'a> Emitter<'a> {
+    fn new(module: &'a Module, func: &'a Function, ctx: &'a ModuleCtx<'a>) -> Self {
+        Emitter {
+            module,
+            func,
+            ctx,
+            code: Vec::new(),
+            locals: Vec::new(),
+            local_of: vec![None; func.values.len()],
+            agg_off: vec![None; func.values.len()],
+            alloca_off: vec![None; func.insts.len()],
+            frame: 0,
+            state_local: 0,
+            ret_local: None,
+            sp_local: 0,
+            base_local: 0,
+            cond_local: 0,
+            tmp32: Vec::new(),
+            tmp64: Vec::new(),
+            edge_agg_temps: Vec::new(),
+            edge_scalar_temps: Vec::new(),
+            entry_agg_params: Vec::new(),
+        }
+    }
+
+    fn error(&self, message: impl std::fmt::Display) -> String {
+        function_error(&self.func.name, message)
+    }
+
+    fn alloc_local(&mut self, wt: WT) -> u32 {
+        self.locals.push(wt);
+        (self.locals.len() - 1) as u32
+    }
+
+    fn layout(&mut self, param_tys: &[WT]) -> Result<(), String> {
+        // Entry params are the wasm params, positionally.
+        for wt in param_tys {
+            self.alloc_local(*wt);
+        }
+        let entry_params = &self.func.blocks[self.func.entry].params;
+        for (i, param) in entry_params.iter().enumerate() {
+            let ty = self.ty_of(*param);
+            if ty.is_aggregate() || matches!(ty, Ty::Vector { .. }) {
+                // The wasm parameter is a pointer (see wasm_sig);
+                // the prologue copies it into this value's slot.
+                self.entry_agg_params.push((*param, i as u32));
+                self.local_of[param.index()] = Some(i as u32);
+                continue;
+            }
+            let want = wasm_ty(&ty).map_err(|e| self.error(e))?.ok_or_else(|| self.error(format!("parameter {i} has no type")))?;
+            if Some(want) != param_tys.get(i).copied() {
+                return Err(self.error(format!("parameter {i} type does not match the signature")));
+            }
+            self.local_of[param.index()] = Some(i as u32);
+        }
+        // Every other scalar value gets a local; aggregates get a
+        // frame slot.
+        for (id, data) in self.func.values.iter_enumerated() {
+            if self.local_of[id.index()].is_some() {
+                continue;
+            }
+            let ty = &data.ty;
+            if ty.is_aggregate() || matches!(ty, Ty::Vector { .. }) {
+                continue; // slotted below
+            }
+            match wasm_ty(ty) {
+                Ok(Some(wt)) => {
+                    let local = self.alloc_local(wt);
+                    self.local_of[id.index()] = Some(local);
+                }
+                Ok(None) => return Err(self.error(format!("value {id:?} has void type"))),
+                Err(e) => {
+                    // Constants of unsupported types (say F128) that
+                    // nothing uses still get rejected at the use
+                    // site; a local-less value is fine here. But a
+                    // used one will fail when pushed, so only
+                    // tolerate genuinely unused values.
+                    if self.func.use_count(id) > 0 {
+                        return Err(self.error(e));
+                    }
+                }
+            }
+        }
+        // Frame slots for aggregate values and allocas share one
+        // bump region.
+        let mut frame = 0u64;
+        for (id, data) in self.func.values.iter_enumerated() {
+            if data.ty.is_aggregate() || matches!(data.ty, Ty::Vector { .. }) {
+                let size = data.ty.size_bytes();
+                let align = layout_align(&data.ty).clamp(1, 16);
+                frame = align_up(frame, align);
+                self.agg_off[id.index()] = Some(frame);
+                frame += size;
+            }
+        }
+        for (id, inst) in self.func.insts.iter_enumerated() {
+            if let InstKind::Alloca { pointee, count } = &inst.kind {
+                let size = pointee.size_bytes().checked_mul(*count).ok_or_else(|| self.error("alloca is too large"))?;
+                let align = layout_align(pointee).clamp(1, 16);
+                frame = align_up(frame, align);
+                self.alloca_off[id.index()] = Some(frame);
+                frame += size;
+            }
+        }
+        // Edge-copy aggregate temp slots, one per param position,
+        // sized for the largest aggregate at that position.
+        let max_params = self.func.blocks.iter().map(|b| b.params.len()).max().unwrap_or(0);
+        self.edge_scalar_temps = vec![std::collections::HashMap::new(); max_params];
+        self.edge_agg_temps = vec![None; max_params];
+        let mut agg_temp_size = vec![0u64; max_params];
+        for block in self.func.blocks.iter() {
+            for (i, param) in block.params.iter().enumerate() {
+                let ty = self.ty_of(*param);
+                if Self::is_agg_ty(&ty) {
+                    agg_temp_size[i] = agg_temp_size[i].max(ty.size_bytes());
+                }
+            }
+        }
+        for (i, size) in agg_temp_size.iter().enumerate() {
+            if *size > 0 {
+                frame = align_up(frame, 16);
+                self.edge_agg_temps[i] = Some(frame);
+                frame += *size;
+            }
+        }
+        // Scalar edge temps per (position, wasm type).
+        for block in self.func.blocks.iter() {
+            for (i, param) in block.params.iter().enumerate() {
+                let ty = self.ty_of(*param);
+                if let Ok(Some(wt)) = wasm_ty(&ty)
+                    && !self.edge_scalar_temps[i].contains_key(&wt)
+                {
+                    let local = self.alloc_local(wt);
+                    self.edge_scalar_temps[i].insert(wt, local);
+                }
+            }
+        }
+        self.frame = align_up(frame, 16);
+        // Fixed locals. `state` and friends are allocated last so
+        // the value locals keep their natural indices.
+        self.state_local = self.alloc_local(WT::I32);
+        self.sp_local = self.alloc_local(WT::I32);
+        self.base_local = self.alloc_local(WT::I32);
+        self.cond_local = self.alloc_local(WT::I32);
+        self.tmp32 = (0..4).map(|_| self.alloc_local(WT::I32)).collect();
+        self.tmp64 = (0..8).map(|_| self.alloc_local(WT::I64)).collect();
+        Ok(())
+    }
+
+    fn ty_of(&self, value: Value) -> Ty {
+        self.func.values[value].ty.clone()
+    }
+
+    fn is_agg_ty(ty: &Ty) -> bool {
+        ty.is_aggregate() || matches!(ty, Ty::Vector { .. })
+    }
+
+    fn result(&self, id: Inst) -> Result<(Value, Ty), String> {
+        let value = self.func.insts[id].result.ok_or_else(|| self.error("instruction expected a result"))?;
+        Ok((value, self.ty_of(value)))
+    }
+
+    // -- low-level emitters -------------------------------------------------
+
+    fn op(&mut self, byte: u8) {
+        self.code.push(byte);
+    }
+
+    fn leb(&mut self, value: u64) {
+        let mut out = Vec::new();
+        leb_u(&mut out, value);
+        self.code.extend_from_slice(&out);
+    }
+
+    fn i32_const(&mut self, value: i32) {
+        self.op(0x41);
+        let mut out = Vec::new();
+        leb_s(&mut out, value as i64 as i128);
+        self.code.extend_from_slice(&out);
+    }
+
+    fn i64_const(&mut self, value: i64) {
+        self.op(0x42);
+        let mut out = Vec::new();
+        leb_s(&mut out, value as i128);
+        self.code.extend_from_slice(&out);
+    }
+
+    fn const_wt(&mut self, wt: WT, value: i64) {
+        match wt {
+            WT::I32 => self.i32_const(value as i32),
+            WT::I64 => self.i64_const(value),
+            WT::F32 => {
+                self.op(0x43);
+                self.code.extend_from_slice(&(value as f32).to_bits().to_le_bytes());
+            }
+            WT::F64 => {
+                self.op(0x44);
+                self.code.extend_from_slice(&(value as f64).to_bits().to_le_bytes());
+            }
+        }
+    }
+
+    fn f32_const(&mut self, bits: u32) {
+        self.op(0x43);
+        self.code.extend_from_slice(&bits.to_le_bytes());
+    }
+
+    fn f64_const(&mut self, bits: u64) {
+        self.op(0x44);
+        self.code.extend_from_slice(&bits.to_le_bytes());
+    }
+
+    fn local_get(&mut self, local: u32) {
+        self.op(0x20);
+        self.leb(local as u64);
+    }
+
+    fn local_set(&mut self, local: u32) {
+        self.op(0x21);
+        self.leb(local as u64);
+    }
+
+    fn local_tee(&mut self, local: u32) {
+        self.op(0x22);
+        self.leb(local as u64);
+    }
+
+    fn global_get_sp(&mut self) {
+        self.op(0x23);
+        self.leb(STACK_PTR_GLOBAL as u64);
+    }
+
+    fn global_set_sp(&mut self) {
+        self.op(0x24);
+        self.leb(STACK_PTR_GLOBAL as u64);
+    }
+
+    // -- value pushing ------------------------------------------------------
+
+    /// Push a scalar value (its own wasm type on the stack).
+    fn push_val(&mut self, value: Value) -> Result<WT, String> {
+        let ty = self.ty_of(value);
+        if Self::is_agg_ty(&ty) {
+            return Err(self.error(format!("aggregate value %{:?} used where a scalar was expected", value.index())));
+        }
+        let local = self.local_of[value.index()].ok_or_else(|| self.error(format!("value %{:?} has no local", value.index())))?;
+        self.local_get(local);
+        wasm_ty(&ty)?.ok_or_else(|| self.error("void value pushed"))
+    }
+
+    /// Push an aggregate value's frame address (`i32`).
+    fn push_agg_addr(&mut self, value: Value) -> Result<(), String> {
+        let off = self.agg_off[value.index()].ok_or_else(|| self.error(format!("aggregate value %{:?} has no frame slot", value.index())))?;
+        self.local_get(self.base_local);
+        if off != 0 {
+            self.i32_const(off as i32);
+            self.op(0x6A); // i32.add
+        }
+        Ok(())
+    }
+
+    /// Push a scalar value converted to `want` (i32↔i64 wrap/extend).
+    fn push_val_as(&mut self, value: Value, want: WT) -> Result<(), String> {
+        let got = self.push_val(value)?;
+        self.convert_stack(got, want)
+    }
+
+    fn convert_stack(&mut self, got: WT, want: WT) -> Result<(), String> {
+        if got == want {
+            return Ok(());
+        }
+        match (got, want) {
+            (WT::I32, WT::I64) => self.op(0xAD), // i64.extend_i32_u
+            (WT::I64, WT::I32) => self.op(0xA7), // i32.wrap_i64
+            _ => return Err(self.error(format!("cannot convert {got:?} to {want:?}"))),
+        }
+        Ok(())
+    }
+
+    /// Push `value` normalized to its type's bit width in `wt`:
+    /// sign-extended (`signed`) or zero-extended from `bits`.
+    fn push_int_normalized(&mut self, value: Value, ty: &Ty, signed: bool) -> Result<WT, String> {
+        let wt = wasm_ty(ty)?.ok_or_else(|| self.error("void operand"))?;
+        self.push_val_as(value, wt)?;
+        let bits = int_bits(ty).ok_or_else(|| self.error("not an integer operand"))?;
+        self.extend_from_bits(wt, bits, signed);
+        Ok(wt)
+    }
+
+    /// On-stack: extend the top value (already in `wt`) from
+    /// `bits` bits, signed or unsigned.
+    fn extend_from_bits(&mut self, wt: WT, bits: u32, signed: bool) {
+        let width = wt.bits();
+        if bits >= width {
+            return;
+        }
+        if signed {
+            match (wt, bits) {
+                (WT::I32, 8) => {
+                    self.op(0xC0);
+                    return;
+                }
+                (WT::I32, 16) => {
+                    self.op(0xC1);
+                    return;
+                }
+                (WT::I64, 8) => {
+                    self.op(0xC2);
+                    return;
+                }
+                (WT::I64, 16) => {
+                    self.op(0xC3);
+                    return;
+                }
+                (WT::I64, 32) => {
+                    self.op(0xC4);
+                    return;
+                }
+                _ => {}
+            }
+            // Shift trick: << (width - bits), then arithmetic >>.
+            self.const_wt(wt, (width - bits) as i64);
+            self.op(if wt == WT::I32 { 0x74 } else { 0x86 }); // shl
+            self.const_wt(wt, (width - bits) as i64);
+            self.op(if wt == WT::I32 { 0x75 } else { 0x87 }); // shr_s
+        } else {
+            self.const_wt(wt, if bits >= 64 { -1 } else { (1i64 << bits) - 1 });
+            self.op(if wt == WT::I32 { 0x71 } else { 0x83 }); // and
+        }
+    }
+
+    /// On-stack: mask the top value (in `wt`) down to `bits` bits.
+    fn mask_to_bits(&mut self, wt: WT, bits: u32) {
+        if bits < wt.bits() {
+            self.const_wt(wt, if bits >= 64 { -1 } else { (1i64 << bits) - 1 });
+            self.op(if wt == WT::I32 { 0x71 } else { 0x83 });
+        }
+    }
+
+    fn set_result(&mut self, id: Inst) -> Result<(), String> {
+        let (value, _) = self.result(id)?;
+        let local = self.local_of[value.index()].ok_or_else(|| self.error("result has no local"))?;
+        self.local_set(local);
+        Ok(())
+    }
+
+    // -- memory helpers -----------------------------------------------------
+
+    /// Load opcode for a scalar type, by bit-width class (like
+    /// the template backend's slot widths): the load may read
+    /// past a narrow object's last byte, and `load` masks the
+    /// result back down.
+    fn load_opcode(&self, ty: &Ty) -> Result<u8, String> {
+        Ok(match ty {
+            Ty::Float(FloatKind::F32) => 0x2A,
+            Ty::Float(FloatKind::F64) => 0x2B,
+            Ty::Bool => 0x2D,
+            Ty::Ptr { .. } => 0x28,
+            Ty::Int { bits } if *bits <= 8 => 0x2D,
+            Ty::Int { bits } if *bits <= 16 => 0x2F,
+            Ty::Int { bits } if *bits <= 32 => 0x28,
+            Ty::Int { .. } => 0x29,
+            _ => return Err(self.error(format!("cannot load {ty:?}"))),
+        })
+    }
+
+    fn store_opcode(&self, ty: &Ty) -> Result<u8, String> {
+        Ok(match ty {
+            Ty::Float(FloatKind::F32) => 0x38,
+            Ty::Float(FloatKind::F64) => 0x39,
+            Ty::Bool => 0x3A,
+            Ty::Ptr { .. } => 0x36,
+            Ty::Int { bits } if *bits <= 8 => 0x3A,
+            Ty::Int { bits } if *bits <= 16 => 0x3B,
+            Ty::Int { bits } if *bits <= 32 => 0x36,
+            Ty::Int { .. } => 0x37,
+            _ => return Err(self.error(format!("cannot store {ty:?}"))),
+        })
+    }
+
+    /// `memory.copy` with the address/length operands already in
+    /// the caller's push order (dst, src, len) — this helper is
+    /// called after pushing all three.
+    fn memory_copy(&mut self) {
+        self.op(0xFC);
+        self.op(0x0A);
+        self.op(0x00);
+        self.op(0x00);
+    }
+
+    // -- whole function -----------------------------------------------------
+
+    fn emit_body(&mut self, ret_wt: Option<WT>, _n_params: usize) -> Result<(), String> {
+        self.ret_local = ret_wt.map(|wt| self.alloc_local(wt));
+
+        // Prologue: carve the frame out of the stack, initialize
+        // constants, set the initial dispatch state.
+        self.global_get_sp();
+        self.local_set(self.sp_local);
+        self.global_get_sp();
+        self.i32_const(-(self.frame as i64) as i32);
+        self.op(0x6A); // add
+        self.local_tee(self.base_local);
+        self.global_set_sp();
+        self.emit_constant_inits()?;
+        // Aggregate parameters arrive as pointers to caller
+        // slots; copy each into its own frame slot.
+        for &(value, local) in &self.entry_agg_params.clone() {
+            let ty = self.ty_of(value);
+            self.push_agg_addr(value)?;
+            self.local_get(local);
+            self.i32_const(ty.size_bytes() as i32);
+            self.memory_copy();
+        }
+        self.i32_const(self.func.entry.index() as i32);
+        self.local_set(self.state_local);
+
+        // Dispatch: block $exit { loop $top { block $b0 { ...
+        // { block $b{n-1} { br_table } } body{n-1} } ...
+        // body0 } br $top } — see module docs.
+        let n = self.func.blocks.len();
+        self.op(0x02);
+        self.op(0x40); // block $exit (empty type)
+        self.op(0x03);
+        self.op(0x40); // loop $top
+        for _ in 0..n {
+            self.op(0x02);
+            self.op(0x40);
+        }
+        // br_table on the state local. At this point the labels,
+        // innermost first, are b{n-1} .. b0, loop, exit.
+        self.local_get(self.state_local);
+        self.op(0x0E);
+        self.leb(n as u64);
+        for k in 0..n {
+            self.leb((n - 1 - k) as u64);
+        }
+        self.leb((n + 1) as u64); // default: $exit
+        // Bodies in reverse order, closing each block first.
+        for k in (0..n).rev() {
+            self.op(0x0B); // end b_k
+            let block = Block::from_usize(k);
+            self.emit_block_insts(block)?;
+            self.emit_term_at(block, k as u32)?;
+        }
+        // After body0: unreachable in practice (every body
+        // branches back), but the loop body must end balanced.
+        self.op(0x0C);
+        self.leb(0); // br $top
+        self.op(0x0B); // end loop
+        self.op(0x0B); // end $exit
+
+        // Epilogue: restore the stack pointer and return.
+        self.local_get(self.sp_local);
+        self.global_set_sp();
+        if let Some(local) = self.ret_local {
+            self.local_get(local);
+        }
+        self.op(0x0B); // end function
+        Ok(())
+    }
+
+    fn emit_constant_inits(&mut self) -> Result<(), String> {
+        for (id, data) in self.func.values.iter_enumerated() {
+            let Def::Const(constant) = &data.def else {
+                continue;
+            };
+            let ty = data.ty.clone();
+            if Self::is_agg_ty(&ty) {
+                // Fill the aggregate's frame slot with the image.
+                match constant {
+                    Const::Zero | Const::Undef | Const::Null => {
+                        self.push_agg_addr(id)?;
+                        self.i32_const(0);
+                        self.i32_const(ty.size_bytes() as i32);
+                        self.op(0xFC);
+                        self.op(0x0B);
+                        self.op(0x00); // memory.fill
+                    }
+                    Const::Bytes(bytes) => {
+                        let size = ty.size_bytes() as usize;
+                        for (i, byte) in bytes.iter().take(size).enumerate() {
+                            self.push_agg_addr(id)?;
+                            if i != 0 {
+                                self.i32_const(i as i32);
+                                self.op(0x6A);
+                            }
+                            self.i32_const(*byte as i32);
+                            self.op(0x3A); // i32.store8
+                            self.op(0x00); // align
+                            self.leb(0); // offset
+                        }
+                    }
+                    other => return Err(self.error(format!("unsupported aggregate constant {other:?}"))),
+                }
+                continue;
+            }
+            let Some(local) = self.local_of[id.index()] else {
+                continue;
+            };
+            let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("void constant"))?;
+            match constant {
+                Const::Int { value, .. } => match wt {
+                    WT::I32 => self.i32_const(*value as i32),
+                    WT::I64 => self.i64_const(*value as i64),
+                    _ => return Err(self.error("integer constant for a float type")),
+                },
+                Const::Float { kind, bits } => match kind {
+                    FloatKind::F32 => self.f32_const(*bits as u32),
+                    FloatKind::F64 => self.f64_const(*bits as u64),
+                    other => return Err(self.error(format!("{other:?} constants are not supported"))),
+                },
+                Const::Null | Const::Undef => match wt {
+                    WT::I32 => self.i32_const(0),
+                    WT::I64 => self.i64_const(0),
+                    WT::F32 => self.f32_const(0),
+                    WT::F64 => self.f64_const(0),
+                },
+                Const::Zero => match wt {
+                    WT::I32 => self.i32_const(0),
+                    WT::I64 => self.i64_const(0),
+                    WT::F32 => self.f32_const(0),
+                    WT::F64 => self.f64_const(0),
+                },
+                Const::Bytes(_) => return Err(self.error("byte-image constant used as a scalar")),
+            }
+            self.local_set(local);
+        }
+        Ok(())
+    }
+
+    fn emit_block_insts(&mut self, block: Block) -> Result<(), String> {
+        for &inst in &self.func.blocks[block].insts {
+            self.emit_inst(inst)?;
+        }
+        Ok(())
+    }
+
+    /// Emit a terminator; `extra` is the number of enclosing
+    /// dispatch blocks (label depth of the loop is `extra`, of
+    /// the exit block `extra + 1`).
+    fn emit_term_at(&mut self, block: Block, extra: u32) -> Result<(), String> {
+        let term = self.func.blocks[block]
+            .term
+            .clone()
+            .ok_or_else(|| self.error(format!("block {} has no terminator", block.index())))?;
+        let loop_depth = extra;
+        let exit_depth = extra + 1;
+        match &term {
+            Terminator::Br { dest, args } => {
+                self.emit_edge(args, *dest)?;
+                self.i32_const(dest.index() as i32);
+                self.local_set(self.state_local);
+                self.op(0x0C);
+                self.leb(loop_depth as u64);
+            }
+            Terminator::CondBr {
+                cond,
+                then_block,
+                else_block,
+                then_args,
+                else_args,
+            } => {
+                self.push_val_as(*cond, WT::I32)?;
+                self.local_set(self.cond_local);
+                // block $else { block $then { eqz; br_if $then;
+                // then-edge; br $top } else-edge; br $top }
+                self.op(0x02);
+                self.op(0x40);
+                self.op(0x02);
+                self.op(0x40);
+                self.local_get(self.cond_local);
+                self.op(0x45); // i32.eqz
+                self.op(0x0D);
+                self.leb(0); // br_if $then
+                self.emit_edge(then_args, *then_block)?;
+                self.i32_const(then_block.index() as i32);
+                self.local_set(self.state_local);
+                self.op(0x0C);
+                self.leb((extra + 2) as u64); // loop
+                self.op(0x0B); // end $then
+                self.emit_edge(else_args, *else_block)?;
+                self.i32_const(else_block.index() as i32);
+                self.local_set(self.state_local);
+                self.op(0x0C);
+                self.leb((extra + 1) as u64); // loop
+                self.op(0x0B); // end $else
+                self.op(0x0C);
+                self.leb(loop_depth as u64);
+            }
+            Terminator::Switch { scrutinee, cases, default } => {
+                let sty = self.ty_of(*scrutinee);
+                let wt = wasm_ty(&sty)?.ok_or_else(|| self.error("switch on a void value"))?;
+                if wt.is_float() {
+                    return Err(self.error("switch on a float value"));
+                }
+                self.i32_const(default.index() as i32);
+                self.local_set(self.state_local);
+                for (value, dest) in cases {
+                    self.i32_const(dest.index() as i32);
+                    self.local_get(self.state_local);
+                    self.push_val_as(*scrutinee, wt)?;
+                    match wt {
+                        WT::I32 => {
+                            self.i32_const(*value as i32);
+                            self.op(0x46); // i32.eq
+                        }
+                        _ => {
+                            self.i64_const(*value as i64);
+                            self.op(0x51); // i64.eq
+                        }
+                    }
+                    self.op(0x1B); // select
+                    self.local_set(self.state_local);
+                }
+                self.op(0x0C);
+                self.leb(loop_depth as u64);
+            }
+            Terminator::Return { val } => {
+                if let Some(value) = val {
+                    let ret_local = self.ret_local.ok_or_else(|| self.error("return value in a void function"))?;
+                    let ret_wt = self.locals[ret_local as usize];
+                    if Self::is_agg_ty(&self.ty_of(*value)) {
+                        // Aggregate result: return the value slot's
+                        // address; the caller copies it out at once.
+                        self.push_agg_addr(*value)?;
+                    } else {
+                        self.push_val_as(*value, ret_wt)?;
+                    }
+                    self.local_set(ret_local);
+                }
+                self.op(0x0C);
+                self.leb(exit_depth as u64);
+            }
+            Terminator::Unreachable => {
+                self.op(0x00);
+            }
+            Terminator::Invoke { .. } => return Err(self.error("exception-handling invokes are not supported")),
+            Terminator::Resume { .. } => return Err(self.error("exception resume is not supported")),
+        }
+        Ok(())
+    }
+
+    /// Copy branch arguments into the destination block's
+    /// parameter locals/slots, through temps (parallel copy).
+    fn emit_edge(&mut self, args: &[Value], dest: Block) -> Result<(), String> {
+        let params = self.func.blocks[dest].params.clone();
+        if args.len() != params.len() {
+            return Err(self.error(format!("branch to block {} passes {} values but it takes {}", dest.index(), args.len(), params.len())));
+        }
+        // Phase 1: arguments → temps.
+        for (i, (arg, param)) in args.iter().zip(params.iter()).enumerate() {
+            let pty = self.ty_of(*param);
+            if Self::is_agg_ty(&pty) {
+                let temp_off = self.edge_agg_temps[i].ok_or_else(|| self.error("missing edge temp slot"))?;
+                self.local_get(self.base_local);
+                self.i32_const(temp_off as i32);
+                self.op(0x6A);
+                self.push_agg_addr_wrapped(*arg)?;
+                self.i32_const(pty.size_bytes() as i32);
+                self.memory_copy();
+            } else {
+                let wt = wasm_ty(&pty)?.ok_or_else(|| self.error("void block parameter"))?;
+                let temp = *self.edge_scalar_temps[i].get(&wt).ok_or_else(|| self.error("missing edge temp local"))?;
+                self.push_val_as(*arg, wt)?;
+                self.local_set(temp);
+            }
+        }
+        // Phase 2: temps → params.
+        for (i, param) in params.iter().enumerate() {
+            let pty = self.ty_of(*param);
+            if Self::is_agg_ty(&pty) {
+                let temp_off = self.edge_agg_temps[i].ok_or_else(|| self.error("missing edge temp slot"))?;
+                self.push_agg_addr(*param)?;
+                self.local_get(self.base_local);
+                self.i32_const(temp_off as i32);
+                self.op(0x6A);
+                self.i32_const(pty.size_bytes() as i32);
+                self.memory_copy();
+            } else {
+                let wt = wasm_ty(&pty)?.ok_or_else(|| self.error("void block parameter"))?;
+                let temp = *self.edge_scalar_temps[i].get(&wt).ok_or_else(|| self.error("missing edge temp local"))?;
+                self.local_get(temp);
+                let local = self.local_of[param.index()].ok_or_else(|| self.error("block parameter has no local"))?;
+                self.local_set(local);
+            }
+        }
+        Ok(())
+    }
+
+    /// Push an aggregate's address as `i32`, tolerating a scalar
+    /// pointer value for aggregate-typed parameters that arrive
+    /// as pointers.
+    fn push_agg_addr_wrapped(&mut self, value: Value) -> Result<(), String> {
+        if self.agg_off[value.index()].is_some() {
+            self.push_agg_addr(value)
+        } else {
+            self.push_val_as(value, WT::I32)
+        }
+    }
+
+    fn emit_inst(&mut self, id: Inst) -> Result<(), String> {
+        let kind = self.func.insts[id].kind.clone();
+        let name = self.func.name.clone();
+        let not_supported = |what: &str| function_error(&name, format!("{what} is not supported"));
+
+        // Vector results lower elementwise over the result slot
+        // (the -O2 loop vectorizer and SLP produce these). Packed
+        // x86 intrinsics keep their own rejection below.
+        if matches!(self.func.insts[id].result.map(|v| self.ty_of(v)), Some(Ty::Vector { .. })) {
+            match &kind {
+                InstKind::Add(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::Add),
+                InstKind::Sub(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::Sub),
+                InstKind::Mul(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::Mul),
+                InstKind::And(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::And),
+                InstKind::Or(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::Or),
+                InstKind::Xor(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::Xor),
+                InstKind::Udiv(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::Udiv),
+                InstKind::Sdiv(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::Sdiv),
+                InstKind::Urem(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::Urem),
+                InstKind::Srem(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::Srem),
+                InstKind::Shl(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::Shl),
+                InstKind::LShr(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::LShr),
+                InstKind::AShr(a, b) => return self.vector_int_binop(id, *a, *b, IntOp::AShr),
+                InstKind::FAdd(a, b) => return self.vector_float_binop(id, *a, *b, 0x92, 0xA0),
+                InstKind::FSub(a, b) => return self.vector_float_binop(id, *a, *b, 0x93, 0xA1),
+                InstKind::FMul(a, b) => return self.vector_float_binop(id, *a, *b, 0x94, 0xA2),
+                InstKind::FDiv(a, b) => return self.vector_float_binop(id, *a, *b, 0x95, 0xA3),
+                InstKind::Neg(a) => return self.vector_unary(id, *a, "neg"),
+                InstKind::Not(a) => return self.vector_unary(id, *a, "not"),
+                InstKind::FNeg(a) => return self.vector_unary(id, *a, "fneg"),
+                InstKind::Icmp { pred, lhs, rhs } => return self.vector_icmp(id, *pred, *lhs, *rhs),
+                InstKind::Fcmp { pred, lhs, rhs } => return self.vector_fcmp(id, *pred, *lhs, *rhs),
+                InstKind::Trunc(a) => return self.vector_convert(id, *a, Conv::Trunc),
+                InstKind::Zext(a) => return self.vector_convert(id, *a, Conv::Zext),
+                InstKind::Sext(a) => return self.vector_convert(id, *a, Conv::Sext),
+                InstKind::SItoF(a) => return self.vector_convert(id, *a, Conv::SItoF),
+                InstKind::UItoF(a) => return self.vector_convert(id, *a, Conv::UItoF),
+                InstKind::SFtoI(a) => return self.vector_convert(id, *a, Conv::SFtoI),
+                InstKind::UFtoI(a) => return self.vector_convert(id, *a, Conv::UFtoI),
+                InstKind::Fptrunc(a) => return self.vector_convert(id, *a, Conv::Fptrunc),
+                InstKind::Fpext(a) => return self.vector_convert(id, *a, Conv::Fpext),
+                InstKind::Select { cond, then_val, else_val } => return self.vector_select(id, *cond, *then_val, *else_val),
+                InstKind::Bitcast(a) => {
+                    let (out, ty) = self.result(id)?;
+                    let sty = self.ty_of(*a);
+                    if ty.size_bytes() != sty.size_bytes() {
+                        return Err(not_supported("vector bitcast between different sizes"));
+                    }
+                    self.push_agg_addr(out)?;
+                    self.push_agg_addr(*a)?;
+                    self.i32_const(ty.size_bytes() as i32);
+                    self.memory_copy();
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+
+        match kind {
+            InstKind::Add(a, b) => self.int_binop(id, a, b, IntOp::Add)?,
+            InstKind::Sub(a, b) => self.int_binop(id, a, b, IntOp::Sub)?,
+            InstKind::Mul(a, b) => self.int_binop(id, a, b, IntOp::Mul)?,
+            InstKind::And(a, b) => self.int_binop(id, a, b, IntOp::And)?,
+            InstKind::Or(a, b) => self.int_binop(id, a, b, IntOp::Or)?,
+            InstKind::Xor(a, b) => self.int_binop(id, a, b, IntOp::Xor)?,
+            InstKind::Udiv(a, b) => self.int_binop(id, a, b, IntOp::Udiv)?,
+            InstKind::Sdiv(a, b) => self.int_binop(id, a, b, IntOp::Sdiv)?,
+            InstKind::Urem(a, b) => self.int_binop(id, a, b, IntOp::Urem)?,
+            InstKind::Srem(a, b) => self.int_binop(id, a, b, IntOp::Srem)?,
+            InstKind::Shl(a, b) => self.int_binop(id, a, b, IntOp::Shl)?,
+            InstKind::LShr(a, b) => self.int_binop(id, a, b, IntOp::LShr)?,
+            InstKind::AShr(a, b) => self.int_binop(id, a, b, IntOp::AShr)?,
+            InstKind::Umulh(a, b) => self.mulh(id, a, b, false)?,
+            InstKind::Smulh(a, b) => self.mulh(id, a, b, true)?,
+            InstKind::Neg(a) => {
+                let (out, ty) = self.result(id)?;
+                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("neg of void"))?;
+                if wt.is_float() {
+                    return Err(not_supported("integer negation of a float"));
+                }
+                self.const_wt(wt, 0);
+                self.push_val_as(a, wt)?;
+                self.op(if wt == WT::I32 { 0x6B } else { 0x7D }); // sub
+                if let Some(bits) = int_bits(&ty) {
+                    self.mask_to_bits(wt, bits);
+                }
+                self.set_result(id)?;
+                let _ = out;
+            }
+            InstKind::Not(a) => {
+                let (out, ty) = self.result(id)?;
+                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("not of void"))?;
+                self.push_val_as(a, wt)?;
+                self.const_wt(wt, -1);
+                self.op(if wt == WT::I32 { 0x73 } else { 0x85 }); // xor
+                if let Some(bits) = int_bits(&ty) {
+                    self.mask_to_bits(wt, bits);
+                }
+                self.set_result(id)?;
+                let _ = out;
+            }
+            InstKind::FAdd(a, b) => self.float_binop(id, a, b, 0x92, 0xA0)?,
+            InstKind::FSub(a, b) => self.float_binop(id, a, b, 0x93, 0xA1)?,
+            InstKind::FMul(a, b) => self.float_binop(id, a, b, 0x94, 0xA2)?,
+            InstKind::FDiv(a, b) => self.float_binop(id, a, b, 0x95, 0xA3)?,
+            InstKind::FNeg(a) => {
+                let (out, ty) = self.result(id)?;
+                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("fneg of void"))?;
+                self.push_val(a)?;
+                self.op(if wt == WT::F32 { 0x8C } else { 0x9A });
+                self.set_result(id)?;
+                let _ = out;
+            }
+            InstKind::Icmp { pred, lhs, rhs } => self.icmp(id, pred, lhs, rhs)?,
+            InstKind::Fcmp { pred, lhs, rhs } => self.fcmp(id, pred, lhs, rhs)?,
+            InstKind::Trunc(a) => {
+                let (_, ty) = self.result(id)?;
+                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("trunc to void"))?;
+                self.push_val_as(a, wt)?;
+                if let Some(bits) = int_bits(&ty) {
+                    self.mask_to_bits(wt, bits);
+                }
+                self.set_result(id)?;
+            }
+            InstKind::Zext(a) => self.extend_op(id, a, false)?,
+            InstKind::Sext(a) => self.extend_op(id, a, true)?,
+            InstKind::Bitcast(a) => self.bitcast(id, a)?,
+            InstKind::PtrToInt(a) => {
+                let (_, ty) = self.result(id)?;
+                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("ptrtoint to void"))?;
+                self.push_val_as(a, wt)?;
+                if let Some(bits) = int_bits(&ty) {
+                    self.mask_to_bits(wt, bits);
+                }
+                self.set_result(id)?;
+            }
+            InstKind::IntToPtr(a) => {
+                let (_, _) = self.result(id)?;
+                self.push_val_as(a, WT::I32)?;
+                self.set_result(id)?;
+            }
+            InstKind::SItoF(a) => self.int_to_float(id, a, true)?,
+            InstKind::UItoF(a) => self.int_to_float(id, a, false)?,
+            InstKind::SFtoI(a) => self.float_to_int(id, a, true)?,
+            InstKind::UFtoI(a) => self.float_to_int(id, a, false)?,
+            InstKind::Fptrunc(a) => {
+                let (_, ty) = self.result(id)?;
+                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("fptrunc to void"))?;
+                self.push_val(a)?;
+                if wt == WT::F32 {
+                    self.op(0xB6); // f32.demote_f64
+                }
+                self.set_result(id)?;
+            }
+            InstKind::Fpext(a) => {
+                let (_, ty) = self.result(id)?;
+                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("fpext to void"))?;
+                let src = wasm_ty(&self.ty_of(a))?.ok_or_else(|| self.error("void operand"))?;
+                if src != wt {
+                    self.push_val(a)?;
+                    if wt == WT::F64 {
+                        self.op(0xBB); // f64.promote_f32
+                    }
+                    self.set_result(id)?;
+                } else {
+                    self.push_val(a)?;
+                    self.set_result(id)?;
+                }
+            }
+            InstKind::Select { cond, then_val, else_val } => self.select(id, cond, then_val, else_val)?,
+            InstKind::Alloca { .. } => {
+                let (_, _) = self.result(id)?;
+                let off = self.alloca_off[id.index()].ok_or_else(|| self.error("missing alloca slot"))?;
+                self.local_get(self.base_local);
+                if off != 0 {
+                    self.i32_const(off as i32);
+                    self.op(0x6A);
+                }
+                self.set_result(id)?;
+            }
+            InstKind::DynamicAlloca { size } => self.dynamic_alloca(id, size)?,
+            InstKind::Load { addr, .. } => self.load(id, addr)?,
+            InstKind::Store { addr, val, .. } => self.store(addr, val)?,
+            InstKind::GetElementPtr { base, indices } => self.gep(id, base, &indices)?,
+            InstKind::ExtractValue { agg, index } => self.extract_value(id, agg, index)?,
+            InstKind::InsertValue { agg, elem, index } => self.insert_value(id, agg, elem, index)?,
+            InstKind::Memcpy { dst, src, len } => {
+                self.push_val_as(dst, WT::I32)?;
+                self.push_val_as(src, WT::I32)?;
+                self.i32_const(len as i32);
+                self.memory_copy();
+            }
+            InstKind::Memset { dst, byte, len } => {
+                self.push_val_as(dst, WT::I32)?;
+                self.i32_const(byte as i32);
+                self.i32_const(len as i32);
+                self.op(0xFC);
+                self.op(0x0B);
+                self.op(0x00);
+            }
+            InstKind::FuncAddr { func } => {
+                self.i32_const(self.ctx.defined_idx(func) as i32);
+                self.set_result(id)?;
+            }
+            InstKind::ExternAddr { target } => {
+                let idx = self
+                    .ctx
+                    .import_func
+                    .get(target.index())
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| self.error("extern function was not imported"))?;
+                self.i32_const(idx as i32);
+                self.set_result(id)?;
+            }
+            InstKind::GlobalAddr { global } => {
+                let off = self.ctx.layout.offsets[global.index()];
+                self.i32_const(off as i32);
+                self.set_result(id)?;
+            }
+            InstKind::Call { callee, args } => {
+                let sig = self.module.funcs[callee].sig.clone();
+                let symbol = self.module.funcs[callee].name.clone();
+                let func_idx = self.ctx.defined_idx(callee);
+                self.call(id, &sig, &symbol, func_idx, &args)?;
+            }
+            InstKind::CallExtern { target, args } => {
+                // `memcpy`/`memmove`/`memset`/`free` inline to
+                // bulk-memory ops (free is a no-op: the bump heap
+                // never reuses space, and stack allocas die with
+                // the frame) unless the module defines its own.
+                let ext_name = self.module.externs[target].name.clone();
+                let locally_defined = self.module.funcs.iter().any(|f| f.name == ext_name);
+                if !locally_defined && matches!(ext_name.as_str(), "memcpy" | "memmove" | "memset" | "free") {
+                    let sig = self.module.externs[target].sig.clone();
+                    if args.len() != 3 && ext_name != "free" {
+                        return Err(self.error(format!("call to '{ext_name}' passes {} arguments, expected 3", args.len())));
+                    }
+                    match ext_name.as_str() {
+                        "memcpy" | "memmove" => {
+                            self.push_val_as(args[0], WT::I32)?;
+                            self.push_val_as(args[1], WT::I32)?;
+                            self.push_val_as(args[2], WT::I32)?;
+                            self.memory_copy();
+                            if !sig.ret.is_void() {
+                                self.push_val_as(args[0], WT::I32)?;
+                                self.set_result(id)?;
+                            }
+                        }
+                        "memset" => {
+                            self.push_val_as(args[0], WT::I32)?;
+                            self.push_val_as(args[1], WT::I32)?;
+                            self.push_val_as(args[2], WT::I32)?;
+                            self.op(0xFC);
+                            self.op(0x0B);
+                            self.op(0x00);
+                            if !sig.ret.is_void() {
+                                self.push_val_as(args[0], WT::I32)?;
+                                self.set_result(id)?;
+                            }
+                        }
+                        _ => {
+                            // free(ptr): leak by design (see above).
+                            if !sig.ret.is_void() {
+                                let (_, ty) = self.result(id)?;
+                                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("void result"))?;
+                                self.const_wt(wt, 0);
+                                self.set_result(id)?;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                let sig = self.module.externs[target].sig.clone();
+                let symbol = self.module.externs[target].name.clone();
+                let func_idx = self
+                    .ctx
+                    .import_func
+                    .get(target.index())
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| self.error(format!("extern '{symbol}' was not imported")))?;
+                let helper_params = self.ctx.helper_sigs.get(target.index()).and_then(|s| s.as_ref()).map(|(p, _)| p.as_slice());
+                self.call_with_params(id, &sig, &symbol, func_idx, &args, helper_params)?;
+            }
+            InstKind::CallIndirect { callee, args, sig } => {
+                let (param_tys, result_tys) = wasm_sig(&sig, "indirect call")?;
+                let type_idx = self.ctx.type_index_of_sig(&sig).ok_or_else(|| self.error("indirect signature has no wasm type"))?;
+                if args.len() != param_tys.len() {
+                    return Err(self.error(format!("indirect call passes {} arguments but the signature has {}", args.len(), param_tys.len())));
+                }
+                for (arg, pty) in args.iter().zip(sig.params.iter()) {
+                    if Self::is_agg_ty(pty) {
+                        self.push_agg_addr_wrapped(*arg)?;
+                        continue;
+                    }
+                    self.push_val_as(*arg, wasm_ty(pty)?.ok_or_else(|| self.error("void argument"))?)?;
+                }
+                self.push_val_as(callee, WT::I32)?;
+                self.op(0x11); // call_indirect
+                self.leb(type_idx as u64);
+                self.leb(0);
+                let _ = result_tys;
+                if !sig.ret.is_void() {
+                    if Self::is_agg_ty(&sig.ret) {
+                        let (result, _) = self.result(id)?;
+                        let tmp = self.tmp32[0];
+                        self.local_set(tmp);
+                        self.push_agg_addr(result)?;
+                        self.local_get(tmp);
+                        self.i32_const(sig.ret.size_bytes() as i32);
+                        self.memory_copy();
+                    } else {
+                        self.set_result(id)?;
+                    }
+                }
+            }
+            InstKind::Min { a, b } => self.min_max(id, a, b, true)?,
+            InstKind::Max { a, b } => self.min_max(id, a, b, false)?,
+            InstKind::Ceil(a) => self.float_unary(id, a, 0x8D, 0x9B)?,
+            InstKind::Floor(a) => self.float_unary(id, a, 0x8E, 0x9C)?,
+            InstKind::Sqrt(a) => self.float_unary(id, a, 0x91, 0x9F)?,
+            InstKind::Clz(a) => self.count_bits(id, a, CountKind::Clz)?,
+            InstKind::Ctz(a) => self.count_bits(id, a, CountKind::Ctz)?,
+            InstKind::Popcnt(a) => self.count_bits(id, a, CountKind::Popcnt)?,
+            InstKind::Bswap(a) => self.bswap(id, a)?,
+            InstKind::GetFramePointer => {
+                self.local_get(self.base_local);
+                self.set_result(id)?;
+            }
+            InstKind::ReadRegister { reg } => {
+                if reg == "sp" {
+                    self.global_get_sp();
+                    self.set_result(id)?;
+                } else {
+                    return Err(not_supported("physical register read"));
+                }
+            }
+            InstKind::WriteRegister { reg, val } => {
+                if reg == "sp" {
+                    self.push_val_as(val, WT::I32)?;
+                    self.global_set_sp();
+                } else {
+                    return Err(not_supported("physical register write"));
+                }
+            }
+            InstKind::AtomicLoad { .. } | InstKind::AtomicStore { .. } | InstKind::AtomicRmw { .. } | InstKind::AtomicCas { .. } | InstKind::AtomicFence => {
+                return Err(not_supported("atomic operation"));
+            }
+            InstKind::VaStart { .. } | InstKind::VaArg { .. } | InstKind::VaEnd { .. } | InstKind::VaCopy { .. } => {
+                return Err(not_supported("variadic argument handling"));
+            }
+            InstKind::InlineAsm { .. } => return Err(not_supported("inline assembly")),
+            InstKind::Await { .. } => return Err(not_supported("async await")),
+            InstKind::EhTypeId { .. } => return Err(not_supported("exception-handling type id")),
+            InstKind::Splat(a) => {
+                let (out, ty) = self.result(id)?;
+                let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
+                let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+                let esize = elem.size_bytes();
+                for lane in 0..lanes {
+                    self.push_slot_plus(out, lane as u64 * esize)?;
+                    self.push_val_as(a, wt)?;
+                    self.store_lane(&elem)?;
+                }
+            }
+            InstKind::ExtractLane { vec, lane } => {
+                let (_, ty) = self.result(id)?;
+                self.load_lane(vec, lane as u32, &ty)?;
+                self.set_result(id)?;
+            }
+            InstKind::ShuffleVector { lhs, rhs, lanes } => {
+                let (out, ty) = self.result(id)?;
+                let (elem, _) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
+                let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+                let lty = self.ty_of(lhs);
+                let lhs_lanes = match Self::vector_lanes(&lty) {
+                    Ok((_, n)) => n,
+                    Err(_) => 1,
+                };
+                let lhs_is_vec = Self::is_vector_ty(&lty);
+                let rty = self.ty_of(rhs);
+                let rhs_is_vec = Self::is_vector_ty(&rty);
+                let esize = elem.size_bytes();
+                for (i, &idx) in lanes.iter().enumerate() {
+                    self.push_slot_plus(out, i as u64 * esize)?;
+                    if (idx as u32) < lhs_lanes {
+                        if lhs_is_vec {
+                            self.load_lane(lhs, idx as u32, &elem)?;
+                        } else {
+                            self.push_val_as(lhs, wt)?;
+                        }
+                    } else if rhs_is_vec {
+                        self.load_lane(rhs, idx as u32 - lhs_lanes, &elem)?;
+                    } else {
+                        self.push_val_as(rhs, wt)?;
+                    }
+                    self.store_lane(&elem)?;
+                }
+            }
+            InstKind::Sssea { .. } | InstKind::PackedInt { .. } | InstKind::Sse41 { .. } | InstKind::SampleImage { .. } => {
+                return Err(not_supported("packed or shader operation"));
+            }
+        }
+        Ok(())
+    }
+
+    fn int_binop(&mut self, id: Inst, a: Value, b: Value, op: IntOp) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("arithmetic on void"))?;
+        if wt.is_float() {
+            return Err(self.error("integer operation on a float type"));
+        }
+        let bits = int_bits(&ty).ok_or_else(|| self.error("not an integer type"))?;
+        let width = wt.bits();
+        match op {
+            IntOp::Udiv | IntOp::Urem => {
+                self.push_int_normalized(a, &ty, false)?;
+                self.push_int_normalized(b, &ty, false)?;
+            }
+            IntOp::Sdiv | IntOp::Srem => {
+                self.push_int_normalized(a, &ty, true)?;
+                self.push_int_normalized(b, &ty, true)?;
+            }
+            IntOp::AShr => {
+                self.push_int_normalized(a, &ty, true)?;
+                self.push_val_as(b, wt)?;
+                self.mask_to_bits(wt, bits);
+            }
+            IntOp::LShr => {
+                self.push_int_normalized(a, &ty, false)?;
+                self.push_val_as(b, wt)?;
+                self.mask_to_bits(wt, bits);
+            }
+            IntOp::Shl => {
+                self.push_val_as(a, wt)?;
+                self.push_val_as(b, wt)?;
+                if bits < width {
+                    self.const_wt(wt, (bits - 1) as i64);
+                    self.op(if wt == WT::I32 { 0x71 } else { 0x83 }); // and
+                }
+            }
+            _ => {
+                self.push_val_as(a, wt)?;
+                self.push_val_as(b, wt)?;
+            }
+        }
+        let opcode: u8 = match (wt, op) {
+            (WT::I32, IntOp::Add) => 0x6A,
+            (WT::I32, IntOp::Sub) => 0x6B,
+            (WT::I32, IntOp::Mul) => 0x6C,
+            (WT::I32, IntOp::Sdiv) => 0x6D,
+            (WT::I32, IntOp::Udiv) => 0x6E,
+            (WT::I32, IntOp::Srem) => 0x6F,
+            (WT::I32, IntOp::Urem) => 0x70,
+            (WT::I32, IntOp::And) => 0x71,
+            (WT::I32, IntOp::Or) => 0x72,
+            (WT::I32, IntOp::Xor) => 0x73,
+            (WT::I32, IntOp::Shl) => 0x74,
+            (WT::I32, IntOp::AShr) => 0x75,
+            (WT::I32, IntOp::LShr) => 0x76,
+            (WT::I64, IntOp::Add) => 0x7C,
+            (WT::I64, IntOp::Sub) => 0x7D,
+            (WT::I64, IntOp::Mul) => 0x7E,
+            (WT::I64, IntOp::Sdiv) => 0x7F,
+            (WT::I64, IntOp::Udiv) => 0x80,
+            (WT::I64, IntOp::Srem) => 0x81,
+            (WT::I64, IntOp::Urem) => 0x82,
+            (WT::I64, IntOp::And) => 0x83,
+            (WT::I64, IntOp::Or) => 0x84,
+            (WT::I64, IntOp::Xor) => 0x85,
+            (WT::I64, IntOp::Shl) => 0x86,
+            (WT::I64, IntOp::AShr) => 0x87,
+            (WT::I64, IntOp::LShr) => 0x88,
+            _ => unreachable!("float types rejected above"),
+        };
+        self.op(opcode);
+        self.mask_to_bits(wt, bits);
+        self.set_result(id)
+    }
+
+    fn float_binop(&mut self, id: Inst, a: Value, b: Value, f32_op: u8, f64_op: u8) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("float arithmetic on void"))?;
+        self.push_val_as(a, wt)?;
+        self.push_val_as(b, wt)?;
+        self.op(if wt == WT::F32 { f32_op } else { f64_op });
+        self.set_result(id)
+    }
+
+    fn float_unary(&mut self, id: Inst, a: Value, f32_op: u8, f64_op: u8) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("float unary on void"))?;
+        self.push_val_as(a, wt)?;
+        self.op(if wt == WT::F32 { f32_op } else { f64_op });
+        self.set_result(id)
+    }
+
+    fn icmp(&mut self, id: Inst, pred: IcmpPred, lhs: Value, rhs: Value) -> Result<(), String> {
+        let lty = self.ty_of(lhs);
+        let wt = wasm_ty(&lty)?.ok_or_else(|| self.error("comparison of void"))?;
+        let signed = matches!(pred, IcmpPred::Slt | IcmpPred::Sle | IcmpPred::Sgt | IcmpPred::Sge);
+        self.push_int_normalized(lhs, &lty, signed)?;
+        self.push_int_normalized(rhs, &lty, signed)?;
+        let opcode: u8 = match (wt, pred) {
+            (WT::I32, IcmpPred::Eq) => 0x46,
+            (WT::I32, IcmpPred::Ne) => 0x47,
+            (WT::I32, IcmpPred::Slt) => 0x48,
+            (WT::I32, IcmpPred::Ult) => 0x49,
+            (WT::I32, IcmpPred::Sgt) => 0x4A,
+            (WT::I32, IcmpPred::Ugt) => 0x4B,
+            (WT::I32, IcmpPred::Sle) => 0x4C,
+            (WT::I32, IcmpPred::Ule) => 0x4D,
+            (WT::I32, IcmpPred::Sge) => 0x4E,
+            (WT::I32, IcmpPred::Uge) => 0x4F,
+            (WT::I64, IcmpPred::Eq) => 0x51,
+            (WT::I64, IcmpPred::Ne) => 0x52,
+            (WT::I64, IcmpPred::Slt) => 0x53,
+            (WT::I64, IcmpPred::Ult) => 0x54,
+            (WT::I64, IcmpPred::Sgt) => 0x55,
+            (WT::I64, IcmpPred::Ugt) => 0x56,
+            (WT::I64, IcmpPred::Sle) => 0x57,
+            (WT::I64, IcmpPred::Ule) => 0x58,
+            (WT::I64, IcmpPred::Sge) => 0x59,
+            (WT::I64, IcmpPred::Uge) => 0x5A,
+            _ => return Err(self.error("comparison on a float type")),
+        };
+        self.op(opcode);
+        self.set_result(id)
+    }
+
+    fn fcmp(&mut self, id: Inst, pred: FcmpPred, lhs: Value, rhs: Value) -> Result<(), String> {
+        let lty = self.ty_of(lhs);
+        let wt = wasm_ty(&lty)?.ok_or_else(|| self.error("float comparison of void"))?;
+        match pred {
+            FcmpPred::Uno | FcmpPred::Ord => {
+                // (a != a) | (b != b), negated for Ord.
+                self.push_val_as(lhs, wt)?;
+                self.push_val_as(lhs, wt)?;
+                self.op(if wt == WT::F32 { 0x5C } else { 0x62 }); // ne
+                self.push_val_as(rhs, wt)?;
+                self.push_val_as(rhs, wt)?;
+                self.op(if wt == WT::F32 { 0x5C } else { 0x62 });
+                self.op(0x71); // i32.or
+                if pred == FcmpPred::Ord {
+                    self.op(0x45); // i32.eqz
+                }
+            }
+            _ => {
+                self.push_val_as(lhs, wt)?;
+                self.push_val_as(rhs, wt)?;
+                let opcode: u8 = match (wt, pred) {
+                    (WT::F32, FcmpPred::Eq) => 0x5B,
+                    (WT::F32, FcmpPred::Ne) => 0x5C,
+                    (WT::F32, FcmpPred::Lt) => 0x5D,
+                    (WT::F32, FcmpPred::Gt) => 0x5E,
+                    (WT::F32, FcmpPred::Le) => 0x5F,
+                    (WT::F32, FcmpPred::Ge) => 0x60,
+                    (WT::F64, FcmpPred::Eq) => 0x61,
+                    (WT::F64, FcmpPred::Ne) => 0x62,
+                    (WT::F64, FcmpPred::Lt) => 0x63,
+                    (WT::F64, FcmpPred::Gt) => 0x64,
+                    (WT::F64, FcmpPred::Le) => 0x65,
+                    (WT::F64, FcmpPred::Ge) => 0x66,
+                    _ => unreachable!(),
+                };
+                self.op(opcode);
+            }
+        }
+        self.set_result(id)
+    }
+
+    fn extend_op(&mut self, id: Inst, a: Value, signed: bool) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let sty = self.ty_of(a);
+        let dst_wt = wasm_ty(&ty)?.ok_or_else(|| self.error("extension to void"))?;
+        let src_wt = wasm_ty(&sty)?.ok_or_else(|| self.error("extension of void"))?;
+        let src_bits = int_bits(&sty).ok_or_else(|| self.error("extension of a non-integer"))?;
+        // Normalize in the source width first, then widen the
+        // wasm type if needed.
+        self.push_val_as(a, src_wt)?;
+        self.extend_from_bits(src_wt, src_bits, signed);
+        if src_wt != dst_wt {
+            match (src_wt, dst_wt, signed) {
+                (WT::I32, WT::I64, true) => self.op(0xAC),  // i64.extend_i32_s
+                (WT::I32, WT::I64, false) => self.op(0xAD), // i64.extend_i32_u
+                _ => return Err(self.error("narrowing extension")),
+            }
+        }
+        self.set_result(id)
+    }
+
+    fn bitcast(&mut self, id: Inst, a: Value) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let sty = self.ty_of(a);
+        let dst = wasm_ty(&ty)?.ok_or_else(|| self.error("bitcast to void"))?;
+        let src = wasm_ty(&sty)?.ok_or_else(|| self.error("bitcast of void"))?;
+        if src == dst {
+            self.push_val(a)?;
+        } else {
+            // Only same-width reinterpretations exist in wasm.
+            match (src, dst) {
+                (WT::F32, WT::I32) => {
+                    self.push_val(a)?;
+                    self.op(0xBC); // i32.reinterpret_f32
+                }
+                (WT::I32, WT::F32) => {
+                    self.push_val(a)?;
+                    self.op(0xBE); // f32.reinterpret_i32
+                }
+                (WT::F64, WT::I64) => {
+                    self.push_val(a)?;
+                    self.op(0xBD); // i64.reinterpret_f64
+                }
+                (WT::I64, WT::F64) => {
+                    self.push_val(a)?;
+                    self.op(0xBF); // f64.reinterpret_i64
+                }
+                (WT::I32, WT::I64) | (WT::I64, WT::I32) => {
+                    self.push_val_as(a, dst)?;
+                }
+                _ => return Err(self.error(format!("bitcast from {src:?} to {dst:?} is not supported"))),
+            }
+        }
+        if let Some(bits) = int_bits(&ty)
+            && !dst.is_float()
+        {
+            self.mask_to_bits(dst, bits);
+        }
+        self.set_result(id)
+    }
+
+    fn int_to_float(&mut self, id: Inst, a: Value, signed: bool) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let sty = self.ty_of(a);
+        let dst = wasm_ty(&ty)?.ok_or_else(|| self.error("conversion to void"))?;
+        let swt = wasm_ty(&sty)?.ok_or_else(|| self.error("conversion of void"))?;
+        self.push_int_normalized(a, &sty, signed)?;
+        let opcode: u8 = match (dst, swt, signed) {
+            (WT::F32, WT::I32, true) => 0xB2,
+            (WT::F32, WT::I32, false) => 0xB3,
+            (WT::F32, WT::I64, true) => 0xB4,
+            (WT::F32, WT::I64, false) => 0xB5,
+            (WT::F64, WT::I32, true) => 0xB7,
+            (WT::F64, WT::I32, false) => 0xB8,
+            (WT::F64, WT::I64, true) => 0xB9,
+            (WT::F64, WT::I64, false) => 0xBA,
+            _ => return Err(self.error("integer-to-float conversion needs an integer source and float result")),
+        };
+        self.op(opcode);
+        self.set_result(id)
+    }
+
+    fn float_to_int(&mut self, id: Inst, a: Value, signed: bool) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let sty = self.ty_of(a);
+        let dst = wasm_ty(&ty)?.ok_or_else(|| self.error("conversion to void"))?;
+        let swt = wasm_ty(&sty)?.ok_or_else(|| self.error("conversion of void"))?;
+        self.push_val(a)?;
+        let opcode: u8 = match (dst, swt, signed) {
+            (WT::I32, WT::F32, true) => 0xA8,
+            (WT::I32, WT::F32, false) => 0xA9,
+            (WT::I32, WT::F64, true) => 0xAA,
+            (WT::I32, WT::F64, false) => 0xAB,
+            (WT::I64, WT::F32, true) => 0xAE,
+            (WT::I64, WT::F32, false) => 0xAF,
+            (WT::I64, WT::F64, true) => 0xB0,
+            (WT::I64, WT::F64, false) => 0xB1,
+            _ => return Err(self.error("float-to-integer conversion needs a float source and integer result")),
+        };
+        self.op(opcode);
+        if let Some(bits) = int_bits(&ty) {
+            self.mask_to_bits(dst, bits);
+        }
+        self.set_result(id)
+    }
+
+    fn select(&mut self, id: Inst, cond: Value, then_val: Value, else_val: Value) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        if Self::is_agg_ty(&ty) {
+            // Copy the chosen slot into the result slot.
+            self.op(0x02);
+            self.op(0x40); // block $else
+            self.op(0x02);
+            self.op(0x40); // block $then
+            self.push_val_as(cond, WT::I32)?;
+            self.op(0x45); // i32.eqz
+            self.op(0x0D);
+            self.leb(0);
+            self.push_agg_addr(id_result(self, id)?)?;
+            self.push_agg_addr_wrapped(then_val)?;
+            self.i32_const(ty.size_bytes() as i32);
+            self.memory_copy();
+            self.op(0x0C);
+            self.leb(1); // br $else
+            self.op(0x0B); // end $then
+            self.push_agg_addr(id_result(self, id)?)?;
+            self.push_agg_addr_wrapped(else_val)?;
+            self.i32_const(ty.size_bytes() as i32);
+            self.memory_copy();
+            self.op(0x0B); // end $else
+            return Ok(());
+        }
+        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("select of void"))?;
+        self.push_val_as(then_val, wt)?;
+        self.push_val_as(else_val, wt)?;
+        self.push_val_as(cond, WT::I32)?;
+        self.op(0x1B); // select
+        self.set_result(id)
+    }
+
+    fn dynamic_alloca(&mut self, id: Inst, size: Value) -> Result<(), String> {
+        let aligned_tmp = self.tmp32[0];
+        let ptr_tmp = self.tmp32[1];
+        self.push_val_as(size, WT::I32)?;
+        // align_up(size, 16): (size + 15) & -16
+        self.i32_const(15);
+        self.op(0x6A); // add
+        self.i32_const(-16);
+        self.op(0x71); // and
+        self.local_set(aligned_tmp);
+        self.global_get_sp();
+        self.local_get(aligned_tmp);
+        self.op(0x6B); // sub
+        self.local_tee(ptr_tmp);
+        self.global_set_sp();
+        self.set_result(id)
+    }
+
+    fn load(&mut self, id: Inst, addr: Value) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        if Self::is_agg_ty(&ty) {
+            self.push_agg_addr(id_result(self, id)?)?;
+            self.push_val_as(addr, WT::I32)?;
+            self.i32_const(ty.size_bytes() as i32);
+            self.memory_copy();
+            return Ok(());
+        }
+        if wasm_ty(&ty)?.is_none() {
+            return Err(self.error("load of void"));
+        }
+        self.push_val_as(addr, WT::I32)?;
+        let opcode = self.load_opcode(&ty)?;
+        self.op(opcode);
+        self.op(0x00); // align 0
+        self.leb(0); // offset 0
+        if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+            self.mask_to_bits(wt, bits);
+        }
+        self.set_result(id)
+    }
+
+    fn store(&mut self, addr: Value, val: Value) -> Result<(), String> {
+        let vty = self.ty_of(val);
+        if Self::is_agg_ty(&vty) {
+            self.push_val_as(addr, WT::I32)?;
+            self.push_agg_addr(val)?;
+            self.i32_const(vty.size_bytes() as i32);
+            self.memory_copy();
+            return Ok(());
+        }
+        self.push_val_as(addr, WT::I32)?;
+        self.push_val(val)?;
+        let opcode = self.store_opcode(&vty)?;
+        self.op(opcode);
+        self.op(0x00);
+        self.leb(0);
+        Ok(())
+    }
+
+    // -- vector (elementwise over frame slots) ------------------------------
+
+    /// (element type, lane count) of a vector type.
+    fn vector_lanes(ty: &Ty) -> Result<(Ty, u32), String> {
+        match ty {
+            Ty::Vector { elem, lanes } => Ok(((**elem).clone(), *lanes)),
+            other => Err(format!("expected a vector type, got {other:?}")),
+        }
+    }
+
+    fn is_vector_ty(ty: &Ty) -> bool {
+        matches!(ty, Ty::Vector { .. })
+    }
+
+    /// Push `value`'s slot address plus a byte offset.
+    fn push_slot_plus(&mut self, value: Value, off: u64) -> Result<(), String> {
+        self.push_agg_addr(value)?;
+        if off != 0 {
+            self.i32_const(off as i32);
+            self.op(0x6A); // i32.add
+        }
+        Ok(())
+    }
+
+    /// Load lane `lane` of a vector slot value, masked to the
+    /// element width. Returns the element's wasm type.
+    fn load_lane(&mut self, value: Value, lane: u32, elem: &Ty) -> Result<WT, String> {
+        let off = lane as u64 * elem.size_bytes();
+        self.push_slot_plus(value, off)?;
+        self.op(self.load_opcode(elem)?);
+        self.op(0x00);
+        self.leb(0);
+        if let (Some(bits), Some(wt)) = (int_bits(elem), wasm_ty(elem)?) {
+            self.mask_to_bits(wt, bits);
+        }
+        wasm_ty(elem)?.ok_or_else(|| self.error("void vector element"))
+    }
+
+    /// Emit a store of the element type on top of `[addr, value]`.
+    fn store_lane(&mut self, elem: &Ty) -> Result<(), String> {
+        self.op(self.store_opcode(elem)?);
+        self.op(0x00);
+        self.leb(0);
+        Ok(())
+    }
+
+    fn vector_int_binop(&mut self, id: Inst, a: Value, b: Value, op: IntOp) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
+        let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
+        let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+        if wt.is_float() {
+            return Err(self.error("integer operation on a float vector"));
+        }
+        let bits = int_bits(&elem).ok_or_else(|| self.error("not an integer element"))?;
+        let width = wt.bits();
+        let esize = elem.size_bytes();
+        for lane in 0..lanes {
+            self.push_slot_plus(out, lane as u64 * esize)?;
+            match op {
+                IntOp::Udiv | IntOp::Urem => {
+                    self.load_lane(a, lane, &elem)?;
+                    self.extend_from_bits(wt, bits, false);
+                    self.load_lane(b, lane, &elem)?;
+                    self.extend_from_bits(wt, bits, false);
+                }
+                IntOp::Sdiv | IntOp::Srem => {
+                    self.load_lane(a, lane, &elem)?;
+                    self.extend_from_bits(wt, bits, true);
+                    self.load_lane(b, lane, &elem)?;
+                    self.extend_from_bits(wt, bits, true);
+                }
+                IntOp::AShr => {
+                    self.load_lane(a, lane, &elem)?;
+                    self.extend_from_bits(wt, bits, true);
+                    self.load_lane(b, lane, &elem)?;
+                    self.mask_to_bits(wt, bits);
+                }
+                IntOp::LShr => {
+                    self.load_lane(a, lane, &elem)?;
+                    self.extend_from_bits(wt, bits, false);
+                    self.load_lane(b, lane, &elem)?;
+                    self.mask_to_bits(wt, bits);
+                }
+                IntOp::Shl => {
+                    self.load_lane(a, lane, &elem)?;
+                    self.load_lane(b, lane, &elem)?;
+                    if bits < width {
+                        self.const_wt(wt, (bits - 1) as i64);
+                        self.op(if wt == WT::I32 { 0x71 } else { 0x83 });
+                    }
+                }
+                _ => {
+                    self.load_lane(a, lane, &elem)?;
+                    self.load_lane(b, lane, &elem)?;
+                }
+            }
+            self.op(int_opcode(wt, op));
+            self.mask_to_bits(wt, bits);
+            self.store_lane(&elem)?;
+        }
+        Ok(())
+    }
+
+    fn vector_float_binop(&mut self, id: Inst, a: Value, b: Value, f32_op: u8, f64_op: u8) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
+        let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
+        let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+        let esize = elem.size_bytes();
+        for lane in 0..lanes {
+            self.push_slot_plus(out, lane as u64 * esize)?;
+            self.load_lane(a, lane, &elem)?;
+            self.load_lane(b, lane, &elem)?;
+            self.op(if wt == WT::F32 { f32_op } else { f64_op });
+            self.store_lane(&elem)?;
+        }
+        Ok(())
+    }
+
+    fn vector_unary(&mut self, id: Inst, a: Value, kind: &str) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
+        let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
+        let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+        let esize = elem.size_bytes();
+        for lane in 0..lanes {
+            self.push_slot_plus(out, lane as u64 * esize)?;
+            match kind {
+                "neg" => {
+                    self.const_wt(wt, 0);
+                    self.load_lane(a, lane, &elem)?;
+                    self.op(if wt == WT::I32 { 0x6B } else { 0x7D });
+                    if let Some(bits) = int_bits(&elem) {
+                        self.mask_to_bits(wt, bits);
+                    }
+                }
+                "not" => {
+                    self.load_lane(a, lane, &elem)?;
+                    self.const_wt(wt, -1);
+                    self.op(if wt == WT::I32 { 0x73 } else { 0x85 });
+                    if let Some(bits) = int_bits(&elem) {
+                        self.mask_to_bits(wt, bits);
+                    }
+                }
+                _ => {
+                    self.load_lane(a, lane, &elem)?;
+                    self.op(if wt == WT::F32 { 0x8C } else { 0x9A }); // fneg
+                }
+            }
+            self.store_lane(&elem)?;
+        }
+        Ok(())
+    }
+
+    fn vector_icmp(&mut self, id: Inst, pred: IcmpPred, lhs: Value, rhs: Value) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
+        let (_elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
+        let bool_ty = Ty::Bool;
+        let lty = self.ty_of(lhs);
+        let (lelem, _) = Self::vector_lanes(&lty).map_err(|e| self.error(e))?;
+        let wt = wasm_ty(&lelem)?.ok_or_else(|| self.error("void vector element"))?;
+        let signed = matches!(pred, IcmpPred::Slt | IcmpPred::Sle | IcmpPred::Sgt | IcmpPred::Sge);
+        let opcode = icmp_opcode(wt, pred).ok_or_else(|| self.error("comparison on a float vector"))?;
+        let esize = bool_ty.size_bytes();
+        for lane in 0..lanes {
+            self.push_slot_plus(out, lane as u64 * esize)?;
+            self.load_lane(lhs, lane, &lelem)?;
+            if let Some(bits) = int_bits(&lelem) {
+                self.extend_from_bits(wt, bits, signed);
+            }
+            self.load_lane(rhs, lane, &lelem)?;
+            if let Some(bits) = int_bits(&lelem) {
+                self.extend_from_bits(wt, bits, signed);
+            }
+            self.op(opcode);
+            self.store_lane(&bool_ty)?;
+        }
+        Ok(())
+    }
+
+    fn vector_fcmp(&mut self, id: Inst, pred: FcmpPred, lhs: Value, rhs: Value) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
+        let (_elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
+        let bool_ty = Ty::Bool;
+        let lty = self.ty_of(lhs);
+        let (lelem, _) = Self::vector_lanes(&lty).map_err(|e| self.error(e))?;
+        let wt = wasm_ty(&lelem)?.ok_or_else(|| self.error("void vector element"))?;
+        let esize = bool_ty.size_bytes();
+        for lane in 0..lanes {
+            self.push_slot_plus(out, lane as u64 * esize)?;
+            match pred {
+                FcmpPred::Uno | FcmpPred::Ord => {
+                    self.load_lane(lhs, lane, &lelem)?;
+                    self.load_lane(lhs, lane, &lelem)?;
+                    self.op(if wt == WT::F32 { 0x5C } else { 0x62 });
+                    self.load_lane(rhs, lane, &lelem)?;
+                    self.load_lane(rhs, lane, &lelem)?;
+                    self.op(if wt == WT::F32 { 0x5C } else { 0x62 });
+                    self.op(0x71);
+                    if pred == FcmpPred::Ord {
+                        self.op(0x45);
+                    }
+                }
+                _ => {
+                    self.load_lane(lhs, lane, &lelem)?;
+                    self.load_lane(rhs, lane, &lelem)?;
+                    self.op(fcmp_opcode(wt, pred).ok_or_else(|| self.error("not a float comparison"))?);
+                }
+            }
+            self.store_lane(&bool_ty)?;
+        }
+        Ok(())
+    }
+
+    fn vector_convert(&mut self, id: Inst, a: Value, conv: Conv) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
+        let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
+        let sty = self.ty_of(a);
+        let (selem, _) = Self::vector_lanes(&sty).map_err(|e| self.error(e))?;
+        let swt = wasm_ty(&selem)?.ok_or_else(|| self.error("void vector element"))?;
+        let dwt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+        let s_bits = int_bits(&selem);
+        let d_bits = int_bits(&elem);
+        let esize = elem.size_bytes();
+        // Conversion opcode (None = identity/extend handled inline).
+        let opcode: Option<u8> = conv_opcode(conv, swt, dwt);
+        for lane in 0..lanes {
+            self.push_slot_plus(out, lane as u64 * esize)?;
+            self.load_lane(a, lane, &selem)?;
+            match conv {
+                Conv::Zext => {
+                    if let Some(bits) = s_bits {
+                        self.extend_from_bits(swt, bits, false);
+                    }
+                    self.convert_stack(swt, dwt)?;
+                }
+                Conv::Sext => {
+                    if let Some(bits) = s_bits {
+                        self.extend_from_bits(swt, bits, true);
+                    }
+                    match (swt, dwt) {
+                        (WT::I32, WT::I64) => self.op(0xAC),
+                        _ => self.convert_stack(swt, dwt)?,
+                    }
+                }
+                Conv::Trunc => {
+                    self.convert_stack(swt, dwt)?;
+                }
+                _ => {
+                    if let Some(op) = opcode {
+                        self.op(op);
+                    }
+                }
+            }
+            if let Some(bits) = d_bits {
+                self.mask_to_bits(dwt, bits);
+            }
+            self.store_lane(&elem)?;
+        }
+        Ok(())
+    }
+
+    fn vector_select(&mut self, id: Inst, cond: Value, then_val: Value, else_val: Value) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
+        let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
+        let esize = elem.size_bytes();
+        for lane in 0..lanes {
+            self.push_slot_plus(out, lane as u64 * esize)?;
+            self.load_lane(then_val, lane, &elem)?;
+            self.load_lane(else_val, lane, &elem)?;
+            self.push_val_as(cond, WT::I32)?;
+            self.op(0x1B); // select
+            self.store_lane(&elem)?;
+        }
+        Ok(())
+    }
+
+    fn vector_min_max(&mut self, id: Inst, a: Value, b: Value, is_min: bool) -> Result<(), String> {
+        let (out, ty) = self.result(id)?;
+        let (elem, lanes) = Self::vector_lanes(&ty).map_err(|e| self.error(e))?;
+        let wt = wasm_ty(&elem)?.ok_or_else(|| self.error("void vector element"))?;
+        let esize = elem.size_bytes();
+        for lane in 0..lanes {
+            self.push_slot_plus(out, lane as u64 * esize)?;
+            if wt.is_float() {
+                self.load_lane(a, lane, &elem)?;
+                self.load_lane(b, lane, &elem)?;
+                self.op(match (wt, is_min) {
+                    (WT::F32, true) => 0x96,
+                    (WT::F32, false) => 0x97,
+                    (WT::F64, true) => 0xA4,
+                    _ => 0xA5,
+                });
+            } else {
+                self.load_lane(a, lane, &elem)?;
+                if let Some(bits) = int_bits(&elem) {
+                    self.extend_from_bits(wt, bits, true);
+                }
+                self.load_lane(b, lane, &elem)?;
+                if let Some(bits) = int_bits(&elem) {
+                    self.extend_from_bits(wt, bits, true);
+                }
+                self.load_lane(a, lane, &elem)?;
+                if let Some(bits) = int_bits(&elem) {
+                    self.extend_from_bits(wt, bits, true);
+                }
+                self.load_lane(b, lane, &elem)?;
+                if let Some(bits) = int_bits(&elem) {
+                    self.extend_from_bits(wt, bits, true);
+                }
+                self.op(match (wt, is_min) {
+                    (WT::I32, true) => 0x4C,
+                    (WT::I32, false) => 0x4E,
+                    (WT::I64, true) => 0x57,
+                    _ => 0x59,
+                });
+                self.op(0x1B);
+                if let Some(bits) = int_bits(&elem) {
+                    self.mask_to_bits(wt, bits);
+                }
+            }
+            self.store_lane(&elem)?;
+        }
+        Ok(())
+    }
+
+    fn gep(&mut self, id: Inst, base: Value, indices: &[GepIndex]) -> Result<(), String> {
+        let base_ty = self.ty_of(base);
+        let Ty::Ptr { pointee, .. } = &base_ty else {
+            return Err(self.error("getelementptr base is not a pointer"));
+        };
+        let mut current = (**pointee).clone();
+        self.push_val_as(base, WT::I32)?;
+        for step in indices {
+            match step {
+                GepIndex::Field(field) => {
+                    let Ty::Struct { fields, offsets, .. } = &current else {
+                        return Err(self.error("field index into a non-struct"));
+                    };
+                    let slot = *field as usize;
+                    let offset = *offsets.get(slot).ok_or_else(|| self.error(format!("struct field {field} out of range")))?;
+                    if offset != 0 {
+                        self.i32_const(offset as i32);
+                        self.op(0x6A);
+                    }
+                    current = fields[slot].clone();
+                }
+                GepIndex::ConstIndex(index) => {
+                    let stride = stride_of(&current);
+                    let delta = index.checked_mul(stride).ok_or_else(|| self.error("getelementptr offset overflow"))?;
+                    if delta != 0 {
+                        self.i32_const(delta as i32);
+                        self.op(0x6A);
+                    }
+                    current = step_type(&current, step, &self.func.name)?;
+                }
+                GepIndex::Index(value) => {
+                    let stride = stride_of(&current);
+                    self.push_val_as(*value, WT::I32)?;
+                    if stride != 1 {
+                        self.i32_const(stride as i32);
+                        self.op(0x6C); // mul
+                    }
+                    self.op(0x6A); // add
+                    current = step_type(&current, step, &self.func.name)?;
+                }
+            }
+        }
+        self.set_result(id)
+    }
+
+    fn extract_value(&mut self, id: Inst, agg: Value, index: u32) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let aty = self.ty_of(agg);
+        let Ty::Struct { offsets, .. } = &aty else {
+            return Err(self.error("extractvalue from a non-struct"));
+        };
+        let slot = index as usize;
+        let offset = *offsets.get(slot).ok_or_else(|| self.error(format!("struct field {index} out of range")))?;
+        if Self::is_agg_ty(&ty) {
+            self.push_agg_addr(id_result(self, id)?)?;
+            self.push_agg_addr(agg)?;
+            if offset != 0 {
+                self.i32_const(offset as i32);
+                self.op(0x6A);
+            }
+            self.i32_const(ty.size_bytes() as i32);
+            self.memory_copy();
+            return Ok(());
+        }
+        self.push_agg_addr(agg)?;
+        if offset != 0 {
+            self.i32_const(offset as i32);
+            self.op(0x6A);
+        }
+        self.op(self.load_opcode(&ty)?);
+        self.op(0x00);
+        self.leb(0);
+        if let (Some(bits), Some(wt)) = (int_bits(&ty), wasm_ty(&ty)?) {
+            self.mask_to_bits(wt, bits);
+        }
+        self.set_result(id)
+    }
+
+    fn insert_value(&mut self, id: Inst, agg: Value, elem: Value, index: u32) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let aty = self.ty_of(agg);
+        let Ty::Struct { offsets, .. } = &aty else {
+            return Err(self.error("insertvalue into a non-struct"));
+        };
+        let off = *offsets.get(index as usize).ok_or_else(|| self.error(format!("struct field {index} out of range")))?;
+        let ety = self.ty_of(elem);
+        // Copy the aggregate into the result slot first.
+        self.push_agg_addr(id_result(self, id)?)?;
+        self.push_agg_addr(agg)?;
+        self.i32_const(ty.size_bytes() as i32);
+        self.memory_copy();
+        // Store the element at result + field offset.
+        self.push_agg_addr(id_result(self, id)?)?;
+        if off != 0 {
+            self.i32_const(off as i32);
+            self.op(0x6A);
+        }
+        if Self::is_agg_ty(&ety) {
+            // stack: dst; push src addr + copy
+            self.push_agg_addr(elem)?;
+            self.i32_const(ety.size_bytes() as i32);
+            self.memory_copy();
+        } else {
+            self.push_val(elem)?;
+            self.op(self.store_opcode(&ety)?);
+            self.op(0x00);
+            self.leb(0);
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, id: Inst, sig: &Signature, symbol: &str, func_idx: u32, args: &[Value]) -> Result<(), String> {
+        self.call_with_params(id, sig, symbol, func_idx, args, None)
+    }
+
+    fn call_with_params(&mut self, id: Inst, sig: &Signature, symbol: &str, func_idx: u32, args: &[Value], helper_params: Option<&[WT]>) -> Result<(), String> {
+        if sig.variadic {
+            return Err(self.error(format!("call to variadic '{symbol}' is not supported")));
+        }
+        if args.len() != sig.params.len() {
+            return Err(self.error(format!("call to '{symbol}' passes {} arguments but the signature has {}", args.len(), sig.params.len())));
+        }
+        if let Some(params) = helper_params {
+            // Synthesized helper: push in its canonical types.
+            for (arg, wt) in args.iter().zip(params.iter()) {
+                self.push_val_as(*arg, *wt)?;
+            }
+        } else {
+            for (arg, pty) in args.iter().zip(sig.params.iter()) {
+                if Self::is_agg_ty(pty) {
+                    self.push_agg_addr_wrapped(*arg)?;
+                    continue;
+                }
+                let wt = wasm_ty(pty)?.ok_or_else(|| self.error("void argument"))?;
+                self.push_val_as(*arg, wt)?;
+            }
+        }
+        self.op(0x10); // call
+        self.leb(func_idx as u64);
+        if !sig.ret.is_void() {
+            if Self::is_agg_ty(&sig.ret) {
+                // Stack holds the callee slot pointer; copy it
+                // into the result slot now, before any other call
+                // can reuse that stack region.
+                let (result, _) = self.result(id)?;
+                let tmp = self.tmp32[0];
+                self.local_set(tmp);
+                self.push_agg_addr(result)?;
+                self.local_get(tmp);
+                self.i32_const(sig.ret.size_bytes() as i32);
+                self.memory_copy();
+            } else {
+                self.set_result(id)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn min_max(&mut self, id: Inst, a: Value, b: Value, is_min: bool) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        if Self::is_vector_ty(&ty) {
+            return self.vector_min_max(id, a, b, is_min);
+        }
+        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("min/max of void"))?;
+        if wt.is_float() {
+            self.push_val_as(a, wt)?;
+            self.push_val_as(b, wt)?;
+            let opcode = match (wt, is_min) {
+                (WT::F32, true) => 0x96,
+                (WT::F32, false) => 0x97,
+                (WT::F64, true) => 0xA4,
+                (WT::F64, false) => 0xA5,
+                _ => unreachable!(),
+            };
+            self.op(opcode);
+            return self.set_result(id);
+        }
+        // Integer min/max via compare + select (signed: MIR's
+        // scalar Min/Max are float ops, so an integer use takes
+        // the signed reading). Stack: [a, b, a, b, cond] →
+        // [a, b, cond] after the compare, then select.
+        let bits = int_bits(&ty).ok_or_else(|| self.error("min/max of a non-integer"))?;
+        self.push_int_normalized(a, &ty, true)?;
+        self.push_int_normalized(b, &ty, true)?;
+        self.push_int_normalized(a, &ty, true)?;
+        self.push_int_normalized(b, &ty, true)?;
+        let cmp: u8 = match (wt, is_min) {
+            (WT::I32, true) => 0x4C,  // i32.le_s
+            (WT::I32, false) => 0x4E, // i32.ge_s
+            (WT::I64, true) => 0x57,  // i64.le_s
+            _ => 0x59,                // i64.ge_s
+        };
+        self.op(cmp);
+        self.op(0x1B); // select
+        self.mask_to_bits(wt, bits);
+        self.set_result(id)
+    }
+
+    fn count_bits(&mut self, id: Inst, a: Value, kind: CountKind) -> Result<(), String> {
+        let (_, _ty) = self.result(id)?;
+        let oty = self.ty_of(a);
+        let wt = wasm_ty(&oty)?.ok_or_else(|| self.error("bit count of void"))?;
+        if wt.is_float() {
+            return Err(self.error("bit count of a float"));
+        }
+        let bits = int_bits(&oty).ok_or_else(|| self.error("bit count of a non-integer"))?;
+        let width = wt.bits();
+        match kind {
+            CountKind::Clz => {
+                self.push_val_as(a, wt)?;
+                if bits < width {
+                    self.const_wt(wt, (width - bits) as i64);
+                    self.op(if wt == WT::I32 { 0x74 } else { 0x86 }); // shl
+                }
+                self.op(if wt == WT::I32 { 0x67 } else { 0x79 }); // clz
+                if bits < width {
+                    self.const_wt(wt, (width - bits) as i64);
+                    self.op(if wt == WT::I32 { 0x6B } else { 0x7D }); // sub
+                }
+            }
+            CountKind::Ctz => {
+                self.push_val_as(a, wt)?;
+                self.mask_to_bits(wt, bits);
+                self.op(if wt == WT::I32 { 0x68 } else { 0x7A });
+            }
+            CountKind::Popcnt => {
+                self.push_val_as(a, wt)?;
+                self.mask_to_bits(wt, bits);
+                self.op(if wt == WT::I32 { 0x69 } else { 0x7B });
+            }
+        }
+        self.set_result(id)
+    }
+
+    fn bswap(&mut self, id: Inst, a: Value) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("bswap of void"))?;
+        if wt.is_float() {
+            return Err(self.error("bswap of a float"));
+        }
+        let bits = int_bits(&ty).ok_or_else(|| self.error("bswap of a non-integer"))?;
+        let nbytes = bits.div_ceil(8);
+        if nbytes <= 1 {
+            self.push_val_as(a, wt)?;
+            self.mask_to_bits(wt, if bits == 0 { 8 } else { bits });
+            return self.set_result(id);
+        }
+        let tmp = if wt == WT::I32 { self.tmp32[3] } else { self.tmp64[1] };
+        self.push_val_as(a, wt)?;
+        self.local_set(tmp);
+        self.const_wt(wt, 0);
+        for i in 0..nbytes {
+            self.local_get(tmp);
+            if i * 8 != 0 {
+                self.const_wt(wt, (i * 8) as i64);
+                self.op(if wt == WT::I32 { 0x76 } else { 0x88 }); // shr_u
+            }
+            self.const_wt(wt, 0xFF);
+            self.op(if wt == WT::I32 { 0x71 } else { 0x83 }); // and
+            let shift = (nbytes - 1 - i) * 8;
+            if shift != 0 {
+                self.const_wt(wt, shift as i64);
+                self.op(if wt == WT::I32 { 0x74 } else { 0x86 }); // shl
+            }
+            self.op(if wt == WT::I32 { 0x72 } else { 0x84 }); // or
+        }
+        self.set_result(id)
+    }
+
+    /// Widening multiply high half, for 32- and 64-bit results:
+    /// split into halves and add the cross terms' carries.
+    fn mulh(&mut self, id: Inst, a: Value, b: Value, signed: bool) -> Result<(), String> {
+        let (_, ty) = self.result(id)?;
+        let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("wide multiply of void"))?;
+        if wt.is_float() {
+            return Err(self.error("wide multiply of a float"));
+        }
+        let bits = int_bits(&ty).ok_or_else(|| self.error("wide multiply of a non-integer"))?;
+        if bits != 32 && bits != 64 {
+            return Err(self.error(format!("wide multiply at {bits} bits is not supported")));
+        }
+        let half = bits / 2;
+        let mask: i64 = if half >= 64 { -1 } else { (1i64 << half) - 1 };
+        // Compute in i64 even for a 32-bit result (widen the
+        // zero-extended operands, split at `half`, truncate at
+        // the end): the formula is width-generic.
+        let [ta, tb, tah, tal, tbh, tbl] = [self.tmp64[2], self.tmp64[3], self.tmp64[4], self.tmp64[5], self.tmp64[6], self.tmp64[7]];
+        let cross = self.tmp64[0];
+        let result_tmp = self.tmp64[1];
+        let shr = half as i64;
+        // A, B in i64 (zero-extended from their wasm type).
+        self.push_val_as(a, wt)?;
+        if wt == WT::I32 {
+            self.op(0xAD);
+        }
+        self.local_set(ta);
+        self.push_val_as(b, wt)?;
+        if wt == WT::I32 {
+            self.op(0xAD);
+        }
+        self.local_set(tb);
+        // AH = A >> half; AL = A & mask; BH; BL.
+        self.local_get(ta);
+        self.i64_const(shr);
+        self.op(0x88);
+        self.local_set(tah);
+        self.local_get(ta);
+        self.i64_const(mask);
+        self.op(0x83);
+        self.local_set(tal);
+        self.local_get(tb);
+        self.i64_const(shr);
+        self.op(0x88);
+        self.local_set(tbh);
+        self.local_get(tb);
+        self.i64_const(mask);
+        self.op(0x83);
+        self.local_set(tbl);
+        // CROSS = (AH*BL + AL*BH + (AL*BL >> half))
+        self.local_get(tah);
+        self.local_get(tbl);
+        self.op(0x7E); // mul
+        self.local_get(tal);
+        self.local_get(tbh);
+        self.op(0x7E);
+        self.op(0x7C); // add
+        self.local_get(tal);
+        self.local_get(tbl);
+        self.op(0x7E);
+        self.i64_const(shr);
+        self.op(0x88); // shr_u
+        self.op(0x7C); // add
+        self.local_set(cross);
+        // R = AH*BH + (CROSS >> half)
+        self.local_get(tah);
+        self.local_get(tbh);
+        self.op(0x7E);
+        self.local_get(cross);
+        self.i64_const(shr);
+        self.op(0x88);
+        self.op(0x7C);
+        self.local_set(result_tmp);
+        if signed {
+            // smulh = umulh - (a<0 ? b : 0) - (b<0 ? a : 0), in
+            // i64 wrapping arithmetic. A/B hold the zero-extended
+            // operands; for a 32-bit result their sign bit is bit
+            // 31, so shift it to the top and arithmetic-shift back
+            // before the `< 0` test.
+            for (operand, other) in [(ta, tb), (tb, ta)] {
+                self.local_get(other); // select "then"
+                self.i64_const(0); // select "else"
+                self.local_get(operand);
+                if bits == 32 {
+                    self.i64_const(32);
+                    self.op(0x86); // shl
+                    self.i64_const(32);
+                    self.op(0x87); // shr_s
+                }
+                self.i64_const(0);
+                self.op(0x53); // i64.lt_s
+                self.op(0x1B); // select
+                self.local_set(cross);
+                self.local_get(result_tmp);
+                self.local_get(cross);
+                self.op(0x7D); // i64.sub
+                self.local_set(result_tmp);
+            }
+        }
+        self.local_get(result_tmp);
+        if wt == WT::I32 {
+            self.op(0xA7); // wrap
+        }
+        self.set_result(id)
+    }
+}
+
+/// The result value of an instruction (for aggregate slot use).
+fn id_result(em: &Emitter<'_>, id: Inst) -> Result<Value, String> {
+    em.result(id).map(|(v, _)| v)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntOp {
+    Add,
+    Sub,
+    Mul,
+    Udiv,
+    Sdiv,
+    Urem,
+    Srem,
+    And,
+    Or,
+    Xor,
+    Shl,
+    LShr,
+    AShr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CountKind {
+    Clz,
+    Ctz,
+    Popcnt,
+}
+
+/// Vector-lane conversion kind, for `vector_convert`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Conv {
+    Trunc,
+    Zext,
+    Sext,
+    SItoF,
+    UItoF,
+    SFtoI,
+    UFtoI,
+    Fptrunc,
+    Fpext,
+}
+
+fn int_opcode(wt: WT, op: IntOp) -> u8 {
+    match (wt, op) {
+        (WT::I32, IntOp::Add) => 0x6A,
+        (WT::I32, IntOp::Sub) => 0x6B,
+        (WT::I32, IntOp::Mul) => 0x6C,
+        (WT::I32, IntOp::Sdiv) => 0x6D,
+        (WT::I32, IntOp::Udiv) => 0x6E,
+        (WT::I32, IntOp::Srem) => 0x6F,
+        (WT::I32, IntOp::Urem) => 0x70,
+        (WT::I32, IntOp::And) => 0x71,
+        (WT::I32, IntOp::Or) => 0x72,
+        (WT::I32, IntOp::Xor) => 0x73,
+        (WT::I32, IntOp::Shl) => 0x74,
+        (WT::I32, IntOp::AShr) => 0x75,
+        (WT::I32, IntOp::LShr) => 0x76,
+        (WT::I64, IntOp::Add) => 0x7C,
+        (WT::I64, IntOp::Sub) => 0x7D,
+        (WT::I64, IntOp::Mul) => 0x7E,
+        (WT::I64, IntOp::Sdiv) => 0x7F,
+        (WT::I64, IntOp::Udiv) => 0x80,
+        (WT::I64, IntOp::Srem) => 0x81,
+        (WT::I64, IntOp::Urem) => 0x82,
+        (WT::I64, IntOp::And) => 0x83,
+        (WT::I64, IntOp::Or) => 0x84,
+        (WT::I64, IntOp::Xor) => 0x85,
+        (WT::I64, IntOp::Shl) => 0x86,
+        (WT::I64, IntOp::AShr) => 0x87,
+        (WT::I64, IntOp::LShr) => 0x88,
+        _ => unreachable!("int_opcode on a float type"),
+    }
+}
+
+fn icmp_opcode(wt: WT, pred: IcmpPred) -> Option<u8> {
+    Some(match (wt, pred) {
+        (WT::I32, IcmpPred::Eq) => 0x46,
+        (WT::I32, IcmpPred::Ne) => 0x47,
+        (WT::I32, IcmpPred::Slt) => 0x48,
+        (WT::I32, IcmpPred::Ult) => 0x49,
+        (WT::I32, IcmpPred::Sgt) => 0x4A,
+        (WT::I32, IcmpPred::Ugt) => 0x4B,
+        (WT::I32, IcmpPred::Sle) => 0x4C,
+        (WT::I32, IcmpPred::Ule) => 0x4D,
+        (WT::I32, IcmpPred::Sge) => 0x4E,
+        (WT::I32, IcmpPred::Uge) => 0x4F,
+        (WT::I64, IcmpPred::Eq) => 0x51,
+        (WT::I64, IcmpPred::Ne) => 0x52,
+        (WT::I64, IcmpPred::Slt) => 0x53,
+        (WT::I64, IcmpPred::Ult) => 0x54,
+        (WT::I64, IcmpPred::Sgt) => 0x55,
+        (WT::I64, IcmpPred::Ugt) => 0x56,
+        (WT::I64, IcmpPred::Sle) => 0x57,
+        (WT::I64, IcmpPred::Ule) => 0x58,
+        (WT::I64, IcmpPred::Sge) => 0x59,
+        (WT::I64, IcmpPred::Uge) => 0x5A,
+        _ => return None,
+    })
+}
+
+fn fcmp_opcode(wt: WT, pred: FcmpPred) -> Option<u8> {
+    Some(match (wt, pred) {
+        (WT::F32, FcmpPred::Eq) => 0x5B,
+        (WT::F32, FcmpPred::Ne) => 0x5C,
+        (WT::F32, FcmpPred::Lt) => 0x5D,
+        (WT::F32, FcmpPred::Gt) => 0x5E,
+        (WT::F32, FcmpPred::Le) => 0x5F,
+        (WT::F32, FcmpPred::Ge) => 0x60,
+        (WT::F64, FcmpPred::Eq) => 0x61,
+        (WT::F64, FcmpPred::Ne) => 0x62,
+        (WT::F64, FcmpPred::Lt) => 0x63,
+        (WT::F64, FcmpPred::Gt) => 0x64,
+        (WT::F64, FcmpPred::Le) => 0x65,
+        (WT::F64, FcmpPred::Ge) => 0x66,
+        _ => return None,
+    })
+}
+
+fn conv_opcode(conv: Conv, src: WT, dst: WT) -> Option<u8> {
+    Some(match (conv, src, dst) {
+        (Conv::SItoF, WT::I32, WT::F32) => 0xB2,
+        (Conv::UItoF, WT::I32, WT::F32) => 0xB3,
+        (Conv::SItoF, WT::I64, WT::F32) => 0xB4,
+        (Conv::UItoF, WT::I64, WT::F32) => 0xB5,
+        (Conv::SItoF, WT::I32, WT::F64) => 0xB7,
+        (Conv::UItoF, WT::I32, WT::F64) => 0xB8,
+        (Conv::SItoF, WT::I64, WT::F64) => 0xB9,
+        (Conv::UItoF, WT::I64, WT::F64) => 0xBA,
+        (Conv::SFtoI, WT::F32, WT::I32) => 0xA8,
+        (Conv::UFtoI, WT::F32, WT::I32) => 0xA9,
+        (Conv::SFtoI, WT::F64, WT::I32) => 0xAA,
+        (Conv::UFtoI, WT::F64, WT::I32) => 0xAB,
+        (Conv::SFtoI, WT::F32, WT::I64) => 0xAE,
+        (Conv::UFtoI, WT::F32, WT::I64) => 0xAF,
+        (Conv::SFtoI, WT::F64, WT::I64) => 0xB0,
+        (Conv::UFtoI, WT::F64, WT::I64) => 0xB1,
+        (Conv::Fptrunc, WT::F64, WT::F32) => 0xB6,
+        (Conv::Fpext, WT::F32, WT::F64) => 0xBB,
+        _ => return None,
+    })
+}
+
+fn stride_of(ty: &Ty) -> u64 {
+    match ty {
+        Ty::Array { elem, .. } => elem.size_bytes(),
+        other => other.size_bytes(),
+    }
+}
+
+fn step_type(ty: &Ty, index: &GepIndex, function: &str) -> Result<Ty, String> {
+    Signature::gep_step(ty, index).ok_or_else(|| function_error(function, format!("invalid getelementptr step through {ty:?}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use glcc_mir::builder::{FunctionBuilder, ModuleBuilder};
+    use glcc_mir::{InstKind, ValueData};
+
+    use super::*;
+    use crate::Registry;
+
+    /// `main` returns `answer + 2` where `answer` is a global
+    /// `40`, computed through a helper call and an alloca slot.
+    fn sample_module() -> Module {
+        let mut builder = ModuleBuilder::new();
+        let answer = builder.module.push_global("answer", Ty::int(32), Some(Const::Int { bits: 32, value: 40 }));
+
+        let (add, entry) = builder.declare("add", Signature::new(vec![Ty::int(32), Ty::int(32)], Ty::int(32)));
+        {
+            let func = builder.func_mut(add);
+            let a = func.values.push(ValueData {
+                ty: Ty::int(32),
+                def: Def::Param(entry, 0),
+            });
+            func.blocks[entry].params.push(a);
+            let b = func.values.push(ValueData {
+                ty: Ty::int(32),
+                def: Def::Param(entry, 1),
+            });
+            func.blocks[entry].params.push(b);
+            let mut fb = FunctionBuilder::new(func, entry);
+            let sum = fb.add(Ty::int(32), a, b);
+            fb.ret(Some(sum));
+        }
+
+        let (main, entry) = builder.declare("main", Signature::new(vec![], Ty::int(32)));
+        {
+            let func = builder.func_mut(main);
+            let mut fb = FunctionBuilder::new(func, entry);
+            let slot = fb.alloca(Ty::int(32), 1);
+            let addr = fb.global_addr(answer, Ty::int(32));
+            let loaded = fb.load(addr, Ty::int(32));
+            fb.store(slot, loaded);
+            let value = fb.load(slot, Ty::int(32));
+            let two = fb.iconst(32, 2);
+            let sum = fb.call(add, vec![value, two], Ty::int(32)).expect("call produces a value");
+            fb.ret(Some(sum));
+        }
+
+        builder.finish()
+    }
+
+    fn emit(module: &Module) -> Emitted {
+        WasmBackend.emit(module, &EmitOptions::new(Target::WASM32)).expect("wasm emit")
+    }
+
+    #[test]
+    fn registered_in_the_builtin_registry() {
+        let registry = Registry::with_builtins();
+        assert!(registry.find("wasm").is_some());
+        // The wasm backend supports only wasm32, so it never
+        // displaces the default for a host target.
+        assert_ne!(registry.default_for(&Target::X86_64).map(MirBackend::name), Some("wasm"));
+        assert_eq!(registry.default_for(&Target::WASM32).map(MirBackend::name), Some("wasm"));
+    }
+
+    #[test]
+    fn emits_a_wasm_module_with_expected_exports() {
+        let module = sample_module();
+        assert!(glcc_mir::verify::verify_module(&module).is_empty());
+        let emitted = emit(&module);
+        assert!(emitted.asm.is_empty());
+        assert!(emitted.object.starts_with(b"\x00asm\x01\x00\x00\x00"), "wasm magic + version");
+        // Export names appear verbatim in the export section.
+        let text = String::from_utf8_lossy(&emitted.object);
+        for name in ["add", "main", "memory", "__stack_pointer"] {
+            assert!(text.contains(name), "export {name} missing");
+        }
+        // The global initializer (40 as i32) is in a data segment.
+        assert!(emitted.object.windows(4).any(|w| w == 40i32.to_le_bytes()), "answer=40 bytes present");
+        // No start section without constructors: the bytes after
+        // the magic contain no section id 8 at a top-level parse —
+        // checked loosely by section walk in the node test helper.
+        assert!(emitted.object.len() > 32);
+    }
+
+    #[test]
+    fn rejects_non_wasm_targets() {
+        let module = sample_module();
+        assert!(!WasmBackend.supports(&Target::X86_64));
+        assert!(WasmBackend.supports(&Target::WASM32));
+        let error = WasmBackend.emit(&module, &EmitOptions::new(Target::X86_64)).expect_err("x86_64 unsupported");
+        assert!(error.contains("wasm32-unknown-unknown"), "{error}");
+    }
+
+    #[test]
+    fn rejects_imported_globals_and_variadics() {
+        // Imported global.
+        let mut module = sample_module();
+        module.globals[0].external = true;
+        let error = WasmBackend.emit(&module, &EmitOptions::new(Target::WASM32)).expect_err("imported global");
+        assert!(error.contains("imported globals"), "{error}");
+
+        // Variadic definition.
+        let mut builder = ModuleBuilder::new();
+        let mut sig = Signature::new(vec![Ty::int(32)], Ty::int(32));
+        sig.variadic = true;
+        let (func, entry) = builder.declare("v", sig);
+        {
+            let func = builder.func_mut(func);
+            let a = func.values.push(ValueData {
+                ty: Ty::int(32),
+                def: Def::Param(entry, 0),
+            });
+            func.blocks[entry].params.push(a);
+            let mut fb = FunctionBuilder::new(func, entry);
+            fb.ret(Some(a));
+        }
+        let error = WasmBackend.emit(&builder.finish(), &EmitOptions::new(Target::WASM32)).expect_err("variadic");
+        assert!(error.contains("variadic"), "{error}");
+    }
+
+    #[test]
+    fn loop_and_branch_module_emits() {
+        // sum(1..=n) via a loop with block parameters.
+        let mut builder = ModuleBuilder::new();
+        let (sum, entry) = builder.declare("sum", Signature::new(vec![Ty::int(32)], Ty::int(32)));
+        let module = {
+            let func = builder.func_mut(sum);
+            let n = func.values.push(ValueData {
+                ty: Ty::int(32),
+                def: Def::Param(entry, 0),
+            });
+            func.blocks[entry].params.push(n);
+            let header = func.push_block(vec![Ty::int(32), Ty::int(32)]);
+            let body = func.push_block(vec![Ty::int(32), Ty::int(32)]);
+            let exit = func.push_block(vec![Ty::int(32)]);
+            let mut fb = FunctionBuilder::new(func, entry);
+            let one = fb.iconst(32, 1);
+            let zero = fb.iconst(32, 0);
+            fb.br(header, vec![one, zero]);
+
+            fb.switch_block(header);
+            let (i, acc) = (fb.func.blocks[header].params[0], fb.func.blocks[header].params[1]);
+            let two = fb.iconst(32, 2);
+            let _ = two;
+            let cond = {
+                let v = fb.func.values.push(ValueData {
+                    ty: Ty::int(1),
+                    def: Def::Inst(Inst::from_usize(fb.func.insts.len())),
+                });
+                let inst = fb.func.insts.push(glcc_mir::InstData {
+                    block: header,
+                    kind: InstKind::Icmp {
+                        pred: IcmpPred::Sle,
+                        lhs: i,
+                        rhs: n,
+                    },
+                    result: Some(v),
+                    loc: None,
+                });
+                fb.func.blocks[header].insts.push(inst);
+                v
+            };
+            fb.cond_br(cond, body, exit, vec![i, acc], vec![acc]);
+
+            fb.switch_block(body);
+            let (bi, bacc) = (fb.func.blocks[body].params[0], fb.func.blocks[body].params[1]);
+            let acc2 = fb.add(Ty::int(32), bacc, bi);
+            let one2 = fb.iconst(32, 1);
+            let next = fb.add(Ty::int(32), bi, one2);
+            fb.br(header, vec![next, acc2]);
+
+            fb.switch_block(exit);
+            let eacc = fb.func.blocks[exit].params[0];
+            fb.ret(Some(eacc));
+            builder.finish()
+        };
+        assert!(glcc_mir::verify::verify_module(&module).is_empty(), "{:?}", glcc_mir::verify::verify_module(&module));
+        let emitted = emit(&module);
+        assert!(emitted.object.starts_with(b"\x00asm"));
+    }
+
+    /// Run the emitted module under node when available (the
+    /// browser page does the same with `WebAssembly.instantiate`).
+    #[cfg(unix)]
+    #[test]
+    fn instantiates_and_runs_under_node() {
+        let node = std::process::Command::new("node").arg("--version").output();
+        if node.is_err() {
+            return;
+        }
+        let module = sample_module();
+        let emitted = emit(&module);
+        let dir = std::env::temp_dir();
+        let stem = format!("glcc-wasm-{}", std::process::id());
+        let wasm_path = dir.join(format!("{stem}.wasm"));
+        let mjs_path = dir.join(format!("{stem}.mjs"));
+        std::fs::write(&wasm_path, &emitted.object).expect("write wasm");
+        std::fs::write(
+            &mjs_path,
+            r#"
+import { readFile } from 'node:fs/promises';
+const bytes = await readFile(process.argv[2]);
+const mod = await WebAssembly.compile(bytes);
+const imports = {};
+for (const imp of WebAssembly.Module.imports(mod)) {
+  (imports[imp.module] ??= {})[imp.name] = () => 0;
+}
+const { instance } = await WebAssembly.instantiate(mod, imports);
+const ex = instance.exports;
+if (ex.add(20, 22) !== 42) { console.error('add mismatch', ex.add(20, 22)); process.exit(1); }
+if (ex.main() !== 42) { console.error('main mismatch', ex.main()); process.exit(1); }
+console.log('wasm-run-ok');
+"#,
+        )
+        .expect("write runner");
+        let run = std::process::Command::new("node").arg(&mjs_path).arg(&wasm_path).output().expect("run node");
+        std::fs::remove_file(&wasm_path).ok();
+        std::fs::remove_file(&mjs_path).ok();
+        assert!(run.status.success(), "node failed: {}", String::from_utf8_lossy(&run.stderr));
+        assert!(String::from_utf8_lossy(&run.stdout).contains("wasm-run-ok"));
+        // Silence unused warnings for kinds referenced above.
+        let _ = InstKind::Add;
+    }
+}

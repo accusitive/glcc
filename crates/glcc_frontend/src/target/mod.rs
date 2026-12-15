@@ -107,6 +107,10 @@ pub enum Arch {
     Riscv64,
     /// 64-bit big-endian PowerPC (PS3-era PowerPC 2.02 + AltiVec).
     Ppc64,
+    /// WebAssembly (32-bit, `wasm32-unknown-unknown`): ILP32, stack
+    /// machine with a single linear memory. Only the Wasm backend
+    /// (`glcc_backend::WasmBackend`) lowers it.
+    Wasm32,
 }
 
 /// Operating system / ABI family. Selects the data model where it
@@ -126,6 +130,9 @@ pub enum Os {
     /// and the MSVC PowerPC calling convention: unified 8-byte
     /// parameter slots starting 16 bytes above the caller's SP).
     Xenon,
+    /// WebAssembly (`wasm32-unknown-unknown`): no host OS, one linear
+    /// memory, imports supplied by the embedding environment.
+    Wasm,
 }
 
 /// Windows toolchain flavor: Microsoft's CRT (`link.exe`, `_MSC_VER`
@@ -504,6 +511,51 @@ impl Target {
         ..Target::WINDOWS_X86_64
     };
 
+    /// WebAssembly 32-bit (`wasm32-unknown-unknown`): ILP32 like
+    /// clang's wasm32 (`long`, pointers, and `size_t` are 4 bytes),
+    /// unsigned plain `char`, signed 32-bit `wchar_t`, and a 16-byte
+    /// `va_list` (two 32-bit offsets and two pointers). `long double`
+    /// is `double`: the Wasm backend has no quad-precision libcall
+    /// path, so this target aliases it rather than modelling F128 as
+    /// the AArch64/RISC-V targets do.
+    pub const WASM32: Target = Target {
+        arch: Arch::Wasm32,
+        os: Os::Wasm,
+        env: Env::Msvc,
+        long_double: LongDoubleKind::F64,
+        va_list_size: 16,
+        va_list_align: 4,
+        bool_size: 1,
+        bool_align: 1,
+        char_size: 1,
+        char_align: 1,
+        char_signed: false,
+        wchar_signed: true,
+        wchar_size: 4,
+        short_size: 2,
+        short_align: 2,
+        int_size: 4,
+        int_align: 4,
+        long_size: 4,
+        long_align: 4,
+        long_long_size: 8,
+        long_long_align: 8,
+        int128_size: 16,
+        int128_align: 16,
+        float_size: 4,
+        float_align: 4,
+        double_size: 8,
+        double_align: 8,
+        long_double_size: 8,
+        long_double_align: 8,
+        pointer_size: 4,
+        pointer_align: 4,
+        enum_size: 4,
+        enum_align: 4,
+        max_useful_align: 16,
+        little_endian: true,
+    };
+
     /// Native target of this build (host architecture and OS): a
     /// Windows host compiles the Windows data model and ABI by default.
     pub fn native() -> Target {
@@ -532,6 +584,7 @@ impl Target {
         Target::XENON,
         Target::WINDOWS_X86_64,
         Target::WINDOWS_X86_64_GNU,
+        Target::WASM32,
     ];
 
     /// Rust triple (`rustc --target` spelling) naming this target: the
@@ -550,6 +603,7 @@ impl Target {
             (Arch::Ppc64, Os::Ps3, _) => "powerpc64-unknown-ps3",
             (Arch::Ppc64, Os::Xenon, _) => "powerpc64-unknown-xenon",
             (Arch::Ppc64, _, _) => "powerpc64-unknown-linux-gnu",
+            (_, Os::Wasm, _) | (Arch::Wasm32, _, _) => "wasm32-unknown-unknown",
         }
     }
 
@@ -571,6 +625,7 @@ impl Target {
             (Arch::Ppc64, Os::Ps3, _) => "powerpc64-ps3-elf",
             (Arch::Ppc64, Os::Xenon, _) => "powerpc64-unknown-xenon",
             (Arch::Ppc64, _, _) => "powerpc64-linux-gnu",
+            (_, Os::Wasm, _) | (Arch::Wasm32, _, _) => "wasm32-unknown-unknown",
         }
     }
 
@@ -602,6 +657,7 @@ impl Target {
             "powerpc64-unknown-xenon" => Target::XENON,
             "x86_64-pc-windows-msvc" => Target::WINDOWS_X86_64,
             "x86_64-pc-windows-gnu" => Target::WINDOWS_X86_64_GNU,
+            "wasm32-unknown-unknown" => Target::WASM32,
             _ => return None,
         })
     }
@@ -613,6 +669,8 @@ impl Target {
         match self.os {
             Os::Windows => crate::parse::Ty::UnsignedLongLong,
             Os::Linux | Os::Ps3 | Os::Xenon => crate::parse::Ty::UnsignedLong,
+            // ILP32: `size_t` is `unsigned int`.
+            Os::Wasm => crate::parse::Ty::UnsignedInt,
         }
     }
 
@@ -622,6 +680,7 @@ impl Target {
         match self.os {
             Os::Windows => crate::parse::Ty::LongLong,
             Os::Linux | Os::Ps3 | Os::Xenon => crate::parse::Ty::Long,
+            Os::Wasm => crate::parse::Ty::Int,
         }
     }
 

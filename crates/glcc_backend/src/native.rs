@@ -40,6 +40,9 @@ fn codegen_arch(target: &Target, soft_float: bool, aarch64_soft_float: bool) -> 
         (Arch::Ppc64, Os::Ps3) => Some(glcc_codegen::Arch::Ppc64Ps3),
         (Arch::Ppc64, Os::Xenon) => Some(glcc_codegen::Arch::Ppc64Xenon),
         (Arch::Ppc64, _) => Some(glcc_codegen::Arch::Ppc64),
+        // WebAssembly is the `wasm` backend's target, not a machine
+        // codegen this backend has an `Arch` for.
+        (Arch::Wasm32, _) => None,
     }
 }
 
@@ -64,6 +67,7 @@ impl MirBackend for NativeBackend {
             // format; only the unwind personality differs.
             (Os::Windows, Arch::X86_64) => true,
             (Os::Windows, _) => false,
+            (Os::Wasm, _) => false,
         };
         os_supported && codegen_arch(target, false, false).is_some()
     }

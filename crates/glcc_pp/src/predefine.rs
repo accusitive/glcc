@@ -518,6 +518,11 @@ fn arch(d: &mut Vec<(String, String)>, t: &Target) {
                 def(d, "_CALL_ELF", "1");
             }
         }
+        Arch::Wasm32 => {
+            // Matches `clang --target=wasm32-unknown-unknown -dM`.
+            def(d, "__wasm__", "1");
+            def(d, "__wasm32__", "1");
+        }
     }
 }
 
@@ -596,5 +601,8 @@ fn os(d: &mut Vec<(String, String)>, t: &Target) {
             def(d, "_MSVC_EXECUTION_CHARACTER_SET", "65001");
             def(d, "__STDC_NO_THREADS__", "1");
         }
+        // wasm32-unknown-unknown has no host OS macros beyond the
+        // arch ones above.
+        Os::Wasm => {}
     }
 }

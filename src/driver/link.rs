@@ -302,8 +302,27 @@ pub(crate) fn do_link(ctx: &Ctx, job: &Job) -> Outcome<()> {
     let out: OsString = job.output.clone().unwrap_or_else(|| match (artifact, job.target.os) {
         (Artifact::Executable, glcc_frontend::target::Os::Windows) => OsString::from("a.exe"),
         (Artifact::Executable, glcc_frontend::target::Os::Xenon) => OsString::from("a.exe"),
+        (_, glcc_frontend::target::Os::Wasm) => OsString::from("a.wasm"),
         _ => OsString::from("a.out"),
     });
+    // The wasm backend's object is already a final module
+    // (`\0asm`): there is no host linker step for it. Copy the
+    // single produced module to the output instead of invoking
+    // the system linker. Multi-unit wasm links would need a
+    // module linker this backend does not have.
+    if produced
+        .first()
+        .is_some_and(|(_, path)| std::fs::read(path).is_ok_and(|bytes| bytes.starts_with(b"\x00asm")))
+    {
+        if artifact == Artifact::Archive {
+            return Err(fail("cannot archive WebAssembly modules"));
+        }
+        if produced.len() != 1 {
+            return Err(fail("the wasm backend emits one module per translation unit; compile a single source file"));
+        }
+        std::fs::copy(&produced[0].1, &out).map_err(|e| fail(format!("cannot write '{}': {e}", Path::new(&out).display())))?;
+        return Ok(());
+    }
     match artifact {
         Artifact::Archive => do_archive(ctx, job, &produced, &asm_objects, &out),
         Artifact::Shared | Artifact::Executable | Artifact::Relocatable => do_cc_link(ctx, job, &produced, &asm_objects, &out),

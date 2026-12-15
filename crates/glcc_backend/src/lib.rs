@@ -110,6 +110,8 @@
 //!
 //! - `native` (default): [`NativeBackend`], the in-repo machine-code
 //!   backend (`glcc_codegen`);
+//! - `wasm` (default): [`WasmBackend`], MIR → WebAssembly binary
+//!   module (`src/wasm.rs`);
 //! - `inline-asm` (default): forwarded to the native backend; without
 //!   it, MIR containing inline asm is rejected and the assembler
 //!   instruction tables are not linked (see `glcc_codegen`);
@@ -136,6 +138,8 @@ pub mod native;
 pub mod template;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "wasm")]
+pub mod wasm;
 #[cfg(feature = "cranelift")]
 pub mod winunwind;
 
@@ -145,6 +149,8 @@ pub use cranelift::CraneliftBackend;
 pub use native::NativeBackend;
 #[cfg(feature = "template")]
 pub use template::TemplateBackend;
+#[cfg(feature = "wasm")]
+pub use wasm::WasmBackend;
 
 pub use glcc_frontend::target::Target;
 pub use glcc_mir::{Module, OptLevel};

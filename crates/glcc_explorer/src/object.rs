@@ -5,7 +5,7 @@
 //! so this module only selects an adapter, builds [`EmitOptions`], and
 //! contains the panic.
 
-use glcc_backend::{CraneliftBackend, EmitOptions, MirBackend, NativeBackend};
+use glcc_backend::{CraneliftBackend, EmitOptions, MirBackend, NativeBackend, WasmBackend};
 use glcc_frontend::target::Target as FrontendTarget;
 
 use crate::Backend;
@@ -20,7 +20,7 @@ use crate::util::panic_message;
 pub(crate) fn emit(module: &glcc_mir::Module, backend: Backend, target: FrontendTarget, opt: glcc_mir::OptLevel) -> Result<Vec<u8>, String> {
     let target = match backend {
         Backend::Cranelift => cranelift_target(target),
-        Backend::Native => target,
+        Backend::Native | Backend::Wasm => target,
     };
     let options = EmitOptions {
         target,
@@ -44,6 +44,7 @@ fn run_backend(backend: Backend, module: &glcc_mir::Module, options: &EmitOption
     let emitted = match backend {
         Backend::Cranelift => CraneliftBackend::new().emit(module, options),
         Backend::Native => NativeBackend::new().emit(module, options),
+        Backend::Wasm => WasmBackend::new().emit(module, options),
     };
     emitted.map(|emitted| emitted.object)
 }

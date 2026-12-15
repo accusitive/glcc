@@ -46,6 +46,10 @@ pub(crate) fn integrated_as_arch(target: Target, riscv_soft_float: bool) -> Opti
             Os::Xenon => glasm::Arch::Ppc64Xenon,
             _ => glasm::Arch::Ppc64,
         }),
+        // glasm assembles machine code; WebAssembly text is a
+        // different format entirely (the `wasm` backend emits the
+        // binary directly).
+        Arch::Wasm32 => None,
     }
 }
 
@@ -56,6 +60,7 @@ pub(crate) fn integrated_as_ok(job: &Job) -> bool {
         Os::Linux | Os::Ps3 => true,
         Os::Xenon => job.target.arch == Arch::Ppc64,
         Os::Windows => job.target.arch == Arch::X86_64,
+        Os::Wasm => false,
     };
     job.integrated_as && cfg!(feature = "inline-asm") && format_ok && integrated_as_arch(job.target, job.riscv_soft_float).is_some()
 }

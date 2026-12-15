@@ -216,6 +216,29 @@ fn windows_gnu_flavor_matches_mingw() {
 }
 
 #[test]
+fn wasm32_is_ilp32() {
+    let t = Target::WASM32;
+    assert_eq!(t.arch, Arch::Wasm32);
+    assert_eq!(t.os, Os::Wasm);
+    assert_eq!((t.int_size, t.int_align), (4, 4));
+    assert_eq!((t.long_size, t.long_align), (4, 4));
+    assert_eq!((t.pointer_size, t.pointer_align), (4, 4));
+    assert_eq!((t.long_long_size, t.long_long_align), (8, 8));
+    assert_eq!((t.long_double_size, t.long_double_align), (8, 8));
+    assert_eq!(t.long_double, LongDoubleKind::F64);
+    assert!(t.little_endian);
+    assert!(!t.char_signed);
+    assert_eq!((t.wchar_size, t.wchar_signed), (4, true));
+    assert_eq!((t.va_list_size, t.va_list_align), (16, 4));
+    assert_eq!(t.rust_triple(), "wasm32-unknown-unknown");
+    assert_eq!(t.triple(), "wasm32-unknown-unknown");
+    assert_eq!(Target::from_rust_triple("wasm32-unknown-unknown"), Some(t));
+    assert_eq!(t.size_type(), crate::parse::Ty::UnsignedInt);
+    assert_eq!(t.ptrdiff_type(), crate::parse::Ty::Int);
+    assert!(Target::SUPPORTED.contains(&t));
+}
+
+#[test]
 fn native_matches_the_host() {
     #[cfg(windows)]
     assert_eq!(Target::native(), Target::WINDOWS_X86_64);

@@ -27,7 +27,7 @@ license = "MIT OR Apache-2.0"
 # the native backend is the small, dependency-free default; the
 # Cranelift backend is the production one (`--features cranelift`).
 # At least one must be enabled.
-default = ["native", "inline-asm"]
+default = ["native", "inline-asm", "wasm"]
 # The integrated assembler (glasm text frontends + generated nasm
 # instruction tables) and inline-asm support in the native backend.
 # Without it, `-fintegrated-as` falls back to the external assembler
@@ -40,6 +40,8 @@ inline-asm = ["glasm/text-asm", "glcc_backend/inline-asm", "glcc_codegen?/inline
 # Each feature enables the matching adapter in `glcc_backend`; the
 # driver itself is backend-agnostic.
 cranelift = ["glcc_backend/cranelift"]
+# The WebAssembly backend (`-fbackend=wasm`, `--target=wasm32-unknown-unknown`).
+wasm = ["glcc_backend/wasm"]
 # The integer-only reference backend (`-fbackend=template`); additive and
 # off by default. See `crates/glcc_backend/src/template.rs`.
 template = ["glcc_backend/template"]
