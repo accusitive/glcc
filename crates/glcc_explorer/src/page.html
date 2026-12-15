@@ -425,7 +425,13 @@ async function go() {
     // offer its exports in the run bar, and call one right away
     // (main() with no args, else the args box) as the demo.
     lastWasm = object;
-    asmEditor.setValue(wasmSummary(object));
+    let wat = null;
+    try {
+      wat = globalThis.GlccDisasm?.disassembleWasm(object) || null;
+    } catch (e) {
+      wat = null; // fall through to the section summary
+    }
+    asmEditor.setValue(wat || wasmSummary(object));
     try {
       const mod = await WebAssembly.compile(object);
       const fns = WebAssembly.Module.exports(mod).filter((e) => e.kind === 'function').map((e) => e.name);
