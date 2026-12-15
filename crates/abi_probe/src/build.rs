@@ -25,6 +25,9 @@ pub fn build_module_object(src: &str, target: Target, object_path: &Path) -> Res
         kernel_code_model: false,
         aarch64_soft_float: false,
         riscv_soft_float: false,
+        wasm_import_memory: false,
+        wasm_import_globals: false,
+        wasm_data_base: 0,
         asm_text: String::new(),
     };
     let emitted = CraneliftBackend::new().emit(&module, &options)?;

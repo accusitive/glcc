@@ -20,6 +20,16 @@ fn parse_target(value: &str) -> Result<Target, String> {
 }
 use super::job::{Action, ErrorFormat, Flavor, Job, Lang, OrderItem, SaveTemps, default_link_libs};
 
+/// Parse a `--wasm-data-base` value: decimal or 0x-prefixed hex.
+fn parse_data_base(value: &str) -> Result<u64, String> {
+    let parsed = if let Some(hex) = value.strip_prefix("0x") {
+        u64::from_str_radix(hex, 16)
+    } else {
+        value.parse::<u64>()
+    };
+    parsed.map_err(|_| format!("invalid argument to '--wasm-data-base' (expected a byte offset): '{value}'"))
+}
+
 /// Split `arg` after an ASCII `prefix`: the attached remainder, or
 /// the next argv element. Errors when neither exists.
 fn attached_or_next(args: &[OsString], pos: &mut usize, prefix_len: usize, flag: &str) -> Result<OsString, String> {
@@ -351,6 +361,11 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                         "clang" => job.pp_native = Some(false),
                         _ => return Err("invalid argument to '--pp' (expected 'native' or 'clang')".to_string()),
                     }
+                } else if let Some(rest) = s.strip_prefix("--wasm-data-base=") {
+                    job.wasm_data_base = parse_data_base(rest)?;
+                } else if s == "--wasm-data-base" {
+                    let val = attached_or_next(args, &mut pos, s.len(), "--wasm-data-base")?;
+                    job.wasm_data_base = parse_data_base(&val.to_string_lossy())?;
                 } else if s == "--error-format" {
                     let val = attached_or_next(args, &mut pos, s.len(), "--error-format")?;
                     job.error_format = ErrorFormat::parse(&val.to_string_lossy())?;
@@ -382,6 +397,10 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     if flavor == Flavor::C {
                         job.cpp.push(arg.clone());
                     }
+                } else if s == "--wasm-import-memory" {
+                    job.wasm_import_memory = true;
+                } else if s == "--wasm-import-globals" {
+                    job.wasm_import_globals = true;
                 } else if s == "-mcmodel=kernel" {
                     job.kernel_code_model = true;
                 } else if s.starts_with("-mcmodel=") {

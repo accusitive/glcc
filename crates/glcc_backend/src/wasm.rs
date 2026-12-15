@@ -87,15 +87,24 @@
 //!
 //! Well-known libc names the module references but does not
 //! define are satisfied by the backend itself: `memcpy`/
-//! `memmove`/`memset` inline to bulk-memory ops, `free` is a
-//! no-op (the bump heap never reuses), and `malloc`/`calloc`/
+//! `memmove`/`memset` inline to bulk-memory ops, and
+//! `malloc`/`calloc`/`realloc`/`free` ride a free-list heap
+//! (first-fit + split, in-place realloc shrink) while
 //! `strlen`/`strcmp`/`strncmp`/`memcmp`/`memchr`/`strcpy`/
 //! `strcat` get synthesized helper bodies (unless their address
 //! is taken, in which case they stay `env` imports).
 //!
+//! Shared-memory linking: with `EmitOptions::wasm_import_memory`
+//! / `wasm_import_globals` and `wasm_data_base`, a module imports
+//! `env.memory` and the stack/heap globals from a defining
+//! module instead of defining its own, and lays its data out at
+//! the given base offset — separately compiled modules then
+//! share one memory, stack, and heap (host instantiates in
+//! dependency order and reserves disjoint layout regions).
+//!
 //! Everything else is a clear `Err`: 128-bit integers and wide
 //! integers, F16/F80/F128, packed/SSE intrinsics and shader ops,
-//! atomics, variadics (`VaStart`/`VaArg`/...), inline asm,
+//! inline asm,
 //! coroutines, exception handling (including `.fini_array`
 //! destructors), TLS, weak definitions, imported globals,
 //! explicit sections, and `sret` signatures.
@@ -149,8 +158,8 @@ const STACK_BYTES: u64 = 1 << 20;
 const STACK_PTR_GLOBAL: u32 = 0;
 
 /// Translate `module` to a wasm binary module.
-fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, BackendError> {
-    if !_options.target.arch.eq(&Arch::Wasm32) {
+fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendError> {
+    if !options.target.arch.eq(&Arch::Wasm32) {
         return Err("only emits WebAssembly for wasm32-unknown-unknown; use --target=wasm32-unknown-unknown".into());
     }
     if module.funcs.iter().any(|func| func.personality.is_some()) || module.funcs.iter().any(|func| func.blocks.iter().any(|b| b.lpad.is_some())) {
@@ -223,7 +232,8 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
     // import order: table indices count only imported functions,
     // not inlineable/helper-backed names.
     let plans: Vec<DispatchPlan> = module.funcs.iter().map(|f| dispatch_plan(f, &f.reachable_blocks())).collect();
-    let layout = layout_globals(module, &imports, &helpers, &plans)?;
+    let data_base = if options.wasm_data_base == 0 { DATA_BASE } else { options.wasm_data_base };
+    let layout = layout_globals(module, &imports, &helpers, &plans, data_base)?;
     let mut types: Vec<(Vec<WT>, Vec<WT>)> = Vec::new();
     let type_index = |params: Vec<WT>, results: Vec<WT>, types: &mut Vec<(Vec<WT>, Vec<WT>)>| -> u32 {
         if let Some(pos) = types.iter().position(|(p, r)| *p == params && *r == results) {
@@ -233,6 +243,10 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
             (types.len() - 1) as u32
         }
     };
+
+    let stack_top = layout.stack_top;
+    let heap_bytes = if needs_heap { 1u64 << 20 } else { 0 };
+    let pages = stack_top.checked_add(heap_bytes).ok_or("module image too large")?.div_ceil(65536).max(1);
 
     // Import section entries: (extern index) -> (func index, type index).
     let mut import_func: Vec<Option<u32>> = vec![None; module.externs.len()];
@@ -255,6 +269,32 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
         leb_u(&mut import_section, *tidx as u64);
     }
     let n_imports = import_entries.len() as u32;
+    // Shared-memory linking: memory and the stack/heap globals can
+    // be imported from a defining module instead of defined here,
+    // so separately compiled modules share one memory, stack, and
+    // heap (instantiated in dependency order by the host).
+    let mut extra_imports: u64 = 0;
+    if options.wasm_import_memory {
+        vec_str(&mut import_section, "env");
+        vec_str(&mut import_section, "memory");
+        import_section.push(0x02); // kind: memory
+        import_section.push(0x00); // limits: min only
+        leb_u(&mut import_section, 1); // min 1 page (host provides the rest)
+        extra_imports += 1;
+    }
+    if options.wasm_import_globals {
+        for name in std::iter::once("__stack_pointer")
+            .chain(needs_heap.then_some("__heap_cursor"))
+            .chain(needs_heap.then_some("__free_head"))
+        {
+            vec_str(&mut import_section, "env");
+            vec_str(&mut import_section, name);
+            import_section.push(0x03); // kind: global
+            import_section.push(WT::I32.byte());
+            import_section.push(0x01); // mutable
+            extra_imports += 1;
+        }
+    }
     // Helper-backed externs resolve to their synthesized bodies,
     // which sit right after the module's own definitions.
     let n_defined = (module.funcs.len() + helpers.len()) as u32;
@@ -290,10 +330,6 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
     if !init_list.is_empty() {
         init_typeidx = Some(type_index(Vec::new(), Vec::new(), &mut types));
     }
-
-    let stack_top = layout.stack_top;
-    let heap_bytes = if needs_heap { 1u64 << 20 } else { 0 };
-    let pages = stack_top.checked_add(heap_bytes).ok_or("module image too large")?.div_ceil(65536).max(1);
 
     let helper_sigs: Vec<Option<(Vec<WT>, Vec<WT>)>> = {
         let mut v: Vec<Option<(Vec<WT>, Vec<WT>)>> = vec![None; module.externs.len()];
@@ -353,9 +389,9 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
         section(&mut out, 1, &body);
     }
     // Import section (2).
-    if !import_entries.is_empty() {
+    if !import_entries.is_empty() || extra_imports > 0 {
         let mut body = Vec::new();
-        leb_u(&mut body, import_entries.len() as u64);
+        leb_u(&mut body, import_entries.len() as u64 + extra_imports);
         body.extend_from_slice(&import_section);
         section(&mut out, 2, &body);
     }
@@ -380,8 +416,8 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
         leb_u(&mut body, table_len as u64);
         section(&mut out, 4, &body);
     }
-    // Memory section (5).
-    {
+    // Memory section (5), unless imported from a defining module.
+    if !options.wasm_import_memory {
         let mut body = Vec::new();
         leb_u(&mut body, 1);
         body.push(0x00);
@@ -389,8 +425,9 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
         section(&mut out, 5, &body);
     }
     // Global section (6): the stack pointer, plus the bump-heap
-    // cursor when a synthesized allocator is present.
-    {
+    // cursor when a synthesized allocator is present. Skipped
+    // when importing them from a defining module.
+    if !options.wasm_import_globals {
         let mut body = Vec::new();
         let globals: &[u64] = if needs_heap { &[stack_top, stack_top, 0] } else { &[stack_top] };
         leb_u(&mut body, globals.len() as u64);
@@ -416,6 +453,10 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
         };
         add(&mut entries, &mut count, "memory", 0x02, 0);
         add(&mut entries, &mut count, "__stack_pointer", 0x03, STACK_PTR_GLOBAL);
+        if needs_heap {
+            add(&mut entries, &mut count, "__heap_cursor", 0x03, 1);
+            add(&mut entries, &mut count, "__free_head", 0x03, 2);
+        }
         for (i, func) in module.funcs.iter_enumerated() {
             if !func.local {
                 add(&mut entries, &mut count, &func.name, 0x00, n_imports + i.index() as u32);
@@ -611,7 +652,7 @@ struct GlobalLayout {
     switch_tables: std::collections::HashMap<(usize, usize), (u64, u64, u64, u32)>,
 }
 
-fn layout_globals(module: &Module, import_order: &[usize], helpers: &[HelperEntry], plans: &[DispatchPlan]) -> Result<GlobalLayout, String> {
+fn layout_globals(module: &Module, import_order: &[usize], helpers: &[HelperEntry], plans: &[DispatchPlan], data_base: u64) -> Result<GlobalLayout, String> {
     // External globals nobody references (e.g. libc `stdin`
     // declarations pulled in by headers) need no import at all.
     let mut referenced_globals = vec![false; module.globals.len()];
@@ -630,7 +671,7 @@ fn layout_globals(module: &Module, import_order: &[usize], helpers: &[HelperEntr
         }
     }
     let mut offsets = vec![0u64; module.globals.len()];
-    let mut cursor = DATA_BASE;
+    let mut cursor = data_base;
     let mut images: Vec<Vec<u8>> = Vec::with_capacity(module.globals.len());
     for (i, global) in module.globals.iter_enumerated() {
         if is_init_array_global(global) {

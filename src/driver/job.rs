@@ -117,6 +117,15 @@ pub struct Job {
     pub pic: bool,
     /// `-mcmodel=kernel`: 32-bit sign-extended absolute global addresses.
     pub kernel_code_model: bool,
+    /// `--wasm-import-memory`: wasm modules import `env.memory`
+    /// instead of defining linear memory (shared-memory linking).
+    pub wasm_import_memory: bool,
+    /// `--wasm-import-globals`: wasm modules import the shared
+    /// stack-pointer/heap globals instead of defining them.
+    pub wasm_import_globals: bool,
+    /// `--wasm-data-base=N`: wasm data layout base offset
+    /// (0 = the backend default).
+    pub wasm_data_base: u64,
     /// `-mno-sse*`: no SSE instructions may be emitted (the early-boot
     /// kernel runs before CR4.OSFXSR is set). Gates the MIR
     /// vectorizers; also seeded from `GLCC_NO_SSE=1`.
@@ -311,6 +320,9 @@ impl Default for Job {
             opt_level: OptLevel::None,
             pic: true,
             kernel_code_model: false,
+            wasm_import_memory: false,
+            wasm_import_globals: false,
+            wasm_data_base: 0,
             no_sse: std::env::var_os("GLCC_NO_SSE").is_some_and(|v| v == "1"),
             integrated_as: false,
             backend: Backend::Native,

@@ -122,6 +122,9 @@ pub(crate) fn emit_object(
     aarch64_soft_float: bool,
     opt_level: OptLevel,
     backend: Backend,
+    wasm_import_memory: bool,
+    wasm_import_globals: bool,
+    wasm_data_base: u64,
 ) -> std::result::Result<(Vec<u8>, String), ()> {
     let Some(mir_backend) = registry().find(backend.name()) else {
         eprintln!("glcc: error: the '{}' backend is not enabled in this build", backend.name());
@@ -140,6 +143,9 @@ pub(crate) fn emit_object(
         riscv_soft_float,
         aarch64_soft_float,
         opt_level,
+        wasm_import_memory,
+        wasm_import_globals,
+        wasm_data_base,
         asm_text: if takes_asm { asm_text.clone() } else { String::new() },
     };
     match mir_backend.emit(&mir_module, &options) {
