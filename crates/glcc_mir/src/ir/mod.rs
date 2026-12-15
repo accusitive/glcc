@@ -533,6 +533,24 @@ pub enum InstKind {
     /// runtime type is a subtype (with `nullable`, null casts to
     /// null instead of trapping).
     WasmGcRefCast { val: Value, heap: WasmGcHeapTy, nullable: bool },
+    /// WasmGC `array.fill`: operands `[arr, off, val, len]`.
+    WasmGcArrayFill { arr: Value, off: Value, val: Value, len: Value },
+    /// WasmGC `array.copy`: operands `[dst, dst_off, src,
+    /// src_off, len]`.
+    WasmGcArrayCopy { dst: Value, dst_off: Value, src: Value, src_off: Value, len: Value },
+    /// WasmGC `ref.func`: a non-null function reference to a
+    /// declared function (result `WasmGcRef(Func)`).
+    WasmGcRefFunc { func: Func },
+    /// WasmGC `ref.i31`: box an i32 into an i31ref.
+    WasmGcRefI31 { val: Value },
+    /// WasmGC `i31.get_s`: sign-extend an i31ref to i32.
+    WasmGcI31GetS { val: Value },
+    /// WasmGC `i31.get_u`: zero-extend an i31ref to i32.
+    WasmGcI31GetU { val: Value },
+    /// WasmGC `any.convert_extern`: anyref to externref.
+    WasmGcAnyConvertExtern { val: Value },
+    /// WasmGC `extern.convert_any`: externref to anyref.
+    WasmGcExternConvertAny { val: Value },
     /// Inline assembler block. Operand values are the block's inputs
     /// and its outputs' addresses; the instruction is side-effecting
     /// and produces no value (outputs land in memory). Lowered as a
@@ -1324,6 +1342,25 @@ impl InstKind {
             InstKind::WasmGcRefIsNull { val } => f(*val),
             InstKind::WasmGcRefTest { val, .. } => f(*val),
             InstKind::WasmGcRefCast { val, .. } => f(*val),
+            InstKind::WasmGcArrayFill { arr, off, val, len } => {
+                f(*arr);
+                f(*off);
+                f(*val);
+                f(*len);
+            }
+            InstKind::WasmGcArrayCopy { dst, dst_off, src, src_off, len } => {
+                f(*dst);
+                f(*dst_off);
+                f(*src);
+                f(*src_off);
+                f(*len);
+            }
+            InstKind::WasmGcRefFunc { .. } => {}
+            InstKind::WasmGcRefI31 { val } => f(*val),
+            InstKind::WasmGcI31GetS { val } => f(*val),
+            InstKind::WasmGcI31GetU { val } => f(*val),
+            InstKind::WasmGcAnyConvertExtern { val } => f(*val),
+            InstKind::WasmGcExternConvertAny { val } => f(*val),
             InstKind::InlineAsm { block } => {
                 for operand in &block.operands {
                     f(operand.value);
@@ -1415,6 +1452,12 @@ impl InstKind {
                 | InstKind::WasmGcRefNull { .. }
                 | InstKind::WasmGcRefIsNull { .. }
                 | InstKind::WasmGcRefTest { .. }
+                | InstKind::WasmGcRefFunc { .. }
+                | InstKind::WasmGcRefI31 { .. }
+                | InstKind::WasmGcI31GetS { .. }
+                | InstKind::WasmGcI31GetU { .. }
+                | InstKind::WasmGcAnyConvertExtern { .. }
+                | InstKind::WasmGcExternConvertAny { .. }
         )
     }
 }
@@ -2064,6 +2107,25 @@ pub(crate) fn remap_inst(kind: &InstKind, swap: impl Fn(Value) -> Value) -> Inst
             heap: heap.clone(),
             nullable: *nullable,
         },
+        InstKind::WasmGcArrayFill { arr, off, val, len } => InstKind::WasmGcArrayFill {
+            arr: swap(*arr),
+            off: swap(*off),
+            val: swap(*val),
+            len: swap(*len),
+        },
+        InstKind::WasmGcArrayCopy { dst, dst_off, src, src_off, len } => InstKind::WasmGcArrayCopy {
+            dst: swap(*dst),
+            dst_off: swap(*dst_off),
+            src: swap(*src),
+            src_off: swap(*src_off),
+            len: swap(*len),
+        },
+        InstKind::WasmGcRefFunc { func } => InstKind::WasmGcRefFunc { func: *func },
+        InstKind::WasmGcRefI31 { val } => InstKind::WasmGcRefI31 { val: swap(*val) },
+        InstKind::WasmGcI31GetS { val } => InstKind::WasmGcI31GetS { val: swap(*val) },
+        InstKind::WasmGcI31GetU { val } => InstKind::WasmGcI31GetU { val: swap(*val) },
+        InstKind::WasmGcAnyConvertExtern { val } => InstKind::WasmGcAnyConvertExtern { val: swap(*val) },
+        InstKind::WasmGcExternConvertAny { val } => InstKind::WasmGcExternConvertAny { val: swap(*val) },
         InstKind::InlineAsm { block } => {
             let mut next = block.clone();
             for operand in &mut next.operands {

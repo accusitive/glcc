@@ -328,6 +328,19 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         .position(|h| h.kind == HelperKind::Free)
         .map(|pos| n_imports + module.funcs.len() as u32 + pos as u32);
 
+    // Functions referenced by ref.func must be declared: emit a
+    // declarative elem segment listing them (below).
+    let mut declared_funcs: Vec<u32> = Vec::new();
+    for func in module.funcs.iter() {
+        for inst in func.insts.iter() {
+            if let InstKind::WasmGcRefFunc { func: target } = &inst.kind {
+                let idx = n_imports + target.index() as u32;
+                if !declared_funcs.contains(&idx) {
+                    declared_funcs.push(idx);
+                }
+            }
+        }
+    }
     let has_table = module_needs_table(module);
     let table_len = n_imports + n_defined;
 
@@ -535,16 +548,34 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         section(&mut out, 8, &body);
     }
     // Element section (9).
-    if has_table {
+    if has_table || !declared_funcs.is_empty() {
+        let mut segments: Vec<Vec<u8>> = Vec::new();
+        if has_table {
+            let mut seg = Vec::new();
+            leb_u(&mut seg, 0); // active, table 0
+            seg.push(0x41); // i32.const 0
+            leb_s(&mut seg, 0);
+            seg.push(0x0B);
+            leb_u(&mut seg, table_len as u64);
+            for i in 0..table_len {
+                leb_u(&mut seg, i as u64);
+            }
+            segments.push(seg);
+        }
+        if !declared_funcs.is_empty() {
+            let mut seg = Vec::new();
+            leb_u(&mut seg, 3); // declarative
+            seg.push(0x00); // elemkind: funcref
+            leb_u(&mut seg, declared_funcs.len() as u64);
+            for idx in &declared_funcs {
+                leb_u(&mut seg, *idx as u64);
+            }
+            segments.push(seg);
+        }
         let mut body = Vec::new();
-        leb_u(&mut body, 1);
-        leb_u(&mut body, 0); // active, table 0
-        body.push(0x41); // i32.const 0
-        leb_s(&mut body, 0);
-        body.push(0x0B);
-        leb_u(&mut body, table_len as u64);
-        for i in 0..table_len {
-            leb_u(&mut body, i as u64);
+        leb_u(&mut body, segments.len() as u64);
+        for seg in &segments {
+            body.extend_from_slice(seg);
         }
         section(&mut out, 9, &body);
     }
@@ -4583,6 +4614,64 @@ impl<'a> Emitter<'a> {
                 self.gc_heap_enc(&enc);
                 self.set_result(id)?;
             }
+            InstKind::WasmGcArrayFill { arr, off, val, len } => {
+                let tidx = self.gc_array_index(arr)?;
+                self.push_val(arr)?;
+                self.push_val(off)?;
+                self.push_val(val)?;
+                self.push_val(len)?;
+                self.op(0xFB);
+                self.op(0x10); // array.fill
+                self.leb(tidx as u64);
+            }
+            InstKind::WasmGcArrayCopy { dst, dst_off, src, src_off, len } => {
+                let dtidx = self.gc_array_index(dst)?;
+                let stidx = self.gc_array_index(src)?;
+                self.push_val(dst)?;
+                self.push_val(dst_off)?;
+                self.push_val(src)?;
+                self.push_val(src_off)?;
+                self.push_val(len)?;
+                self.op(0xFB);
+                self.op(0x11); // array.copy
+                self.leb(dtidx as u64);
+                self.leb(stidx as u64);
+            }
+            InstKind::WasmGcRefFunc { func } => {
+                self.op(0xD2); // ref.func
+                self.leb(self.ctx.defined_idx(func) as u64);
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcRefI31 { val } => {
+                self.push_val(val)?;
+                self.op(0xFB);
+                self.op(0x1C); // ref.i31
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcI31GetS { val } => {
+                self.push_val(val)?;
+                self.op(0xFB);
+                self.op(0x1D); // i31.get_s
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcI31GetU { val } => {
+                self.push_val(val)?;
+                self.op(0xFB);
+                self.op(0x1E); // i31.get_u
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcAnyConvertExtern { val } => {
+                self.push_val(val)?;
+                self.op(0xFB);
+                self.op(0x1B); // any.convert_extern
+                self.set_result(id)?;
+            }
+            InstKind::WasmGcExternConvertAny { val } => {
+                self.push_val(val)?;
+                self.op(0xFB);
+                self.op(0x1A); // extern.convert_any
+                self.set_result(id)?;
+            }
             InstKind::Add(a, b) => self.int_binop(id, a, b, IntOp::Add)?,
             InstKind::Sub(a, b) => self.int_binop(id, a, b, IntOp::Sub)?,
             InstKind::Mul(a, b) => self.int_binop(id, a, b, IntOp::Mul)?,
@@ -7004,9 +7093,12 @@ mod tests {
     }
 
     /// WasmGC struct/array allocation, field and element access,
-    /// and ref.test/cast/null round-trip through the backend.
-    /// Expected result when run: 41 (f0) + 9 (f1) + 11 (arr[2])
-    /// + 3 (len) + 0 (is_null) + 1 (test) + 41 (cast get) = 106.
+    /// fill/copy, i31 boxing, extern conversion, ref.func, and
+    /// ref.test/cast/null round-trip through the backend.
+    /// Expected result when run: 41 + 9 + 11 + 3 + 0 + 1 + 41
+    /// + 4 (filled arr[0]) + 11 (copied dst[0]) + 41 (i31 get_s)
+    /// + 41 (i31 get_u) + 0 (ref.func null?) + 0 (convert null?)
+    /// = 203.
     #[test]
     fn gc_struct_and_array_round_trip() {
         use glcc_mir::ty::WasmGcHeapTy;
@@ -7062,7 +7154,43 @@ mod tests {
             let s4 = fb.add(Ty::int(32), s3, isn);
             let s5 = fb.add(Ty::int(32), s4, tst);
             let s6 = fb.add(Ty::int(32), s5, f0b);
-            fb.ret(Some(s6));
+            // array.fill(arr, 0, 4, 1) then read arr[0]
+            let c4 = fb.iconst(32, 4);
+            let c1 = fb.iconst(32, 1);
+            let c0 = fb.iconst(32, 0);
+            {
+                let inst = fb.func.insts.push(InstData { block: entry, kind: InstKind::WasmGcArrayFill { arr, off: c0, val: c4, len: c1 }, result: None, loc: None });
+                fb.func.blocks[entry].insts.push(inst);
+            }
+            let filled = emit_inst(fb.func, InstKind::WasmGcArrayGet { arr, idx: c0 }, Ty::int(32));
+            // array.copy(dst, 0, arr, 2, 1) then read dst[0]
+            let c3 = fb.iconst(32, 3);
+            let dst = emit_inst(fb.func, InstKind::WasmGcArrayNewDefault { elem: Ty::int(32), len: c3 }, arr_ty.clone());
+            {
+                let inst = fb.func.insts.push(InstData { block: entry, kind: InstKind::WasmGcArrayCopy { dst, dst_off: c0, src: arr, src_off: idx2, len: c1 }, result: None, loc: None });
+                fb.func.blocks[entry].insts.push(inst);
+            }
+            let copied = emit_inst(fb.func, InstKind::WasmGcArrayGet { arr: dst, idx: c0 }, Ty::int(32));
+            // i31 box/unbox round-trip of 41
+            let c41b = fb.iconst(32, 41);
+            let boxed = emit_inst(fb.func, InstKind::WasmGcRefI31 { val: c41b }, Ty::WasmGcRef { heap: WasmGcHeapTy::I31, nullable: false });
+            let gs = emit_inst(fb.func, InstKind::WasmGcI31GetS { val: boxed }, Ty::int(32));
+            let gu = emit_inst(fb.func, InstKind::WasmGcI31GetU { val: boxed }, Ty::int(32));
+            // externref conversion round-trip stays non-null
+            let ext = emit_inst(fb.func, InstKind::WasmGcAnyConvertExtern { val: obj }, Ty::WasmGcRef { heap: WasmGcHeapTy::Extern, nullable: true });
+            let back = emit_inst(fb.func, InstKind::WasmGcExternConvertAny { val: ext }, Ty::WasmGcRef { heap: WasmGcHeapTy::Any, nullable: true });
+            let convnull = emit_inst(fb.func, InstKind::WasmGcRefIsNull { val: back }, Ty::int(32));
+            // ref.func(main) is non-null
+            let rf_ty = Ty::WasmGcRef { heap: WasmGcHeapTy::Func, nullable: false };
+            let rf = emit_inst(fb.func, InstKind::WasmGcRefFunc { func: main }, rf_ty);
+            let rfnull = emit_inst(fb.func, InstKind::WasmGcRefIsNull { val: rf }, Ty::int(32));
+            let s7 = fb.add(Ty::int(32), s6, filled);
+            let s8 = fb.add(Ty::int(32), s7, copied);
+            let s9 = fb.add(Ty::int(32), s8, gs);
+            let s10 = fb.add(Ty::int(32), s9, gu);
+            let s11 = fb.add(Ty::int(32), s10, convnull);
+            let s12 = fb.add(Ty::int(32), s11, rfnull);
+            fb.ret(Some(s12));
         }
         let module = builder.finish();
         let errors = glcc_mir::verify::verify_module(&module);
