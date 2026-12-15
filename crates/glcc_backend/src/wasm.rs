@@ -173,7 +173,7 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
     // of importing: memory ops inline at the call site (unless
     // their address is taken, in which case they stay imports),
     // and a small set gets synthesized helper bodies below.
-    let inlineable = |name: &str| matches!(name, "memcpy" | "memmove" | "memset" | "free") && !defined_names.contains(name);
+    let inlineable = |name: &str| matches!(name, "memcpy" | "memmove" | "memset") && !defined_names.contains(name);
     let mut helpers: Vec<HelperEntry> = Vec::new();
     for &ei in &referenced {
         let ext = &module.externs[glcc_mir::Extern::from_usize(ei)];
@@ -216,7 +216,9 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
             !(inlineable(&ext.name) && !addr_refs.contains(ei))
         })
         .collect();
-    let needs_heap = helpers.iter().any(|h| matches!(h.kind, HelperKind::Malloc | HelperKind::Calloc | HelperKind::Realloc));
+    let needs_heap = helpers
+        .iter()
+        .any(|h| matches!(h.kind, HelperKind::Malloc | HelperKind::Calloc | HelperKind::Realloc | HelperKind::Free));
     // Global layout (and its relocation patches) needs the final
     // import order: table indices count only imported functions,
     // not inlineable/helper-backed names.
@@ -265,6 +267,10 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
         .iter()
         .position(|h| h.kind == HelperKind::Malloc)
         .map(|pos| n_imports + module.funcs.len() as u32 + pos as u32);
+    let free_func_idx = helpers
+        .iter()
+        .position(|h| h.kind == HelperKind::Free)
+        .map(|pos| n_imports + module.funcs.len() as u32 + pos as u32);
 
     let has_table = module_needs_table(module);
     let table_len = n_imports + n_defined;
@@ -312,7 +318,7 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
         bodies.push(emit_function(module, func, &ctx, func_idx.index())?);
     }
     for helper in &helpers {
-        bodies.push(helper_body(helper.kind, malloc_func_idx));
+        bodies.push(helper_body(helper.kind, malloc_func_idx, free_func_idx));
     }
     let init_idx = if !init_list.is_empty() {
         let idx = n_imports + n_defined;
@@ -386,7 +392,7 @@ fn translate(module: &Module, _options: &EmitOptions) -> Result<Vec<u8>, Backend
     // cursor when a synthesized allocator is present.
     {
         let mut body = Vec::new();
-        let globals: &[u64] = if needs_heap { &[stack_top, stack_top] } else { &[stack_top] };
+        let globals: &[u64] = if needs_heap { &[stack_top, stack_top, 0] } else { &[stack_top] };
         leb_u(&mut body, globals.len() as u64);
         for init in globals {
             body.push(WT::I32.byte());
@@ -835,6 +841,7 @@ enum HelperKind {
     Malloc,
     Calloc,
     Realloc,
+    Free,
     Strlen,
     Strcmp,
     Strncmp,
@@ -847,6 +854,7 @@ enum HelperKind {
 impl HelperKind {
     fn by_name(name: &str) -> Option<HelperKind> {
         Some(match name {
+            "free" => HelperKind::Free,
             "malloc" => HelperKind::Malloc,
             "calloc" => HelperKind::Calloc,
             "realloc" => HelperKind::Realloc,
@@ -869,6 +877,7 @@ impl HelperKind {
             HelperKind::Malloc | HelperKind::Strlen => (vec![WT::I32], vec![WT::I32]),
             HelperKind::Calloc | HelperKind::Realloc | HelperKind::Strcmp | HelperKind::Strcpy | HelperKind::Strcat => (vec![WT::I32, WT::I32], vec![WT::I32]),
             HelperKind::Strncmp | HelperKind::Memcmp | HelperKind::Memchr => (vec![WT::I32, WT::I32, WT::I32], vec![WT::I32]),
+            HelperKind::Free => (vec![WT::I32], vec![]),
         }
     }
 }
@@ -952,7 +961,7 @@ impl Body {
 }
 
 /// The hand-written wasm body for a synthesized helper.
-fn helper_body(kind: HelperKind, malloc_idx: Option<u32>) -> Vec<u8> {
+fn helper_body(kind: HelperKind, malloc_idx: Option<u32>, free_idx: Option<u32>) -> Vec<u8> {
     let mut b = Body::new();
     match kind {
         HelperKind::Strcpy => {
@@ -1166,10 +1175,12 @@ fn helper_body(kind: HelperKind, malloc_idx: Option<u32>) -> Vec<u8> {
             b.get(4);
         }
         HelperKind::Malloc => {
-            // (n) -> ptr; locals: 1=aligned, 2=block. Global 1 =
-            // heap cursor. An 8-byte header before the returned
-            // pointer stores the requested size (for realloc).
-            b.locals_i32(2);
+            // (n) -> ptr; locals: 1=needed, 2=cur, 3=prev, 4=sz,
+            // 5=found. Header word0 = total block size (bit0 =
+            // free flag), word1 = requested size (in use) or next
+            // free block (free). Global 1 = bump cursor, global 2
+            // = free-list head (block offsets, 0 = none).
+            b.locals_i32(5);
             b.get(0);
             b.i32c(8);
             b.op(0x6A);
@@ -1178,37 +1189,72 @@ fn helper_body(kind: HelperKind, malloc_idx: Option<u32>) -> Vec<u8> {
             b.i32c(-16);
             b.op(0x71); // and
             b.set(1);
+            b.op(0x23);
+            b.leb(2);
+            b.set(2);
+            b.i32c(0);
+            b.set(3);
+            b.i32c(0);
+            b.set(5);
+            b.block(); // $done
+            b.loop_();
+            b.get(2);
+            b.op(0x45); // eqz
+            b.br_if(1);
+            b.get(2);
+            b.op(0x28);
+            b.op(0x00);
+            b.leb(0);
+            b.i32c(-16);
+            b.op(0x71);
+            b.set(4);
+            b.get(4);
             b.get(1);
-            b.op(0x45);
+            b.op(0x4F); // ge_u
             b.if_();
-            b.i32c(16);
-            b.set(1);
+            b.get(2);
+            b.set(5);
+            b.br(2);
             b.end();
-            b.op(0x23); // global.get heap
+            b.get(2);
+            b.set(3);
+            b.get(2);
+            b.i32c(4);
+            b.op(0x6A);
+            b.op(0x28);
+            b.op(0x00);
+            b.leb(0);
+            b.set(2);
+            b.br(0);
+            b.end(); // loop
+            b.end(); // $done
+            b.get(5);
+            b.op(0x45); // eqz: not found -> bump
+            b.if_();
+            b.op(0x23);
             b.leb(1);
-            b.set(2); // ptr
+            b.set(2);
             b.get(2);
             b.get(1);
             b.op(0x6A);
-            b.set(1); // aligned := heap_end
-            // if heap_end > memory.size*65536 { grow or return 0 }
-            b.get(1);
-            b.op(0x3F); // memory.size
-            b.op(0x00);
-            b.i32c(65536);
-            b.op(0x6C); // mul
-            b.op(0x4B); // gt_u
-            b.if_();
-            b.get(1);
+            b.set(3); // end
+            b.get(3);
             b.op(0x3F);
             b.op(0x00);
             b.i32c(65536);
             b.op(0x6C);
-            b.op(0x6B); // sub: bytes short
+            b.op(0x4B); // gt_u
+            b.if_();
+            b.get(3);
+            b.op(0x3F);
+            b.op(0x00);
+            b.i32c(65536);
+            b.op(0x6C);
+            b.op(0x6B);
             b.i32c(65535);
             b.op(0x6A);
             b.i32c(16);
-            b.op(0x76); // shr_u: pages
+            b.op(0x76); // shr_u
             b.op(0x40); // memory.grow
             b.op(0x00);
             b.i32c(-1);
@@ -1217,67 +1263,245 @@ fn helper_body(kind: HelperKind, malloc_idx: Option<u32>) -> Vec<u8> {
             b.i32c(0);
             b.ret();
             b.end();
-            b.end(); // if grow needed
-            b.get(1);
-            b.op(0x24); // global.set heap
+            b.end();
+            b.get(3);
+            b.op(0x24);
             b.leb(1);
-            // header: store requested size at block, return block+8
             b.get(2);
+            b.get(1);
+            b.op(0x36);
+            b.op(0x00);
+            b.leb(0);
+            b.get(2);
+            b.i32c(4);
+            b.op(0x6A);
             b.get(0);
-            b.op(0x36); // i32.store
+            b.op(0x36);
             b.op(0x00);
             b.leb(0);
             b.get(2);
             b.i32c(8);
             b.op(0x6A);
-        }
-        HelperKind::Realloc => {
-            // (ptr, n) -> ptr|0; locals: 2=old_size, 3=newptr, 4=copy
-            b.locals_i32(3);
-            b.get(0);
-            b.op(0x45); // eqz
-            b.if_();
-            b.get(1);
-            b.op(0x10); // call malloc
-            b.leb(malloc_idx.expect("realloc helper implies a malloc helper") as u64);
             b.ret();
-            b.end();
-            // old_size = load32(ptr - 8)
-            b.get(0);
-            b.i32c(-8);
+            b.end(); // bump if
+            // Found: split or unlink.
+            b.get(4);
+            b.get(1);
+            b.op(0x6B); // sub: rem
+            b.i32c(16);
+            b.op(0x4F); // ge_u
+            b.if_();
+            b.get(5);
+            b.get(1);
             b.op(0x6A);
-            b.op(0x28); // i32.load
+            b.set(2); // nb
+            b.get(2);
+            b.get(4);
+            b.get(1);
+            b.op(0x6B);
+            b.i32c(1);
+            b.op(0x72); // or: rem | free-flag
+            b.op(0x36);
             b.op(0x00);
             b.leb(0);
-            b.set(2);
-            // newptr = malloc(n); if 0 return 0
+            b.get(2);
+            b.i32c(4);
+            b.op(0x6A);
+            b.get(5);
+            b.i32c(4);
+            b.op(0x6A);
+            b.op(0x28);
+            b.op(0x00);
+            b.leb(0);
+            b.op(0x36);
+            b.op(0x00);
+            b.leb(0);
+            b.get(3);
+            b.op(0x45);
+            b.if_();
+            b.get(2);
+            b.op(0x24);
+            b.leb(2);
+            b.op(0x05); // else
+            b.get(3);
+            b.i32c(4);
+            b.op(0x6A);
+            b.get(2);
+            b.op(0x36);
+            b.op(0x00);
+            b.leb(0);
+            b.end();
+            b.get(5);
+            b.get(1);
+            b.op(0x36);
+            b.op(0x00);
+            b.leb(0);
+            b.op(0x05); // else: unlink whole block
+            b.get(5);
+            b.i32c(4);
+            b.op(0x6A);
+            b.op(0x28);
+            b.op(0x00);
+            b.leb(0);
+            b.set(2); // next
+            b.get(3);
+            b.op(0x45);
+            b.if_();
+            b.get(2);
+            b.op(0x24);
+            b.leb(2);
+            b.op(0x05);
+            b.get(3);
+            b.i32c(4);
+            b.op(0x6A);
+            b.get(2);
+            b.op(0x36);
+            b.op(0x00);
+            b.leb(0);
+            b.end();
+            b.get(5);
+            b.get(4);
+            b.op(0x36);
+            b.op(0x00);
+            b.leb(0);
+            b.end();
+            b.get(5);
+            b.i32c(4);
+            b.op(0x6A);
+            b.get(0);
+            b.op(0x36);
+            b.op(0x00);
+            b.leb(0);
+            b.get(5);
+            b.i32c(8);
+            b.op(0x6A);
+        }
+        HelperKind::Realloc => {
+            // (ptr, n) -> ptr|0; locals: 2=old_req, 3=old_total,
+            // 4=need, 5=newptr, 6=copy.
+            b.locals_i32(5);
+            b.get(0);
+            b.op(0x45);
+            b.if_();
             b.get(1);
             b.op(0x10);
             b.leb(malloc_idx.expect("realloc helper implies a malloc helper") as u64);
+            b.ret();
+            b.end();
+            b.get(0);
+            b.i32c(-4);
+            b.op(0x6A);
+            b.op(0x28);
+            b.op(0x00);
+            b.leb(0);
+            b.set(2);
+            b.get(0);
+            b.i32c(-8);
+            b.op(0x6A);
+            b.op(0x28);
+            b.op(0x00);
+            b.leb(0);
+            b.i32c(-16);
+            b.op(0x71);
             b.set(3);
+            b.get(1);
+            b.i32c(8);
+            b.op(0x6A);
+            b.i32c(15);
+            b.op(0x6A);
+            b.i32c(-16);
+            b.op(0x71);
+            b.set(4);
+            b.get(4);
             b.get(3);
+            b.op(0x4D); // le_u
+            b.if_();
+            b.get(0);
+            b.i32c(-4);
+            b.op(0x6A);
+            b.get(1);
+            b.op(0x36);
+            b.op(0x00);
+            b.leb(0);
+            b.get(0);
+            b.ret();
+            b.end();
+            b.get(1);
+            b.op(0x10);
+            b.leb(malloc_idx.expect("realloc helper implies a malloc helper") as u64);
+            b.set(5);
+            b.get(5);
             b.op(0x45);
             b.if_();
             b.i32c(0);
             b.ret();
             b.end();
-            // copy = min(old_size, n)
             b.get(2);
             b.get(1);
             b.get(2);
             b.get(1);
-            b.op(0x4D); // i32.le_u
+            b.op(0x4D);
             b.op(0x1B); // select
-            b.set(4);
-            // memory.copy(newptr, ptr, copy)
-            b.get(3);
+            b.set(6);
+            b.get(5);
             b.get(0);
-            b.get(4);
+            b.get(6);
             b.op(0xFC);
             b.op(0x0A);
             b.op(0x00);
             b.op(0x00);
-            b.get(3);
+            if let Some(free_idx) = free_idx {
+                b.get(0);
+                b.op(0x10);
+                b.leb(free_idx as u64);
+            }
+            b.get(5);
+        }
+        HelperKind::Free => {
+            // (ptr) -> (); locals: 1=block. Pushes the block
+            // onto the free list (global 2); no coalescing.
+            b.locals_i32(1);
+            b.get(0);
+            b.op(0x45);
+            b.if_();
+            b.ret();
+            b.end();
+            b.get(0);
+            b.i32c(-8);
+            b.op(0x6A);
+            b.set(1);
+            b.get(1);
+            b.op(0x28);
+            b.op(0x00);
+            b.leb(0);
+            b.i32c(1);
+            b.op(0x71);
+            b.if_();
+            b.ret();
+            b.end();
+            b.get(1);
+            b.get(1);
+            b.op(0x28);
+            b.op(0x00);
+            b.leb(0);
+            b.i32c(-16);
+            b.op(0x71);
+            b.i32c(1);
+            b.op(0x72);
+            b.op(0x36);
+            b.op(0x00);
+            b.leb(0);
+            b.get(1);
+            b.i32c(4);
+            b.op(0x6A);
+            b.op(0x23);
+            b.leb(2);
+            b.op(0x36);
+            b.op(0x00);
+            b.leb(0);
+            b.get(1);
+            b.op(0x24);
+            b.leb(2);
         }
         HelperKind::Calloc => {
             // (n, m) -> ptr; locals: 2=total, 3=ptr
@@ -4133,13 +4357,12 @@ impl<'a> Emitter<'a> {
                 self.call(id, &sig, &symbol, func_idx, &args)?;
             }
             InstKind::CallExtern { target, args } => {
-                // `memcpy`/`memmove`/`memset`/`free` inline to
-                // bulk-memory ops (free is a no-op: the bump heap
-                // never reuses space, and stack allocas die with
-                // the frame) unless the module defines its own.
+                // `memcpy`/`memmove`/`memset` inline to
+                // bulk-memory ops unless the module defines its
+                // own (`free` goes through the allocator helper).
                 let ext_name = self.module.externs[target].name.clone();
                 let locally_defined = self.module.funcs.iter().any(|f| f.name == ext_name);
-                if !locally_defined && matches!(ext_name.as_str(), "memcpy" | "memmove" | "memset" | "free") {
+                if !locally_defined && matches!(ext_name.as_str(), "memcpy" | "memmove" | "memset") {
                     let sig = self.module.externs[target].sig.clone();
                     if args.len() != 3 && ext_name != "free" {
                         return Err(self.error(format!("call to '{ext_name}' passes {} arguments, expected 3", args.len())));
@@ -4167,15 +4390,7 @@ impl<'a> Emitter<'a> {
                                 self.set_result(id)?;
                             }
                         }
-                        _ => {
-                            // free(ptr): leak by design (see above).
-                            if !sig.ret.is_void() {
-                                let (_, ty) = self.result(id)?;
-                                let wt = wasm_ty(&ty)?.ok_or_else(|| self.error("void result"))?;
-                                self.const_wt(wt, 0);
-                                self.set_result(id)?;
-                            }
-                        }
+                        _ => unreachable!("only memcpy/memmove/memset inline here"),
                     }
                     return Ok(());
                 }
