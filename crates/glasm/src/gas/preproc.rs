@@ -29,8 +29,9 @@ struct GasMacro {
 pub(crate) type PPLine = (String, u32);
 
 enum PPStop {
-    /// `.exitm`: stop the enclosing macro body / `.rept` loop.
-    Exit,
+    /// `.exitm`: stop the enclosing macro body / `.rept` loop,
+    /// keeping the lines emitted before the directive.
+    Exit(Vec<PPLine>),
     Fatal(u32, String),
 }
 
@@ -126,7 +127,7 @@ impl Preproc {
         let lines = joined;
         match self.process(lines, 0) {
             Ok(out) => Ok(out),
-            Err(PPStop::Exit) => Ok(Vec::new()),
+            Err(PPStop::Exit(lines)) => Ok(lines),
             Err(PPStop::Fatal(line, msg)) => {
                 if std::env::var_os("GLCC_DUMP_FAILED_ASM").is_some()
                     && let Ok(existing) = std::fs::read_to_string("/tmp/glcc-failed.s")
@@ -146,7 +147,7 @@ impl Preproc {
     }
 
     fn process(&mut self, mut lines: Vec<PPLine>, depth: usize) -> PPResult<Vec<PPLine>> {
-        if depth > 64 {
+        if depth > 512 {
             let (_, line) = lines.first().cloned().unwrap_or_default();
             return Err(fatal(line, "macro/conditional nesting too deep"));
         }
@@ -242,7 +243,7 @@ impl Preproc {
                     conds.pop();
                     i += 1;
                 }
-                Some("exitm") => return Err(PPStop::Exit),
+                Some("exitm") => return Err(PPStop::Exit(std::mem::take(&mut out))),
                 Some("macro") => {
                     let (name, params, vararg, body, end) = self.collect_macro(&lines, i, line)?;
                     self.macros.insert(name, GasMacro { params, vararg, body });
@@ -260,7 +261,7 @@ impl Preproc {
                     let included: Vec<PPLine> = text.lines().map(|l| (l.to_string(), line)).collect();
                     match self.process(included, depth + 1) {
                         Ok(lines) => out.extend(lines),
-                        Err(PPStop::Exit) => {}
+                        Err(PPStop::Exit(lines)) => out.extend(lines),
                         Err(e) => return Err(e),
                     }
                     i += 1;
@@ -295,7 +296,10 @@ impl Preproc {
                         let rep: Vec<PPLine> = body.iter().map(|(text, l)| (text.clone(), *l)).collect();
                         match self.process(rep, depth + 1) {
                             Ok(lines) => reps.extend(lines),
-                            Err(PPStop::Exit) => break,
+                            Err(PPStop::Exit(lines)) => {
+                                reps.extend(lines);
+                                break;
+                            }
                             Err(e) => return Err(e),
                         }
                     }
@@ -316,7 +320,10 @@ impl Preproc {
                         let rep: Vec<PPLine> = body.iter().map(|(text, l)| (substitute(text, &[(sym.clone(), item.clone())], self.counter), *l)).collect();
                         match self.process(rep, depth + 1) {
                             Ok(lines) => reps.extend(lines),
-                            Err(PPStop::Exit) => break,
+                            Err(PPStop::Exit(lines)) => {
+                                reps.extend(lines);
+                                break;
+                            }
                             Err(e) => return Err(e),
                         }
                     }
@@ -561,7 +568,11 @@ impl Preproc {
             .map(|((name, default), value)| (name.clone(), value.or_else(|| default.clone()).unwrap_or_default()))
             .collect();
         let body: Vec<PPLine> = def.body.iter().map(|text| (substitute(text, &bindings, self.counter), line)).collect();
-        self.process(body, depth + 1)
+        match self.process(body, depth + 1) {
+            Ok(lines) => Ok(lines),
+            Err(PPStop::Exit(lines)) => Ok(lines),
+            Err(e) => Err(e),
+        }
     }
 
     fn parse_irp(&self, header: &str, line: u32) -> PPResult<(String, Vec<String>)> {
@@ -637,6 +648,7 @@ impl Preproc {
             optimistic: false,
             unknown_hit: None,
             norvc: false,
+            pic: false,
         };
         match expr.eval(&ctx).map_err(|msg| fatal(line, msg))? {
             RValue::Const(v) => Ok(v),
@@ -705,6 +717,8 @@ impl SymLookup for PPSyms<'_> {
                 extern_: false,
                 sect: None,
                 value: *v,
+                size: 0,
+                global: false,
             });
         }
         let reg = name.strip_prefix('%').unwrap_or(name);
@@ -716,6 +730,8 @@ impl SymLookup for PPSyms<'_> {
             extern_: false,
             sect: None,
             value,
+            size: 0,
+            global: false,
         })
     }
 }
@@ -1116,8 +1132,31 @@ fn substitute(text: &str, bindings: &[(String, String)], counter: u64) -> String
             i += text[i..].chars().next().unwrap().len_utf8();
             continue;
         }
-        if i + 2 < bytes.len() && bytes[i + 1] == b'(' && bytes[i + 2] == b')' {
-            i += 3;
+        if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+            // `\(` ... `)` paste group: delimiters are eaten, the
+            // content is emitted verbatim.
+            i += 2;
+            let mut depth = 1i32;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'(' {
+                    depth += 1;
+                    out.push('(');
+                    i += 1;
+                } else if bytes[i] == b')' {
+                    depth -= 1;
+                    if depth > 0 {
+                        out.push(')');
+                    }
+                    i += 1;
+                } else {
+                    let c = text[i..].chars().next().unwrap();
+                    out.push(c);
+                    i += c.len_utf8();
+                }
+            }
             continue;
         }
         if i + 1 < bytes.len() && bytes[i + 1] == b'@' {
@@ -1125,7 +1164,11 @@ fn substitute(text: &str, bindings: &[(String, String)], counter: u64) -> String
             i += 2;
             continue;
         }
-        let rest = &text[i + 1..];
+        // `\ name`: whitespace between the backslash and a parameter
+        // name is eaten and the parameter still substitutes (the
+        // C-preprocessor-inserted-space idiom `*\ callee`).
+        let after_ws = text[i + 1..].chars().take_while(|c| *c == ' ' || *c == '\t').map(|c| c.len_utf8()).sum::<usize>();
+        let rest = &text[i + 1 + after_ws..];
         let name_len = rest
             .char_indices()
             .take_while(|(_, c)| c.is_ascii_alphanumeric() || *c == '_')
@@ -1136,7 +1179,13 @@ fn substitute(text: &str, bindings: &[(String, String)], counter: u64) -> String
         let candidate = &rest[..name_len];
         if let Some((_, value)) = names.iter().find(|(name, _)| name.as_str() == candidate) {
             out.push_str(value);
-            i += 1 + name_len;
+            i += 1 + after_ws + name_len;
+        } else if name_len == 0 && i + 1 < bytes.len() {
+            // A backslash before a non-alphanumeric quotes it
+            // literally (`\ `, `\)`, `\\`).
+            let c = text[i + 1..].chars().next().unwrap();
+            out.push(c);
+            i += 1 + c.len_utf8();
         } else {
             out.push('\\');
             i += 1;

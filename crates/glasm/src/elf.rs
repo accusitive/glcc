@@ -36,6 +36,7 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
             SectionFlags::Bss | SectionFlags::Custom { nobits: true, .. } => SectionKind::UninitializedData,
             SectionFlags::Rodata => SectionKind::ReadOnlyData,
             SectionFlags::Debug => SectionKind::Debug,
+            SectionFlags::RiscvAttributes => SectionKind::Data,
         };
         let id = obj.add_section(Vec::new(), s.name.as_bytes().to_vec(), kind);
         section_ids.push(id);
@@ -194,5 +195,65 @@ pub(crate) fn write_elf(module: &Module, backend: &dyn Backend) -> Result<Vec<u8
 
     let mut out = Vec::new();
     obj.emit(&mut out).map_err(|e| format!("ELF emission failed: {e}"))?;
+    if module.sections.iter().any(|s| s.flags == SectionFlags::RiscvAttributes) {
+        patch_riscv_attributes_type(&mut out);
+    }
     Ok(out)
+}
+
+/// The `object` writer has no SHT_RISCV_ATTRIBUTES kind, so the
+/// `.riscv.attributes` section is emitted as plain data and its
+/// section type patched to 0x70000003 after serialization.
+fn patch_riscv_attributes_type(out: &mut [u8]) {
+    if out.len() < 64 || &out[0..4] != b"\x7fELF" || out[4] != 2 {
+        return;
+    }
+    let be = out[5] == 2;
+    let rd16 = |o: usize| -> Option<usize> {
+        let b = out.get(o..o + 2)?;
+        Some(if be { u16::from_be_bytes([b[0], b[1]]) as usize } else { u16::from_le_bytes([b[0], b[1]]) as usize })
+    };
+    let rd32 = |o: usize| -> Option<usize> {
+        let b = out.get(o..o + 4)?;
+        Some(if be {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize
+        } else {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize
+        })
+    };
+    let rd64 = |o: usize| -> Option<usize> {
+        let b = out.get(o..o + 8)?;
+        Some(if be {
+            u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize
+        } else {
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as usize
+        })
+    };
+    let (Some(shoff), Some(shentsize)) = (rd64(32), rd16(58)) else { return };
+    if shoff == 0 || shentsize < 64 {
+        return;
+    }
+    let (Some(mut shnum), Some(mut shstrndx)) = (rd16(60), rd16(62)) else { return };
+    if shnum == 0 {
+        let Some(n) = rd64(shoff + 32) else { return };
+        shnum = n;
+    }
+    if shstrndx == 0xffff {
+        let Some(n) = rd32(shoff + 40) else { return };
+        shstrndx = n;
+    }
+    let Some(shstr_off) = rd64(shoff + shstrndx * shentsize + 24) else { return };
+    for i in 0..shnum {
+        let sec = shoff + i * shentsize;
+        let Some(name_off) = rd32(sec) else { return };
+        let start = shstr_off + name_off;
+        let Some(end) = out[start..].iter().position(|&c| c == 0).map(|p| start + p) else { return };
+        if &out[start..end] == b".riscv.attributes" {
+            let v: [u8; 4] = if be { 0x7000_0003u32.to_be_bytes() } else { 0x7000_0003u32.to_le_bytes() };
+            if let Some(slot) = out.get_mut(sec + 4..sec + 8) {
+                slot.copy_from_slice(&v);
+            }
+            return;
+        }
+    }
 }

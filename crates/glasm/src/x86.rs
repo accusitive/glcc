@@ -117,7 +117,7 @@ impl Backend for X86Backend {
         Some(0x90)
     }
 
-    fn align_pad(&self, pad: i64, after_insn: bool) -> Vec<u8> {
+    fn align_pad(&self, pad: i64, after_insn: bool, _cur_off: i64) -> Vec<u8> {
         // GNU's text alignment: a lone 0x90 up front unless the
         // preceding item was an instruction, then `.nops` padding.
         if pad <= 0 {
@@ -173,6 +173,13 @@ impl X86Backend {
         use crate::expr::ModKind;
         use object::elf::*;
         match kind {
+            ModKind::Size => {
+                if f.size == 8 {
+                    R_X86_64_SIZE64.0
+                } else {
+                    R_X86_64_SIZE32.0
+                }
+            }
             ModKind::Plt => R_X86_64_PLT32.0,
             ModKind::Gotpcrel => {
                 if f.size == 8 {

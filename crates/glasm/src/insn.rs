@@ -231,6 +231,15 @@ pub enum SectionFlags {
         nobits: bool,
         align: Option<u64>,
     },
+    /// RISC-V `.riscv.attributes` (SHT_RISCV_ATTRIBUTES).
+    RiscvAttributes,
+}
+
+/// A `.attribute` directive value: a quoted string or an integer.
+#[derive(Clone, Debug)]
+pub enum AttrVal {
+    Str(String),
+    Int(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -245,6 +254,13 @@ pub enum Stmt {
     Label(String, u32),
     Data {
         size: u8,
+        items: Vec<DataItem>,
+        line: u32,
+    },
+    /// AArch64 `.inst expr`: a 4-byte instruction word. In an
+    /// executable section GNU as aligns it to 4 bytes (zero pad)
+    /// and raises the section alignment to 4.
+    Inst4 {
         items: Vec<DataItem>,
         line: u32,
     },
@@ -267,6 +283,27 @@ pub enum Stmt {
     Org(Expr, u32),
     Insn(Insn),
     Global(Vec<String>, u32),
+    /// GAS `.local`: mark symbols local (a following `.comm` for one
+    /// allocates in `.bss` instead of SHN_COMMON).
+    Local(Vec<String>, u32),
+    /// GAS `.struct`: start a throwaway measurement section at
+    /// offset 0 (discarded at the next section switch or
+    /// `.endstruct`); `.` inside measures instruction lengths.
+    StructStart(u32),
+    /// GAS `.endstruct`.
+    EndStruct(u32),
+    /// GAS `.size name, expr`: record a symbol's size (for `@SIZE`).
+    Size {
+        name: String,
+        value: Expr,
+        line: u32,
+    },
+    /// RISC-V `.attribute tag, value`.
+    RiscvAttribute {
+        tag: u32,
+        value: AttrVal,
+        line: u32,
+    },
     /// GAS `.weak`: global binding with weak precedence at link time.
     Weak(Vec<String>, u32),
     Extern(Vec<String>, u32),
@@ -397,10 +434,16 @@ impl Stmt {
             Stmt::Label(_, l)
             | Stmt::IncBin { line: l, .. }
             | Stmt::Data { line: l, .. }
+            | Stmt::Inst4 { line: l, .. }
             | Stmt::Reserve { line: l, .. }
             | Stmt::Align { line: l, .. }
             | Stmt::Org(_, l)
             | Stmt::Global(_, l)
+            | Stmt::Local(_, l)
+            | Stmt::RiscvAttribute { line: l, .. }
+            | Stmt::Size { line: l, .. }
+            | Stmt::StructStart(l)
+            | Stmt::EndStruct(l)
             | Stmt::Weak(_, l)
             | Stmt::Extern(_, l)
             | Stmt::Bits(_, l)

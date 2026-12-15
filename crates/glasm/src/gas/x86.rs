@@ -28,6 +28,7 @@ fn const_eval(e: &Expr) -> Option<i64> {
         optimistic: false,
         unknown_hit: None,
         norvc: false,
+        pic: false,
     };
     match e.eval(&ctx) {
         Ok(RValue::Const(v)) => Some(v),

@@ -62,6 +62,7 @@ fn ppcbe_section_characteristics(name: &str, flags: &SectionFlags, align: u64) -
         SectionFlags::TlsData => ab | 0xC000_0040,
         SectionFlags::TlsBss => ab | 0xC000_0080,
         SectionFlags::Debug => ab | 0x4200_0040,
+        SectionFlags::RiscvAttributes => ab | 0x4200_0040,
     }
 }
 
@@ -342,6 +343,7 @@ fn section_kind(flags: &SectionFlags) -> SectionKind {
         SectionFlags::Bss | SectionFlags::Custom { nobits: true, .. } => SectionKind::UninitializedData,
         SectionFlags::Rodata => SectionKind::ReadOnlyData,
         SectionFlags::Debug => SectionKind::Debug,
+        SectionFlags::RiscvAttributes => SectionKind::Data,
     }
 }
 

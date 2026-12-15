@@ -139,7 +139,7 @@ pub(crate) trait Backend {
     /// Bytes for `pad` bytes of alignment padding in an executable
     /// section (GNU as emits multi-byte NOPs on x86, the repeated
     /// `text_fill` pattern elsewhere).
-    fn align_pad(&self, pad: i64, _after_insn: bool) -> Vec<u8> {
+    fn align_pad(&self, pad: i64, _after_insn: bool, _cur_off: i64) -> Vec<u8> {
         let pat = self.text_fill();
         (0..pad.max(0) as usize).map(|i| pat[i % pat.len()]).collect()
     }

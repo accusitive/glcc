@@ -52,8 +52,8 @@
 #   --allow=LIST      expected failures, comma-separated (repeatable);
 #                     entries match a test label (subdir/name.s) or
 #                     basename. The file below is loaded by default.
-#   --allow-file=F    allowlist file (default
-#                     tools/gas-testsuite-allowlist.txt if present)
+#   --allow-file=F    allowlist file (default: the target's own
+#                     tools/gas-testsuite[-TARGET]-allowlist.txt)
 #   --gen-allowlist   (re)write the allowlist from this run's failures
 #   --keep-tmp        keep the per-test objects/logs
 #   -v                verbose (also print passes and skips)
@@ -141,15 +141,6 @@ done
 norm=()
 for e in "${ALLOW[@]}"; do for w in ${e//,/ }; do [[ -n "$w" ]] && norm+=("$w"); done; done
 ALLOW=("${norm[@]}")
-if [[ -f "$ALLOW_FILE" ]]; then
-  while IFS= read -r line; do
-    line="${line%%#*}"
-    for w in ${line//,/ }; do [[ -n "$w" ]] && ALLOW+=("$w"); done
-  done < "$ALLOW_FILE"
-elif ((ALLOW_FILE_SET)); then
-  echo "gas-testsuite: allowlist file not found: $ALLOW_FILE" >&2
-  exit 1
-fi
 
 # Split --subdir values on commas.
 SUBDIRS=()
@@ -194,20 +185,29 @@ case "$TARGET_OPT" in
 esac
 ((${#SUBDIRS[@]})) || SUBDIRS=("$DEF_SUBDIR")
 
-# ppc64 keeps its own (much larger, young) allowlist so the x86/aarch64
-# baseline stays clean; --gen-allowlist writes there for this target.
-if [[ "$GLASM_ARCH" == "ppc64" ]]; then
-  PPC_ALLOW_FILE="$ROOT/tools/gas-testsuite-ppc64-allowlist.txt"
-  if ((ALLOW_FILE_SET)); then
-    :
-  elif ((GEN_ALLOW)); then
-    ALLOW_FILE="$PPC_ALLOW_FILE"
-  elif [[ -f "$PPC_ALLOW_FILE" ]]; then
-    while IFS= read -r line; do
-      line="${line%%#*}"
-      for w in ${line//,/ }; do [[ -n "$w" ]] && ALLOW+=("$w"); done
-    done < "$PPC_ALLOW_FILE"
-  fi
+# Each target keeps its own allowlist so one target's known gaps do
+# not mask (or pollute) another's baseline; --gen-allowlist writes
+# the target's file. An explicit --allow-file replaces it entirely.
+case "$GLASM_ARCH" in
+  x86_64)  TARGET_ALLOW_FILE="$ROOT/tools/gas-testsuite-allowlist.txt";;
+  aarch64) TARGET_ALLOW_FILE="$ROOT/tools/gas-testsuite-aarch64-allowlist.txt";;
+  riscv32|riscv64) TARGET_ALLOW_FILE="$ROOT/tools/gas-testsuite-riscv64-allowlist.txt";;
+  ppc64)   TARGET_ALLOW_FILE="$ROOT/tools/gas-testsuite-ppc64-allowlist.txt";;
+  *)       TARGET_ALLOW_FILE="$ALLOW_FILE";;
+esac
+if ((ALLOW_FILE_SET)); then
+  :
+else
+  ALLOW_FILE="$TARGET_ALLOW_FILE"
+fi
+if [[ -f "$ALLOW_FILE" ]]; then
+  while IFS= read -r line; do
+    line="${line%%#*}"
+    for w in ${line//,/ }; do [[ -n "$w" ]] && ALLOW+=("$w"); done
+  done < "$ALLOW_FILE"
+elif ((ALLOW_FILE_SET)); then
+  echo "gas-testsuite: allowlist file not found: $ALLOW_FILE" >&2
+  exit 1
 fi
 
 # The host `as` is a valid reference only when it targets this arch;

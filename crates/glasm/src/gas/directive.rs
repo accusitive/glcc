@@ -15,9 +15,7 @@ use crate::regs;
 const IGNORED_DIRECTIVES: &[&str] = &[
     "file",
     "ident",
-    "size",
     "type",
-    "local",
     "extern",
     "end",
     "appfile",
@@ -42,6 +40,9 @@ const IGNORED_DIRECTIVES: &[&str] = &[
     // Feature-selection toggles with no encoding effect here: the
     // `.allow_index_reg` relaxation and SSE/operand checks.
     "allow_index_reg",
+    "cpu",
+    "arch_extension",
+    "variant_pcs",
     "sse_check",
     "operand_check",
     "noopt",
@@ -269,7 +270,7 @@ fn f16_bits(v: f64) -> u16 {
             return sign;
         }
         let m = frac | 0x800000;
-        let shift = (13 - e) as u32;
+        let shift = (14 - e) as u32;
         let mut h = (m >> shift) as u16;
         let rem = m & ((1u32 << shift) - 1);
         let halfway = 1u32 << (shift - 1);
@@ -366,12 +367,62 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
                 Some(GTok::Ident(w)) if w == "pop" => Some(1),
                 Some(GTok::Ident(w)) if w == "norvc" => Some(2),
                 Some(GTok::Ident(w)) if w == "rvc" => Some(3),
+                Some(GTok::Ident(w)) if w == "pic" => Some(4),
+                Some(GTok::Ident(w)) if w == "nopic" => Some(5),
                 _ => None,
             };
             Ok(match kind {
                 Some(k) => Stmt::OptionCtl(k, line_no),
                 None => Stmt::Ignored(line_no),
             })
+        }
+        "size" => {
+            let name = match t.bump() {
+                Some(GTok::Ident(n)) => n.clone(),
+                _ => return Err("expected symbol name after .size".into()),
+            };
+            if !t.eat_punct(",") {
+                return Err("expected `,' in .size".into());
+            }
+            let value = t.expr(lineno, numlabels)?;
+            Ok(Stmt::Size {
+                name,
+                value,
+                line: line_no,
+            })
+        }
+        "struct" => {
+            if t.pos < t.g.len() {
+                return Err("`.struct' with arguments is not supported".into());
+            }
+            Ok(Stmt::StructStart(line_no))
+        }
+        "endstruct" => Ok(Stmt::EndStruct(line_no)),
+        // RISC-V `.attribute tag, value` (consumed by the assembler's
+        // `.riscv.attributes` emission).
+        "attribute" => {
+            let tag = match t.bump() {
+                Some(GTok::Int(v)) if *v >= 0 => *v as u32,
+                Some(GTok::Ident(w)) => match w.as_str() {
+                    "stack_align" => 4,
+                    "arch" => 5,
+                    "unaligned_access" => 6,
+                    "priv_spec" => 8,
+                    "priv_spec_minor" => 10,
+                    other => return Err(format!("unknown attribute tag `{other}'")),
+                },
+                _ => return Err("expected attribute tag".into()),
+            };
+            if !t.eat_punct(",") {
+                return Err("expected `,' in .attribute".into());
+            }
+            let neg = t.eat_punct("-");
+            let value = match t.bump() {
+                Some(GTok::Str(bytes)) if !neg => crate::insn::AttrVal::Str(String::from_utf8_lossy(bytes).into_owned()),
+                Some(GTok::Int(v)) => crate::insn::AttrVal::Int(if neg { -v } else { *v }),
+                _ => return Err("expected attribute value".into()),
+            };
+            Ok(Stmt::RiscvAttribute { tag, value, line: line_no })
         }
         // Instruction width selectors; only 64-bit encodings exist here.
         "code16" => Ok(Stmt::Bits(16, line_no)),
@@ -482,7 +533,7 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
             items: vec![DataItem::Expr(Expr::Int(0x90))],
             line: line_no,
         }),
-        "globl" | "global" | "weak" | "extern" => {
+        "globl" | "global" | "weak" | "extern" | "local" => {
             let mut names = Vec::new();
             while let Some(GTok::Ident(n)) = t.bump() {
                 names.push(n.clone());
@@ -493,6 +544,8 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
             }
             if name == "weak" {
                 Ok(Stmt::Weak(names, line_no))
+            } else if name == "local" {
+                Ok(Stmt::Local(names, line_no))
             } else if name == "extern" {
                 Ok(Stmt::Extern(names, line_no))
             } else {
@@ -672,7 +725,9 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
         // `.hfloat` (binary16), `.bfloat16` (bfloat16). Values are
         // decimal float literals, integers, `Inf`, or `0x:` hex bit
         // patterns (left-aligned to the directive width).
-        "tfloat" | "double" | "float" | "single" | "hfloat" | "bfloat16" | "dc.x" => {
+        "tfloat" | "double" | "float" | "single" | "hfloat" | "bfloat16" | "float16" | "dc.x" => {
+            // `.float16` is the AArch64 spelling of `.hfloat`.
+            let name = if name == "float16" { "hfloat" } else { name };
             let width: u32 = match name {
                 "float" | "single" => 32,
                 "double" => 64,
@@ -726,6 +781,9 @@ pub(crate) fn parse_directive(g: &[GTok], line_no: u32, lineno: usize, numlabels
                 if !t.eat_punct(",") {
                     break;
                 }
+            }
+            if d == "inst" && arch == Arch::Aarch64 {
+                return Ok(Stmt::Inst4 { items, line: line_no });
             }
             Ok(Stmt::Data { size, items, line: line_no })
         }
@@ -1558,7 +1616,7 @@ fn parse_insn(t: &mut GToks, line_no: u32, lineno: usize, numlabels: &NumLabels,
     } else if notrack {
         prefix.push(0x3e);
     }
-    if addr32 || any32_addr {
+    if addr32 || (any32_addr && bits != 32) {
         prefix.push(0x67);
     }
     // Leading legacy-prefix bytes of a raw opcode spec are emitted

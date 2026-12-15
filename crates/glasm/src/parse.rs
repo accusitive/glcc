@@ -340,6 +340,7 @@ fn parse_at_suffix(t: &mut Toks, mut e: Expr) -> Expr {
             "gottpoff" => ModKind::Gottpoff,
             "gotntpoff" => ModKind::Gotntpoff,
             "indntpoff" => ModKind::Indntpoff,
+            "size" => ModKind::Size,
             _ => break,
         };
         t.bump();

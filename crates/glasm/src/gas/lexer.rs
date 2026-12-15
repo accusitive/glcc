@@ -111,7 +111,18 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
             }
             b'%' => {
                 if mode == LexMode::A64 {
-                    return Err("unexpected character `%'".to_string());
+                    // AArch64 has no `%` registers; `%ident` appears in
+                    // ignored directives (`.type foo,%function`).
+                    i += 1;
+                    let start = i;
+                    while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                        i += 1;
+                    }
+                    if start == i {
+                        return Err("unexpected character `%'".to_string());
+                    }
+                    out.push(GTok::Ident(line[start..i].to_string()));
+                    continue;
                 }
                 i += 1;
                 // GAS skips whitespace between `%` and the register name
@@ -151,8 +162,11 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                 let start = i;
                 while i < b.len() {
                     // An exponent sign belongs to the number
-                    // (`1.5e-3`); a lone `-` still separates.
-                    if (b[i] == b'+' || b[i] == b'-') && i > start && matches!(b[i - 1], b'e' | b'E') {
+                    // (`1.5e-3`); a lone `-` still separates. Hex/binary
+                    // literals have no exponent: `0x0ffffe-4` is two
+                    // tokens, not one number.
+                    let hexish = matches!(b.get(start + 1), Some(b'x' | b'X' | b'b' | b'B'));
+                    if (b[i] == b'+' || b[i] == b'-') && i > start && !hexish && matches!(b[i - 1], b'e' | b'E') {
                         i += 1;
                         continue;
                     }
@@ -163,8 +177,8 @@ pub(crate) fn lex_line(line: &str, mode: LexMode) -> Result<Vec<GTok>, String> {
                     break;
                 }
                 let text = &line[start..i];
-                // `0x:HEX` float bit-pattern literal.
-                if (text == "0x" || text == "0X") && b.get(i) == Some(&b':') {
+                // `0x:HEX` float bit-pattern literal (also `0h:`/`0b:`).
+                if matches!(text, "0x" | "0X" | "0h" | "0H" | "0b" | "0B") && b.get(i) == Some(&b':') {
                     let hstart = i + 1;
                     let mut j = hstart;
                     while j < b.len() && b[j].is_ascii_hexdigit() {

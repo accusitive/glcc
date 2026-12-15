@@ -490,13 +490,23 @@ fn eval_operand(o: &Operand, ctx: &EvalCtx) -> Result<NOperand, String> {
         optimistic: ctx.optimistic,
         unknown_hit: Some(&unknown),
         norvc: ctx.norvc,
+        pic: false,
     };
     let eval_expr = |e: &Expr, ctx: &mut EvalCtx| -> Result<Val, String> {
         unknown.set(false);
-        let (kind, stripped) = e.strip_mod();
+        let (rewritten, size_reloc) = crate::expr::rewrite_size(e, |name| {
+            ctx.syms.lookup(name).map(|sv| {
+                if !sv.extern_ && !sv.global {
+                    Some(sv.size)
+                } else {
+                    None
+                }
+            })
+        });
+        let (kind, stripped) = rewritten.strip_mod();
         let rv = stripped.eval(ctx)?;
         let mut v = Val::from_rvalue(&rv);
-        v.mod_kind = kind;
+        v.mod_kind = if size_reloc { Some(crate::expr::ModKind::Size) } else { kind };
         v.unknown = unknown.get();
         Ok(v)
     };
@@ -780,16 +790,21 @@ fn process_ea(input: &mut NOperand, rfield: i32, rflags: u64, ins: &mut InsState
         ea.modrm = (mod_ << 6) | ((rfield as u8 & 7) << 3) | rm as u8;
     } else {
         let (scale, index) = if it == -1 {
-            // Explicit no-index (%eiz/%riz) keeps its scale bits.
-            (
+            // No index register: an explicit %eiz/%riz (eaf::SIB set
+            // by the parser) keeps its scale bits; a bare scale-only
+            // form (`(%esp,2)`) drops them.
+            let sc = if input.eaflags & eaf::SIB != 0 {
                 match s {
+                    1 => 0u8,
                     2 => 1,
                     4 => 2,
                     8 => 3,
                     _ => 0,
-                },
-                4u8,
-            )
+                }
+            } else {
+                0u8
+            };
+            (sc, 4u8)
         } else {
             let sc = match s {
                 1 => 0u8,
@@ -1674,8 +1689,7 @@ fn walk(ins: &mut InsState, temp: &Template, mut enc: Option<&mut Encoder>) -> R
 }
 
 fn emit_prefixes(bytes: &mut Vec<u8>, ins: &InsState) {
-    let mut buf = [0u8; 9];
-    let mut n = 0;
+    let mut buf: Vec<(usize, u8)> = Vec::new();
     for j in 0..9 {
         // 0x66/0xF2/0xF3 live inside VEX/EVEX prefixes.
         if ins.vex.is_some() && (j == PPS_OSIZE || j == PPS_REP) {
@@ -1699,11 +1713,15 @@ fn emit_prefixes(bytes: &mut Vec<u8>, ins: &InsState) {
             }
         }
         if c >= 0 {
-            buf[n] = c as u8;
-            n += 1;
+            buf.push((j, c as u8));
         }
     }
-    bytes.extend_from_slice(&buf[..n]);
+    // HLE: `xacquire`/`xrelease` (F2/F3) precede the LOCK prefix,
+    // after any operand-size prefix: order ... 66, F2/F3, F0.
+    if matches!(ins.prefixes[PPS_REP], P_XACQUIRE | P_XRELEASE) {
+        buf.sort_by_key(|(j, _)| if *j == PPS_LOCK { 6 } else { *j });
+    }
+    bytes.extend(buf.iter().map(|(_, b)| *b));
 }
 
 // ---------------------------------------------------------------------
@@ -2207,6 +2225,7 @@ fn matches(temp: &Template, ins: &InsState, mnemonic: &str) -> i32 {
                     // r/m slot (vmovw/movd family).
                     let gpr_vec_ok = cross_branch_ok
                         || gcc16_branch_ok
+                        || (mnemonic == "movsxd" && tsize == op::BITS32 && isize_[i] == op::BITS16)
                         || is_reg && type_ & op::REG_CLASS_GPR != 0 && matches!(tsize, x if x == op::BITS128 || x == op::BITS256 || x == op::BITS512);
                     // An unsized memory operand whose template size
                     // matches the expected size is accepted here
@@ -2448,8 +2467,13 @@ fn promoted_map(temp: &Template) -> u8 {
             1..=4 => {
                 for _ in 0..c {
                     if pos < codes.len() {
-                        lits.push(codes[pos]);
+                        let lit = codes[pos];
                         pos += 1;
+                        // Legacy prefix literals (66/F2/F3/F0/67) do
+                        // not count toward the opcode map.
+                        if !matches!(lit, 0x66 | 0xf2 | 0xf3 | 0xf0 | 0x67) {
+                            lits.push(lit);
+                        }
                     }
                 }
             }
@@ -2580,11 +2604,13 @@ fn gnu_demote(temp: &Template, ins: &InsState) -> bool {
         }
     }
     if b8_iq {
-        // A relocatable immediate takes C7 imm32 in GNU as, not movabs.
-        return ins
-            .ops
-            .iter()
-            .any(|o| o.ty & op::IMMEDIATE != 0 && (o.off.unknown || o.off.extern_sym.is_some() || o.off.segment.is_some()));
+        // A relocatable immediate takes C7 imm32 in GNU as, not movabs
+        // (except @SIZE, whose 64-bit field must stay).
+        return ins.ops.iter().any(|o| {
+            o.ty & op::IMMEDIATE != 0
+                && o.mod_kind != Some(crate::expr::ModKind::Size)
+                && (o.off.unknown || o.off.extern_sym.is_some() || o.off.segment.is_some())
+        });
     }
     matches!(first_lit, Some(0x98) | Some(0x99)) && !saw_modrm
 }
@@ -2800,12 +2826,20 @@ pub fn encode(insn: &X86Insn, ctx: &EvalCtx) -> Result<Encoded, String> {
         if o.seg < 0 {
             continue;
         }
+        // GNU as drops a segment override that matches the default
+        // segment for the addressing mode (SS for SP/BP-based
+        // operands, DS otherwise).
+        if gnu_pref {
+            let seg_val = insns_gen::REGS[o.seg as usize].val;
+            let default_seg = if o.basereg >= 0 && matches!(insns_gen::REGS[o.basereg as usize].val, 4 | 5) { 2 } else { 3 };
+            if seg_val == default_seg {
+                continue;
+            }
+        }
         let p = match insns_gen::REGS[o.seg as usize].val {
             0 => P_ES,
             1 => P_CS,
             2 => P_SS,
-            // GNU as drops a redundant DS override in 64-bit mode.
-            3 if gnu_pref => continue,
             3 => P_DS,
             4 => P_FS,
             5 => P_GS,

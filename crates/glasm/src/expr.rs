@@ -29,6 +29,14 @@ pub enum ModKind {
     DtprelHa,
     PcrelHi,
     PcrelLo,
+    /// x86 `@SIZE` (symbol size via `.size` / common size).
+    Size,
+    /// RISC-V `%got_pcrel_hi(sym)`.
+    GotPcrelHi,
+    /// RISC-V `%tlsdesc_hi(sym)` / `%tlsdesc_load_lo` / `%tlsdesc_add_lo`.
+    TlsDescHi,
+    TlsDescLoadLo,
+    TlsDescAddLo,
     /// `:lo12:sym` — low 12 bits of the absolute address.
     Lo12,
     /// `:got:sym` — GOT page (adrp).
@@ -67,6 +75,61 @@ pub enum ModKind {
     Indntpoff,
     /// Internal: `.slong` data fields take R_X86_64_32S.
     SLong32S,
+}
+
+/// Rewrites `@SIZE` subexpressions: foldable (local) symbols become
+/// their `.size` constant; non-foldable ones lose the modifier
+/// (the caller then applies the SIZE relocation kind to the whole
+/// expression). Returns the rewritten expression and whether any
+/// unfolded `@SIZE` remains.
+pub fn rewrite_size<F: FnMut(&str) -> Option<Option<i64>>>(e: &Expr, mut lookup: F) -> (Expr, bool) {
+    fn go<F: FnMut(&str) -> Option<Option<i64>>>(e: &Expr, lookup: &mut F, reloc: &mut bool) -> Expr {
+        match e {
+            Expr::Mod {
+                kind: ModKind::Size,
+                inner,
+            } => {
+                if let Expr::Sym(name) = inner.as_ref() {
+                    match lookup(name) {
+                        Some(Some(sz)) => Expr::Int(sz),
+                        _ => {
+                            *reloc = true;
+                            (**inner).clone()
+                        }
+                    }
+                } else {
+                    *reloc = true;
+                    go(inner, lookup, reloc)
+                }
+            }
+            Expr::Mod { kind, inner } => Expr::Mod {
+                kind: *kind,
+                inner: Box::new(go(inner, lookup, reloc)),
+            },
+            Expr::Add(a, b) => Expr::Add(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            Expr::Sub(a, b) => Expr::Sub(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            Expr::Mul(a, b) => Expr::Mul(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            Expr::Div(a, b) => Expr::Div(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            Expr::Shl(a, b) => Expr::Shl(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            Expr::Shr(a, b) => Expr::Shr(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            Expr::And(a, b) => Expr::And(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            Expr::Or(a, b) => Expr::Or(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            Expr::Xor(a, b) => Expr::Xor(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            Expr::Neg(a) => Expr::Neg(Box::new(go(a, lookup, reloc))),
+            Expr::BitNot(a) => Expr::BitNot(Box::new(go(a, lookup, reloc))),
+            Expr::Cmp { op, l, r } => Expr::Cmp {
+                op: *op,
+                l: Box::new(go(l, lookup, reloc)),
+                r: Box::new(go(r, lookup, reloc)),
+            },
+            Expr::LogAnd(a, b) => Expr::LogAnd(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            Expr::LogOr(a, b) => Expr::LogOr(Box::new(go(a, lookup, reloc)), Box::new(go(b, lookup, reloc))),
+            other => other.clone(),
+        }
+    }
+    let mut reloc = false;
+    let out = go(e, &mut lookup, &mut reloc);
+    (out, reloc)
 }
 
 #[derive(Clone, Debug)]
@@ -221,6 +284,10 @@ pub struct SymbolVal {
     /// Index into the module's section table; None for absolute symbols.
     pub sect: Option<usize>,
     pub value: i64,
+    /// `.size` directive value (0 when unset).
+    pub size: i64,
+    /// Global or weak binding (SIZE relocations are not folded).
+    pub global: bool,
 }
 
 pub struct EvalCtx<'a> {
@@ -237,6 +304,8 @@ pub struct EvalCtx<'a> {
     /// RISC-V `.option norvc` is in effect: plain instructions must
     /// not be compressed.
     pub norvc: bool,
+    /// RISC-V `.option pic` is in effect: `la` expands via the GOT.
+    pub pic: bool,
 }
 
 impl Expr {
