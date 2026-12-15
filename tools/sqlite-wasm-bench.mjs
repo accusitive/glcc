@@ -116,7 +116,11 @@ async function instantiateClang(mod) {
   const wasi = new WASI({ version: 'preview1' });
   const res = await WebAssembly.instantiate(mod, wasi.getImportObject());
   const instance = res.instance ?? res;
-  if (instance.exports._initialize) instance.exports._initialize();
+  // Reactor init must go through node WASI (marks the instance
+  // started for wasilibc environ init); calling the exported
+  // _initialize directly leaves getenv() broken.
+  if (wasi.initialize) wasi.initialize(instance);
+  else if (instance.exports._initialize) instance.exports._initialize();
   return instance;
 }
 
