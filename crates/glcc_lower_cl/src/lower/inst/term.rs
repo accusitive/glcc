@@ -66,6 +66,7 @@ impl<'m> Body<'m> {
                 let else_lowered = self.lower_branch_args(builder, else_block, &else_args);
                 builder.ins().brif(test, then_target, &then_lowered, else_target, &else_lowered);
             }
+            mir::Terminator::BrOnCast { .. } => panic!("WasmGC types/instructions are only supported by the wasm backend"),
             mir::Terminator::Switch { scrutinee, cases, default } => {
                 let scrut = self.operand(builder, scrutinee);
                 let mir_ty = self.func.values[scrutinee].ty.clone();

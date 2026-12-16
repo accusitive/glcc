@@ -120,6 +120,7 @@ impl FnBuilder<'_> {
                     return Ok(Walked { body, exits });
                 }
                 Terminator::Unreachable => return Ok(Walked { body, exits }),
+                Terminator::BrOnCast { .. } => return Err("prism: WasmGC br_on_cast is only supported by the wasm backend".to_string()),
                 Terminator::Br { dest, args } => match stops.get(&dest) {
                     Some(kind) => {
                         let args = self.edge_args(&args, env, &mut body)?;

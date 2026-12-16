@@ -1687,6 +1687,56 @@ fn parse_result_annotation(c: &mut Cursor) -> Result<Option<(u32, Ty)>, MirParse
 
 /// `b<N>` optionally followed by `(%a, %b)`; the arguments are plain
 /// value references and their count must match the target's params.
+/// Like `parse_branch_target`, but the first argument is the
+/// tested reference: the target param takes the refined type
+/// (`refined`) instead of the argument's own (supertype) type.
+fn parse_branch_target_refined(module: &mut Module, ctx: &mut FnCtx, c: &mut Cursor, refined: &Ty) -> Result<(Block, SmallVec<[Value; 4]>), MirParseError> {
+    let word = c.word()?;
+    let label = parse_label(&word).ok_or_else(|| c.err(format!("expected a block label, found `{word}`")))?;
+    let mut args: SmallVec<[Value; 4]> = SmallVec::new();
+    if c.eat_punct('(') && !c.eat_punct(')') {
+        loop {
+            let word = c.word()?;
+            let n = value_num(&word).ok_or_else(|| c.err(format!("branch argument `{word}` must be a value reference")))?;
+            args.push(value_ref(module, ctx, n, c.line)?);
+            if !c.eat_punct(',') {
+                c.expect_punct(')')?;
+                break;
+            }
+        }
+    }
+    if let Some(&b) = ctx.blocks.get(&label) {
+        let func = &mut module.funcs[ctx.func];
+        if args.len() != func.blocks[b].params.len() {
+            return Err(c.err(format!("branch to b{label} passes {} arguments but the block takes {}", args.len(), func.blocks[b].params.len())));
+        }
+        for (i, &a) in args.iter().enumerate().skip(1) {
+            let arg_ty = &func.values[a].ty;
+            let param_ty = &func.values[func.blocks[b].params[i]].ty;
+            if !matches!(arg_ty, Ty::Void) && arg_ty != param_ty {
+                let arg_ty = arg_ty.clone();
+                let param_ty = param_ty.clone();
+                return Err(c.err(format!("branch argument {} to b{label} has type {arg_ty:?} but the block param is {param_ty:?}", i + 1)));
+            }
+        }
+        return Ok((b, args));
+    }
+    let func = &mut module.funcs[ctx.func];
+    let mut tys: Vec<Ty> = args.iter().map(|&a| func.values[a].ty.clone()).collect();
+    if let Some(first) = tys.first_mut() {
+        *first = refined.clone();
+    }
+    let b = func.push_block(tys);
+    for (i, &a) in args.iter().enumerate() {
+        if ctx.unresolved.contains(&a) {
+            ctx.ty_deps.entry(a).or_default().push((b, i as u32));
+        }
+    }
+    ctx.blocks.insert(label, b);
+    ctx.block_line.insert(b, c.line);
+    Ok((b, args))
+}
+
 fn parse_branch_target(module: &mut Module, ctx: &mut FnCtx, c: &mut Cursor) -> Result<(Block, SmallVec<[Value; 4]>), MirParseError> {
     let word = c.word()?;
     let label = parse_label(&word).ok_or_else(|| c.err(format!("expected a block label, found `{word}`")))?;
@@ -1748,6 +1798,25 @@ fn parse_term(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
                 else_block,
                 then_args,
                 else_args,
+            })
+        }
+        "br_on_cast" | "br_on_cast.null" | "br_on_cast_fail" | "br_on_cast_fail.null" => {
+            let on_success = op == "br_on_cast" || op == "br_on_cast.null";
+            let nullable = op.ends_with(".null");
+            let val = need_val_operand(module, ctx, c, "br_on_cast operand")?;
+            let heap = parse_gc_heap(c)?;
+            let refined = Ty::WasmGcRef { heap: heap.clone(), nullable };
+            let (target, target_args) = parse_branch_target_refined(module, ctx, c, &refined)?;
+            let (fallthrough, fallthrough_args) = parse_branch_target(module, ctx, c)?;
+            Ok(Terminator::BrOnCast {
+                val,
+                heap,
+                nullable,
+                on_success,
+                target,
+                target_args,
+                fallthrough,
+                fallthrough_args,
             })
         }
         "switch" => {
@@ -2137,7 +2206,7 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
 
     if matches!(
         op.as_str(),
-        "br" | "brif" | "switch" | "ret" | "unreachable" | "resume" | "invoke" | "invoke.ext" | "invoke.ind"
+        "br" | "brif" | "br_on_cast" | "br_on_cast.null" | "br_on_cast_fail" | "br_on_cast_fail.null" | "switch" | "ret" | "unreachable" | "resume" | "invoke" | "invoke.ext" | "invoke.ind"
     ) {
         no_result(&result, &op, line)?;
         let term = parse_term(module, ctx, names, c, &op)?;

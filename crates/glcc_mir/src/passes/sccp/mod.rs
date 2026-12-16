@@ -305,6 +305,11 @@ impl State {
                     }
                 }
             },
+            // GC type tests are opaque to SCCP: keep both edges.
+            Terminator::BrOnCast { target, fallthrough, .. } => {
+                self.mark_edge(block, *target);
+                self.mark_edge(block, *fallthrough);
+            }
             // A call that can unwind is opaque to SCCP: keep both edges.
             Terminator::Invoke { normal, unwind, .. } => {
                 self.mark_edge(block, *normal);

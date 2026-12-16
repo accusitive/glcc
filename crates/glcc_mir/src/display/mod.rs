@@ -399,6 +399,17 @@ fn term_str(func: &Function, term: &Terminator) -> String {
             block_str(func, *then_block, then_args),
             block_str(func, *else_block, else_args)
         ),
+        Terminator::BrOnCast { val, heap, nullable, on_success, target, target_args, fallthrough, fallthrough_args } => {
+            format!(
+                "{}{} {} {} {} {}",
+                if *on_success { "br_on_cast" } else { "br_on_cast_fail" },
+                if *nullable { ".null" } else { "" },
+                val_name(func, *val),
+                heap_str(heap),
+                block_str(func, *target, target_args),
+                block_str(func, *fallthrough, fallthrough_args)
+            )
+        }
         Terminator::Switch { scrutinee, cases, default } => {
             let cases: Vec<_> = cases.iter().map(|(value, block)| format!("{value}: b{}", block.index())).collect();
             format!("switch {} [{}] default b{}", val_name(func, *scrutinee), cases.join(", "), default.index())

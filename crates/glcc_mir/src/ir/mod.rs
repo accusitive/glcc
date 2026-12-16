@@ -1526,6 +1526,24 @@ pub enum Terminator {
         /// paths can distinguish cleanup pads later.
         sel: Value,
     },
+    /// WasmGC `br_on_cast`/`br_on_cast_fail`: test `val` against
+    /// `heap`; on the matching edge go to `target` with `target_args`
+    /// (whose first entry is the refined reference; lowering replaces
+    /// it with the tested-and-refined stack value), on the other edge
+    /// fall through to `fallthrough` with `fallthrough_args`.
+    /// `on_success` selects which outcome branches to `target`
+    /// (true: `br_on_cast`, false: `br_on_cast_fail`). Wasm-only;
+    /// other backends panic.
+    BrOnCast {
+        val: Value,
+        heap: WasmGcHeapTy,
+        nullable: bool,
+        on_success: bool,
+        target: Block,
+        target_args: SmallVec<[Value; 4]>,
+        fallthrough: Block,
+        fallthrough_args: SmallVec<[Value; 4]>,
+    },
     Unreachable,
 }
 
@@ -1544,6 +1562,7 @@ impl Terminator {
             Terminator::CondBr { then_block, else_block, .. } => [*then_block, *else_block].into_iter().collect(),
             Terminator::Switch { cases, default, .. } => cases.iter().map(|(_, b)| *b).chain([*default]).collect(),
             Terminator::Invoke { normal, unwind, .. } => [*normal, *unwind].into_iter().collect(),
+            Terminator::BrOnCast { target, fallthrough, .. } => [*target, *fallthrough].into_iter().collect(),
             Terminator::Return { .. } | Terminator::Resume { .. } | Terminator::Unreachable => SmallVec::new(),
         }
     }
@@ -1580,6 +1599,15 @@ impl Terminator {
                     f(a);
                 }
                 for &a in normal_args.iter() {
+                    f(a);
+                }
+            }
+            Terminator::BrOnCast { val, target_args, fallthrough_args, .. } => {
+                f(*val);
+                for &a in target_args.iter() {
+                    f(a);
+                }
+                for &a in fallthrough_args.iter() {
                     f(a);
                 }
             }
@@ -2212,6 +2240,16 @@ pub(crate) fn remap_term(term: &Terminator, swap: impl Fn(Value) -> Value) -> Te
             else_block: *else_block,
             then_args: then_args.iter().map(|&a| swap(a)).collect(),
             else_args: else_args.iter().map(|&a| swap(a)).collect(),
+        },
+        Terminator::BrOnCast { val, heap, nullable, on_success, target, target_args, fallthrough, fallthrough_args } => Terminator::BrOnCast {
+            val: swap(*val),
+            heap: heap.clone(),
+            nullable: *nullable,
+            on_success: *on_success,
+            target: *target,
+            target_args: target_args.iter().map(|&a| swap(a)).collect(),
+            fallthrough: *fallthrough,
+            fallthrough_args: fallthrough_args.iter().map(|&a| swap(a)).collect(),
         },
         Terminator::Switch { scrutinee, cases, default } => Terminator::Switch {
             scrutinee: swap(*scrutinee),

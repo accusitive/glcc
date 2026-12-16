@@ -55,10 +55,12 @@ The in-tree adapters are:
   distinct ids keep layout-identical heap types apart for
   `ref.test`/`ref.cast`, the operations a JVM-style JIT needs for
   `instanceof`/`checkcast`. `array.init_data`/`array.init_elem`
-  bulk-initialize arrays from passive segments. There is no
-  `br_on_cast` MIR terminator: pattern-match branches lower to
-  `WasmGcRefTest` + `CondBr` (+ `WasmGcRefCast` on the taken edge),
-  which is semantically equivalent. GC types and instructions
+  bulk-initialize arrays from passive segments. Pattern-match
+  branches use the `BrOnCast` terminator (`br_on_cast`/
+  `br_on_cast_fail`; the target edge's first argument is the
+  tested reference, refined to the tested heap type), lowered by
+  the wasm backend to `ref.test` + dispatch branch; the native
+  and Cranelift backends panic on it. GC types and instructions
   round-trip through MIR text (`wasm.gc.struct@7<i32,i64>`,
   `wasm.gc.array.new @3 i32 %init %len`, ...; `@` because `#`
   starts a comment), and the MIR verifier checks `struct.new`

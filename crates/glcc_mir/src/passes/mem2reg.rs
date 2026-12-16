@@ -617,6 +617,10 @@ fn set_successor_args(func: &mut Function, block: Block, phi_index: &[Vec<(u32, 
             set(else_args, *else_block, phi_index, current);
         }
         Terminator::Invoke { normal, normal_args, .. } => set(normal_args, *normal, phi_index, current),
+        Terminator::BrOnCast { target, target_args, fallthrough, fallthrough_args, .. } => {
+            set(target_args, *target, phi_index, current);
+            set(fallthrough_args, *fallthrough, phi_index, current);
+        }
         Terminator::Resume { .. } | Terminator::Switch { .. } | Terminator::Return { .. } | Terminator::Unreachable => {}
     }
 }
@@ -653,6 +657,14 @@ fn extend_incoming_edges(func: &mut Function, target: Block, preds: &[Block], pl
                 }
                 if *else_block == target {
                     else_args.extend(placeholders.iter().copied());
+                }
+            }
+            Terminator::BrOnCast { target: dest_t, target_args, fallthrough: dest_f, fallthrough_args, .. } => {
+                if *dest_t == target {
+                    target_args.extend(placeholders.iter().copied());
+                }
+                if *dest_f == target {
+                    fallthrough_args.extend(placeholders.iter().copied());
                 }
             }
             Terminator::Switch { .. } | Terminator::Return { .. } | Terminator::Unreachable => {}

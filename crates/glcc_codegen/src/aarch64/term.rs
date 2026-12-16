@@ -257,6 +257,7 @@ pub(super) fn term_hook(sel: &mut FuncSel, mir: &Function, block: Block) -> bool
             sel.emit(MInst::new(OpId::UNREACHABLE, Width::W64, smallvec::smallvec![]));
             true
         }
+        Terminator::BrOnCast { .. } => panic!("WasmGC types/instructions are only supported by the wasm backend"),
         Terminator::Invoke { .. } | Terminator::Resume { .. } => {
             panic!("glcc native backend: exception handling is not yet supported")
         }
