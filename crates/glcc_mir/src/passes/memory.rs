@@ -260,6 +260,12 @@ pub(crate) fn non_escaping_stack_slots(func: &Function) -> std::collections::Has
                     escape_root(func, arg, &mut escaped);
                 }
             }
+            Terminator::BrOnCast { val, target_args, fallthrough_args, .. } => {
+                escape_value(func, *val, &mut escaped);
+                for &arg in target_args.iter().chain(fallthrough_args.iter()) {
+                    escape_root(func, arg, &mut escaped);
+                }
+            }
             Terminator::Invoke { args, normal_args, .. } => {
                 for &arg in args.iter() {
                     escape_root(func, arg, &mut escaped);

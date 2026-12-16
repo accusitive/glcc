@@ -284,7 +284,7 @@ fn callee_eligible(module: &Module, caller: crate::ir::Func, callee: crate::ir::
             }
             // EH constructs are never inlined in v1 (the callee's landing
             // pads and unwind edges would need EH-aware reshaping).
-            Some(Terminator::Invoke { .. }) | Some(Terminator::Resume { .. }) => return false,
+            Some(Terminator::Invoke { .. }) | Some(Terminator::Resume { .. }) | Some(Terminator::BrOnCast { .. }) => return false,
             Some(Terminator::Br { .. }) | Some(Terminator::CondBr { .. }) | Some(Terminator::Switch { .. }) | Some(Terminator::Unreachable) => {}
             None => return false,
         }
@@ -611,6 +611,21 @@ fn inline_multi_block(module: &mut Module, caller_id: crate::ir::Func, site: cra
                     else_block: ne,
                     then_args: nta,
                     else_args: nea,
+                })
+            }
+            Some(Terminator::BrOnCast { val, heap, nullable, on_success, target, target_args, fallthrough, fallthrough_args }) => {
+                let nv = materialize_operand(caller, &snapshot, &mut map, val);
+                let nta = target_args.iter().map(|a| materialize_operand(caller, &snapshot, &mut map, *a)).collect();
+                let nfa = fallthrough_args.iter().map(|a| materialize_operand(caller, &snapshot, &mut map, *a)).collect();
+                Some(Terminator::BrOnCast {
+                    val: nv,
+                    heap: heap.clone(),
+                    nullable,
+                    on_success,
+                    target: block_map[&target],
+                    target_args: nta,
+                    fallthrough: block_map[&fallthrough],
+                    fallthrough_args: nfa,
                 })
             }
             Some(Terminator::Switch { scrutinee, cases, default }) => {

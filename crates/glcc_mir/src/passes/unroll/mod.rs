@@ -195,6 +195,7 @@ fn analyze_shape_inner(func: &Function, dom: &DomInfo, header: Block, set: &Hash
             // A call that can unwind runs arbitrary code per trip and
             // carries a second CFG edge; unrolling it is out of scope.
             Terminator::Invoke { .. } => return None,
+            Terminator::BrOnCast { .. } => return None,
             Terminator::Resume { .. } | Terminator::Return { .. } | Terminator::Unreachable => return None,
         }
     }
@@ -969,6 +970,16 @@ fn clone_term(term: &Terminator, blocks: &HashMap<Block, Block>, values: &HashMa
             normal: block(*normal),
             normal_args: map_values(normal_args, values),
             unwind: block(*unwind),
+        },
+        Terminator::BrOnCast { val, heap, nullable, on_success, target, target_args, fallthrough, fallthrough_args } => Terminator::BrOnCast {
+            val: value(*val),
+            heap: heap.clone(),
+            nullable: *nullable,
+            on_success: *on_success,
+            target: block(*target),
+            target_args: map_values(target_args, values),
+            fallthrough: block(*fallthrough),
+            fallthrough_args: map_values(fallthrough_args, values),
         },
         Terminator::Resume { .. } | Terminator::Return { .. } | Terminator::Unreachable => {
             unreachable!("counted loops have no early exits")

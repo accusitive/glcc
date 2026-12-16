@@ -529,6 +529,26 @@ b0:\n\
 }
 
 #[test]
+fn br_on_cast_parses_and_displays() {
+    let text = "\
+.func @main sig=(wasm.gc.ref.null(any)) -> i32\n\
+.params %0:wasm.gc.ref.null(any)\n\
+b0:\n\
+  br_on_cast %0 wasm.gc.struct@7<i32> b1(%0) b2\n\
+b1(%1:wasm.gc.ref(wasm.gc.struct@7<i32>)):\n\
+  %2:i32 = wasm.gc.struct.get %1 0\n\
+  ret %2\n\
+b2:\n\
+  %3:i32 = wasm.gc.array.len %0\n\
+  ret %3\n";
+    let module = crate::parse::parse_module(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let errors = crate::verify::verify_module(&module);
+    assert!(errors.is_empty(), "{errors:?}\n{text}");
+    let dumped = dump_module(&module);
+    assert!(dumped.contains("br_on_cast %0 wasm.gc.struct@7<i32> b1(%0) b2"), "{dumped}");
+}
+
+#[test]
 fn function_section_parses_and_displays() {
     let text = ".func @g sig=(i64) -> i64 section=\".init.text\"\n\
                 .params %0:i64\n\

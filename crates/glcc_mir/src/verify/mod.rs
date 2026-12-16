@@ -90,6 +90,10 @@ fn check_eh(func: &Function, errors: &mut Vec<String>) {
                 normal_succs.insert(*then_block);
                 normal_succs.insert(*else_block);
             }
+            Terminator::BrOnCast { target, fallthrough, .. } => {
+                normal_succs.insert(*target);
+                normal_succs.insert(*fallthrough);
+            }
             Terminator::Switch { cases, default, .. } => {
                 normal_succs.insert(*default);
                 for (_, dest) in cases {
@@ -416,6 +420,26 @@ fn check_term(func: &Function, term: &Terminator, errors: &mut Vec<String>) {
             }
             if func.blocks[*unwind].lpad.is_none() {
                 errors.push(format!("{}: invoke unwind target b{} is not a landing pad", func.name, unwind.index()));
+            }
+        }
+        Terminator::BrOnCast {
+            target,
+            target_args,
+            fallthrough,
+            fallthrough_args,
+            heap,
+            ..
+        } => {
+            if target_args.len() != func.blocks[*target].params.len() || fallthrough_args.len() != func.blocks[*fallthrough].params.len() {
+                errors.push(format!("{}: br_on_cast arity mismatch", func.name));
+            }
+            let bad = match heap {
+                WasmGcHeapTy::StructOf(t) => !matches!(**t, Ty::WasmGcStruct { .. }),
+                WasmGcHeapTy::ArrayOf(t) => !matches!(**t, Ty::WasmGcArray { .. }),
+                _ => false,
+            };
+            if bad {
+                errors.push(format!("{}: br_on_cast heap type mismatch: {heap:?}", func.name));
             }
         }
         Terminator::Switch { .. } | Terminator::Resume { .. } | Terminator::Unreachable => {}

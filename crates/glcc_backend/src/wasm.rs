@@ -665,6 +665,10 @@ fn dispatch_plan(func: &Function, reachable: &[bool]) -> DispatchPlan {
                 pred_count[then_block.index()] += 1;
                 pred_count[else_block.index()] += 1;
             }
+            Some(Terminator::BrOnCast { target, fallthrough, .. }) => {
+                pred_count[target.index()] += 1;
+                pred_count[fallthrough.index()] += 1;
+            }
             Some(Terminator::Switch { cases, default, .. }) => {
                 for (_, dest) in cases {
                     pred_count[dest.index()] += 1;
@@ -850,6 +854,14 @@ fn collect_gc_types(module: &Module) -> (Vec<Ty>, std::collections::HashMap<Ty, 
                     _ => {}
                 },
                 _ => {}
+            }
+        }
+        for block in func.blocks.iter() {
+            if let Some(Terminator::BrOnCast { heap, .. }) = &block.term {
+                match heap {
+                    glcc_mir::ty::WasmGcHeapTy::StructOf(t) | glcc_mir::ty::WasmGcHeapTy::ArrayOf(t) => walk(t, &mut list, &mut map),
+                    _ => {}
+                }
             }
         }
     }
@@ -1882,6 +1894,20 @@ impl WT {
             WT::GcRef { .. } => panic!("GcRef types encode via WT::encode, not byte()"),
         }
     }
+    /// The nullable form of a GC reference type. Non-parameter
+    /// GC locals are declared nullable: a `(ref ht)` local read
+    /// across the dispatch loop's back-edge is not definitely
+    /// assigned on the first iteration, which strict validators
+    /// reject, and `ref.null` cannot initialize a non-null local.
+    /// Reads convert back with a trapping cast when the exact
+    /// type is needed (`convert_stack`).
+    fn nullable_gc(self) -> WT {
+        match self {
+            WT::GcRef { heap, .. } => WT::GcRef { heap, nullable: true },
+            other => other,
+        }
+    }
+
     /// Append this type's binary encoding (ref types are
     /// two-or-more bytes: `0x63`/`0x64` + heap type).
     fn encode(self, out: &mut Vec<u8>) {
@@ -2703,6 +2729,10 @@ impl<'a> Emitter<'a> {
                     }
                     succs[bi].push((default.index(), Vec::new()));
                 }
+                Some(Terminator::BrOnCast { target, target_args, fallthrough, fallthrough_args, .. }) => {
+                    succs[bi].push((target.index(), target_args.iter().copied().collect()));
+                    succs[bi].push((fallthrough.index(), fallthrough_args.iter().copied().collect()));
+                }
                 Some(Terminator::Invoke { normal, normal_args, unwind, .. }) => {
                     succs[bi].push((normal.index(), normal_args.iter().copied().collect()));
                     succs[bi].push((unwind.index(), Vec::new()));
@@ -2774,7 +2804,7 @@ impl<'a> Emitter<'a> {
         for (id, wt) in &scalar_locals {
             if self.promoted.contains_key(id) {
                 promoted_ids.insert(*id);
-                let local = self.alloc_local(*wt);
+                let local = self.alloc_local(wt.nullable_gc());
                 if let Some(slot) = self.promoted.get_mut(id) {
                     *slot = local;
                 }
@@ -2903,7 +2933,7 @@ impl<'a> Emitter<'a> {
             let local = match candidates.iter().copied().find(|l| !forbidden.contains(l)) {
                 Some(l) => l,
                 None => {
-                    let l = self.alloc_local(wt);
+                    let l = self.alloc_local(wt.nullable_gc());
                     candidates.push(l);
                     l
                 }
@@ -2952,6 +2982,7 @@ impl<'a> Emitter<'a> {
             .any(|(_, block)| match &block.term {
                 Some(Terminator::Br { dest, .. }) => *dest == self.func.entry,
                 Some(Terminator::CondBr { then_block, else_block, .. }) => *then_block == self.func.entry || *else_block == self.func.entry,
+                Some(Terminator::BrOnCast { target, fallthrough, .. }) => *target == self.func.entry || *fallthrough == self.func.entry,
                 _ => false,
             });
         let max_params = self
@@ -3290,7 +3321,10 @@ impl<'a> Emitter<'a> {
         }
         let local = self.local_of[value.index()].ok_or_else(|| self.error(format!("value %{:?} has no local", value.index())))?;
         self.local_get(local);
-        self.wasm_ty(&ty)?.ok_or_else(|| self.error("void value pushed"))
+        // Non-parameter GC locals are declared nullable (see
+        // `nullable_gc`): report the declared type so consumers
+        // convert (cast) when they need the exact type.
+        Ok(self.locals[local as usize])
     }
 
     fn push_const(&mut self, constant: &Const, ty: &Ty) -> Result<WT, String> {
@@ -3383,7 +3417,17 @@ impl<'a> Emitter<'a> {
         // GC references are representation-identical across heap
         // types: widening conversions (non-null to nullable, a
         // concrete type to an abstract supertype) are free.
-        if let (WT::GcRef { heap: g, .. }, WT::GcRef { heap: w, .. }) = (got, want) {
+        // Narrowing a nullable reference to a non-null type needs
+        // a trapping cast (locals are declared nullable because
+        // the dispatch loop makes their definite assignment
+        // unprovable to strict validators).
+        if let (WT::GcRef { heap: g, nullable: gn }, WT::GcRef { heap: w, nullable: wn }) = (got, want) {
+            if gn && !wn && self.gc_heap_subtype(&g, &w) {
+                self.op(0xFB);
+                self.op(0x16); // ref.cast (ref ht)
+                self.gc_heap_enc(&w);
+                return Ok(());
+            }
             if self.gc_heap_subtype(&g, &w) {
                 return Ok(());
             }
@@ -4346,6 +4390,39 @@ impl<'a> Emitter<'a> {
                 } else {
                     self.emit_branch(*else_block, enclosing_pos, loop_depth + 1)?;
                 }
+                self.op(0x0B); // end $else
+                self.op(0x0C);
+                self.leb(loop_depth as u64);
+            }
+            Terminator::BrOnCast { val, heap, nullable, on_success, target, target_args, fallthrough, fallthrough_args } => {
+                // Structured dispatch has no label for the refined
+                // edge, so lower like CondBr over a ref.test; the
+                // target edge's first arg copies `val` (identity
+                // representation) into the refined param local.
+                let enc = self.gc_heap_of(heap)?;
+                self.push_val(*val)?;
+                self.op(0xFB);
+                self.op(if *nullable { 0x15 } else { 0x14 }); // ref.test
+                self.gc_heap_enc(&enc);
+                self.local_set(self.cond_local);
+                let (then_block, then_args, else_block, else_args) = if *on_success {
+                    (*target, target_args, *fallthrough, fallthrough_args)
+                } else {
+                    (*fallthrough, fallthrough_args, *target, target_args)
+                };
+                self.op(0x02);
+                self.op(0x40);
+                self.op(0x02);
+                self.op(0x40);
+                self.local_get(self.cond_local);
+                self.op(0x45); // i32.eqz
+                self.op(0x0D);
+                self.leb(0); // br_if $then
+                self.emit_edge(then_args, then_block)?;
+                self.emit_branch(then_block, enclosing_pos, loop_depth + 2)?;
+                self.op(0x0B); // end $then
+                self.emit_edge(else_args, else_block)?;
+                self.emit_branch(else_block, enclosing_pos, loop_depth + 1)?;
                 self.op(0x0B); // end $else
                 self.op(0x0C);
                 self.leb(loop_depth as u64);
@@ -7218,6 +7295,64 @@ mod tests {
 
     fn emit(module: &Module) -> Emitted {
         WasmBackend.emit(module, &EmitOptions::new(Target::WASM32)).expect("wasm emit")
+    }
+
+    /// `br_on_cast` terminator: success edge takes the refined
+    /// reference into the target block's param; failure falls
+    /// through. `main` casts to the object's own nominal id
+    /// (returns field 41); `main_fail` casts to a layout-identical
+    /// type with a different id (returns 9).
+    #[test]
+    fn gc_br_on_cast_round_trip() {
+        use glcc_mir::ty::WasmGcHeapTy;
+        use glcc_mir::InstData;
+        let struct_ty = Ty::WasmGcStruct { id: 7, fields: vec![Ty::int(32)] };
+        let other_ty = Ty::WasmGcStruct { id: 9, fields: vec![Ty::int(32)] };
+        let ref_ty = Ty::WasmGcRef { heap: WasmGcHeapTy::StructOf(Box::new(struct_ty.clone())), nullable: false };
+        let mut builder = ModuleBuilder::new();
+        let mut make = |builder: &mut ModuleBuilder, name: &str, cast_ty: &Ty| {
+            let (f, entry) = builder.declare(name, Signature::new(vec![], Ty::int(32)));
+            let func = builder.func_mut(f);
+            let succ = func.blocks.push(glcc_mir::BlockData::default());
+            let fail_b = func.blocks.push(glcc_mir::BlockData::default());
+            let refined = func.values.push(ValueData { ty: ref_ty.clone(), def: Def::Param(succ, 0) });
+            func.blocks[succ].params.push(refined);
+            let mut emit_in = |func: &mut glcc_mir::Function, block: Block, kind: InstKind, ty: Ty| -> Value {
+                let v = func.values.push(ValueData { ty, def: Def::Inst(Inst::from_usize(func.insts.len())) });
+                let inst = func.insts.push(InstData { block, kind, result: Some(v), loc: None });
+                func.values[v].def = Def::Inst(inst);
+                func.blocks[block].insts.push(inst);
+                v
+            };
+            let mut fb = FunctionBuilder::new(func, entry);
+            let c41 = fb.iconst(32, 41);
+            let obj = emit_in(fb.func, entry, InstKind::WasmGcStructNew { ty: struct_ty.clone(), args: vec![c41].into() }, ref_ty.clone());
+            fb.func.blocks[entry].term = Some(Terminator::BrOnCast {
+                val: obj,
+                heap: WasmGcHeapTy::StructOf(Box::new(cast_ty.clone())),
+                nullable: false,
+                on_success: true,
+                target: succ,
+                target_args: vec![obj].into(),
+                fallthrough: fail_b,
+                fallthrough_args: vec![].into(),
+            });
+            fb.block = succ;
+            let v = emit_in(fb.func, succ, InstKind::WasmGcStructGet { obj: refined, field: 0 }, Ty::int(32));
+            fb.ret(Some(v));
+            fb.block = fail_b;
+            let c9 = fb.iconst(32, 9);
+            fb.ret(Some(c9));
+        };
+        make(&mut builder, "main", &struct_ty);
+        make(&mut builder, "main_fail", &other_ty);
+        let module = builder.module;
+        let errors = glcc_mir::verify::verify_module(&module);
+        assert!(errors.is_empty(), "verifier: {errors:?}");
+        let emitted = emit(&module);
+        if let Ok(path) = std::env::var("GLCC_GC_TEST_WASM") {
+            std::fs::write(path, &emitted.object).expect("write gc br_on_cast wasm");
+        }
     }
 
     /// WasmGC struct/array allocation, field and element access,
