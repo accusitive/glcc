@@ -401,6 +401,8 @@ pub fn parse_args_flavor(args: &[OsString], flavor: Flavor) -> Result<Job, Strin
                     job.wasm_import_memory = true;
                 } else if s == "--wasm-import-globals" {
                     job.wasm_import_globals = true;
+                } else if s == "--wasm-import-table" {
+                    job.wasm_import_table = true;
                 } else if s == "-mcmodel=kernel" {
                     job.kernel_code_model = true;
                 } else if s.starts_with("-mcmodel=") {

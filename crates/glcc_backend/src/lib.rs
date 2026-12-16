@@ -225,6 +225,10 @@ pub struct EmitOptions {
     /// share one stack and one heap. Requires the defining module
     /// to export them (it does when it defines them).
     pub wasm_import_globals: bool,
+    /// Wasm only: import `env.table` instead of defining the
+    /// function table (shared-table linking; indirect calls in
+    /// any linked module then dispatch through the one table).
+    pub wasm_import_table: bool,
     /// Wasm only: byte offset where this module's data layout
     /// starts in linear memory (0 = the default 1024). Linked
     /// modules sharing memory must use disjoint bases that also
@@ -252,6 +256,7 @@ impl EmitOptions {
             opt_level: OptLevel::None,
             wasm_import_memory: false,
             wasm_import_globals: false,
+            wasm_import_table: false,
             wasm_data_base: 0,
             asm_text: String::new(),
         }

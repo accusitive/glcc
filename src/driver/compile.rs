@@ -176,7 +176,7 @@ pub(crate) fn compile_source(
     backend: Backend,
 ) -> std::result::Result<(Vec<u8>, String), ()> {
     let no_sse = std::env::var_os("GLCC_NO_SSE").is_some_and(|v| v == "1");
-    compile_source_with_model(src, flavor, target, debug, pic, false, false, false, no_sse, opt_level, async_enabled, lang, error_format, backend, false, false, 0)
+    compile_source_with_model(src, flavor, target, debug, pic, false, false, false, no_sse, opt_level, async_enabled, lang, error_format, backend, false, false, false, 0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -197,6 +197,7 @@ pub(crate) fn compile_source_with_model(
     backend: Backend,
     wasm_import_memory: bool,
     wasm_import_globals: bool,
+    wasm_import_table: bool,
     wasm_data_base: u64,
 ) -> std::result::Result<(Vec<u8>, String), ()> {
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -205,7 +206,7 @@ pub(crate) fn compile_source_with_model(
         // model, PS3) may have no memcpy to link against.
         let memcpy_idiom = !kernel_code_model && target.os != glcc_frontend::target::Os::Ps3;
         let (mir_module, asm_text) = lower_source_to_mir(src, flavor, target, opt_level, async_enabled, lang, error_format, backend, memcpy_idiom, no_sse)?;
-        emit_object(mir_module, asm_text, target, debug, pic, kernel_code_model, riscv_soft_float, aarch64_soft_float, opt_level, backend, wasm_import_memory, wasm_import_globals, wasm_data_base)
+        emit_object(mir_module, asm_text, target, debug, pic, kernel_code_model, riscv_soft_float, aarch64_soft_float, opt_level, backend, wasm_import_memory, wasm_import_globals, wasm_import_table, wasm_data_base)
     }));
     match outcome {
         Ok(Ok(compiled)) => Ok(compiled),
@@ -448,6 +449,7 @@ fn compile_edg_input(ctx: &Ctx, job: &Job, input: &Input, idx: usize, out: &Path
         job.backend,
         job.wasm_import_memory,
         job.wasm_import_globals,
+        job.wasm_import_table,
         job.wasm_data_base,
     )
     .map_err(|()| {
@@ -499,7 +501,7 @@ fn compile_mir_source(mir_text: &str, job: &Job) -> std::result::Result<(Vec<u8>
             }
             panic!("mir verification failed");
         }
-        emit_object(mir_module, String::new(), job.target, job.debug, job.pic, job.kernel_code_model, job.riscv_soft_float, job.aarch64_soft_float, job.opt_level, job.backend, job.wasm_import_memory, job.wasm_import_globals, job.wasm_data_base)
+        emit_object(mir_module, String::new(), job.target, job.debug, job.pic, job.kernel_code_model, job.riscv_soft_float, job.aarch64_soft_float, job.opt_level, job.backend, job.wasm_import_memory, job.wasm_import_globals, job.wasm_import_table, job.wasm_data_base)
     }));
     match outcome {
         Ok(Ok(compiled)) => Ok(compiled),
@@ -546,6 +548,7 @@ fn compile_input_to_bytes(ctx: &Ctx, job: &Job, input: &Input, obj_out: Option<&
         job.backend,
         job.wasm_import_memory,
         job.wasm_import_globals,
+        job.wasm_import_table,
         job.wasm_data_base,
     )
     .map_err(|()| {

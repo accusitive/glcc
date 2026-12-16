@@ -32,11 +32,21 @@ fn ty_str(ty: &Ty) -> String {
             s.push('}');
             s
         }
-        Ty::WasmGcStruct { fields } => {
+        Ty::WasmGcStruct { id, fields } => {
             let inner: Vec<String> = fields.iter().map(ty_str).collect();
-            format!("wasm.gc.struct<{}>", inner.join(","))
+            if *id != 0 {
+                format!("wasm.gc.struct#{id}<{}>", inner.join(","))
+            } else {
+                format!("wasm.gc.struct<{}>", inner.join(","))
+            }
         }
-        Ty::WasmGcArray { elem } => format!("wasm.gc.array<{}>", ty_str(elem)),
+        Ty::WasmGcArray { id, elem } => {
+            if *id != 0 {
+                format!("wasm.gc.array#{id}<{}>", ty_str(elem))
+            } else {
+                format!("wasm.gc.array<{}>", ty_str(elem))
+            }
+        }
         Ty::WasmGcRef { heap, nullable } => {
             if *nullable {
                 format!("wasm.gc.ref.null({})", heap_str(heap))
@@ -209,9 +219,9 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
         InstKind::WasmGcStructGetS { obj, field } => format!("wasm.gc.struct.get_s {} {}", val_name(func, *obj), field),
         InstKind::WasmGcStructGetU { obj, field } => format!("wasm.gc.struct.get_u {} {}", val_name(func, *obj), field),
         InstKind::WasmGcStructSet { obj, field, val } => format!("wasm.gc.struct.set {} {} {}", val_name(func, *obj), field, val_name(func, *val)),
-        InstKind::WasmGcArrayNew { elem, init, len } => format!("wasm.gc.array.new {} {} {}", ty_str(elem), val_name(func, *init), val_name(func, *len)),
-        InstKind::WasmGcArrayNewDefault { elem, len } => format!("wasm.gc.array.new_default {} {}", ty_str(elem), val_name(func, *len)),
-        InstKind::WasmGcArrayNewFixed { elem, args } => {
+        InstKind::WasmGcArrayNew { elem, init, len, .. } => format!("wasm.gc.array.new {} {} {}", ty_str(elem), val_name(func, *init), val_name(func, *len)),
+        InstKind::WasmGcArrayNewDefault { elem, len, .. } => format!("wasm.gc.array.new_default {} {}", ty_str(elem), val_name(func, *len)),
+        InstKind::WasmGcArrayNewFixed { elem, args, .. } => {
             let list: Vec<_> = args.iter().map(|a| val_name(func, *a)).collect();
             format!("wasm.gc.array.new_fixed {} [{}]", ty_str(elem), list.join(", "))
         }
@@ -232,6 +242,8 @@ pub fn inst_str(func: &Function, kind: &InstKind) -> String {
         InstKind::WasmGcI31GetU { val } => format!("wasm.gc.i31.get_u {}", val_name(func, *val)),
         InstKind::WasmGcAnyConvertExtern { val } => format!("wasm.gc.any.convert_extern {}", val_name(func, *val)),
         InstKind::WasmGcExternConvertAny { val } => format!("wasm.gc.extern.convert_any {}", val_name(func, *val)),
+        InstKind::WasmGcArrayInitData { arr, off, src_off, len, data } => format!("wasm.gc.array.init_data {} {} {} {} [{} bytes]", val_name(func, *arr), val_name(func, *off), val_name(func, *src_off), val_name(func, *len), data.len()),
+        InstKind::WasmGcArrayInitElem { arr, off, src_off, len, elems } => format!("wasm.gc.array.init_elem {} {} {} {} [{} funcs]", val_name(func, *arr), val_name(func, *off), val_name(func, *src_off), val_name(func, *len), elems.len()),
         // Grammar (also accepted by `parse.rs`):
         //   inline.asm "T" out=N ops=["C" TY VAL [tie=N] [name="N"], ...]
         //            clobbers=["C", ...] labels=["L", ...] [volatile] [basic]

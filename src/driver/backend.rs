@@ -124,6 +124,7 @@ pub(crate) fn emit_object(
     backend: Backend,
     wasm_import_memory: bool,
     wasm_import_globals: bool,
+    wasm_import_table: bool,
     wasm_data_base: u64,
 ) -> std::result::Result<(Vec<u8>, String), ()> {
     let Some(mir_backend) = registry().find(backend.name()) else {
@@ -145,6 +146,7 @@ pub(crate) fn emit_object(
         opt_level,
         wasm_import_memory,
         wasm_import_globals,
+        wasm_import_table,
         wasm_data_base,
         asm_text: if takes_asm { asm_text.clone() } else { String::new() },
     };
