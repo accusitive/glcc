@@ -16,7 +16,7 @@ use crate::ir::{
     AsmBlock, AsmOperand, Block, Const, DataReloc, Def, Extern, FcmpPred, Func, Global, IcmpPred, Inst, InstData, InstKind, InvokeCallee, LpadClause, MemFlags, Module, Terminator,
     Value, ValueData,
 };
-use crate::ty::{FloatKind, GepIndex, Signature, Ty, ty_align};
+use crate::ty::{FloatKind, GepIndex, Signature, Ty, WasmGcHeapTy, ty_align};
 
 /// Parse failure: the 1-based source line it was detected on plus a
 /// plain message. Never panics on malformed input.
@@ -573,6 +573,36 @@ fn parse_ty_word(c: &mut Cursor, word: &str) -> Result<Ty, MirParseError> {
         }
         _ => {}
     }
+    if word == "wasm.gc.ref" || word == "wasm.gc.ref.null" {
+        let nullable = word == "wasm.gc.ref.null";
+        c.expect_punct('(')?;
+        let heap = parse_gc_heap(c)?;
+        c.expect_punct(')')?;
+        return Ok(Ty::WasmGcRef { heap, nullable });
+    }
+    if let Some(rest) = word.strip_prefix("wasm.gc.struct") {
+        let id = gc_id_suffix(c, rest, word)?;
+        c.expect_punct('<')?;
+        let mut fields = Vec::new();
+        loop {
+            if c.eat_punct('>') {
+                break;
+            }
+            fields.push(parse_ty(c)?);
+            if c.eat_punct('>') {
+                break;
+            }
+            c.expect_punct(',')?;
+        }
+        return Ok(Ty::WasmGcStruct { id, fields });
+    }
+    if let Some(rest) = word.strip_prefix("wasm.gc.array") {
+        let id = gc_id_suffix(c, rest, word)?;
+        c.expect_punct('<')?;
+        let elem = parse_ty(c)?;
+        c.expect_punct('>')?;
+        return Ok(Ty::WasmGcArray { id, elem: Box::new(elem) });
+    }
     if let Some(ty) = vector_ty_from_word(word) {
         return Ok(ty);
     }
@@ -585,6 +615,53 @@ fn parse_ty_word(c: &mut Cursor, word: &str) -> Result<Ty, MirParseError> {
 impl<'t> Cursor<'t> {
     fn peek_ahead_is(&self, offset: usize, p: char) -> bool {
         self.toks.get(self.pos + offset) == Some(&Tok::Punct(p))
+    }
+}
+
+/// Optional `@<id>` nominal-identity suffix on a GC heap type word
+/// (`wasm.gc.struct@7`); absent means the anonymous id 0. (`#` would
+/// start a comment in MIR text.)
+fn gc_id_suffix(c: &Cursor, rest: &str, word: &str) -> Result<u32, MirParseError> {
+    if rest.is_empty() {
+        return Ok(0);
+    }
+    if let Some(digits) = rest.strip_prefix('@') {
+        return digits.parse::<u32>().map_err(|_| c.err(format!("bad GC type id in `{word}`")));
+    }
+    Err(c.err(format!("unknown type `{word}`")))
+}
+
+/// A GC heap type as printed by `heap_str`: an abstract heap name
+/// (`func`, `any`, ...) or a concrete `wasm.gc.struct<...>` /
+/// `wasm.gc.array<...>` type.
+fn parse_gc_heap(c: &mut Cursor) -> Result<WasmGcHeapTy, MirParseError> {
+    use WasmGcHeapTy as H;
+    let peeked = match c.peek() {
+        Some(Tok::Word(w)) => w.clone(),
+        _ => String::new(),
+    };
+    let abstract_heap = match peeked.as_str() {
+        "func" => Some(H::Func),
+        "extern" => Some(H::Extern),
+        "any" => Some(H::Any),
+        "eq" => Some(H::Eq),
+        "i31" => Some(H::I31),
+        "array" => Some(H::Array),
+        "struct" => Some(H::Struct),
+        "none" => Some(H::None),
+        "nofunc" => Some(H::NoFunc),
+        "noextern" => Some(H::NoExtern),
+        _ => None,
+    };
+    if let Some(heap) = abstract_heap {
+        c.word()?;
+        return Ok(heap);
+    }
+    let t = parse_ty(c)?;
+    match t {
+        Ty::WasmGcStruct { .. } => Ok(H::StructOf(Box::new(t))),
+        Ty::WasmGcArray { .. } => Ok(H::ArrayOf(Box::new(t))),
+        _ => Err(c.err(format!("GC ref heap must be a struct/array type, got {t:?}"))),
     }
 }
 
@@ -1824,6 +1901,232 @@ fn parse_string_list(c: &mut Cursor) -> Result<Vec<String>, MirParseError> {
     Ok(items)
 }
 
+/// Parses one `wasm.gc.*` instruction (operands space-separated,
+/// matching the display format; bracket lists keep commas).
+fn parse_gc_inst(module: &mut Module, ctx: &mut FnCtx, result: Option<(u32, Ty)>, op: &str, cur: Block, c: &mut Cursor, line: u32) -> Result<(), MirParseError> {
+    fn field_index(c: &mut Cursor) -> Result<u32, MirParseError> {
+        let w = c.word()?;
+        let n = parse_u64_lit(&w).ok_or_else(|| c.err(format!("bad GC field index `{w}`")))?;
+        u32::try_from(n).map_err(|_| c.err(format!("GC field index `{w}` out of range")))
+    }
+    fn gc_id(c: &mut Cursor) -> Result<u32, MirParseError> {
+        match c.peek_word() {
+            Some(w) if w.starts_with('@') => {
+                let w = c.word()?;
+                w[1..].parse::<u32>().map_err(|_| c.err(format!("bad GC type id `{w}`")))
+            }
+            _ => Ok(0),
+        }
+    }
+    fn func_word(c: &mut Cursor) -> Result<Func, MirParseError> {
+        let w = c.word()?;
+        let idx: usize = w.strip_prefix('f').and_then(|d| d.parse().ok()).ok_or_else(|| c.err(format!("bad function name `{w}`")))?;
+        Ok(Func::from_usize(idx))
+    }
+    fn val_list(module: &mut Module, ctx: &mut FnCtx, c: &mut Cursor, what: &str) -> Result<Vec<Value>, MirParseError> {
+        c.expect_punct('[')?;
+        let mut args = Vec::new();
+        loop {
+            if c.eat_punct(']') {
+                break;
+            }
+            args.push(need_val_operand(module, ctx, c, what)?);
+            if !c.eat_punct(',') {
+                c.expect_punct(']')?;
+                break;
+            }
+        }
+        Ok(args)
+    }
+    match op {
+        "wasm.gc.struct.new" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let sty = parse_ty(c)?;
+            let args = val_list(module, ctx, c, "struct.new argument")?;
+            emit_value(module, ctx, cur, InstKind::WasmGcStructNew { ty: sty, args: args.into_iter().collect() }, n, ty, line)?;
+        }
+        "wasm.gc.struct.new_default" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let sty = parse_ty(c)?;
+            emit_value(module, ctx, cur, InstKind::WasmGcStructNewDefault { ty: sty }, n, ty, line)?;
+        }
+        "wasm.gc.struct.get" | "wasm.gc.struct.get_s" | "wasm.gc.struct.get_u" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let obj = need_val_operand(module, ctx, c, "struct.get object")?;
+            let field = field_index(c)?;
+            let kind = match op {
+                "wasm.gc.struct.get_s" => InstKind::WasmGcStructGetS { obj, field },
+                "wasm.gc.struct.get_u" => InstKind::WasmGcStructGetU { obj, field },
+                _ => InstKind::WasmGcStructGet { obj, field },
+            };
+            emit_value(module, ctx, cur, kind, n, ty, line)?;
+        }
+        "wasm.gc.struct.set" => {
+            no_result(&result, op, line)?;
+            let obj = need_val_operand(module, ctx, c, "struct.set object")?;
+            let field = field_index(c)?;
+            let val = need_val_operand(module, ctx, c, "struct.set value")?;
+            push_inst(module, ctx, cur, InstKind::WasmGcStructSet { obj, field, val }, None);
+        }
+        "wasm.gc.array.new" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let id = gc_id(c)?;
+            let elem = parse_ty(c)?;
+            let init = need_val_operand(module, ctx, c, "array.new init")?;
+            let len = need_val_operand(module, ctx, c, "array.new len")?;
+            emit_value(module, ctx, cur, InstKind::WasmGcArrayNew { id, elem, init, len }, n, ty, line)?;
+        }
+        "wasm.gc.array.new_default" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let id = gc_id(c)?;
+            let elem = parse_ty(c)?;
+            let len = need_val_operand(module, ctx, c, "array.new_default len")?;
+            emit_value(module, ctx, cur, InstKind::WasmGcArrayNewDefault { id, elem, len }, n, ty, line)?;
+        }
+        "wasm.gc.array.new_fixed" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let id = gc_id(c)?;
+            let elem = parse_ty(c)?;
+            let args = val_list(module, ctx, c, "array.new_fixed element")?;
+            emit_value(module, ctx, cur, InstKind::WasmGcArrayNewFixed { id, elem, args: args.into_iter().collect() }, n, ty, line)?;
+        }
+        "wasm.gc.array.len" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let arr = need_val_operand(module, ctx, c, "array.len array")?;
+            emit_value(module, ctx, cur, InstKind::WasmGcArrayLen { arr }, n, ty, line)?;
+        }
+        "wasm.gc.array.get" | "wasm.gc.array.get_s" | "wasm.gc.array.get_u" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let arr = need_val_operand(module, ctx, c, "array.get array")?;
+            let idx = need_val_operand(module, ctx, c, "array.get index")?;
+            let kind = match op {
+                "wasm.gc.array.get_s" => InstKind::WasmGcArrayGetS { arr, idx },
+                "wasm.gc.array.get_u" => InstKind::WasmGcArrayGetU { arr, idx },
+                _ => InstKind::WasmGcArrayGet { arr, idx },
+            };
+            emit_value(module, ctx, cur, kind, n, ty, line)?;
+        }
+        "wasm.gc.array.set" => {
+            no_result(&result, op, line)?;
+            let arr = need_val_operand(module, ctx, c, "array.set array")?;
+            let idx = need_val_operand(module, ctx, c, "array.set index")?;
+            let val = need_val_operand(module, ctx, c, "array.set value")?;
+            push_inst(module, ctx, cur, InstKind::WasmGcArraySet { arr, idx, val }, None);
+        }
+        "wasm.gc.array.fill" => {
+            no_result(&result, op, line)?;
+            let arr = need_val_operand(module, ctx, c, "array.fill array")?;
+            let off = need_val_operand(module, ctx, c, "array.fill offset")?;
+            let val = need_val_operand(module, ctx, c, "array.fill value")?;
+            let len = need_val_operand(module, ctx, c, "array.fill len")?;
+            push_inst(module, ctx, cur, InstKind::WasmGcArrayFill { arr, off, val, len }, None);
+        }
+        "wasm.gc.array.copy" => {
+            no_result(&result, op, line)?;
+            let dst = need_val_operand(module, ctx, c, "array.copy dst")?;
+            let dst_off = need_val_operand(module, ctx, c, "array.copy dst offset")?;
+            let src = need_val_operand(module, ctx, c, "array.copy src")?;
+            let src_off = need_val_operand(module, ctx, c, "array.copy src offset")?;
+            let len = need_val_operand(module, ctx, c, "array.copy len")?;
+            push_inst(module, ctx, cur, InstKind::WasmGcArrayCopy { dst, dst_off, src, src_off, len }, None);
+        }
+        "wasm.gc.array.init_data" => {
+            no_result(&result, op, line)?;
+            let arr = need_val_operand(module, ctx, c, "array.init_data array")?;
+            let off = need_val_operand(module, ctx, c, "array.init_data offset")?;
+            let src_off = need_val_operand(module, ctx, c, "array.init_data src offset")?;
+            let len = need_val_operand(module, ctx, c, "array.init_data len")?;
+            c.expect_punct('[')?;
+            let mut data = Vec::new();
+            loop {
+                if c.eat_punct(']') {
+                    break;
+                }
+                let w = c.word()?;
+                let b = parse_u64_lit(&w).filter(|n| *n <= 255).ok_or_else(|| c.err(format!("bad init_data byte `{w}`")))?;
+                data.push(b as u8);
+                if !c.eat_punct(',') {
+                    c.expect_punct(']')?;
+                    break;
+                }
+            }
+            push_inst(module, ctx, cur, InstKind::WasmGcArrayInitData { arr, off, src_off, len, data }, None);
+        }
+        "wasm.gc.array.init_elem" => {
+            no_result(&result, op, line)?;
+            let arr = need_val_operand(module, ctx, c, "array.init_elem array")?;
+            let off = need_val_operand(module, ctx, c, "array.init_elem offset")?;
+            let src_off = need_val_operand(module, ctx, c, "array.init_elem src offset")?;
+            let len = need_val_operand(module, ctx, c, "array.init_elem len")?;
+            c.expect_punct('[')?;
+            let mut elems = Vec::new();
+            loop {
+                if c.eat_punct(']') {
+                    break;
+                }
+                elems.push(func_word(c)?);
+                if !c.eat_punct(',') {
+                    c.expect_punct(']')?;
+                    break;
+                }
+            }
+            push_inst(module, ctx, cur, InstKind::WasmGcArrayInitElem { arr, off, src_off, len, elems }, None);
+        }
+        "wasm.gc.ref.null" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let heap = parse_gc_heap(c)?;
+            emit_value(module, ctx, cur, InstKind::WasmGcRefNull { heap }, n, ty, line)?;
+        }
+        "wasm.gc.ref.is_null" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let val = need_val_operand(module, ctx, c, "ref.is_null operand")?;
+            emit_value(module, ctx, cur, InstKind::WasmGcRefIsNull { val }, n, ty, line)?;
+        }
+        "wasm.gc.ref.test" | "wasm.gc.ref.test.null" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let nullable = op.ends_with(".null");
+            let val = need_val_operand(module, ctx, c, "ref.test operand")?;
+            let heap = parse_gc_heap(c)?;
+            emit_value(module, ctx, cur, InstKind::WasmGcRefTest { val, heap, nullable }, n, ty, line)?;
+        }
+        "wasm.gc.ref.cast" | "wasm.gc.ref.cast.null" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let nullable = op.ends_with(".null");
+            let val = need_val_operand(module, ctx, c, "ref.cast operand")?;
+            let heap = parse_gc_heap(c)?;
+            emit_value(module, ctx, cur, InstKind::WasmGcRefCast { val, heap, nullable }, n, ty, line)?;
+        }
+        "wasm.gc.ref.func" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let func = func_word(c)?;
+            emit_value(module, ctx, cur, InstKind::WasmGcRefFunc { func }, n, ty, line)?;
+        }
+        "wasm.gc.ref.i31" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let val = need_val_operand(module, ctx, c, "ref.i31 operand")?;
+            emit_value(module, ctx, cur, InstKind::WasmGcRefI31 { val }, n, ty, line)?;
+        }
+        "wasm.gc.i31.get_s" | "wasm.gc.i31.get_u" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let val = need_val_operand(module, ctx, c, "i31.get operand")?;
+            let kind = if op == "wasm.gc.i31.get_s" { InstKind::WasmGcI31GetS { val } } else { InstKind::WasmGcI31GetU { val } };
+            emit_value(module, ctx, cur, kind, n, ty, line)?;
+        }
+        "wasm.gc.any.convert_extern" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let val = need_val_operand(module, ctx, c, "any.convert_extern operand")?;
+            emit_value(module, ctx, cur, InstKind::WasmGcAnyConvertExtern { val }, n, ty, line)?;
+        }
+        "wasm.gc.extern.convert_any" => {
+            let (n, ty) = need_result(result, op, line)?;
+            let val = need_val_operand(module, ctx, c, "extern.convert_any operand")?;
+            emit_value(module, ctx, cur, InstKind::WasmGcExternConvertAny { val }, n, ty, line)?;
+        }
+        _ => return Err(c.err(format!("unknown GC instruction `{op}`"))),
+    }
+    Ok(())
+}
+
 fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Cursor) -> Result<(), MirParseError> {
     let line = c.line;
     let result = parse_result_annotation(c)?;
@@ -1997,6 +2300,11 @@ fn parse_inst(module: &mut Module, ctx: &mut FnCtx, names: &Names, c: &mut Curso
         let (n, ty) = need_result(result, &op, line)?;
         let v = need_val_operand(module, ctx, c, "cast operand")?;
         emit_value(module, ctx, cur, mk(v), n, ty, line)?;
+        expect_done(c)?;
+        return Ok(());
+    }
+    if op.starts_with("wasm.gc.") {
+        parse_gc_inst(module, ctx, result, &op, cur, c, line)?;
         expect_done(c)?;
         return Ok(());
     }

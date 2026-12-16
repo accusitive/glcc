@@ -40,15 +40,29 @@ The in-tree adapters are:
   with `WasmGc*` instructions; other backends panic on them),
   and `strlen`/`memcpy`-family helpers. With
   `EmitOptions::wasm_import_memory`/`wasm_import_globals`/
-  `wasm_data_base` (driver flags `--wasm-import-memory`,
-  `--wasm-import-globals`, `--wasm-data-base=N`) a module instead
-  imports `env.memory` and the stack/heap globals and lays its
-  data out at the given base, so separately compiled modules can
-  share one memory/stack/heap when instantiated in dependency
-  order by the host (see the `gc_link_demo_modules` test in
-  `wasm.rs` for a runnable two-module GC linking demo: generate
-  both modules with `GLCC_GC_DEMO_DIR` set, then instantiate the
-  runtime first and wire its exports into the app's imports).
+  `wasm_import_table`/`wasm_data_base` (driver flags
+  `--wasm-import-memory`, `--wasm-import-globals`,
+  `--wasm-import-table`, `--wasm-data-base=N`) a module instead
+  imports `env.memory`, the function table, and the stack/heap
+  globals and lays its data out at the given base, so separately
+  compiled modules can share one memory/stack/heap/table when
+  instantiated in dependency order by the host (see the
+  `gc_link_demo_modules` and `link_demo_shared_table` tests in
+  `wasm.rs` for runnable two-module demos: generate both modules
+  with `GLCC_GC_DEMO_DIR` set, then instantiate the runtime first
+  and wire its exports into the app's imports).
+  GC types carry a nominal identity (`id` field, 0 = anonymous):
+  distinct ids keep layout-identical heap types apart for
+  `ref.test`/`ref.cast`, the operations a JVM-style JIT needs for
+  `instanceof`/`checkcast`. `array.init_data`/`array.init_elem`
+  bulk-initialize arrays from passive segments. There is no
+  `br_on_cast` MIR terminator: pattern-match branches lower to
+  `WasmGcRefTest` + `CondBr` (+ `WasmGcRefCast` on the taken edge),
+  which is semantically equivalent. GC types and instructions
+  round-trip through MIR text (`wasm.gc.struct@7<i32,i64>`,
+  `wasm.gc.array.new @3 i32 %init %len`, ...; `@` because `#`
+  starts a comment), and the MIR verifier checks `struct.new`
+  arity, struct field bounds, and heap-type sanity.
   The object is already a final module (no linker step; the driver
   copies it to `-o`). Cranelift has no WebAssembly lowering and
   panics on this target; the explorer page instantiates its output
