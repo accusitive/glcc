@@ -488,6 +488,47 @@ fn inline_asm_parses_constant_operand_as_literal() {
 }
 
 #[test]
+fn wasm_gc_text_round_trips() {
+    let text = "\
+.func @main sig=(i32, i64, wasm.gc.ref.null(any)) -> i32\n\
+.params %0:i32, %1:i64, %2:wasm.gc.ref.null(any)\n\
+b0:\n\
+  %3:wasm.gc.ref(wasm.gc.struct@7<i32,i64>) = wasm.gc.struct.new wasm.gc.struct@7<i32,i64> [%0, %1]\n\
+  %4:i32 = wasm.gc.struct.get %3 0\n\
+  %5:wasm.gc.ref(wasm.gc.struct@7<i32,i64>) = wasm.gc.ref.cast %2 wasm.gc.struct@7<i32,i64>\n\
+  %6:i32 = wasm.gc.ref.test %3 wasm.gc.struct@7<i32,i64>\n\
+  %7:wasm.gc.ref.null(wasm.gc.array@3<i32>) = wasm.gc.array.new_default @3 i32 %0\n\
+  %8:i32 = wasm.gc.array.get %7 %0\n\
+  %9:wasm.gc.ref.null(func) = wasm.gc.ref.null func\n\
+  %10:bool = wasm.gc.ref.is_null %9\n\
+  %11:wasm.gc.ref(func) = wasm.gc.ref.func f0\n\
+  %12:wasm.gc.ref.null(i31) = wasm.gc.ref.i31 %0\n\
+  %13:i32 = wasm.gc.i31.get_s %12\n\
+  %14:wasm.gc.ref.null(wasm.gc.array<wasm.gc.ref.null(func)>) = wasm.gc.array.new_default wasm.gc.ref.null(func) %0\n\
+  wasm.gc.array.init_elem %14 %0 %0 %0 [f0]\n\
+  wasm.gc.array.init_data %7 %0 %0 %0 [4, 0, 0, 0]\n\
+  wasm.gc.array.fill %7 %0 %0 %0\n\
+  wasm.gc.array.copy %7 %0 %7 %0 %0\n\
+  wasm.gc.struct.set %3 0 %0\n\
+  %15:i32 = wasm.gc.array.len %7\n\
+  ret %4\n";
+    let module = crate::parse::parse_module(text).unwrap_or_else(|e| panic!("{e}\n{text}"));
+    let errors = crate::verify::verify_module(&module);
+    assert!(errors.is_empty(), "{errors:?}\n{text}");
+    let func = &module.funcs[crate::ir::Func::from_usize(0)];
+    let rendered: Vec<String> = func.insts.iter().map(|inst| asm_line(func, inst)).collect();
+    let original: Vec<&str> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("wasm.gc.") && !l.starts_with(".params") && !l.starts_with(".func"))
+        .collect();
+    assert_eq!(rendered.len(), original.len(), "{rendered:?}");
+    for (line, want) in rendered.iter().zip(original.iter()) {
+        assert_eq!(line, want);
+    }
+}
+
+#[test]
 fn function_section_parses_and_displays() {
     let text = ".func @g sig=(i64) -> i64 section=\".init.text\"\n\
                 .params %0:i64\n\

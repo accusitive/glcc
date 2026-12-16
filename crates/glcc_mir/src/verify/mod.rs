@@ -1,5 +1,5 @@
 use crate::ir::{Function, InstKind, LpadClause, Module, Terminator};
-use crate::ty::{Signature, Ty};
+use crate::ty::{Signature, Ty, WasmGcHeapTy};
 
 /// Structural check only: operand existence, arity, terminator presence.
 /// Dominance is left to construction discipline (the builder appends in
@@ -310,6 +310,33 @@ fn check_inst_types(func: &Function, inst: crate::ir::Inst, kind: &InstKind, err
                 errors.push(format!("{}: sse41 result type {:?} is not {expected:?}", func.name, ty_of(result)));
             }
         }
+        InstKind::WasmGcStructNew { ty, args } => {
+            match ty {
+                Ty::WasmGcStruct { fields, .. } => {
+                    if args.len() != fields.len() {
+                        errors.push(format!("{}: struct.new passes {} args for {} fields", func.name, args.len(), fields.len()));
+                    }
+                }
+                other => errors.push(format!("{}: struct.new type is not a GC struct: {other:?}", func.name)),
+            }
+        }
+        InstKind::WasmGcStructGet { obj, field } | InstKind::WasmGcStructGetS { obj, field } | InstKind::WasmGcStructGetU { obj, field } | InstKind::WasmGcStructSet { obj, field, .. } => {
+            if let Some(fields) = gc_struct_fields(&ty_of(*obj)) {
+                if *field as usize >= fields.len() {
+                    errors.push(format!("{}: struct field {field} out of range ({} fields)", func.name, fields.len()));
+                }
+            }
+        }
+        InstKind::WasmGcRefTest { heap, .. } | InstKind::WasmGcRefCast { heap, .. } | InstKind::WasmGcRefNull { heap } => {
+            let bad = match heap {
+                WasmGcHeapTy::StructOf(t) => !matches!(**t, Ty::WasmGcStruct { .. }),
+                WasmGcHeapTy::ArrayOf(t) => !matches!(**t, Ty::WasmGcArray { .. }),
+                _ => false,
+            };
+            if bad {
+                errors.push(format!("{}: GC heap type mismatch: {heap:?}", func.name));
+            }
+        }
         InstKind::SampleImage { image, coord } => {
             let _ = (image, coord);
         }
@@ -317,6 +344,26 @@ fn check_inst_types(func: &Function, inst: crate::ir::Inst, kind: &InstKind, err
         _ => {}
     }
     let _ = term_ok(func);
+}
+
+/// Concrete field list when `ty` is a reference to a specific GC
+/// struct type (abstract `struct` heap refs have no known fields).
+fn gc_struct_fields(ty: &Ty) -> Option<&[Ty]> {
+    let heap_ty = match ty {
+        Ty::WasmGcRef { heap, .. } => heap,
+        Ty::WasmGcStruct { .. } => return match ty {
+            Ty::WasmGcStruct { fields, .. } => Some(fields),
+            _ => None,
+        },
+        _ => return None,
+    };
+    match heap_ty {
+        WasmGcHeapTy::StructOf(inner) => match &**inner {
+            Ty::WasmGcStruct { fields, .. } => Some(fields),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn term_ok(_func: &Function) -> bool {
