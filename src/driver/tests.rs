@@ -711,6 +711,7 @@ fn kernel_code_model_uses_absolute_address_constants() {
         Backend::Native,
         false,
         false,
+        false,
         0,
     )
     .expect("compiles")
@@ -770,6 +771,7 @@ fn no_sse_suppresses_vectorized_stores() {
             Backend::Native,
             false,
             false,
+            false,
             0,
         )
         .expect("compiles")
@@ -812,6 +814,7 @@ fn return_of_second_param_moves_to_return_register() {
         LangOpts::default(),
         ErrorFormat::Human,
         Backend::Native,
+        false,
         false,
         false,
         0,
@@ -857,6 +860,7 @@ fn function_section_attribute_places_function() {
         LangOpts::default(),
         ErrorFormat::Human,
         Backend::Native,
+        false,
         false,
         false,
         0,
@@ -1834,7 +1838,7 @@ b2(%3:ptr(void), %4:i64) .lpad [catch @_ZTIi]:
   ret %5
 "#;
     let module = glcc_mir::parse_module(MIR).expect("EH MIR parses");
-    let (bytes, _) = emit_object(module, String::new(), Target::LP64, true, true, false, false, false, OptLevel::None, Backend::Native, false, false, 0).expect("native EH emit");
+    let (bytes, _) = emit_object(module, String::new(), Target::LP64, true, true, false, false, false, OptLevel::None, Backend::Native, false, false, false, 0).expect("native EH emit");
     assert_eq!(&bytes[..4], b"\x7fELF");
     assert!(has_section(&bytes, b".eh_frame"), "missing .eh_frame");
     assert!(has_section(&bytes, b".gcc_except_table"), "missing LSDA section");
@@ -1845,7 +1849,7 @@ b2(%3:ptr(void), %4:i64) .lpad [catch @_ZTIi]:
     // targets must fail loudly instead of emitting a frame the unwinder
     // would misread.
     let module = glcc_mir::parse_module(MIR).expect("EH MIR parses");
-    assert!(emit_object(module, String::new(), Target::AARCH64, false, true, false, false, false, OptLevel::None, Backend::Native, false, false, 0).is_err());
+    assert!(emit_object(module, String::new(), Target::AARCH64, false, true, false, false, false, OptLevel::None, Backend::Native, false, false, false, 0).is_err());
 }
 
 #[cfg(feature = "native")]

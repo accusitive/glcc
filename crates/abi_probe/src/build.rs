@@ -27,6 +27,7 @@ pub fn build_module_object(src: &str, target: Target, object_path: &Path) -> Res
         riscv_soft_float: false,
         wasm_import_memory: false,
         wasm_import_globals: false,
+        wasm_import_table: false,
         wasm_data_base: 0,
         asm_text: String::new(),
     };

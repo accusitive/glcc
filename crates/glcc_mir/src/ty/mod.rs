@@ -86,10 +86,15 @@ pub enum Ty {
     /// materialize it (per the `WasmGc` naming: native targets
     /// have no GC heap, and their backends panic on it).
     WasmGcStruct {
+        /// Nominal identity: 0 is anonymous (structural identity);
+        /// positive ids distinguish layout-identical types (e.g.
+        /// distinct Java classes), which matters for ref.test.
+        id: u32,
         fields: Vec<Ty>,
     },
     /// WasmGC array heap type; see [`Ty::WasmGcStruct`].
     WasmGcArray {
+        id: u32,
         elem: Box<Ty>,
     },
     /// WasmGC reference: a (possibly null) reference to a heap
@@ -137,14 +142,25 @@ impl Ty {
         Ty::Ptr { pointee: Box::new(pointee), bits }
     }
 
-    /// WasmGC struct heap type from its field types.
+    /// Anonymous WasmGC struct heap type (id 0, structural).
     pub fn wasm_gc_struct(fields: Vec<Ty>) -> Self {
-        Ty::WasmGcStruct { fields }
+        Ty::WasmGcStruct { id: 0, fields }
     }
 
-    /// WasmGC array heap type over `elem`.
+    /// Nominal WasmGC struct heap type: `id` distinguishes it
+    /// from layout-identical types.
+    pub fn wasm_gc_struct_named(id: u32, fields: Vec<Ty>) -> Self {
+        Ty::WasmGcStruct { id, fields }
+    }
+
+    /// Anonymous WasmGC array heap type over `elem`.
     pub fn wasm_gc_array(elem: Ty) -> Self {
-        Ty::WasmGcArray { elem: Box::new(elem) }
+        Ty::WasmGcArray { id: 0, elem: Box::new(elem) }
+    }
+
+    /// Nominal WasmGC array heap type over `elem`.
+    pub fn wasm_gc_array_named(id: u32, elem: Ty) -> Self {
+        Ty::WasmGcArray { id, elem: Box::new(elem) }
     }
 
     /// Non-null WasmGC reference to `heap`.
@@ -264,8 +280,8 @@ impl Ty {
             // GC heap types are never sized as values; report a
             // layout-flavored size so stray size queries stay
             // total (the wasm backend rejects them as values).
-            Ty::WasmGcStruct { fields } => fields.iter().map(|f| f.size_bytes()).sum(),
-            Ty::WasmGcArray { elem } => elem.size_bytes(),
+            Ty::WasmGcStruct { fields, .. } => fields.iter().map(|f| f.size_bytes()).sum(),
+            Ty::WasmGcArray { elem, .. } => elem.size_bytes(),
             Ty::WasmGcRef { .. } => 8,
         }
     }
@@ -363,8 +379,8 @@ pub fn ty_align(ty: &Ty) -> u64 {
             FloatKind::F128 | FloatKind::F80 => 16,
         },
         Ty::Ptr { bits, .. } => ((*bits as u64).max(8) / 8).min(16),
-        Ty::WasmGcStruct { fields } => fields.iter().map(ty_align).max().unwrap_or(1),
-        Ty::WasmGcArray { elem } => ty_align(elem),
+        Ty::WasmGcStruct { fields, .. } => fields.iter().map(ty_align).max().unwrap_or(1),
+        Ty::WasmGcArray { elem, .. } => ty_align(elem),
         Ty::WasmGcRef { .. } => 8,
         Ty::BuiltinVaList { align, .. } => *align,
         // A vector is a C object when a struct or array contains one,

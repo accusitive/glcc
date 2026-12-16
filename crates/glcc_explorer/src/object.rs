@@ -32,6 +32,7 @@ pub(crate) fn emit(module: &glcc_mir::Module, backend: Backend, target: Frontend
         aarch64_soft_float: false,
         wasm_import_memory: false,
         wasm_import_globals: false,
+        wasm_import_table: false,
         wasm_data_base: 0,
         asm_text: String::new(),
     };

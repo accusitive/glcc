@@ -238,14 +238,14 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
     let mut types: Vec<TypeEntry> = Vec::new();
     for gc_ty in &gc_list {
         let entry = match gc_ty {
-            Ty::WasmGcStruct { fields } => {
+            Ty::WasmGcStruct { fields, .. } => {
                 let mut fts = Vec::with_capacity(fields.len());
                 for f in fields {
                     fts.push(wasm_ty_gc(f, &gc_index)?.ok_or("GC struct field has no wasm type")?);
                 }
                 TypeEntry::GcStruct(fts)
             }
-            Ty::WasmGcArray { elem } => TypeEntry::GcArray(wasm_ty_gc(elem, &gc_index)?.ok_or("GC array element has no wasm type")?),
+            Ty::WasmGcArray { elem, .. } => TypeEntry::GcArray(wasm_ty_gc(elem, &gc_index)?.ok_or("GC array element has no wasm type")?),
             _ => unreachable!("collect_gc_types only registers GC heap types"),
         };
         types.push(entry);
@@ -298,6 +298,15 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         leb_u(&mut import_section, 1); // min 1 page (host provides the rest)
         extra_imports += 1;
     }
+    if options.wasm_import_table && module_needs_table(module) {
+        vec_str(&mut import_section, "env");
+        vec_str(&mut import_section, "table");
+        import_section.push(0x01); // kind: table
+        import_section.push(0x70); // funcref
+        import_section.push(0x00); // limits: min only
+        leb_u(&mut import_section, (n_imports + module.funcs.len() as u32 + helpers.len() as u32) as u64);
+        extra_imports += 1;
+    }
     if options.wasm_import_globals {
         for name in std::iter::once("__stack_pointer")
             .chain(needs_heap.then_some("__heap_cursor"))
@@ -341,7 +350,6 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
             }
         }
     }
-    let has_table = module_needs_table(module);
     let table_len = n_imports + n_defined;
 
     // Defined functions: type indices, then bodies (the synthesized
@@ -370,6 +378,7 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         v
     };
 
+    let has_table = module_needs_table(module);
     let ctx = ModuleCtx {
         layout: &layout,
         import_func: &import_func,
@@ -377,6 +386,7 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         n_imports,
         types: &types,
         gc_types: &gc_index,
+        has_table,
         plans: &plans,
     };
     let mut bodies: Vec<Vec<u8>> = Vec::with_capacity(n_defined as usize + 1);
@@ -482,8 +492,8 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         }
         section(&mut out, 3, &body);
     }
-    // Table section (4).
-    if has_table {
+    // Table section (4), unless imported from a defining module.
+    if has_table && !options.wasm_import_table {
         let mut body = Vec::new();
         leb_u(&mut body, 1);
         body.push(0x70); // funcref
@@ -527,6 +537,9 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
             *count += 1;
         };
         add(&mut entries, &mut count, "memory", 0x02, 0);
+        if has_table {
+            add(&mut entries, &mut count, "table", 0x01, 0);
+        }
         add(&mut entries, &mut count, "__stack_pointer", 0x03, STACK_PTR_GLOBAL);
         if needs_heap {
             add(&mut entries, &mut count, "__heap_cursor", 0x03, 1);
@@ -548,7 +561,7 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         section(&mut out, 8, &body);
     }
     // Element section (9).
-    if has_table || !declared_funcs.is_empty() {
+    if has_table || !declared_funcs.is_empty() || !layout.gc_init_elems.is_empty() {
         let mut segments: Vec<Vec<u8>> = Vec::new();
         if has_table {
             let mut seg = Vec::new();
@@ -559,6 +572,16 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
             leb_u(&mut seg, table_len as u64);
             for i in 0..table_len {
                 leb_u(&mut seg, i as u64);
+            }
+            segments.push(seg);
+        }
+        for elems in &layout.gc_init_elems {
+            let mut seg = Vec::new();
+            leb_u(&mut seg, 1); // passive
+            seg.push(0x00); // elemkind: funcref
+            leb_u(&mut seg, elems.len() as u64);
+            for f in elems {
+                leb_u(&mut seg, (n_imports + f.index() as u32) as u64);
             }
             segments.push(seg);
         }
@@ -579,6 +602,13 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         }
         section(&mut out, 9, &body);
     }
+    // Data count section (12): required for array.init_data
+    // segment references to validate.
+    if !layout.gc_init_data.is_empty() {
+        let mut body = Vec::new();
+        leb_u(&mut body, (layout.segments.len() + layout.gc_init_data.len()) as u64);
+        section(&mut out, 12, &body);
+    }
     // Code section (10).
     {
         let mut body = Vec::new();
@@ -589,15 +619,21 @@ fn translate(module: &Module, options: &EmitOptions) -> Result<Vec<u8>, BackendE
         }
         section(&mut out, 10, &body);
     }
-    // Data section (11).
-    if !layout.segments.is_empty() {
+    // Data section (11): active layout segments, then passive
+    // array.init_data payloads.
+    if !layout.segments.is_empty() || !layout.gc_init_data.is_empty() {
         let mut body = Vec::new();
-        leb_u(&mut body, layout.segments.len() as u64);
+        leb_u(&mut body, (layout.segments.len() + layout.gc_init_data.len()) as u64);
         for (offset, bytes) in &layout.segments {
             leb_u(&mut body, 0);
             body.push(0x41);
             leb_s(&mut body, *offset as i64 as i128);
             body.push(0x0B);
+            leb_u(&mut body, bytes.len() as u64);
+            body.extend_from_slice(bytes);
+        }
+        for bytes in &layout.gc_init_data {
+            leb_u(&mut body, 1); // passive
             leb_u(&mut body, bytes.len() as u64);
             body.extend_from_slice(bytes);
         }
@@ -691,6 +727,7 @@ struct ModuleCtx<'a> {
     types: &'a [TypeEntry],
     /// Structural GC heap types -> type-section indices.
     gc_types: &'a std::collections::HashMap<Ty, u32>,
+    has_table: bool,
     plans: &'a [DispatchPlan],
 }
 
@@ -748,6 +785,13 @@ struct GlobalLayout {
     /// Dense-switch state tables: (func index, block index) ->
     /// (data offset, masked lo, range, default dispatch pos).
     switch_tables: std::collections::HashMap<(usize, usize), (u64, u64, u64, u32)>,
+    /// `array.init_data` payloads, deduplicated in encounter
+    /// order; emitted as passive data segments after the active
+    /// ones (segment index = active count + position here).
+    gc_init_data: Vec<Vec<u8>>,
+    /// `array.init_elem` function lists, deduplicated likewise;
+    /// emitted as passive funcref elem segments.
+    gc_init_elems: Vec<Vec<glcc_mir::Func>>,
 }
 
 /// Collect the module's GC heap types (structural `Ty::WasmGcStruct`
@@ -762,13 +806,13 @@ fn collect_gc_types(module: &Module) -> (Vec<Ty>, std::collections::HashMap<Ty, 
     }
     fn walk(ty: &Ty, list: &mut Vec<Ty>, map: &mut std::collections::HashMap<Ty, u32>) {
         match ty {
-            Ty::WasmGcStruct { fields } => {
+            Ty::WasmGcStruct { fields, .. } => {
                 register(ty, list, map);
                 for f in fields {
                     walk(f, list, map);
                 }
             }
-            Ty::WasmGcArray { elem } => {
+            Ty::WasmGcArray { elem, .. } => {
                 register(ty, list, map);
                 walk(elem, list, map);
             }
@@ -798,8 +842,8 @@ fn collect_gc_types(module: &Module) -> (Vec<Ty>, std::collections::HashMap<Ty, 
         for inst in func.insts.iter() {
             match &inst.kind {
                 InstKind::WasmGcStructNew { ty, .. } | InstKind::WasmGcStructNewDefault { ty } => walk(ty, &mut list, &mut map),
-                InstKind::WasmGcArrayNew { elem, .. } | InstKind::WasmGcArrayNewDefault { elem, .. } | InstKind::WasmGcArrayNewFixed { elem, .. } => {
-                    walk(&Ty::WasmGcArray { elem: Box::new(elem.clone()) }, &mut list, &mut map);
+                InstKind::WasmGcArrayNew { id, elem, .. } | InstKind::WasmGcArrayNewDefault { id, elem, .. } | InstKind::WasmGcArrayNewFixed { id, elem, .. } => {
+                    walk(&Ty::WasmGcArray { id: *id, elem: Box::new(elem.clone()) }, &mut list, &mut map);
                 }
                 InstKind::WasmGcRefNull { heap } | InstKind::WasmGcRefTest { heap, .. } | InstKind::WasmGcRefCast { heap, .. } => match heap {
                     glcc_mir::ty::WasmGcHeapTy::StructOf(t) | glcc_mir::ty::WasmGcHeapTy::ArrayOf(t) => walk(t, &mut list, &mut map),
@@ -958,11 +1002,33 @@ fn layout_globals(module: &Module, import_order: &[usize], helpers: &[HelperEntr
             segments.push((offsets[i], image.clone()));
         }
     }
+    // Collect GC bulk-init payloads in encounter order.
+    let mut gc_init_data: Vec<Vec<u8>> = Vec::new();
+    let mut gc_init_elems: Vec<Vec<glcc_mir::Func>> = Vec::new();
+    for func in module.funcs.iter() {
+        for inst in func.insts.iter() {
+            match &inst.kind {
+                InstKind::WasmGcArrayInitData { data, .. } => {
+                    if !gc_init_data.contains(data) {
+                        gc_init_data.push(data.clone());
+                    }
+                }
+                InstKind::WasmGcArrayInitElem { elems, .. } => {
+                    if !gc_init_elems.contains(elems) {
+                        gc_init_elems.push(elems.clone());
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(GlobalLayout {
         offsets,
         stack_top,
         segments,
         switch_tables,
+        gc_init_data,
+        gc_init_elems,
     })
 }
 
@@ -1913,8 +1979,8 @@ fn layout_align(ty: &Ty) -> u64 {
         Ty::Vector { elem, lanes } => (elem.size_bytes() * (*lanes as u64)).clamp(1, 16),
         Ty::Array { elem, .. } => layout_align(elem),
         Ty::Struct { fields, .. } => fields.iter().map(layout_align).max().unwrap_or(1),
-        Ty::WasmGcStruct { fields } => fields.iter().map(layout_align).max().unwrap_or(1),
-        Ty::WasmGcArray { elem } => layout_align(elem),
+        Ty::WasmGcStruct { fields, .. } => fields.iter().map(layout_align).max().unwrap_or(1),
+        Ty::WasmGcArray { elem, .. } => layout_align(elem),
         Ty::WasmGcRef { .. } => 4,
     }
 }
@@ -4553,8 +4619,8 @@ impl<'a> Emitter<'a> {
                 self.leb(idx as u64);
                 self.leb(field as u64);
             }
-            InstKind::WasmGcArrayNew { elem, init, len } => {
-                let idx = self.gc_index(&Ty::WasmGcArray { elem: Box::new(elem.clone()) })?;
+            InstKind::WasmGcArrayNew { id: arr_id, elem, init, len } => {
+                let idx = self.gc_index(&Ty::WasmGcArray { id: arr_id, elem: Box::new(elem.clone()) })?;
                 self.push_val(init)?;
                 self.push_val(len)?;
                 self.op(0xFB);
@@ -4562,16 +4628,16 @@ impl<'a> Emitter<'a> {
                 self.leb(idx as u64);
                 self.set_result(id)?;
             }
-            InstKind::WasmGcArrayNewDefault { elem, len } => {
-                let idx = self.gc_index(&Ty::WasmGcArray { elem: Box::new(elem.clone()) })?;
+            InstKind::WasmGcArrayNewDefault { id: arr_id, elem, len } => {
+                let idx = self.gc_index(&Ty::WasmGcArray { id: arr_id, elem: Box::new(elem.clone()) })?;
                 self.push_val(len)?;
                 self.op(0xFB);
                 self.op(0x07); // array.new_default
                 self.leb(idx as u64);
                 self.set_result(id)?;
             }
-            InstKind::WasmGcArrayNewFixed { elem, args } => {
-                let idx = self.gc_index(&Ty::WasmGcArray { elem: Box::new(elem.clone()) })?;
+            InstKind::WasmGcArrayNewFixed { id: arr_id, elem, args } => {
+                let idx = self.gc_index(&Ty::WasmGcArray { id: arr_id, elem: Box::new(elem.clone()) })?;
                 for a in args.iter() {
                     self.push_val(*a)?;
                 }
@@ -4674,6 +4740,30 @@ impl<'a> Emitter<'a> {
                 self.op(0x11); // array.copy
                 self.leb(dtidx as u64);
                 self.leb(stidx as u64);
+            }
+            InstKind::WasmGcArrayInitData { arr, off, src_off, len, data } => {
+                let tidx = self.gc_array_index(arr)?;
+                let didx = self.ctx.layout.gc_init_data.iter().position(|b| b.as_slice() == data.as_slice()).ok_or_else(|| self.error("unregistered init_data payload"))?;
+                self.push_val(arr)?;
+                self.push_val(off)?;
+                self.push_val(src_off)?;
+                self.push_val(len)?;
+                self.op(0xFB);
+                self.op(0x12); // array.init_data
+                self.leb(tidx as u64);
+                self.leb((self.ctx.layout.segments.len() + didx) as u64);
+            }
+            InstKind::WasmGcArrayInitElem { arr, off, src_off, len, elems } => {
+                let tidx = self.gc_array_index(arr)?;
+                let eidx = self.ctx.layout.gc_init_elems.iter().position(|e| e.as_slice() == elems.as_slice()).ok_or_else(|| self.error("unregistered init_elem list"))?;
+                self.push_val(arr)?;
+                self.push_val(off)?;
+                self.push_val(src_off)?;
+                self.push_val(len)?;
+                self.op(0xFB);
+                self.op(0x13); // array.init_elem
+                self.leb(tidx as u64);
+                self.leb((usize::from(self.ctx.has_table) + eidx) as u64);
             }
             InstKind::WasmGcRefFunc { func } => {
                 self.op(0xD2); // ref.func
@@ -7136,14 +7226,14 @@ mod tests {
     /// Expected result when run: 41 + 9 + 11 + 3 + 0 + 1 + 41
     /// + 4 (filled arr[0]) + 11 (copied dst[0]) + 41 (i31 get_s)
     /// + 41 (i31 get_u) + 0 (ref.func null?) + 0 (convert null?)
-    /// = 203.
+    /// + 9 (init_data read) + 1 (init_elem test) = 213.
     #[test]
     fn gc_struct_and_array_round_trip() {
         use glcc_mir::ty::WasmGcHeapTy;
         use glcc_mir::{InstData};
-        let struct_ty = Ty::WasmGcStruct { fields: vec![Ty::int(32), Ty::int(64)] };
+        let struct_ty = Ty::WasmGcStruct { id: 0, fields: vec![Ty::int(32), Ty::int(64)] };
         let ref_ty = Ty::WasmGcRef { heap: WasmGcHeapTy::StructOf(Box::new(struct_ty.clone())), nullable: false };
-        let arr_ty = Ty::WasmGcRef { heap: WasmGcHeapTy::ArrayOf(Box::new(Ty::WasmGcArray { elem: Box::new(Ty::int(32)) })), nullable: false };
+        let arr_ty = Ty::WasmGcRef { heap: WasmGcHeapTy::ArrayOf(Box::new(Ty::WasmGcArray { id: 0, elem: Box::new(Ty::int(32)) })), nullable: false };
         let mut builder = ModuleBuilder::new();
         let (main, entry) = builder.declare("main", Signature::new(vec![], Ty::int(32)));
         {
@@ -7173,7 +7263,7 @@ mod tests {
             };
             let init = fb.iconst(32, 5);
             let len = fb.iconst(32, 3);
-            let arr = emit_inst(fb.func, InstKind::WasmGcArrayNew { elem: Ty::int(32), init, len }, arr_ty.clone());
+            let arr = emit_inst(fb.func, InstKind::WasmGcArrayNew { id: 0, elem: Ty::int(32), init, len }, arr_ty.clone());
             let idx2 = fb.iconst(32, 2);
             let c11 = fb.iconst(32, 11);
             {
@@ -7184,6 +7274,10 @@ mod tests {
             let alen = emit_inst(fb.func, InstKind::WasmGcArrayLen { arr }, Ty::int(32));
             let isn = emit_inst(fb.func, InstKind::WasmGcRefIsNull { val: obj }, Ty::int(32));
             let tst = emit_inst(fb.func, InstKind::WasmGcRefTest { val: obj, heap: WasmGcHeapTy::StructOf(Box::new(struct_ty.clone())), nullable: false }, Ty::int(32));
+            // Nominal identity: a layout-identical struct type with
+            // a different id must NOT match (adds 0).
+            let other_ty = Ty::WasmGcStruct { id: 9, fields: vec![Ty::int(32), Ty::int(64)] };
+            let tst_other = emit_inst(fb.func, InstKind::WasmGcRefTest { val: obj, heap: WasmGcHeapTy::StructOf(Box::new(other_ty)), nullable: false }, Ty::int(32));
             let cast = emit_inst(fb.func, InstKind::WasmGcRefCast { val: obj, heap: WasmGcHeapTy::StructOf(Box::new(struct_ty.clone())), nullable: false }, ref_ty.clone());
             let f0b = emit_inst(fb.func, InstKind::WasmGcStructGet { obj: cast, field: 0 }, Ty::int(32));
             let s1 = fb.add(Ty::int(32), f0, f1_32);
@@ -7203,7 +7297,7 @@ mod tests {
             let filled = emit_inst(fb.func, InstKind::WasmGcArrayGet { arr, idx: c0 }, Ty::int(32));
             // array.copy(dst, 0, arr, 2, 1) then read dst[0]
             let c3 = fb.iconst(32, 3);
-            let dst = emit_inst(fb.func, InstKind::WasmGcArrayNewDefault { elem: Ty::int(32), len: c3 }, arr_ty.clone());
+            let dst = emit_inst(fb.func, InstKind::WasmGcArrayNewDefault { id: 0, elem: Ty::int(32), len: c3 }, arr_ty.clone());
             {
                 let inst = fb.func.insts.push(InstData { block: entry, kind: InstKind::WasmGcArrayCopy { dst, dst_off: c0, src: arr, src_off: idx2, len: c1 }, result: None, loc: None });
                 fb.func.blocks[entry].insts.push(inst);
@@ -7228,13 +7322,36 @@ mod tests {
             let s10 = fb.add(Ty::int(32), s9, gu);
             let s11 = fb.add(Ty::int(32), s10, convnull);
             let s12 = fb.add(Ty::int(32), s11, rfnull);
-            fb.ret(Some(s12));
+            let s12 = fb.add(Ty::int(32), s12, tst_other);
+            // array.init_data(arr2, 1, 2, [4, 9] as i32 LE) then read arr2[2] (=9)
+            let len4 = fb.iconst(32, 4);
+            let arr2 = emit_inst(fb.func, InstKind::WasmGcArrayNewDefault { id: 0, elem: Ty::int(32), len: len4 }, arr_ty.clone());
+            let len2 = fb.iconst(32, 2);
+            {
+                let inst = fb.func.insts.push(InstData { block: entry, kind: InstKind::WasmGcArrayInitData { arr: arr2, off: c1, src_off: c0, len: len2, data: vec![4, 0, 0, 0, 9, 0, 0, 0] }, result: None, loc: None });
+                fb.func.blocks[entry].insts.push(inst);
+            }
+            let initdata_v = emit_inst(fb.func, InstKind::WasmGcArrayGet { arr: arr2, idx: idx2 }, Ty::int(32));
+            // array.init_elem(arrf, 0, 1, [main]) then test the funcref element (=1)
+            let fnref_ty = Ty::WasmGcRef { heap: WasmGcHeapTy::Func, nullable: true };
+            let arrf_ty = Ty::WasmGcRef { heap: WasmGcHeapTy::ArrayOf(Box::new(Ty::WasmGcArray { id: 0, elem: Box::new(fnref_ty.clone()) })), nullable: false };
+            let arrf = emit_inst(fb.func, InstKind::WasmGcArrayNewDefault { id: 0, elem: fnref_ty.clone(), len: c1 }, arrf_ty.clone());
+            {
+                let inst = fb.func.insts.push(InstData { block: entry, kind: InstKind::WasmGcArrayInitElem { arr: arrf, off: c0, src_off: c0, len: c1, elems: vec![main] }, result: None, loc: None });
+                fb.func.blocks[entry].insts.push(inst);
+            }
+            let f0 = emit_inst(fb.func, InstKind::WasmGcArrayGet { arr: arrf, idx: c0 }, fnref_ty.clone());
+            let ftst = emit_inst(fb.func, InstKind::WasmGcRefTest { val: f0, heap: WasmGcHeapTy::Func, nullable: true }, Ty::int(32));
+            let s13 = fb.add(Ty::int(32), s12, initdata_v);
+            let s14 = fb.add(Ty::int(32), s13, ftst);
+            fb.ret(Some(s14));
         }
         let module = builder.finish();
         let errors = glcc_mir::verify::verify_module(&module);
         assert!(errors.is_empty(), "verifier: {errors:?}");
         let emitted = emit(&module);
         assert!(emitted.object.windows(2).any(|w| w == [0xFB, 0x00]), "struct.new opcode present");
+
 
         if let Ok(path) = std::env::var("GLCC_GC_TEST_WASM") {
             std::fs::write(path, &emitted.object).expect("write gc test module");
@@ -7248,11 +7365,96 @@ mod tests {
     /// per-class gradually compiled and linked program. Expected
     /// app.main() = 10 (point.x) + 1 (first id) + 2*1000 = 2011,
     /// after which rt_next_id() returns 3.
+    /// Shared-table linking demo modules (env-gated dump): A
+    /// exports call_slot1() which call_indirects table slot 1;
+    /// B defines dummy0/func99 and an elem segment that fills
+    /// slot 1 with func99 when instantiated over A's imported
+    /// table. Expected: A.call_slot1() after B instantiation
+    /// returns 99 (before B: trap).
+    #[test]
+    fn link_demo_shared_table() {
+        use glcc_mir::InstData;
+        // Module A: call_slot1 via call_indirect on table index 1.
+        let mut a_mod = ModuleBuilder::new();
+        let (call_fn, call_entry) = a_mod.declare("call_slot1", Signature::new(vec![], Ty::int(32)));
+        {
+            let func = a_mod.func_mut(call_fn);
+            let mut fb = FunctionBuilder::new(func, call_entry);
+            let one = fb.iconst(32, 1);
+            let v = {
+                let result_ty = Ty::int(32);
+                let v = fb.func.values.push(ValueData { ty: result_ty, def: Def::Inst(Inst::from_usize(fb.func.insts.len())) });
+                let inst = fb.func.insts.push(InstData {
+                    block: call_entry,
+                    kind: InstKind::CallIndirect { callee: one, args: vec![].into(), sig: Signature::new(vec![], Ty::int(32)) },
+                    result: Some(v),
+                    loc: None,
+                });
+                fb.func.values[v].def = Def::Inst(inst);
+                fb.func.blocks[call_entry].insts.push(inst);
+                v
+            };
+            fb.ret(Some(v));
+        }
+        let a_module = a_mod.finish();
+        // Module B: dummy0, func99, b_self (forces a table).
+        let mut b_mod = ModuleBuilder::new();
+        let (d0, d0e) = b_mod.declare("dummy0", Signature::new(vec![], Ty::int(32)));
+        {
+            let func = b_mod.func_mut(d0);
+            let mut fb = FunctionBuilder::new(func, d0e);
+            let z = fb.iconst(32, 0);
+            fb.ret(Some(z));
+        }
+        let (f99, f99e) = b_mod.declare("func99", Signature::new(vec![], Ty::int(32)));
+        {
+            let func = b_mod.func_mut(f99);
+            let mut fb = FunctionBuilder::new(func, f99e);
+            let n = fb.iconst(32, 99);
+            fb.ret(Some(n));
+        }
+        let (self_fn, self_entry) = b_mod.declare("b_self", Signature::new(vec![], Ty::int(32)));
+        {
+            let func = b_mod.func_mut(self_fn);
+            let mut fb = FunctionBuilder::new(func, self_entry);
+            let zero = fb.iconst(32, 0);
+            let v = {
+                let v = fb.func.values.push(ValueData { ty: Ty::int(32), def: Def::Inst(Inst::from_usize(fb.func.insts.len())) });
+                let inst = fb.func.insts.push(InstData {
+                    block: self_entry,
+                    kind: InstKind::CallIndirect { callee: zero, args: vec![].into(), sig: Signature::new(vec![], Ty::int(32)) },
+                    result: Some(v),
+                    loc: None,
+                });
+                fb.func.values[v].def = Def::Inst(inst);
+                fb.func.blocks[self_entry].insts.push(inst);
+                v
+            };
+            fb.ret(Some(v));
+        }
+        let b_module = b_mod.finish();
+        for modu in [&a_module, &b_module] {
+            let errors = glcc_mir::verify::verify_module(modu);
+            assert!(errors.is_empty(), "verifier: {errors:?}");
+        }
+        let a_emitted = emit(&a_module);
+        let mut b_options = EmitOptions::new(Target::WASM32);
+        b_options.wasm_import_memory = true;
+        b_options.wasm_import_globals = true;
+        b_options.wasm_import_table = true;
+        b_options.wasm_data_base = 1 << 22;
+        let b_emitted = WasmBackend.emit(&b_module, &b_options).expect("b emit");
+        if let Ok(dir) = std::env::var("GLCC_GC_DEMO_DIR") {
+            std::fs::write(format!("{dir}/table-a.wasm"), &a_emitted.object).expect("write table-a.wasm");
+            std::fs::write(format!("{dir}/table-b.wasm"), &b_emitted.object).expect("write table-b.wasm");
+        }
+    }
+
     #[test]
     fn gc_link_demo_modules() {
         use glcc_mir::ty::WasmGcHeapTy;
         use glcc_mir::InstData;
-        let point_ty = Ty::WasmGcStruct { fields: vec![Ty::int(32), Ty::int(32)] };
+        let point_ty = Ty::WasmGcStruct { id: 7, fields: vec![Ty::int(32), Ty::int(32)] };
         let point_ref = Ty::WasmGcRef { heap: WasmGcHeapTy::StructOf(Box::new(point_ty.clone())), nullable: true };
         let point_ref_nn = Ty::WasmGcRef { heap: WasmGcHeapTy::StructOf(Box::new(point_ty.clone())), nullable: false };
 

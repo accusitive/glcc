@@ -506,13 +506,13 @@ pub enum InstKind {
     WasmGcStructSet { obj: Value, field: u32, val: Value },
     /// WasmGC array allocation: operands are `[init, len]`
     /// (`init` pushed first); `elem` is the element type.
-    WasmGcArrayNew { elem: Ty, init: Value, len: Value },
+    WasmGcArrayNew { id: u32, elem: Ty, init: Value, len: Value },
     /// WasmGC array allocation with default elements; operand is
     /// the length.
-    WasmGcArrayNewDefault { elem: Ty, len: Value },
+    WasmGcArrayNewDefault { id: u32, elem: Ty, len: Value },
     /// WasmGC array allocation from `len` element operands in
     /// order.
-    WasmGcArrayNewFixed { elem: Ty, args: SmallVec<[Value; 8]> },
+    WasmGcArrayNewFixed { id: u32, elem: Ty, args: SmallVec<[Value; 8]> },
     /// WasmGC array length.
     WasmGcArrayLen { arr: Value },
     /// WasmGC array element read (unpackaged element types).
@@ -535,6 +535,13 @@ pub enum InstKind {
     WasmGcRefCast { val: Value, heap: WasmGcHeapTy, nullable: bool },
     /// WasmGC `array.fill`: operands `[arr, off, val, len]`.
     WasmGcArrayFill { arr: Value, off: Value, val: Value, len: Value },
+    /// WasmGC `array.init_data`: copy `data` bytes into an array
+    /// starting at `off` (length is the segment length, capped by
+    /// the `len` operand at runtime).
+    WasmGcArrayInitData { arr: Value, off: Value, src_off: Value, len: Value, data: Vec<u8> },
+    /// WasmGC `array.init_elem`: copy `elems` function references
+    /// into an array starting at `off`.
+    WasmGcArrayInitElem { arr: Value, off: Value, src_off: Value, len: Value, elems: Vec<Func> },
     /// WasmGC `array.copy`: operands `[dst, dst_off, src,
     /// src_off, len]`.
     WasmGcArrayCopy { dst: Value, dst_off: Value, src: Value, src_off: Value, len: Value },
@@ -1361,6 +1368,18 @@ impl InstKind {
             InstKind::WasmGcI31GetU { val } => f(*val),
             InstKind::WasmGcAnyConvertExtern { val } => f(*val),
             InstKind::WasmGcExternConvertAny { val } => f(*val),
+            InstKind::WasmGcArrayInitData { arr, off, src_off, len, .. } => {
+                f(*arr);
+                f(*off);
+                f(*src_off);
+                f(*len);
+            }
+            InstKind::WasmGcArrayInitElem { arr, off, src_off, len, .. } => {
+                f(*arr);
+                f(*off);
+                f(*src_off);
+                f(*len);
+            }
             InstKind::InlineAsm { block } => {
                 for operand in &block.operands {
                     f(operand.value);
@@ -2073,16 +2092,19 @@ pub(crate) fn remap_inst(kind: &InstKind, swap: impl Fn(Value) -> Value) -> Inst
             field: *field,
             val: swap(*val),
         },
-        InstKind::WasmGcArrayNew { elem, init, len } => InstKind::WasmGcArrayNew {
+        InstKind::WasmGcArrayNew { id, elem, init, len } => InstKind::WasmGcArrayNew {
+            id: *id,
             elem: elem.clone(),
             init: swap(*init),
             len: swap(*len),
         },
-        InstKind::WasmGcArrayNewDefault { elem, len } => InstKind::WasmGcArrayNewDefault {
+        InstKind::WasmGcArrayNewDefault { id, elem, len } => InstKind::WasmGcArrayNewDefault {
+            id: *id,
             elem: elem.clone(),
             len: swap(*len),
         },
-        InstKind::WasmGcArrayNewFixed { elem, args } => InstKind::WasmGcArrayNewFixed {
+        InstKind::WasmGcArrayNewFixed { id, elem, args } => InstKind::WasmGcArrayNewFixed {
+            id: *id,
             elem: elem.clone(),
             args: args.iter().map(|&a| swap(a)).collect(),
         },
@@ -2126,6 +2148,20 @@ pub(crate) fn remap_inst(kind: &InstKind, swap: impl Fn(Value) -> Value) -> Inst
         InstKind::WasmGcI31GetU { val } => InstKind::WasmGcI31GetU { val: swap(*val) },
         InstKind::WasmGcAnyConvertExtern { val } => InstKind::WasmGcAnyConvertExtern { val: swap(*val) },
         InstKind::WasmGcExternConvertAny { val } => InstKind::WasmGcExternConvertAny { val: swap(*val) },
+        InstKind::WasmGcArrayInitData { arr, off, src_off, len, data } => InstKind::WasmGcArrayInitData {
+            arr: swap(*arr),
+            off: swap(*off),
+            src_off: swap(*src_off),
+            len: swap(*len),
+            data: data.clone(),
+        },
+        InstKind::WasmGcArrayInitElem { arr, off, src_off, len, elems } => InstKind::WasmGcArrayInitElem {
+            arr: swap(*arr),
+            off: swap(*off),
+            src_off: swap(*src_off),
+            len: swap(*len),
+            elems: elems.clone(),
+        },
         InstKind::InlineAsm { block } => {
             let mut next = block.clone();
             for operand in &mut next.operands {
